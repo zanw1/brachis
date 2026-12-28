@@ -58,6 +58,10 @@ fn mk_proposal(island: usize, parent_id: Option<CandidateId>, code: &str) -> Pro
         cost_usd: None,
         latency_ms: None,
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     }
 }
@@ -656,6 +660,10 @@ fn elite_selection_ratio_limits_three_way_exploitation_pool() {
             variation_op: None,
             migrant: false,
             offspring_count: 0,
+            candidate_files: BTreeMap::new(),
+            entrypoint_path: None,
+            paradigm: None,
+            search_mode: None,
             metadata: BTreeMap::new(),
             created_at: Utc::now(),
         };
@@ -736,4 +744,279 @@ async fn engine_handle_evaluates_concurrently_without_holding_lock() {
     handle.export_best_files(&out_dir).await.unwrap();
     assert!(out_dir.join("best/best_program.py").is_file());
     assert!(out_dir.join("best/best_program_info.json").is_file());
+}
+
+#[test]
+fn map_elites_builtin_size_dimensions_and_pick_inspirations_fallback() {
+    let db = DatabaseConfig {
+        num_islands: 2,
+        feature_dimensions: vec!["code_bytes".to_owned(), "code_kb".to_owned(), "main_kb".to_owned(), "file_count".to_owned()],
+        archive_size: 16,
+        population_size: 50,
+        ..DatabaseConfig::default()
+    };
+    let mut arch = MapElitesArchive::from_config(&db);
+    let helper = "y = 2\n".repeat(100);
+    let main = "x = 1\n".repeat(50);
+    let expected_bytes = (helper.len() + main.len()) as f64;
+    let expected_main_kb = main.len() as f64 / 1024.0;
+    let p0 = Program {
+        id: CandidateId::new(),
+        run_id: RunId::from_slug("sz"),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        generation: 0,
+        iteration_found: 1,
+        code: main.clone(),
+        language: "python".to_owned(),
+        code_hash: evolve_core::code::code_sha256(&main),
+        git_oid: None,
+        metrics: BTreeMap::from([("combined_score".to_owned(), 1.0)]),
+        features: BTreeMap::new(),
+        eval_report: None,
+        variation_op: None,
+        migrant: false,
+        offspring_count: 0,
+        candidate_files: BTreeMap::from([
+            ("main.py".to_owned(), main.clone()),
+            ("helper.py".to_owned(), helper),
+        ]),
+        entrypoint_path: Some("main.py".to_owned()),
+        paradigm: None,
+        search_mode: None,
+        metadata: BTreeMap::new(),
+        created_at: Utc::now(),
+    };
+    let feats = arch.resolve_features(&p0);
+    assert_eq!(feats.get("code_bytes"), Some(&expected_bytes));
+    assert!((feats["code_kb"] - expected_bytes / 1024.0).abs() < 1e-12);
+    assert!((feats["main_kb"] - expected_main_kb).abs() < 1e-12);
+    assert_eq!(feats.get("file_count"), Some(&2.0));
+    let p0_id = p0.id;
+    arch.admit(p0).unwrap();
+
+    // Island 1 has only 1 candidate; pick_inspirations must fall back to Global and exclude parent.
+    let p1 = Program {
+        id: CandidateId::new(),
+        run_id: RunId::from_slug("sz"),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(1),
+        generation: 0,
+        iteration_found: 2,
+        code: "def solo(): return 42\n".to_owned(),
+        language: "python".to_owned(),
+        code_hash: evolve_core::code::code_sha256("def solo(): return 42\n"),
+        git_oid: None,
+        metrics: BTreeMap::from([("combined_score".to_owned(), 2.0)]),
+        features: BTreeMap::new(),
+        eval_report: None,
+        variation_op: None,
+        migrant: false,
+        offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
+        metadata: BTreeMap::new(),
+        created_at: Utc::now(),
+    };
+    let p1_id = p1.id;
+    arch.admit(p1).unwrap();
+
+    let mut sel = UnifiedParentSelector::new(
+        ParentStrategyKind::ThreeWayRatio { exploration_ratio: 0.0, exploitation_ratio: 1.0 },
+        db.feature_dimensions.clone(),
+        VariationOpKind::Diff,
+        2,
+        13,
+    );
+    let plan = sel.select(&arch, IslandId::new(1), &AdaptiveSignal::default()).unwrap();
+    assert_eq!(plan.parent_id, Some(p1_id));
+    assert_eq!(plan.inspirations, vec![p0_id], "expected Global fallback inspiration deduplicated against parent");
+}
+
+#[tokio::test]
+async fn sqlite_legacy_migration_non_accepted_query_payload_and_export_multifile() {
+    use evolve_core::model::{ParadigmAttempt, ParadigmStatus, SearchMode};
+    use evolve_core::storage::blobs::EXTERNALIZE_THRESHOLD_BYTES;
+    use evolve_core::storage::sqlite::{CandidateQuery, SqliteStore};
+
+    // 1. Legacy SQLite DB (missing accepted, candidate_payload_*, and paradigm_ledger) migrates idempotently.
+    let tmp = TempDir::new("legacy-db");
+    let db_path = tmp.0.join("evolve.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs (id TEXT PRIMARY KEY, name TEXT, preset TEXT NOT NULL, status TEXT NOT NULL, config_json TEXT NOT NULL, workspace_dir TEXT NOT NULL, baseline_score REAL, best_score REAL, best_candidate_id TEXT, iteration INTEGER NOT NULL DEFAULT 0, max_iterations INTEGER NOT NULL, total_evaluations INTEGER NOT NULL DEFAULT 0, accepted_count INTEGER NOT NULL DEFAULT 0, rejected_count INTEGER NOT NULL DEFAULT 0, stagnation_steps INTEGER NOT NULL DEFAULT 0, total_cost_usd REAL NOT NULL DEFAULT 0.0, git_accepted_oid TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE candidates (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, parent_id TEXT, secondary_parents_json TEXT NOT NULL DEFAULT '[]', island_id INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, iteration_found INTEGER NOT NULL DEFAULT 0, code TEXT, code_blob_hash TEXT, language TEXT NOT NULL, code_hash TEXT NOT NULL, git_oid TEXT, primary_score REAL, metrics_json TEXT NOT NULL DEFAULT '{}', features_json TEXT NOT NULL DEFAULT '{}', eval_report_json TEXT, variation_op TEXT, status TEXT NOT NULL DEFAULT 'pending', migrant INTEGER NOT NULL DEFAULT 0, offspring_count INTEGER NOT NULL DEFAULT 0, metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);"
+        ).unwrap();
+    }
+    let _migrated = SqliteStore::open(&db_path).expect("migrate legacy db");
+    let tables = _migrated.table_names().unwrap();
+    assert!(tables.iter().any(|t| t == "paradigm_ledger"));
+
+    // 2. Full EngineHandle round-trip: max_code_length == 0 unlimited, >64KB candidate_files payload blob,
+    //    include_non_accepted + order_by_recent, export_best_files multi-file & traversal rejection.
+    let mut cfg = EvolutionConfig {
+        preset: Preset::Hybrid,
+        workspace_dir: tmp.0.clone(),
+        state_dir: tmp.0.join("state"),
+        ..EvolutionConfig::default()
+    };
+    cfg.prompt.max_code_length = 0; // unlimited
+    let handle = EngineHandle::init_run(cfg.clone()).await.unwrap();
+
+    let big_helper = "# helper\n".repeat((EXTERNALIZE_THRESHOLD_BYTES / 9) + 64);
+    let mut p_win = mk_proposal(0, None, "def main(): return 1\n");
+    p_win.candidate_files = BTreeMap::from([
+        ("main.py".to_owned(), "def main(): return 1\n".to_owned()),
+        ("pkg/helper.py".to_owned(), big_helper.clone()),
+    ]);
+    p_win.entrypoint_path = Some("main.py".to_owned());
+    p_win.paradigm = Some("divide_and_conquer".to_owned());
+    p_win.search_mode = Some(SearchMode::StructuralRefactor);
+    let mut r_win = mk_report(p_win.id, EvalStatus::Passed, Some(5.0), BTreeMap::from([("combined_score".to_owned(), 5.0)]));
+    r_win.measurements.phase_breakdown_ms = BTreeMap::from([("solve_ms".to_owned(), 80.0), ("compile_load_ms".to_owned(), 20.0)]);
+    r_win.measurements.compile_tax_ms = Some(20.0);
+    let win_res = handle.evaluate_and_commit(p_win.clone(), Some(r_win)).await.unwrap();
+    assert!(matches!(win_res.pre_gate, PreGateVerdict::Pass), "max_code_length=0 must allow >20KB payload");
+
+    // Gate-rejected passing candidate (score < best) must appear under include_non_accepted.
+    let p_worse = mk_proposal(0, Some(p_win.id), "def worse(): return 0\n");
+    let r_worse = mk_report(p_worse.id, EvalStatus::Passed, Some(1.0), BTreeMap::from([("combined_score".to_owned(), 1.0)]));
+    let _ = handle.evaluate_and_commit(p_worse.clone(), Some(r_worse)).await.unwrap();
+
+    // Failed candidate recorded most recently.
+    let p_fail = mk_proposal(0, Some(p_win.id), "def fail(): raise ValueError()\n");
+    let r_fail = mk_report(p_fail.id, EvalStatus::Failed, None, BTreeMap::from([("error".to_owned(), 0.0)]));
+    let _ = handle.evaluate_and_commit(p_fail.clone(), Some(r_fail)).await.unwrap();
+
+    let non_acc = handle
+        .search_archive(CandidateQuery {
+            include_non_accepted: true,
+            order_by_recent: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(non_acc.len(), 2, "expected gate-rejected and failed candidates");
+    assert_eq!(non_acc[0].id, p_fail.id, "order_by_recent must place newest candidate first");
+    assert_eq!(non_acc[1].id, p_worse.id);
+
+    // Reload from disk and verify full v0.2 payload (externalized blob + metadata + breakdown) survives.
+    let reopened = EngineHandle::open_run(&cfg.state_dir, handle.run_id().clone()).await.unwrap();
+    let loaded = reopened.inspect_program(p_win.id).await.unwrap().expect("loaded program");
+    assert_eq!(loaded.candidate_files.get("pkg/helper.py"), Some(&big_helper));
+    assert_eq!(loaded.entrypoint_path.as_deref(), Some("main.py"));
+    assert_eq!(loaded.paradigm.as_deref(), Some("divide_and_conquer"));
+    assert_eq!(loaded.search_mode, Some(SearchMode::StructuralRefactor));
+    assert_eq!(loaded.eval_report.unwrap().measurements.compile_tax_ms, Some(20.0));
+    assert!(loaded.metrics["code_bytes"] > EXTERNALIZE_THRESHOLD_BYTES as f64);
+    assert_eq!(loaded.metrics["file_count"], 2.0);
+
+    // Multi-file export preserves nested relative paths.
+    let out_dir = tmp.0.join("exported");
+    reopened.export_best_files(&out_dir).await.unwrap();
+    assert!(out_dir.join("best/main.py").is_file());
+    assert!(out_dir.join("best/pkg/helper.py").is_file());
+
+    // Record dead end + paradigm attempt.
+    reopened
+        .record_paradigm_attempt(ParadigmAttempt {
+            id: "pa-1".to_owned(),
+            run_id: reopened.run_id().to_string(),
+            paradigm: "naive_dp".to_owned(),
+            search_mode: Some(SearchMode::ArchitecturalPivot),
+            hypothesis: "memoize everything".to_owned(),
+            candidate_id: Some(p_fail.id.to_string()),
+            status: ParadigmStatus::Refuted,
+            baseline_score: Some(5.0),
+            achieved_score: Some(1.0),
+            bottleneck_delta: None,
+            failure_reason: Some("O(n^2) memory blowup".to_owned()),
+            evidence_summary: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.list_dead_ends(5).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn governor_v2_engine_handle_methods_tpe_mcts_and_handoff_brief() {
+    use evolve_core::governor::MAX_HANDOFF_BRIEF_BYTES;
+    use evolve_core::model::{ParadigmAttempt, ParadigmStatus, SearchMode};
+    use evolve_core::tuner::TunerAlgorithm;
+
+    let tmp = TempDir::new("v2-handle");
+    let cfg = EvolutionConfig {
+        preset: Preset::MctsAhd,
+        workspace_dir: tmp.0.clone(),
+        state_dir: tmp.0.join("state"),
+        ..EvolutionConfig::default()
+    };
+    let handle = EngineHandle::init_run(cfg).await.unwrap();
+    assert!(handle.is_mcts_active().await);
+    assert!(handle.island_count().await >= 1);
+    handle.set_pivot_cadence(4).await;
+    handle.set_max_code_length(0).await;
+
+    let ticket = handle.next_task_for_island(Some(IslandId::new(0))).await.unwrap();
+    assert_eq!(ticket.island_id, IslandId::new(0));
+    assert_eq!(ticket.search_mode_directive.mode, SearchMode::Diagnose);
+
+    // Record phase breakdown externally and verify Diagnose clears to StructuralRefactor.
+    handle
+        .record_phase_breakdown(
+            BTreeMap::from([("compile_load_ms".to_owned(), 30.0), ("solve_ms".to_owned(), 70.0)]),
+            Some(30.0),
+        )
+        .await
+        .unwrap();
+    let ticket2 = handle.next_task_for_island(Some(IslandId::new(0))).await.unwrap();
+    assert_eq!(ticket2.search_mode_directive.mode, SearchMode::StructuralRefactor);
+    assert_eq!(ticket2.search_mode_directive.target_bottleneck.as_deref(), Some("solve_ms"));
+    assert!((ticket2.compile_tax_pct.unwrap() - 30.0).abs() < 1e-9);
+
+    // Auto TPE tell via metadata["tpe_trial_id"] + manual tell_tpe_trial.
+    let src = "K = 1.0 # EVOLVE-PARAM(k, low=0.0, high=10.0, type=float)\n";
+    let (trial, _) = handle.tpe_suggest(Some(src), None, TunerAlgorithm::MultivariateTpe).await.unwrap();
+    let mut p = mk_proposal(0, None, "K = 2.0\n");
+    p.metadata.insert("tpe_trial_id".to_owned(), serde_json::json!(trial.trial_id.to_string()));
+    p.metadata.insert("mcts_node_id".to_owned(), serde_json::json!("0"));
+    let r = mk_report(p.id, EvalStatus::Passed, Some(4.25), BTreeMap::from([("combined_score".to_owned(), 4.25)]));
+    let _ = handle.evaluate_and_commit(p, Some(r)).await.unwrap();
+    let trials = handle.list_tpe_trials().await.unwrap();
+    assert_eq!(trials.iter().find(|t| t.trial_id == trial.trial_id).unwrap().score, Some(4.25));
+    assert!(handle.tell_tpe_trial(&trial.trial_id.to_string(), 9.0).await.unwrap());
+    assert!(!handle.tell_tpe_trial("999999", 1.0).await.unwrap());
+
+    // Dead-end ledger + brief <= 2560 bytes with Amdahl + Dead-End + SearchMode sections.
+    handle
+        .record_paradigm_attempt(ParadigmAttempt {
+            id: "dead-1".to_owned(),
+            run_id: handle.run_id().to_string(),
+            paradigm: "regex_parser".to_owned(),
+            search_mode: Some(SearchMode::ArchitecturalPivot),
+            hypothesis: "replace lexer with regex".to_owned(),
+            candidate_id: None,
+            status: ParadigmStatus::Refuted,
+            baseline_score: Some(4.25),
+            achieved_score: Some(2.0),
+            bottleneck_delta: None,
+            failure_reason: Some("catastrophic backtracking".to_owned()),
+            evidence_summary: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let brief = handle.handoff_brief().await.unwrap();
+    assert!(brief.len() <= MAX_HANDOFF_BRIEF_BYTES);
+    assert!(brief.contains("## Next SearchMode"));
+    assert!(brief.contains("## Amdahl Bottlenecks"));
+    assert!(brief.contains("## Refuted Paradigms"));
+    assert!(brief.contains("compile_tax_pct"));
 }

@@ -1,14 +1,18 @@
 //! Bundled Python bridge executing upstream OpenEvolve/Shinka `evaluator.py` files directly.
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use crate::error::{EvolveError, Result};
+use crate::eval::makefun::compute_sample_stats;
 use crate::eval::protocol::{parse_json_tail, timed_failure_report};
 use crate::eval::sandbox::SandboxProfile;
-use crate::eval::timing::{BoundedTimingRunner, ProcessSpec};
+use crate::eval::timing::{BoundedTimingRunner, ProcessSpec, TimedOutput};
 use crate::model::{
     CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks,
     MeasurementTensor, Proposal, SandboxHandle,
@@ -16,7 +20,15 @@ use crate::model::{
 use crate::traits::EvalPipeline;
 
 /// Embedded Python bridge script adapting OpenEvolve/Shinka `evaluator.py` modules to JSON stdio.
-pub const PYTHON_BRIDGE_SCRIPT: &str = r#"import contextlib, dataclasses, importlib.util, inspect, io, json, math, os, sys, tempfile, traceback, types
+pub const PYTHON_BRIDGE_SCRIPT: &str = r#"import contextlib, dataclasses, importlib.util, inspect, io, json, math, os, shutil, sys, tempfile, time, traceback, types
+try: import resource
+except Exception: resource = None
+_TELEMETRY_KEYS = (
+    "per_task_scores", "case_scores", "bucket_scores", "timing_ms", "phase_breakdown_ms",
+    "compile_load_ms", "compile_tax_ms", "null_entry_ms", "imports_only_ms", "full_solve_ms",
+    "hotspots", "samples", "null_model_delta", "slowest_synth", "dev_per_file", "syn_per_file",
+    "dev_passes",
+)
 def _install_openevolve_shim():
     if "openevolve.evaluation_result" in sys.modules: return
     try: import openevolve.evaluation_result; return
@@ -69,6 +81,13 @@ def _is_failed_evaluation(rm):
             has_other = any(k != "error" and isinstance(v, (int, float)) and not isinstance(v, bool) and v == v for k, v in rm.items())
             if not has_other: return True
     return False
+def _extract_error_msg(rm, art):
+    for src in (rm, art):
+        if isinstance(src, dict) and src.get("error") is not None:
+            ev = src["error"]
+            if isinstance(ev, str) and ev.strip(): return ev.strip()
+            if isinstance(ev, bool) and ev: return "evaluation reported error=True"
+    return None
 def _failure_combined_score(pm, rm=None, fdims=None):
     rm = rm if isinstance(rm, dict) else {}
     p = rm.get("combined_score", pm.get("combined_score"))
@@ -87,11 +106,17 @@ def _resolve_kwargs(fn, eargs):
         return {k: v for k, v in eargs.items() if k != first_pos}
     allowed = {p.name for p in params if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) and p.name != first_pos}
     return {k: v for k, v in eargs.items() if k in allowed}
+def _encode_artifact(v):
+    if isinstance(v, (bytes, bytearray)): return v.decode("utf-8", errors="replace")
+    if isinstance(v, (dict, list, tuple)):
+        try: return json.dumps(_normalize(v))
+        except Exception: return str(v)
+    return str(v)
 def _unpack_result(res):
     if hasattr(res, "metrics") and hasattr(res, "artifacts"): rm, ra = res.metrics or {}, res.artifacts or {}
     elif isinstance(res, dict): rm, ra = {k: v for k, v in res.items() if k != "artifacts"}, res.get("artifacts") if isinstance(res.get("artifacts"), dict) else {}
     else: return {}, {}, {}
-    return ({str(k): nv for k, v in rm.items() if not isinstance(v, bool) and isinstance((nv := _normalize(v)), float)}, {str(k): v.decode("utf-8", errors="replace") if isinstance(v, (bytes, bytearray)) else str(v) for k, v in ra.items()}, dict(rm))
+    return ({str(k): nv for k, v in rm.items() if not isinstance(v, bool) and isinstance((nv := _normalize(v)), float)}, {str(k): _encode_artifact(v) for k, v in ra.items()}, dict(rm))
 def _merge_stage_metrics(prior_m, prior_rm, sm, r0, fdims):
     m = dict(prior_m); rm = dict(prior_rm)
     for k, v in sm.items():
@@ -118,18 +143,77 @@ def _passes_threshold(m, rm, thr, fdims):
         if key in rm: return _is_finite_num(rm[key]) and float(rm[key]) >= thr
     ex = set(fdims or ()) | {"error"}; nums = [v for k, v in m.items() if k not in ex and _is_finite_num(v)]
     return bool(nums) and (sum(nums) / len(nums)) >= thr
+def _validate_rel_path(rel):
+    if not isinstance(rel, str) or not rel or "\x00" in rel: raise ValueError(f"invalid candidate file path: {rel!r}")
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or os.path.isabs(norm): raise ValueError(f"absolute candidate file path rejected: {rel!r}")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts) or ":" in parts[0]: raise ValueError(f"candidate file path escapes staging dir: {rel!r}")
+    return "/".join(parts)
+def _pick_entrypoint(staged_rels, requested):
+    if requested:
+        norm = _validate_rel_path(requested)
+        return norm
+    for preferred in ("main.py", "solution.py"):
+        if preferred in staged_rels: return preferred
+    return sorted(staged_rels)[0] if staged_rels else ""
+def _child_rusage():
+    if resource is None: return (0.0, 0)
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    rss = int(ru.ru_maxrss)
+    if sys.platform != "darwin": rss *= 1024
+    return ((ru.ru_utime + ru.ru_stime) * 1_000_000.0, rss)
 def _main():
     req = json.loads(sys.stdin.read())
-    ef, code, suffix, wt = req["evaluator_file"], req["code"], req.get("suffix", ".py"), req.get("worktree_path")
+    ef, code, suffix, wt = req["evaluator_file"], req.get("code", ""), req.get("suffix", ".py"), req.get("worktree_path")
+    ws_dir = req.get("workspace_dir") or wt or os.getcwd()
+    cfiles = req.get("candidate_files") or {}
+    cdir_in = req.get("candidate_dir")
+    ep_req = req.get("entrypoint_path")
     cascade, thrs, fdims = bool(req.get("cascade", True)), req.get("cascade_thresholds", []), req.get("feature_dimensions", [])
     fast_tier = bool(req.get("fast_tier", False))
     eargs = req.get("evaluator_args") or {}
     enable_artifacts = bool(req.get("enable_artifacts", os.environ.get("ENABLE_ARTIFACTS", "true").lower() == "true"))
     so, se, m, rm, art = io.StringIO(), io.StringIO(), {}, {}, {}
-    err = tb = tmp = None; stg = 0; failed = False; exc_raised = False
+    err = tb = tmp = stage_dir = None; stg = 0; failed = False; exc_raised = False
+    saved_env = {k: os.environ.get(k) for k in ("EVOLVE_CANDIDATE_DIR", "EVOLVE_CANDIDATE_FILES", "EVOLVE_WORKSPACE_DIR")}
+    t0 = time.perf_counter(); ru0, rss0 = _child_rusage()
     try:
-        fd, tmp = tempfile.mkstemp(suffix=suffix, dir=wt if (wt and os.path.isdir(wt)) else None)
-        with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(code)
+        if cdir_in and os.path.isdir(cdir_in):
+            staged_rels = [_validate_rel_path(p) for p in (req.get("staged_files") or [])]
+            ep = _pick_entrypoint(staged_rels, ep_req)
+            target_path = os.path.join(cdir_in, ep) if ep else cdir_in
+            real_base = os.path.realpath(cdir_in); real_t = os.path.realpath(target_path)
+            if os.path.commonpath([real_base, real_t]) != real_base: raise ValueError("entrypoint escapes candidate_dir")
+            os.environ["EVOLVE_CANDIDATE_DIR"] = cdir_in
+            os.environ["EVOLVE_CANDIDATE_FILES"] = json.dumps(sorted(staged_rels))
+            os.environ["EVOLVE_WORKSPACE_DIR"] = ws_dir
+        elif isinstance(cfiles, dict) and cfiles:
+            stage_dir = tempfile.mkdtemp(prefix="evolve_cand_", dir=wt if (wt and os.path.isdir(wt)) else None)
+            real_stage = os.path.realpath(stage_dir)
+            staged_rels = []
+            for rel_k, content in cfiles.items():
+                norm_rel = _validate_rel_path(rel_k)
+                dest = os.path.join(stage_dir, norm_rel)
+                real_dest = os.path.realpath(dest)
+                if os.path.commonpath([real_stage, real_dest]) != real_stage: raise ValueError(f"candidate file escapes stage_dir: {rel_k!r}")
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "w", encoding="utf-8") as f: f.write(content)
+                os.chmod(dest, 0o644)
+                staged_rels.append(norm_rel)
+            ep = _pick_entrypoint(staged_rels, ep_req)
+            target_path = os.path.join(stage_dir, ep)
+            os.environ["EVOLVE_CANDIDATE_DIR"] = stage_dir
+            os.environ["EVOLVE_CANDIDATE_FILES"] = json.dumps(sorted(staged_rels))
+            os.environ["EVOLVE_WORKSPACE_DIR"] = ws_dir
+        else:
+            fd, tmp = tempfile.mkstemp(suffix=suffix, dir=wt if (wt and os.path.isdir(wt)) else None)
+            with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(code)
+            os.chmod(tmp, 0o644)
+            target_path = tmp
+            os.environ["EVOLVE_CANDIDATE_DIR"] = os.path.dirname(tmp)
+            os.environ["EVOLVE_CANDIDATE_FILES"] = json.dumps([os.path.basename(tmp)])
+            os.environ["EVOLVE_WORKSPACE_DIR"] = ws_dir
         ed = os.path.dirname(os.path.abspath(ef))
         if ed not in sys.path: sys.path.insert(0, ed)
         _install_openevolve_shim()
@@ -145,7 +229,7 @@ def _main():
                     stg = i + 1
                     fn = getattr(mod, name)
                     kw = _resolve_kwargs(fn, eargs)
-                    try: res = fn(tmp, **kw)
+                    try: res = fn(target_path, **kw)
                     except Exception:
                         failed = True; exc_raised = True; art["cascade_failed_stage"] = name
                         rm[f"stage{i+1}_passed"] = 0.0; m[f"stage{i+1}_passed"] = 0.0
@@ -167,14 +251,25 @@ def _main():
                         art["cascade_stopped_at"] = name; break
             elif callable(getattr(mod, "evaluate", None)):
                 stg = 1; fn = mod.evaluate; kw = _resolve_kwargs(fn, eargs)
-                sm, sa, r0 = _unpack_result(fn(tmp, **kw)); m.update(sm); rm.update(r0); art.update(sa)
+                sm, sa, r0 = _unpack_result(fn(target_path, **kw)); m.update(sm); rm.update(r0); art.update(sa)
             else: raise AttributeError("evaluator module defines neither evaluate() nor evaluate_stage1()")
     except Exception as exc:
         exc_raised = True; err, tb = f"{type(exc).__name__}: {exc}", traceback.format_exc()
     finally:
+        for k, prev in saved_env.items():
+            if prev is None: os.environ.pop(k, None)
+            else: os.environ[k] = prev
         if tmp and os.path.exists(tmp):
             try: os.unlink(tmp)
             except OSError: pass
+        if stage_dir and os.path.exists(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
+    wall_time_us = max(0, int((time.perf_counter() - t0) * 1_000_000.0))
+    ru1, rss1 = _child_rusage()
+    child_cpu_us = max(0, int(ru1 - ru0))
+    child_max_rss_bytes = max(rss0, rss1)
+    extra = {k: _normalize(rm[k]) for k in _TELEMETRY_KEYS if k in rm}
+    raw_err_msg = _extract_error_msg(rm, art)
     if not enable_artifacts: art = {}
     primary, bad_cs = None, False
     if "combined_score" in rm:
@@ -190,48 +285,484 @@ def _main():
     efail = _is_failed_evaluation(rm)
     sys.stdout.write(json.dumps({
         "ok": err is None and not bad_cs and not efail and not failed, "primary_score": primary, "metrics": m, "artifacts": art,
+        "extra_telemetry": extra, "wall_time_us": wall_time_us, "child_cpu_us": child_cpu_us, "child_max_rss_bytes": child_max_rss_bytes,
         "captured_stdout": so.getvalue(), "captured_stderr": se.getvalue(), "traceback": tb, "stage_reached": stg,
         "exception_raised": exc_raised,
-        "error_message": err or ("non-finite primary score" if bad_cs else ("evaluation reported failure flag" if efail else None)),
+        "error_message": err or ("non-finite primary score" if bad_cs else ((raw_err_msg or "evaluation reported failure flag") if efail else None)),
     }))
 if __name__ == "__main__": _main()"#;
 
 #[derive(Debug, Serialize)]
-struct BridgeRequest<'a> {
-    evaluator_file: &'a str, code: &'a str, suffix: &'a str, cascade: bool,
-    fast_tier: bool,
-    cascade_thresholds: &'a [f64], feature_dimensions: &'a [String], worktree_path: Option<&'a str>,
-    evaluator_args: &'a BTreeMap<String, serde_json::Value>,
-    enable_artifacts: bool,
+pub(crate) struct BridgeRequest<'a> {
+    pub evaluator_file: &'a str,
+    pub code: &'a str,
+    pub suffix: &'a str,
+    pub cascade: bool,
+    pub fast_tier: bool,
+    pub cascade_thresholds: &'a [f64],
+    pub feature_dimensions: &'a [String],
+    pub worktree_path: Option<&'a str>,
+    pub workspace_dir: Option<&'a str>,
+    pub candidate_files: &'a BTreeMap<String, String>,
+    pub candidate_dir: Option<&'a str>,
+    pub staged_files: &'a [String],
+    pub entrypoint_path: Option<&'a str>,
+    pub evaluator_args: &'a BTreeMap<String, serde_json::Value>,
+    pub enable_artifacts: bool,
 }
+
 #[derive(Debug, Deserialize)]
-struct BridgeResponse {
-    ok: bool, primary_score: Option<f64>,
-    #[serde(default)] metrics: BTreeMap<String, f64>,
-    #[serde(default)] artifacts: BTreeMap<String, String>,
-    #[serde(default)] captured_stdout: String, #[serde(default)] captured_stderr: String,
-    traceback: Option<String>, error_message: Option<String>, #[serde(default)] stage_reached: usize,
-    #[serde(default)] exception_raised: bool,
+pub(crate) struct BridgeResponse {
+    pub ok: bool,
+    pub primary_score: Option<f64>,
+    #[serde(default)]
+    pub metrics: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_telemetry: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub wall_time_us: Option<u64>,
+    #[serde(default)]
+    pub child_cpu_us: Option<u64>,
+    #[serde(default)]
+    pub child_max_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub captured_stdout: String,
+    #[serde(default)]
+    pub captured_stderr: String,
+    pub traceback: Option<String>,
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub stage_reached: usize,
+    #[serde(default)]
+    pub exception_raised: bool,
+}
+
+/// Validates a candidate relative path so it cannot escape its staging directory.
+pub(crate) fn validate_candidate_rel_path(rel_path: &str) -> Result<String> {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(EvolveError::Validation(format!("invalid candidate file path: {rel_path:?}")));
+    }
+    let normalized = rel_path.replace('\\', "/");
+    if normalized.starts_with('/') || Path::new(&normalized).is_absolute() {
+        return Err(EvolveError::Validation(format!("absolute candidate file path rejected: {rel_path:?}")));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if parts.is_empty() && s.contains(':') {
+                    return Err(EvolveError::Validation(format!("drive prefix rejected in candidate path: {rel_path:?}")));
+                }
+                parts.push(s.into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(EvolveError::Validation(format!("candidate file path escapes staging dir: {rel_path:?}")));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(EvolveError::Validation(format!("empty candidate file path: {rel_path:?}")));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Stages candidate files into a fresh temp directory with `0o644` permissions (used by Docker `:ro` mounts).
+pub(crate) fn stage_candidate_files(
+    candidate_files: &BTreeMap<String, String>,
+    code: &str,
+    suffix: &str,
+    entrypoint_path: Option<&str>,
+) -> Result<(PathBuf, Vec<String>, String)> {
+    let dir = std::env::temp_dir().join(format!("evolve-stage-{}", uuid::Uuid::now_v7().simple()));
+    fs::create_dir_all(&dir).map_err(|e| EvolveError::io_path(&dir, e))?;
+    let mut staged = Vec::new();
+    let result = (|| -> Result<String> {
+        if candidate_files.is_empty() {
+            let ext = if suffix.starts_with('.') { suffix.to_owned() } else { format!(".{suffix}") };
+            let name = match entrypoint_path {
+                Some(ep) if !ep.is_empty() => validate_candidate_rel_path(ep)?,
+                _ => format!("candidate{ext}"),
+            };
+            let dest = dir.join(&name);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+            }
+            fs::write(&dest, code).map_err(|e| EvolveError::io_path(&dest, e))?;
+            set_world_readable_mode(&dest);
+            staged.push(name.clone());
+            return Ok(name);
+        }
+        for (rel, content) in candidate_files {
+            let norm = validate_candidate_rel_path(rel)?;
+            let dest = dir.join(&norm);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+            }
+            fs::write(&dest, content).map_err(|e| EvolveError::io_path(&dest, e))?;
+            set_world_readable_mode(&dest);
+            staged.push(norm);
+        }
+        staged.sort();
+        let ep = if let Some(req_ep) = entrypoint_path.filter(|s| !s.is_empty()) {
+            validate_candidate_rel_path(req_ep)?
+        } else if staged.iter().any(|p| p == "main.py") {
+            "main.py".to_owned()
+        } else if staged.iter().any(|p| p == "solution.py") {
+            "solution.py".to_owned()
+        } else {
+            staged[0].clone()
+        };
+        Ok(ep)
+    })();
+    match result {
+        Ok(ep) => Ok((dir, staged, ep)),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_world_readable_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+}
+
+#[cfg(not(unix))]
+fn set_world_readable_mode(_path: &Path) {}
+
+fn value_as_f64_map(v: &serde_json::Value) -> Option<BTreeMap<String, f64>> {
+    let obj = v.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, val) in obj {
+        if let Some(f) = val.as_f64().filter(|x| x.is_finite()) {
+            out.insert(k.clone(), f);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn value_as_f64_vec(v: &serde_json::Value) -> Option<Vec<f64>> {
+    let arr = v.as_array()?;
+    let out: Vec<f64> = arr.iter().filter_map(|x| x.as_f64().filter(|f| f.is_finite())).collect();
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_artifact_json(artifacts: &BTreeMap<String, String>, key: &str) -> Option<serde_json::Value> {
+    artifacts.get(key).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+}
+
+fn lookup_telemetry_value(
+    extra: &BTreeMap<String, serde_json::Value>,
+    artifacts: &BTreeMap<String, String>,
+    key: &str,
+) -> Option<serde_json::Value> {
+    extra.get(key).cloned().or_else(|| parse_artifact_json(artifacts, key))
+}
+
+fn synthesize_hotspots(
+    phase_breakdown_ms: &BTreeMap<String, f64>,
+    extra: &BTreeMap<String, serde_json::Value>,
+    artifacts: &BTreeMap<String, String>,
+) -> Option<Vec<serde_json::Value>> {
+    if let Some(val) = lookup_telemetry_value(extra, artifacts, "hotspots")
+        && let Some(arr) = val.as_array()
+        && !arr.is_empty()
+    {
+        return Some(arr.clone());
+    }
+    let ranked_from_map = |map: &BTreeMap<String, f64>, location: &str| -> Option<Vec<serde_json::Value>> {
+        let mut rows: Vec<(&String, f64)> = map.iter().filter(|(_, v)| v.is_finite() && **v >= 0.0).map(|(k, v)| (k, *v)).collect();
+        if rows.is_empty() { return None; }
+        let total: f64 = rows.iter().map(|(_, ms)| *ms).sum();
+        let denom = if total > 0.0 { total } else { 1.0 };
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        rows.truncate(5);
+        Some(rows.into_iter().map(|(func, ms)| serde_json::json!({
+            "function": func,
+            "location": location,
+            "pct_time": 100.0 * ms / denom,
+        })).collect())
+    };
+    if let Some(h) = ranked_from_map(phase_breakdown_ms, "phase") {
+        return Some(h);
+    }
+    if let Some(val) = lookup_telemetry_value(extra, artifacts, "slowest_synth") {
+        if let Some(map) = value_as_f64_map(&val)
+            && let Some(h) = ranked_from_map(&map, "slowest_synth")
+        {
+            return Some(h);
+        }
+        if let Some(arr) = val.as_array() {
+            let mut rows = Vec::new();
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    let name = obj.get("name").or_else(|| obj.get("file")).or_else(|| obj.get("function")).and_then(|v| v.as_str()).unwrap_or("synth");
+                    let ms = obj.get("ms").or_else(|| obj.get("time_ms")).or_else(|| obj.get("latency_ms")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    if ms.is_finite() && ms >= 0.0 {
+                        rows.push((name.to_owned(), ms));
+                    }
+                }
+            }
+            if !rows.is_empty() {
+                let total: f64 = rows.iter().map(|(_, ms)| *ms).sum();
+                let denom = if total > 0.0 { total } else { 1.0 };
+                rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+                rows.truncate(5);
+                return Some(rows.into_iter().map(|(func, ms)| serde_json::json!({
+                    "function": func,
+                    "location": "slowest_synth",
+                    "pct_time": 100.0 * ms / denom,
+                })).collect());
+            }
+        }
+    }
+    if let Some(val) = lookup_telemetry_value(extra, artifacts, "dev_per_file")
+        && let Some(map) = value_as_f64_map(&val)
+    {
+        return ranked_from_map(&map, "dev_per_file");
+    }
+    None
+}
+
+/// Optional context controlling artifact inclusion and timing source when building an [`EvalReport`].
+pub(crate) struct BridgeReportOptions<'a> {
+    pub(crate) enable_artifacts: bool,
+    pub(crate) sandbox_mode_label: &'a str,
+    pub(crate) use_container_rusage: bool,
+}
+
+/// Converts a [`BridgeResponse`] and kernel timing metrics into an enriched [`EvalReport`].
+pub(crate) fn build_bridge_report(
+    candidate_id: CandidateId,
+    tier: EvalTier,
+    resp: BridgeResponse,
+    timed: &TimedOutput,
+    raw_stderr: String,
+    opts: BridgeReportOptions<'_>,
+) -> EvalReport {
+    let BridgeReportOptions {
+        enable_artifacts,
+        sandbox_mode_label,
+        use_container_rusage,
+    } = opts;
+    let status = if resp.ok && timed.succeeded() && resp.primary_score.is_some() {
+        EvalStatus::Passed
+    } else {
+        EvalStatus::Failed
+    };
+    let combined_stderr = match (&resp.traceback, resp.captured_stderr.is_empty(), raw_stderr.is_empty()) {
+        (Some(tb), true, true) => tb.clone(),
+        (Some(tb), _, _) => format!("{}\n{}\n{tb}", resp.captured_stderr, raw_stderr).trim().to_owned(),
+        (None, false, false) => format!("{}\n{}", resp.captured_stderr, raw_stderr),
+        (None, false, true) => resp.captured_stderr,
+        (None, true, _) => raw_stderr,
+    };
+    let artifacts = if enable_artifacts { resp.artifacts } else { BTreeMap::new() };
+    let extra = &resp.extra_telemetry;
+
+    let mut per_task_scores = BTreeMap::new();
+    for key in ["per_task_scores", "case_scores", "bucket_scores"] {
+        if let Some(val) = extra.get(key)
+            && let Some(map) = value_as_f64_map(val)
+        {
+            per_task_scores.extend(map);
+        }
+    }
+    for (prefix, key) in [("dev:", "dev_per_file"), ("syn:", "syn_per_file")] {
+        if let Some(val) = lookup_telemetry_value(extra, &artifacts, key)
+            && let Some(map) = value_as_f64_map(&val)
+        {
+            for (name, ms) in map {
+                if ms >= 0.0 {
+                    per_task_scores.insert(format!("{prefix}{name}"), 1000.0 / ms.max(0.01));
+                }
+            }
+        }
+    }
+
+    let mut phase_breakdown_ms = BTreeMap::new();
+    for key in ["timing_ms", "phase_breakdown_ms"] {
+        if let Some(val) = lookup_telemetry_value(extra, &artifacts, key)
+            && let Some(map) = value_as_f64_map(&val)
+        {
+            for (name, ms) in map {
+                if ms >= 0.0 {
+                    phase_breakdown_ms.insert(name, ms);
+                }
+            }
+        }
+    }
+    for key in ["null_entry_ms", "imports_only_ms", "compile_load_ms", "full_solve_ms"] {
+        let v = extra.get(key).and_then(|x| x.as_f64()).or_else(|| resp.metrics.get(key).copied());
+        if let Some(ms) = v.filter(|x| x.is_finite() && *x >= 0.0) {
+            phase_breakdown_ms.entry(key.to_owned()).or_insert(ms);
+        }
+    }
+
+    let compile_tax_ms = extra
+        .get("compile_tax_ms")
+        .and_then(|x| x.as_f64())
+        .or_else(|| resp.metrics.get("compile_tax_ms").copied())
+        .or_else(|| parse_artifact_json(&artifacts, "compile_tax_ms").and_then(|x| x.as_f64()))
+        .or_else(|| phase_breakdown_ms.get("compile_load_ms").copied())
+        .filter(|x| x.is_finite() && *x >= 0.0);
+
+    let mut sample_stats = BTreeMap::new();
+    for key in ["samples", "dev_passes"] {
+        if let Some(val) = lookup_telemetry_value(extra, &artifacts, key)
+            && let Some(nums) = value_as_f64_vec(&val)
+        {
+            sample_stats.insert(key.to_owned(), compute_sample_stats(&nums));
+        }
+    }
+
+    let null_model_delta = extra
+        .get("null_model_delta")
+        .and_then(|x| x.as_f64())
+        .or_else(|| resp.metrics.get("null_model_delta").copied())
+        .or_else(|| parse_artifact_json(&artifacts, "null_model_delta").and_then(|x| x.as_f64()))
+        .filter(|x| x.is_finite());
+
+    let effective_cpu_us = if use_container_rusage {
+        resp.child_cpu_us.filter(|&u| u > 0).or(resp.wall_time_us).unwrap_or(timed.wall_time_us)
+    } else {
+        timed.total_cpu_us
+    };
+    let effective_rss_bytes = if use_container_rusage {
+        resp.child_max_rss_bytes.filter(|&b| b > 0).unwrap_or(timed.max_rss_bytes)
+    } else {
+        timed.max_rss_bytes
+    };
+
+    let mut raw_json = serde_json::json!({
+        "stage_reached": resp.stage_reached,
+        "total_cpu_us": effective_cpu_us,
+        "max_rss_bytes": effective_rss_bytes,
+        "sandbox_warning": timed.sandbox_warning,
+        "sandbox_mode": sandbox_mode_label,
+    });
+    if let Some(hotspots) = synthesize_hotspots(&phase_breakdown_ms, extra, &artifacts)
+        && let serde_json::Value::Object(ref mut map) = raw_json
+    {
+        map.insert("hotspots".to_owned(), serde_json::Value::Array(hotspots));
+    }
+    if use_container_rusage && let serde_json::Value::Object(ref mut map) = raw_json {
+        map.insert("container_wall_time_us".to_owned(), serde_json::json!(resp.wall_time_us));
+        map.insert("container_child_cpu_us".to_owned(), serde_json::json!(resp.child_cpu_us));
+    }
+
+    let mut integrity = IntegrityChecks::default();
+    if let Some(delta) = null_model_delta {
+        integrity.null_model_delta = Some(delta);
+    }
+
+    let runtime_ms = Some(effective_cpu_us as f64 / 1000.0);
+    let duration_ms = if use_container_rusage {
+        resp.wall_time_us.unwrap_or(timed.wall_time_us) / 1000
+    } else {
+        timed.wall_time_us / 1000
+    };
+
+    EvalReport {
+        candidate_id,
+        status,
+        tier,
+        primary_score: resp.primary_score,
+        measurements: MeasurementTensor {
+            scalar_scores: resp.metrics,
+            per_task_scores,
+            sample_stats,
+            runtime_ms,
+            cost_usd: None,
+            artifacts: artifacts.clone(),
+            phase_breakdown_ms,
+            compile_tax_ms,
+        },
+        evidence: EvalEvidence {
+            stdout: resp.captured_stdout,
+            stderr: combined_stderr,
+            trace_summary: resp.traceback.as_ref().map(|_| {
+                resp.error_message
+                    .clone()
+                    .unwrap_or_else(|| "python evaluation exception".into())
+            }),
+            artifacts,
+            raw_json: Some(raw_json),
+        },
+        integrity,
+        duration_ms,
+        evaluated_at: Utc::now(),
+        error_message: resp.error_message,
+    }
+}
+
+pub(crate) fn cancelled_report(candidate_id: CandidateId, tier: EvalTier, timed: &TimedOutput, stdout: &str, stderr: &str, label: &str) -> EvalReport {
+    EvalReport {
+        candidate_id,
+        status: EvalStatus::Failed,
+        tier,
+        primary_score: None,
+        measurements: MeasurementTensor::default(),
+        evidence: EvalEvidence {
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            ..EvalEvidence::default()
+        },
+        integrity: IntegrityChecks::default(),
+        duration_ms: timed.wall_time_us / 1000,
+        evaluated_at: Utc::now(),
+        error_message: Some(format!("{label} cancelled")),
+    }
 }
 
 /// Evaluates candidate programs using an upstream OpenEvolve/Shinka Python `evaluator.py`.
 #[derive(Clone)]
 pub struct PythonBridgeEvaluator {
-    pub python_bin: String, pub evaluator_file: PathBuf, pub program_suffix: String,
-    pub cascade: bool, pub cascade_thresholds: Vec<f64>, pub feature_dimensions: Vec<String>,
-    pub timeout: Duration, pub max_retries: u32, pub parallel_evaluations: usize,
-    pub memory_limit_mb: Option<u64>, pub evaluator_args: BTreeMap<String, serde_json::Value>,
-    pub enable_artifacts: bool, pub sandbox: Option<SandboxProfile>, runner: BoundedTimingRunner,
+    pub python_bin: String,
+    pub evaluator_file: PathBuf,
+    pub program_suffix: String,
+    pub cascade: bool,
+    pub cascade_thresholds: Vec<f64>,
+    pub feature_dimensions: Vec<String>,
+    pub timeout: Duration,
+    pub max_retries: u32,
+    pub parallel_evaluations: usize,
+    pub memory_limit_mb: Option<u64>,
+    pub evaluator_args: BTreeMap<String, serde_json::Value>,
+    pub enable_artifacts: bool,
+    pub sandbox: Option<SandboxProfile>,
+    pub python_isolated_flags: Option<bool>,
+    pub sandbox_mode_label: String,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    runner: BoundedTimingRunner,
 }
 
 impl PythonBridgeEvaluator {
     /// Creates a new Python bridge evaluator pointing at `evaluator_file`.
     pub fn new(evaluator_file: impl Into<PathBuf>, timeout: Duration) -> Self {
         Self {
-            python_bin: "python3".into(), evaluator_file: evaluator_file.into(), program_suffix: ".py".into(),
-            cascade: true, cascade_thresholds: vec![0.5, 0.75, 0.9], feature_dimensions: Vec::new(),
-            timeout, max_retries: 0, parallel_evaluations: 2, memory_limit_mb: None,
-            evaluator_args: BTreeMap::new(), enable_artifacts: true, sandbox: None,
+            python_bin: "python3".into(),
+            evaluator_file: evaluator_file.into(),
+            program_suffix: ".py".into(),
+            cascade: true,
+            cascade_thresholds: vec![0.5, 0.75, 0.9],
+            feature_dimensions: Vec::new(),
+            timeout,
+            max_retries: 0,
+            parallel_evaluations: 2,
+            memory_limit_mb: None,
+            evaluator_args: BTreeMap::new(),
+            enable_artifacts: true,
+            sandbox: None,
+            python_isolated_flags: None,
+            sandbox_mode_label: "trusted_host".into(),
+            cancel_flag: None,
             runner: BoundedTimingRunner::new(2),
         }
     }
@@ -259,27 +790,77 @@ impl PythonBridgeEvaluator {
     /// Enables or disables artifact collection (`ENABLE_ARTIFACTS`).
     pub fn with_enable_artifacts(mut self, enabled: bool) -> Self { self.enable_artifacts = enabled; self }
     /// Attaches a sandbox profile applied to the bridge subprocess.
-    pub fn with_sandbox(mut self, profile: SandboxProfile) -> Self { self.sandbox = Some(profile); self }
+    pub fn with_sandbox(mut self, profile: SandboxProfile) -> Self {
+        self.sandbox = Some(profile);
+        if self.sandbox_mode_label == "trusted_host" {
+            self.sandbox_mode_label = "local".into();
+        }
+        self
+    }
+    /// Explicitly controls whether Python `-P -s` isolated flags are passed (defaults to `true` when sandboxed, `false` when unsandboxed).
+    pub fn with_python_isolated_flags(mut self, isolated: Option<bool>) -> Self {
+        self.python_isolated_flags = isolated;
+        self
+    }
+    /// Overrides the `sandbox_mode` telemetry string recorded in `evidence.raw_json`.
+    pub fn with_sandbox_mode_label(mut self, label: impl Into<String>) -> Self {
+        self.sandbox_mode_label = label.into();
+        self
+    }
+    /// Attaches a cooperative cancellation flag polled during subprocess execution.
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
+    }
+
+    fn python_args(&self) -> Vec<String> {
+        let use_isolated = match self.python_isolated_flags {
+            Some(flag) => flag,
+            None => self.sandbox.is_some() && self.python_bin == "python3",
+        };
+        if use_isolated {
+            vec!["-P".into(), "-s".into(), "-c".into(), PYTHON_BRIDGE_SCRIPT.into()]
+        } else {
+            vec!["-c".into(), PYTHON_BRIDGE_SCRIPT.into()]
+        }
+    }
 
     /// Evaluates raw candidate code directly without constructing a full [`Proposal`].
     pub async fn evaluate_code(&self, candidate_id: CandidateId, code: &str, worktree_path: Option<&Path>, tier: EvalTier) -> Result<EvalReport> {
+        self.evaluate_files(candidate_id, code, &BTreeMap::new(), None, worktree_path, tier).await
+    }
+
+    /// Evaluates a single-file or multi-file candidate payload via the Python bridge.
+    pub async fn evaluate_files(
+        &self,
+        candidate_id: CandidateId,
+        code: &str,
+        candidate_files: &BTreeMap<String, String>,
+        entrypoint_path: Option<&str>,
+        worktree_path: Option<&Path>,
+        tier: EvalTier,
+    ) -> Result<EvalReport> {
         let eval_abs = std::fs::canonicalize(&self.evaluator_file).unwrap_or_else(|_| self.evaluator_file.clone());
         let (eval_str, wt_str) = (eval_abs.to_string_lossy().into_owned(), worktree_path.map(|p| p.to_string_lossy().into_owned()));
         let fast_tier = matches!(tier, EvalTier::Smoke | EvalTier::Fast);
         let req = BridgeRequest {
-            evaluator_file: &eval_str, code, suffix: &self.program_suffix,
+            evaluator_file: &eval_str,
+            code,
+            suffix: &self.program_suffix,
             cascade: self.cascade && matches!(tier, EvalTier::Smoke | EvalTier::Fast | EvalTier::Full),
             fast_tier,
-            cascade_thresholds: &self.cascade_thresholds, feature_dimensions: &self.feature_dimensions,
-            worktree_path: wt_str.as_deref(), evaluator_args: &self.evaluator_args,
+            cascade_thresholds: &self.cascade_thresholds,
+            feature_dimensions: &self.feature_dimensions,
+            worktree_path: wt_str.as_deref(),
+            workspace_dir: wt_str.as_deref(),
+            candidate_files,
+            candidate_dir: None,
+            staged_files: &[],
+            entrypoint_path,
+            evaluator_args: &self.evaluator_args,
             enable_artifacts: self.enable_artifacts,
         };
-        let py_args = if self.python_bin == "python3" {
-            vec!["-P".into(), "-s".into(), "-c".into(), PYTHON_BRIDGE_SCRIPT.into()]
-        } else {
-            // Preserve virtualenv site-packages when a custom python_bin is configured.
-            vec!["-c".into(), PYTHON_BRIDGE_SCRIPT.into()]
-        };
+        let py_args = self.python_args();
         let stdin_bytes = serde_json::to_vec(&req)?;
         let enable_art_env = if self.enable_artifacts { "true" } else { "false" };
 
@@ -290,6 +871,7 @@ impl PythonBridgeEvaluator {
             spec.stdin_bytes = Some(stdin_bytes.clone());
             spec.timeout = self.timeout;
             spec.max_memory_bytes = self.memory_limit_mb.map(|m| m.saturating_mul(1024 * 1024));
+            spec.cancel_flag = self.cancel_flag.clone();
             spec.sandbox = self.sandbox.as_ref().map(|p| {
                 let mut dirs = vec![std::env::temp_dir()];
                 if let Some(wt) = worktree_path { dirs.push(wt.to_path_buf()); }
@@ -297,6 +879,9 @@ impl PythonBridgeEvaluator {
             });
             let timed = self.runner.run(spec).await?;
             let (raw_stdout, raw_stderr) = (String::from_utf8_lossy(&timed.stdout).into_owned(), String::from_utf8_lossy(&timed.stderr).into_owned());
+            if timed.cancelled {
+                return Ok(cancelled_report(candidate_id, tier, &timed, &raw_stdout, &raw_stderr, "python bridge"));
+            }
             if let Some(rep) = timed_failure_report(candidate_id, tier, &timed, &raw_stdout, &raw_stderr, self.timeout, "python bridge") {
                 return Ok(rep);
             }
@@ -307,26 +892,18 @@ impl PythonBridgeEvaluator {
                 tracing::debug!("retrying python bridge evaluation attempt {} after exception: {:?}", attempt + 1, resp.error_message);
                 continue;
             }
-            let status = if resp.ok && timed.succeeded() && resp.primary_score.is_some() { EvalStatus::Passed } else { EvalStatus::Failed };
-            let combined_stderr = match (&resp.traceback, resp.captured_stderr.is_empty(), raw_stderr.is_empty()) {
-                (Some(tb), true, true) => tb.clone(),
-                (Some(tb), _, _) => format!("{}\n{}\n{tb}", resp.captured_stderr, raw_stderr).trim().to_owned(),
-                (None, false, false) => format!("{}\n{}", resp.captured_stderr, raw_stderr),
-                (None, false, true) => resp.captured_stderr,
-                (None, true, _) => raw_stderr,
-            };
-            let artifacts = if self.enable_artifacts { resp.artifacts } else { BTreeMap::new() };
-            return Ok(EvalReport {
-                candidate_id, status, tier, primary_score: resp.primary_score,
-                measurements: MeasurementTensor { scalar_scores: resp.metrics, runtime_ms: Some(timed.total_cpu_us as f64 / 1000.0), artifacts: artifacts.clone(), ..MeasurementTensor::default() },
-                evidence: EvalEvidence {
-                    stdout: resp.captured_stdout, stderr: combined_stderr,
-                    trace_summary: resp.traceback.as_ref().map(|_| resp.error_message.clone().unwrap_or_else(|| "python evaluation exception".into())),
-                    artifacts,
-                    raw_json: Some(serde_json::json!({ "stage_reached": resp.stage_reached, "total_cpu_us": timed.total_cpu_us, "max_rss_bytes": timed.max_rss_bytes, "sandbox_warning": timed.sandbox_warning })),
+            return Ok(build_bridge_report(
+                candidate_id,
+                tier,
+                resp,
+                &timed,
+                raw_stderr,
+                BridgeReportOptions {
+                    enable_artifacts: self.enable_artifacts,
+                    sandbox_mode_label: &self.sandbox_mode_label,
+                    use_container_rusage: false,
                 },
-                integrity: IntegrityChecks::default(), duration_ms: timed.wall_time_us / 1000, evaluated_at: Utc::now(), error_message: resp.error_message,
-            });
+            ));
         }
         unreachable!("loop always returns on attempt == self.max_retries")
     }
@@ -335,6 +912,99 @@ impl PythonBridgeEvaluator {
 #[async_trait]
 impl EvalPipeline for PythonBridgeEvaluator {
     async fn evaluate(&self, proposal: &Proposal, sandbox: &SandboxHandle, tier: EvalTier) -> Result<EvalReport> {
-        self.evaluate_code(proposal.id, &proposal.proposed_code, Some(&sandbox.worktree_path), tier).await
+        let ep = proposal
+            .entrypoint_path
+            .as_deref()
+            .or_else(|| proposal.metadata.get("target_file").and_then(|v| v.as_str()));
+        self.evaluate_files(
+            proposal.id,
+            &proposal.proposed_code,
+            &proposal.candidate_files,
+            ep,
+            Some(&sandbox.worktree_path),
+            tier,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn python_bridge_multifile_telemetry_and_exact_error() {
+        let dir = std::env::temp_dir().join(format!("evolve-pybridge-v2-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let eval_py = dir.join("eval.py");
+        fs::write(
+            &eval_py,
+            r#"import json, os, stat
+def evaluate(path):
+    cdir = os.environ["EVOLVE_CANDIDATE_DIR"]
+    files = json.loads(os.environ["EVOLVE_CANDIDATE_FILES"])
+    assert "pkg/helper.py" in files and "main.py" in files
+    assert (os.stat(path).st_mode & 0o777) == 0o644
+    text = open(path).read()
+    if "EXACT_ERR" in text:
+        return {"combined_score": 0.0, "error": "ZeroDivisionError: boom"}
+    if "ART_ERR" in text:
+        return {"stage1_passed": 0, "combined_score": 0.0, "artifacts": {"error": "bad input shape"}}
+    return {
+        "combined_score": 2.0,
+        "case_scores": {"c1": 0.9},
+        "phase_breakdown_ms": {"parse": 10.0, "solve": 30.0},
+        "compile_load_ms": 5.0,
+        "null_model_delta": 0.02,
+        "artifacts": {
+            "dev_per_file": {"a.py": 20.0, "b.py": 5.0},
+            "syn_per_file": {"s.py": 10.0},
+            "dev_passes": [10.0, 12.0, 14.0],
+        },
+    }
+"#,
+        )
+        .expect("write eval.py");
+        let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10))
+            .with_cascade(false, Vec::new());
+        assert_eq!(bridge.python_args(), vec!["-c", PYTHON_BRIDGE_SCRIPT]);
+
+        let files = BTreeMap::from([
+            ("main.py".to_owned(), "x = 1\n".to_owned()),
+            ("pkg/helper.py".to_owned(), "y = 2\n".to_owned()),
+        ]);
+        let rep = bridge.evaluate_files(CandidateId::new(), "", &files, Some("main.py"), Some(&dir), EvalTier::Full).await.expect("eval ok");
+        assert_eq!(rep.status, EvalStatus::Passed, "err={:?} stderr={}", rep.error_message, rep.evidence.stderr);
+        assert_eq!(rep.measurements.per_task_scores.get("c1"), Some(&0.9));
+        assert!((rep.measurements.per_task_scores["dev:a.py"] - 50.0).abs() < 1e-6);
+        assert!((rep.measurements.per_task_scores["syn:s.py"] - 100.0).abs() < 1e-6);
+        assert_eq!(rep.measurements.phase_breakdown_ms.get("solve"), Some(&30.0));
+        assert_eq!(rep.measurements.compile_tax_ms, Some(5.0));
+        assert_eq!(rep.integrity.null_model_delta, Some(0.02));
+        assert_eq!(rep.measurements.sample_stats["dev_passes"].count, 3);
+        let raw = rep.evidence.raw_json.as_ref().expect("raw_json");
+        assert_eq!(raw["sandbox_mode"], "trusted_host");
+        assert_eq!(raw["hotspots"][0]["function"], "solve");
+        assert!(rep.evidence.artifacts["dev_per_file"].contains("\"a.py\""));
+
+        let err_files = BTreeMap::from([
+            ("main.py".to_owned(), "# EXACT_ERR\n".to_owned()),
+            ("pkg/helper.py".to_owned(), "y = 2\n".to_owned()),
+        ]);
+        let er = bridge.evaluate_files(CandidateId::new(), "", &err_files, Some("main.py"), Some(&dir), EvalTier::Full).await.expect("err eval");
+        assert_eq!(er.status, EvalStatus::Failed);
+        assert_eq!(er.error_message.as_deref(), Some("ZeroDivisionError: boom"));
+
+        let art_err_files = BTreeMap::from([
+            ("main.py".to_owned(), "# ART_ERR\n".to_owned()),
+            ("pkg/helper.py".to_owned(), "y = 2\n".to_owned()),
+        ]);
+        let aer = bridge.evaluate_files(CandidateId::new(), "", &art_err_files, Some("main.py"), Some(&dir), EvalTier::Full).await.expect("art err eval");
+        assert_eq!(aer.status, EvalStatus::Failed);
+        assert_eq!(aer.error_message.as_deref(), Some("bad input shape"));
+
+        assert!(validate_candidate_rel_path("../escape.py").is_err());
+        assert!(validate_candidate_rel_path("/etc/passwd").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

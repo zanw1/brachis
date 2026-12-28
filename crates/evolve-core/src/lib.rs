@@ -28,12 +28,17 @@ pub use governor::{
     CommitResult, EngineHandle, Governor, HardStopState, PresetProfile, TaskTicket, preset_profile,
 };
 pub use model::{
-    AdaptiveSignal, AdmitOutcome, ArmOutcome, CandidateId, CommitMeta, DiffReport, EvalEvidence,
-    EvalReport, EvalStatus, EvalTier, EventSeq, FidelityReport, GateDecision, GitOid,
-    GlobalProgress, InsightSnapshot, IntegrityChecks, IslandId, IslandScope, LedgerEvent,
-    MeasurementTensor, MigrationMove, PopulationDescriptor, PreGateVerdict, Program, Proposal,
-    RunId, SampleStats, SandboxHandle, ScopePolicy, SelectionPlan, StrategyPolicy, TpeParamSpec,
-    TpeSpace, TpeTrial, VariationOpKind, WindowMetrics,
+    AdaptiveSignal, AdmitOutcome, ArmOutcome, CandidateId, CommitMeta, DiffReport,
+    EVENT_PARADIGM_RECORDED, EvalEvidence, EvalReport, EvalStatus, EvalTier, EventSeq,
+    FidelityReport, GateDecision, GitOid, GlobalProgress, InsightSnapshot, IntegrityChecks,
+    IslandId, IslandScope, LedgerEvent, MeasurementTensor, MigrationMove, ParadigmAttempt,
+    ParadigmStatus, PopulationDescriptor, PreGateVerdict, Program, Proposal, RunId, SampleStats,
+    SandboxHandle, ScopePolicy, SearchMode, SelectionPlan, StrategyPolicy, TpeParamSpec, TpeSpace,
+    TpeTrial, VariationOpKind, WindowMetrics,
+};
+pub use selection::{
+    BottleneckItem, ParadigmScheduler, SearchModeDirective, SpecialistPair,
+    compute_amdahl_attribution, find_disjoint_specialist_pair,
 };
 pub use traits::{
     AcceptanceGate, ArchiveIndex, ArmScheduler, EvalPipeline, ForensicLedger, GitOidRef,

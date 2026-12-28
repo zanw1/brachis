@@ -27,7 +27,7 @@
 flowchart LR
   CLI["evolve-cli (单一二进制)"] --> CORE["evolve-core (引擎、存档、门禁、SQLite)"]
   CLI --> LLM["evolve-llm (13 种后端 + 运行器)"]
-  CLI --> MCP["evolve-mcp (rmcp 3.17, 19 个工具)"]
+  CLI --> MCP["evolve-mcp (rmcp 3.17, 21 个工具)"]
   CLI --> UI["evolve-ui (Axum + SSE, 只读 WAL)"]
 
   LLM --> CORE
@@ -54,8 +54,13 @@ flowchart LR
   - 启发式树与对比反思：EoH（`E1Explore`）、ReEvo 对比反思，以及支持增量 Max-Backup、虚拟访问、渐进拓宽与 `ThoughtAlign` 的 `MctsTree`。
 - **纯 Rust 超参数调优**
   - 针对代码中的 `# EVOLVE-PARAM(...)` 标记提供 `Sobol`、`MultivariateTpe`、`CmaEs`、`Nsga2` 多目标优化，以及可选的 `--features gp-ego`（`egobox-ego` 高斯过程贝叶斯优化）。
+- **诊断优先范式调度与多文件暂存（v0.2）**
+  - `ParadigmScheduler` 编排 5 种 `SearchMode`（`diagnose`、`architectural_pivot`、`structural_refactor`、`merge_specialists`、`local_tune`），支持双停滞检测 + 固定节奏 Fork-and-Flush、持久化死胡同范式账本（`evolve_record_insight`）与 `is_literal_only_diff` 结构性门禁。
+  - 四阶段编译税分解（`evolve bench --decompose` 与 `evolve_probe(mode="decompose")`）量化 `null_entry_ms`、`imports_only_ms`、`compile_load_ms`、`full_solve_ms` 及 Amdahl 占比。
+  - 原生多文件暂存自动注入 `EVOLVE_CANDIDATE_DIR`、`EVOLVE_CANDIDATE_FILES` 与 `EVOLVE_WORKSPACE_DIR`；`max_code_length` 可配置至无上限（`0`，MCP 默认 `256 KiB` / `262144` 字节）。
+  - 闭环超参数调优支持在进入 `local_tune` 后将 `evolve_tpe_suggest` 试验通过 `tpe_trial_id` 回传至 `evolve_evaluate`。
 - **微秒级基准测试与统计门禁**
-  - 基于进程组隔离的 `wait4` 净 CPU 计时（`setpgid`/`killpg` 彻底回收子孙进程）、空入口（null-entry）校准扣除、精确 Oracle 校验、Welch t 检验、Mann-Whitney U（无并列且 `n1 + n2 <= 16` 时走精确 DP）、任意时刻有效的 Robbins `InfoClockEProcess`、`NullModelAblationGate`、`YardstickRegistry` 代理保真度校验，以及 macOS Seatbelt（`sandbox-exec`）/ Linux rlimit + Docker 沙箱。
+  - 基于进程组隔离的 `wait4` 净 CPU 计时（`setpgid`/`killpg` 彻底回收子孙进程）、空入口（null-entry）校准扣除、精确 Oracle 校验、Welch t 检验、Mann-Whitney U（无并列且 `n1 + n2 <= 16` 时走精确 DP）、任意时刻有效的 Robbins `InfoClockEProcess`、`NullModelAblationGate`、`YardstickRegistry` 代理保真度校验，以及 `SandboxMode::TrustedHost`（适配 Docker 评测脚手架）、Seatbelt `allow_unix_sockets`、Linux rlimit 与加固原生 `DockerEvaluator`（`--read-only`、`--cap-drop=ALL`、`--pids-limit`、容器侧 `RUSAGE_CHILDREN` 与 `docker rm -f` 清理）。
 - **崩溃安全的取证账本**
   - SQLite WAL 状态库 + 仅追加 SHA-256 哈希链 `ledger.jsonl` + 内容寻址 `blobs/`（自动外置 `>64 KiB` 载荷）+ `GitWorktreeStore` 严格棘轮晋升 + `ScopePolicy` 路径穿越防护。
 
@@ -140,7 +145,7 @@ prompt:
 | `evolve init [OUTPUT_DIR]` | 生成 `evolve.toml` 与起步文件 | `--preset`、`--name`、`--force` |
 | `evolve run [INITIAL_PROGRAM] [EVALUATOR_FILE]` | 执行自动进化优化任务 | `-c/--config`、`-o/--output`、`-t/--target-score`、`--primary-model`、`--secondary-model`、`--evaluator-args`、`--preset`、`--iterations`、`--concurrency`、`--resume`、`--run-id`、`--with-ui`、`--ui-bind`、`--provider`、`--model`、`--api-base`、`--max-budget-usd`、`--max-total-tokens`、`--state-dir`、`--sandbox <local\|docker>`、`--docker-image`、`--dry-run` |
 | `evolve tune <TARGET>` | 扫描 `EVOLVE-PARAM(...)` 可调常量 | `--eval-cmd`、`--algo <sobol\|tpe\|cmaes\|nsga2\|gp-ego>`、`--trials`、`--startup-trials`、`--objectives`、`--seed`、`--write-best`、`--json` |
-| `evolve bench --entry <PATH>` | `wait4` 净 CPU 计时、Oracle 与 A/B 统计 | `--compare`、`--input`、`--interpreter`、`--warmup`、`--repeats`、`--null-repeats`、`--timeout-secs`、`--oracle`、`--alpha`、`--sandbox <local\|docker>`、`--docker-image`、`--json` |
+| `evolve bench --entry <PATH>` | `wait4` 净 CPU 计时、四阶段分解、Oracle 与 A/B 统计 | `--compare`、`--decompose`、`--input`、`--interpreter`、`--warmup`、`--repeats`、`--null-repeats`、`--timeout-secs`、`--oracle`、`--alpha`、`--sandbox <local\|docker>`、`--docker-image`、`--json` |
 | `evolve status` | 查看运行进度、存档精英与预算消耗 | `--state-dir`、`--run-id`、`--json` |
 | `evolve inspect` | 查看候选代码、diff、洞察或账本切片 | `--state-dir`、`--run-id`、`--candidate`、`--insights`、`--code`、`--diff`、`--events <N>`、`--json` |
 | `evolve migrate <INPUT>` | 迁移 OpenEvolve YAML/TOML 配置或检查点目录（`metadata.json` + `programs/`） | `-o/--output` |
@@ -221,15 +226,16 @@ args = ["mcp", "--transport", "stdio"]
 env = { EVOLVE_LOG = "warn" }
 ```
 
-- **8 个核心工作区优先工具**：`evolve_run_init`、`evolve_next_task`、`evolve_evaluate`、`evolve_eval_poll`、`evolve_tpe_suggest`、`evolve_status`、`evolve_search_archive`、`evolve_handoff_brief`。
+- **8 个核心工作区优先工具**：`evolve_run_init`（支持 `evaluator_path` 并在省略 `seed_metrics` 时自动评测种子，可配 `max_code_length`，默认 `262144`、`0` 为不限）、`evolve_next_task`（返回 `search_mode`、`specialist_pairs` 与热点）、`evolve_evaluate`（多文件 `candidate_paths`、闭环 `tpe_trial_id`）、`evolve_eval_poll`、`evolve_tpe_suggest`、`evolve_status`、`evolve_search_archive`、`evolve_handoff_brief`。
+- **2 个搜索智能工具**：`evolve_probe`（`decompose` / `record_only` 四阶段耗时与范式探测）、`evolve_record_insight`（沉淀被证伪假设与死胡同范式）。
 - **11 个 OpenEvolve 兼容工具**：`evolve_init`、`evolve_propose`、`evolve_commit`、`evolve_apply_diff`、`evolve_migrate`、`evolve_checkpoint`、`evolve_resume`、`evolve_best`、`evolve_inspect_program`、`evolve_list_sessions`、`evolve_close`。
-- **5 个 `evolve://` 资源模板**：`summary`、`programs/{id}/source{?lines}`、`programs/{id}/diff`、`programs/{id}/profile`、`programs/{id}/log`（支持 1-indexed 闭区间 `?lines=start-end` 切片，将单次响应控制在 `<400` token）。
+- **7 个 `evolve://` 资源模板**：`summary`、`programs/{id}/source{?lines}`、`programs/{id}/diff`、`programs/{id}/profile`、`programs/{id}/log`、`programs/{id}/artifacts` 以及 `evolve://docs/evaluator-contract`（支持 1-indexed 闭区间 `?lines=start-end` 切片，将单次响应控制在 `<400` token）。
 - **3 个内置提示词**：`evolve_loop`、`evolve_postmortem`、`evolve_flush_restart`。
 - **安全护栏**：所有写入类工具都会在原始 JSON 参数层面拦截密钥/凭证字段；`--transport http` 默认仅绑定回环地址并强制校验来源。
 
 ## 嵌入式实时 Web UI
 
-运行 `evolve ui --dir .evolve`（或在 `evolve run` / `evolve mcp --transport http` 中加上 `--with-ui` 复用同一端口）。前端资产直接内嵌进二进制，启用严格 CSP（`default-src 'self'`、`X-Frame-Options: DENY`、`nosniff`、`no-referrer`、`no-store`），包含 6 个视图页签（`overview`、`map-elites`、`pareto`、`lineage`、`islands`、`bandit`），底层接口如下：
+运行 `evolve ui --dir .evolve`（或在 `evolve run` / `evolve mcp --transport http` 中加上 `--with-ui` 复用同一端口）。前端资产直接内嵌进二进制，启用严格 CSP（`default-src 'self'`、`X-Frame-Options: DENY`、`nosniff`、`no-referrer`、`no-store`），提供实时 **EN / 中文** 双语切换（`localStorage`: `evolve_ui_lang`）、**Search Mode** 徽章、**Amdahl 耗时与编译税分解**面板（`overview`）与**死胡同范式账本**表格（`bandit`），覆盖 6 个视图页签（`overview`、`map-elites`、`pareto`、`lineage`、`islands`、`bandit`），底层接口如下：
 
 - `GET /api/health` · `GET /api/runs` · `GET /api/runs/{id}/snapshot`
 - `GET /api/runs/{id}/programs/{pid}` · `GET /api/runs/{id}/diff/{pid}`

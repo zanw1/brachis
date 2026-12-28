@@ -413,7 +413,9 @@ async fn execute_iteration(
         island_id: prop.island_id, generation: parent_opt.as_ref().map_or(0, |p| p.generation + 1), iteration_found: iteration,
         code: prop.proposed_code.clone(), language: lang.to_owned(), code_hash: sha256_hex(&prop.proposed_code), git_oid: None,
         metrics: report.measurements.scalar_scores.clone(), features: BTreeMap::new(), eval_report: Some(report.clone()),
-        variation_op: Some(prop.variation_op), migrant: false, offspring_count: 0, metadata: prop.metadata.clone(), created_at: Utc::now(),
+        variation_op: Some(prop.variation_op), migrant: false, offspring_count: 0,
+        candidate_files: prop.candidate_files.clone(), entrypoint_path: prop.entrypoint_path.clone(),
+        paradigm: prop.paradigm.clone(), search_mode: prop.search_mode, metadata: prop.metadata.clone(), created_at: Utc::now(),
     };
     let (should_reflect, prev_ins, recent) = {
         let mut st = state.lock().await;

@@ -54,7 +54,7 @@ impl ServerHandler for EvolveMcpServer {
         let caps = ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().enable_tasks().build();
         ServerConfig::new(caps)
             .with_server_info(Implementation::new("evolve-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Workspace-First evolutionary optimization server. Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Never overwrite client files or return API keys.")
+            .with_instructions("Workspace-First evolutionary optimization server exposing 21 tools and 7 evolve:// resources (including evolve://docs/evaluator-contract). Supports sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\". Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Follow Diagnose -> Architectural Search -> Specialist Merge -> Late-Stage Tune; never overwrite client files or return API keys.")
     }
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> { Ok(ListToolsResult { tools: tools::list_tools(), ..Default::default() }) }
     fn get_tool(&self, name: &str) -> Option<Tool> { tools::get_tool(name) }

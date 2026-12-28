@@ -144,6 +144,80 @@ pub struct SampleStats {
     pub samples: Vec<f64>,
 }
 
+/// Ledger event kind string recorded when a paradigm hypothesis attempt is persisted.
+pub const EVENT_PARADIGM_RECORDED: &str = "paradigm_recorded";
+
+/// Strategic search mode guiding the current evolutionary step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    Diagnose,
+    ArchitecturalPivot,
+    StructuralRefactor,
+    MergeSpecialists,
+    LocalTune,
+}
+
+impl SearchMode {
+    /// Returns the canonical snake_case identifier for this search mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Diagnose => "diagnose",
+            Self::ArchitecturalPivot => "architectural_pivot",
+            Self::StructuralRefactor => "structural_refactor",
+            Self::MergeSpecialists => "merge_specialists",
+            Self::LocalTune => "local_tune",
+        }
+    }
+}
+
+/// Lifecycle status of a tracked algorithmic paradigm attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParadigmStatus {
+    Proposed,
+    Won,
+    Refuted,
+    Abandoned,
+}
+
+impl ParadigmStatus {
+    /// Returns the canonical snake_case identifier for this status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Won => "won",
+            Self::Refuted => "refuted",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// Forensic record of an algorithmic paradigm hypothesis and its empirical outcome.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParadigmAttempt {
+    pub id: String,
+    pub run_id: String,
+    pub paradigm: String,
+    #[serde(default)]
+    pub search_mode: Option<SearchMode>,
+    pub hypothesis: String,
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    pub status: ParadigmStatus,
+    #[serde(default)]
+    pub baseline_score: Option<f64>,
+    #[serde(default)]
+    pub achieved_score: Option<f64>,
+    #[serde(default)]
+    pub bottleneck_delta: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub evidence_summary: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Multi-dimensional measurement bundle emitted by an evaluation pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MeasurementTensor {
@@ -157,6 +231,10 @@ pub struct MeasurementTensor {
     pub cost_usd: Option<f64>,
     #[serde(default)]
     pub artifacts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub phase_breakdown_ms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub compile_tax_ms: Option<f64>,
 }
 
 /// Raw diagnostic evidence collected alongside candidate metrics.
@@ -275,6 +353,14 @@ pub struct Program {
     #[serde(default)]
     pub offspring_count: u64,
     #[serde(default)]
+    pub candidate_files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub entrypoint_path: Option<String>,
+    #[serde(default)]
+    pub paradigm: Option<String>,
+    #[serde(default)]
+    pub search_mode: Option<SearchMode>,
+    #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
     pub created_at: DateTime<Utc>,
 }
@@ -334,6 +420,14 @@ pub struct Proposal {
     pub cost_usd: Option<f64>,
     pub latency_ms: Option<u64>,
     pub tpe_trial: Option<TpeTrial>,
+    #[serde(default)]
+    pub candidate_files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub entrypoint_path: Option<String>,
+    #[serde(default)]
+    pub paradigm: Option<String>,
+    #[serde(default)]
+    pub search_mode: Option<SearchMode>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }

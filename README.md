@@ -27,7 +27,7 @@ Five tightly scoped crates enforce strict dependency and transport boundaries ve
 flowchart LR
   CLI["evolve-cli (single binary)"] --> CORE["evolve-core (engine, archives, gates, SQLite)"]
   CLI --> LLM["evolve-llm (13 providers + runner)"]
-  CLI --> MCP["evolve-mcp (rmcp 3.17, 19 tools)"]
+  CLI --> MCP["evolve-mcp (rmcp 3.17, 21 tools)"]
   CLI --> UI["evolve-ui (Axum + SSE, read-only WAL)"]
 
   LLM --> CORE
@@ -54,8 +54,13 @@ flowchart LR
   - Heuristic tree/contrastive operators: EoH (`E1Explore`), ReEvo contrastive reflection, and `MctsTree` with incremental Max-Backup, virtual visits, progressive widening, and `ThoughtAlign`.
 - **Pure-Rust Hyperparameter Tuning**
   - `Sobol`, `MultivariateTpe`, `CmaEs`, `Nsga2` multi-objective tuning, and optional `--features gp-ego` (`egobox-ego` Gaussian-process Bayesian optimization) over `# EVOLVE-PARAM(...)` markers.
+- **Diagnostic-First Paradigm Scheduling & Multi-File Staging (v0.2)**
+  - `ParadigmScheduler` coordinates 5 `SearchMode`s (`diagnose`, `architectural_pivot`, `structural_refactor`, `merge_specialists`, `local_tune`), Dual Stagnation + fixed-cadence Fork-and-Flush, a persistent Dead-End Paradigm Ledger (`evolve_record_insight`), and the `is_literal_only_diff` structural gate.
+  - 4-phase compile-tax decomposition (`evolve bench --decompose` and `evolve_probe(mode="decompose")`) breaks down `null_entry_ms`, `imports_only_ms`, `compile_load_ms`, and `full_solve_ms` with Amdahl `%` shares.
+  - Native multi-file staging exports `EVOLVE_CANDIDATE_DIR`, `EVOLVE_CANDIDATE_FILES`, and `EVOLVE_WORKSPACE_DIR`; `max_code_length` is configurable up to unlimited (`0`, MCP default `256 KiB` / `262144` bytes).
+  - Closed-loop hyperparameter tuning binds `evolve_tpe_suggest` trials directly to `evolve_evaluate(tpe_trial_id=...)` once search enters `local_tune`.
 - **Microsecond Benchmarking & Statistical Gates**
-  - Isolated process-group `wait4` net-CPU timing (`setpgid`/`killpg` grandchild cleanup), null-entry calibration subtraction, exact-oracle checking, Welch's t-test, Mann-Whitney U (exact DP for untied `n1 + n2 <= 16`), anytime-valid Robbins `InfoClockEProcess`, `NullModelAblationGate`, `YardstickRegistry` proxy-rank fidelity, and macOS Seatbelt (`sandbox-exec`) / Linux rlimit + Docker sandboxing.
+  - Isolated process-group `wait4` net-CPU timing (`setpgid`/`killpg` grandchild cleanup), null-entry calibration subtraction, exact-oracle checking, Welch's t-test, Mann-Whitney U (exact DP for untied `n1 + n2 <= 16`), anytime-valid Robbins `InfoClockEProcess`, `NullModelAblationGate`, `YardstickRegistry` proxy-rank fidelity, plus `SandboxMode::TrustedHost` (Docker-backed harnesses), Seatbelt `allow_unix_sockets`, Linux rlimit, and hardened native `DockerEvaluator` (`--read-only`, `--cap-drop=ALL`, `--pids-limit`, container-side `RUSAGE_CHILDREN`, and `docker rm -f` cleanup).
 - **Crash-Safe Forensic Ledger**
   - SQLite WAL state + append-only SHA-256 hash-chained `ledger.jsonl` + content-addressed `blobs/` (externalizing payloads `>64 KiB`) + `GitWorktreeStore` strict-ratchet promotion + `ScopePolicy` traversal protection.
 
@@ -140,7 +145,7 @@ All 11 subcommands accept global `--log-level <LEVEL>` (`EVOLVE_LOG`, default `i
 | `evolve init [OUTPUT_DIR]` | Scaffold `evolve.toml` and starter files | `--preset`, `--name`, `--force` |
 | `evolve run [INITIAL_PROGRAM] [EVALUATOR_FILE]` | Run autonomous evolutionary optimization | `-c/--config`, `-o/--output`, `-t/--target-score`, `--primary-model`, `--secondary-model`, `--evaluator-args`, `--preset`, `--iterations`, `--concurrency`, `--resume`, `--run-id`, `--with-ui`, `--ui-bind`, `--provider`, `--model`, `--api-base`, `--max-budget-usd`, `--max-total-tokens`, `--state-dir`, `--sandbox <local\|docker>`, `--docker-image`, `--dry-run` |
 | `evolve tune <TARGET>` | Sweep `EVOLVE-PARAM(...)` constants | `--eval-cmd`, `--algo <sobol\|tpe\|cmaes\|nsga2\|gp-ego>`, `--trials`, `--startup-trials`, `--objectives`, `--seed`, `--write-best`, `--json` |
-| `evolve bench --entry <PATH>` | `wait4` net-CPU benchmark, oracle & A/B stats | `--compare`, `--input`, `--interpreter`, `--warmup`, `--repeats`, `--null-repeats`, `--timeout-secs`, `--oracle`, `--alpha`, `--sandbox <local\|docker>`, `--docker-image`, `--json` |
+| `evolve bench --entry <PATH>` | `wait4` net-CPU benchmark, 4-phase decomposition, oracle & A/B stats | `--compare`, `--decompose`, `--input`, `--interpreter`, `--warmup`, `--repeats`, `--null-repeats`, `--timeout-secs`, `--oracle`, `--alpha`, `--sandbox <local\|docker>`, `--docker-image`, `--json` |
 | `evolve status` | Show run progress, archive elites & spend | `--state-dir`, `--run-id`, `--json` |
 | `evolve inspect` | Inspect candidate, diff, insights or ledger slice | `--state-dir`, `--run-id`, `--candidate`, `--insights`, `--code`, `--diff`, `--events <N>`, `--json` |
 | `evolve migrate <INPUT>` | Convert OpenEvolve YAML/TOML configs or checkpoint directories (`metadata.json` + `programs/`) | `-o/--output` |
@@ -221,15 +226,16 @@ args = ["mcp", "--transport", "stdio"]
 env = { EVOLVE_LOG = "warn" }
 ```
 
-- **8 Core Workspace-First Tools**: `evolve_run_init`, `evolve_next_task`, `evolve_evaluate`, `evolve_eval_poll`, `evolve_tpe_suggest`, `evolve_status`, `evolve_search_archive`, `evolve_handoff_brief`.
+- **8 Core Workspace-First Tools**: `evolve_run_init` (accepts `evaluator_path`, auto-evaluates seed when `seed_metrics` is omitted, configurable `max_code_length` with default `262144` / `0` = unlimited), `evolve_next_task` (exposes `search_mode`, `specialist_pairs`, and hotspots), `evolve_evaluate` (multi-file `candidate_paths`, closed-loop `tpe_trial_id`), `evolve_eval_poll`, `evolve_tpe_suggest`, `evolve_status`, `evolve_search_archive`, `evolve_handoff_brief`.
+- **2 Search-Intelligence Tools**: `evolve_probe` (`decompose` / `record_only` 4-phase cost & paradigm probing), `evolve_record_insight` (persist refuted hypotheses & dead-end paradigms).
 - **11 OpenEvolve-Compatible Tools**: `evolve_init`, `evolve_propose`, `evolve_commit`, `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_resume`, `evolve_best`, `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`.
-- **5 `evolve://` Resource Templates**: `summary`, `programs/{id}/source{?lines}`, `programs/{id}/diff`, `programs/{id}/profile`, `programs/{id}/log` (1-indexed inclusive `?lines=start-end` slicing keeps responses `<400` tokens).
+- **7 `evolve://` Resource Templates**: `summary`, `programs/{id}/source{?lines}`, `programs/{id}/diff`, `programs/{id}/profile`, `programs/{id}/log`, `programs/{id}/artifacts`, and `evolve://docs/evaluator-contract` (1-indexed inclusive `?lines=start-end` slicing keeps responses `<400` tokens).
 - **3 Built-in Prompts**: `evolve_loop`, `evolve_postmortem`, `evolve_flush_restart`.
 - **Security**: mutating tools reject credential/secret-like keys in raw JSON arguments; `--transport http` enforces loopback binding and origin validation.
 
 ## Embedded Live Web UI
 
-Run `evolve ui --dir .evolve` (or pass `--with-ui` to `evolve run` / `evolve mcp --transport http` to share one port). All assets are embedded in the binary with strict CSP (`default-src 'self'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `no-store`), rendering 6 tabs (`overview`, `map-elites`, `pareto`, `lineage`, `islands`, `bandit`) backed by:
+Run `evolve ui --dir .evolve` (or pass `--with-ui` to `evolve run` / `evolve mcp --transport http` to share one port). All assets are embedded in the binary with strict CSP (`default-src 'self'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `no-store`), featuring a live **EN / 中文** bilingual toggle (`localStorage`: `evolve_ui_lang`), **Search Mode** badge, **Amdahl cost & compile-tax breakdown** bars (`overview`), and **Dead-End Paradigm Ledger** table (`bandit`) across 6 tabs (`overview`, `map-elites`, `pareto`, `lineage`, `islands`, `bandit`) backed by:
 
 - `GET /api/health` · `GET /api/runs` · `GET /api/runs/{id}/snapshot`
 - `GET /api/runs/{id}/programs/{pid}` · `GET /api/runs/{id}/diff/{pid}`

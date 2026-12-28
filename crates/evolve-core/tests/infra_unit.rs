@@ -116,6 +116,10 @@ fn sample_program(run_id: &RunId, idx: u64, score: f64, code: String) -> Program
         variation_op: Some(VariationOpKind::Diff),
         migrant: false,
         offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -549,6 +553,10 @@ print(json.dumps({"primary_score": score, "metrics": {"len": score}, "artifacts"
         cost_usd: None,
         latency_ms: None,
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     };
     let report = proto.evaluate(&proposal, &handle, EvalTier::Fast).await.expect("proto eval");
@@ -819,6 +827,10 @@ async fn governor_all_12_presets_and_lifecycle() {
         cost_usd: Some(0.01),
         latency_ms: Some(12),
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     };
     let rep1 = EvalReport {
@@ -855,6 +867,10 @@ async fn governor_all_12_presets_and_lifecycle() {
         cost_usd: Some(0.02),
         latency_ms: Some(15),
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     };
     let rep2 = EvalReport {
@@ -917,6 +933,10 @@ async fn governor_all_12_presets_and_lifecycle() {
         cost_usd: None,
         latency_ms: None,
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     };
     let cheat_rep = EvalReport {
@@ -1042,4 +1062,309 @@ fn preset_toml_round_trip_and_aliases() {
             .unwrap_or_else(|e| panic!("failed to parse preset alias {raw:?}: {e}"));
         assert_eq!(cfg.preset, expected);
     }
+}
+
+#[tokio::test]
+async fn sandbox_trusted_host_and_unix_socket_allowlist() {
+    use evolve_core::config::SandboxMode;
+    use evolve_core::governor::Governor;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    if !seatbelt_available() {
+        eprintln!("skipping Seatbelt AF_UNIX test: sandbox-exec unavailable");
+        return;
+    }
+
+    let tmp = temp_dir("unix-sock");
+    let short_sock = std::env::temp_dir().join(format!(
+        "ev-s-{}.sock",
+        &uuid::Uuid::now_v7().simple().to_string()[..12]
+    ));
+    let _sock_guard = TempDirGuard(short_sock.clone());
+    let sock_path = short_sock;
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4];
+                    if stream.read(&mut buf).is_ok() {
+                        let _ = stream.write_all(b"pong");
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let eval_py = tmp.0.join("sock_eval.py");
+    let sock_lit = sock_path.to_string_lossy().into_owned();
+    fs::write(
+        &eval_py,
+        format!(
+            r#"import json, socket
+def evaluate(_path):
+    res = {{}}
+    try:
+        u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        u.settimeout(2.0)
+        u.connect({sock_lit:?})
+        u.sendall(b"ping")
+        res["unix"] = u.recv(4).decode()
+        u.close()
+    except OSError as e:
+        res["unix_err"] = type(e).__name__
+    try:
+        t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        t.settimeout(0.4)
+        t.connect(("1.1.1.1", 80))
+        res["tcp_blocked"] = False
+    except OSError:
+        res["tcp_blocked"] = True
+    score = 1.0 if res.get("unix") == "pong" else 0.0
+    return {{"combined_score": score, "artifacts": {{"probe": json.dumps(res)}}}}
+"#
+        ),
+    )
+    .expect("write sock_eval.py");
+
+    let base_dir = tmp.0.clone();
+    let run_mode = |mode: SandboxMode, allow_sockets: Vec<PathBuf>| {
+        let eval_py = eval_py.clone();
+        let ws = base_dir.clone();
+        let st = base_dir.join(format!(
+            "state-{}-{}",
+            mode.as_str(),
+            allow_sockets.len()
+        ));
+        async move {
+            let mut cfg = EvolutionConfig {
+                workspace_dir: ws.clone(),
+                state_dir: st,
+                evaluator_file: Some(eval_py),
+                ..EvolutionConfig::default()
+            };
+            cfg.evaluator.sandbox_mode = mode;
+            cfg.evaluator.allow_unix_sockets = allow_sockets;
+            cfg.evaluator.cascade_evaluation = false;
+            let gov = Governor::init_run(cfg).await.expect("init_run");
+            let eval = gov.evaluator.clone().expect("default evaluator wired");
+            let sb = evolve_core::model::SandboxHandle {
+                id: "sb".to_owned(),
+                worktree_path: ws,
+                branch: None,
+                base_oid: evolve_core::model::GitOid::new("HEAD"),
+                created_at: Utc::now(),
+            };
+            let prop = Proposal {
+                id: CandidateId::new(),
+                parent_id: None,
+                secondary_parent_ids: Vec::new(),
+                island_id: IslandId::new(0),
+                variation_op: VariationOpKind::Seed,
+                proposed_code: "def solve(): return 1\n".to_owned(),
+                diff_patch: None,
+                rationale: None,
+                thought: None,
+                model: None,
+                cost_usd: None,
+                latency_ms: None,
+                tpe_trial: None,
+                candidate_files: BTreeMap::new(),
+                entrypoint_path: None,
+                paradigm: None,
+                search_mode: None,
+                metadata: BTreeMap::new(),
+            };
+            eval.evaluate(&prop, &sb, EvalTier::Full).await.expect("eval")
+        }
+    };
+
+    // 1. Local without allowlist blocks Unix socket.
+    let rep_blocked = run_mode(SandboxMode::Local, Vec::new()).await;
+    assert_eq!(rep_blocked.primary_score, Some(0.0), "Local should block Unix socket: {rep_blocked:?}");
+
+    // 2. Local with allow_unix_sockets permits Unix socket while blocking TCP.
+    let rep_allow = run_mode(SandboxMode::Local, vec![sock_path.clone()]).await;
+    let probe_allow: serde_json::Value =
+        serde_json::from_str(rep_allow.evidence.artifacts.get("probe").expect("probe artifact"))
+            .expect("probe json");
+    assert_eq!(probe_allow["unix"], "pong", "allowlisted socket failed: {probe_allow}");
+    assert_eq!(probe_allow["tcp_blocked"], true, "TCP must remain blocked: {probe_allow}");
+
+    // 3. TrustedHost permits Unix socket directly without sandbox allowlist.
+    let rep_trusted = run_mode(SandboxMode::TrustedHost, Vec::new()).await;
+    assert_eq!(rep_trusted.primary_score, Some(1.0), "TrustedHost should allow socket: {rep_trusted:?}");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn multifile_candidate_staging_and_no_concatenation() {
+    let tmp = temp_dir("multifile");
+    let eval_py = tmp.0.join("mf_eval.py");
+    fs::write(
+        &eval_py,
+        r#"import importlib.util, json, os, sys
+def evaluate(entry_path):
+    cdir = os.environ["EVOLVE_CANDIDATE_DIR"]
+    files = json.loads(os.environ["EVOLVE_CANDIDATE_FILES"])
+    assert os.path.basename(entry_path) == "main.py", entry_path
+    assert "helper.py" in [os.path.basename(f) for f in files], files
+    sys.path.insert(0, cdir)
+    try:
+        spec = importlib.util.spec_from_file_location("cand_main", entry_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        total_len = sum(os.path.getsize(os.path.join(cdir, p)) for p in ("main.py", "helper.py"))
+        assert total_len >= 32768, total_len
+        return {"combined_score": float(mod.answer()), "staged_bytes": float(total_len)}
+    finally:
+        sys.path.remove(cdir)
+        sys.modules.pop("helper", None)
+"#,
+    )
+    .expect("write mf_eval.py");
+
+    // Build a 32 KB+ 2-file Python candidate payload where main.py imports helper.py cleanly.
+    let pad = "a".repeat(16 * 1024 + 128);
+    let helper_src = format!("BLOB = {pad:?}\ndef bonus():\n    return len(BLOB) + 7\n");
+    let main_src = format!(
+        "import helper\nEXTRA = {pad:?}\ndef answer():\n    return helper.bonus() + len(EXTRA)\n"
+    );
+    let files = BTreeMap::from([
+        ("main.py".to_owned(), main_src.clone()),
+        ("helper.py".to_owned(), helper_src.clone()),
+    ]);
+
+    let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10)).with_cascade(false, Vec::new());
+    let rep = bridge
+        .evaluate_files(CandidateId::new(), "", &files, Some("main.py"), Some(&tmp.0), EvalTier::Full)
+        .await
+        .expect("evaluate_files");
+    assert_eq!(rep.status, EvalStatus::Passed, "err={:?} stderr={}", rep.error_message, rep.evidence.stderr);
+    let expected = (pad.len() * 2 + 7) as f64;
+    assert_eq!(rep.primary_score, Some(expected));
+    assert!(rep.measurements.scalar_scores["staged_bytes"] >= 32_768.0);
+}
+
+#[tokio::test]
+async fn python_bridge_rich_telemetry_and_error_propagation() {
+    use evolve_core::archive::{
+        EpsilonLexicaseSelector, EpsilonMode, FrontierType, LexicaseCase, MetricDirection,
+        ParetoArchive,
+    };
+
+    let tmp = temp_dir("rich-telemetry");
+    let eval_py = tmp.0.join("rich_eval.py");
+    fs::write(
+        &eval_py,
+        r#"def evaluate(path):
+    code = open(path).read()
+    if "FAIL_MSG" in code:
+        return {"error": "EXACT_COMPILER_ERR: missing semicolon on line 42", "combined_score": 0.0}
+    if "CAND_A" in code:
+        return {
+            "combined_score": 10.0,
+            "per_task_scores": {"t1": 9.0, "t2": 1.0},
+            "phase_breakdown_ms": {"compile_load_ms": 20.0, "solve_ms": 80.0},
+            "compile_tax_ms": 20.0,
+            "samples": [10.0, 10.2, 9.8, 10.1],
+            "null_model_delta": 0.01,
+        }
+    return {
+        "combined_score": 9.5,
+        "per_task_scores": {"t1": 2.0, "t2": 9.0},
+        "phase_breakdown_ms": {"compile_load_ms": 15.0, "solve_ms": 85.0},
+        "samples": [5.0, 5.1, 4.9, 5.0],
+        "null_model_delta": 0.35,
+    }
+"#,
+    )
+    .expect("write rich_eval.py");
+
+    let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10)).with_cascade(false, Vec::new());
+
+    // 1. Verbatim rm["error"] propagation.
+    let err_rep = bridge
+        .evaluate_code(CandidateId::new(), "# FAIL_MSG\n", Some(&tmp.0), EvalTier::Full)
+        .await
+        .expect("err eval");
+    assert_eq!(err_rep.status, EvalStatus::Failed);
+    assert_eq!(
+        err_rep.error_message.as_deref(),
+        Some("EXACT_COMPILER_ERR: missing semicolon on line 42")
+    );
+
+    // 2. per_task_scores -> GEPA Pareto & Lexicase, phase_breakdown_ms, samples -> Welch t-test, null_model_delta.
+    let id_a = CandidateId::new();
+    let id_b = CandidateId::new();
+    let rep_a = bridge
+        .evaluate_code(id_a, "# CAND_A\n", Some(&tmp.0), EvalTier::Full)
+        .await
+        .expect("eval A");
+    let rep_b = bridge
+        .evaluate_code(id_b, "# CAND_B\n", Some(&tmp.0), EvalTier::Full)
+        .await
+        .expect("eval B");
+    assert_eq!(rep_a.status, EvalStatus::Passed);
+    assert_eq!(rep_a.measurements.per_task_scores.get("t1"), Some(&9.0));
+    assert_eq!(rep_a.measurements.phase_breakdown_ms.get("solve_ms"), Some(&80.0));
+    assert_eq!(rep_a.measurements.compile_tax_ms, Some(20.0));
+    assert_eq!(rep_a.integrity.null_model_delta, Some(0.01));
+    assert_eq!(rep_b.integrity.null_model_delta, Some(0.35));
+
+    let samples_a = &rep_a.measurements.sample_stats["samples"].samples;
+    let samples_b = &rep_b.measurements.sample_stats["samples"].samples;
+    assert_eq!(samples_a.len(), 4);
+    assert!(welch_ttest(samples_a, samples_b, 0.05, true, true).unwrap().significant);
+
+    let mut pareto = ParetoArchive::new(FrontierType::Instance);
+    pareto.update_candidate(id_a, 10.0, &rep_a.measurements.per_task_scores, &BTreeMap::new(), None);
+    pareto.update_candidate(id_b, 9.5, &rep_b.measurements.per_task_scores, &BTreeMap::new(), None);
+    let dom = pareto.dominators();
+    assert!(dom.contains(&id_a) && dom.contains(&id_b), "both specialists must sit on Instance Pareto frontier");
+
+    let mut lex = EpsilonLexicaseSelector::new(
+        vec![LexicaseCase { metric: "t2".to_owned(), direction: MetricDirection::Max }],
+        EpsilonMode::Fixed(0.0),
+        7,
+    );
+    let picked = lex.select(&BTreeMap::from([
+        (id_a, rep_a.measurements.per_task_scores.clone()),
+        (id_b, rep_b.measurements.per_task_scores.clone()),
+    ]));
+    assert_eq!(picked, Some(id_b));
+}
+
+#[tokio::test]
+async fn yardstick_zero_samples_does_not_lock_fast_tier() {
+    use evolve_core::config::Preset;
+    use evolve_core::governor::EngineHandle;
+
+    let tmp = temp_dir("yardstick-zero");
+    let mut cfg = EvolutionConfig {
+        preset: Preset::Hybrid,
+        workspace_dir: tmp.0.clone(),
+        state_dir: tmp.0.join(".evolve"),
+        ..EvolutionConfig::default()
+    };
+    cfg.evaluator.cascade_evaluation = true;
+    let handle = EngineHandle::init_run(cfg).await.expect("init_run");
+    let ticket = handle.next_task().await.expect("next_task");
+    assert_eq!(
+        ticket.recommended_tier,
+        EvalTier::Full,
+        "0-sample yardstick must not prematurely lock recommended_tier to Fast"
+    );
 }

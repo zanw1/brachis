@@ -12,8 +12,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::{EvolveError, Result};
 use crate::model::{
-    CandidateId, EvalReport, EventSeq, GitOid, InsightSnapshot, IslandId, LedgerEvent, Program,
-    RunId, StrategyPolicy, TpeTrial, WindowMetrics,
+    CandidateId, EvalReport, EventSeq, GitOid, InsightSnapshot, IslandId, LedgerEvent,
+    ParadigmAttempt, Program, RunId, StrategyPolicy, TpeTrial, WindowMetrics,
 };
 use crate::storage::blobs::BlobStore;
 use crate::storage::ledger::{JsonlLedger, RunLedgerWriter, event_kinds};
@@ -67,6 +67,7 @@ enum WriteOp {
     Insight(RunId, InsightSnapshot),
     TpeTrial(RunId, TpeTrial, Option<CandidateId>),
     Strategy(RunId, StrategyPolicy, Option<WindowMetrics>),
+    ParadigmAttempt(RunId, Box<ParadigmAttempt>),
 }
 
 enum PersistCommand {
@@ -166,6 +167,8 @@ impl PersistenceHandle {
     pub async fn upsert_tpe_trial(&self, run_id: RunId, trial: TpeTrial, candidate_id: Option<CandidateId>) -> Result<LedgerEvent> { self.send_write(WriteOp::TpeTrial(run_id, trial, candidate_id)).await }
     /// Persists an evolved strategy policy history row.
     pub async fn insert_strategy(&self, run_id: RunId, policy: StrategyPolicy, window: Option<WindowMetrics>) -> Result<LedgerEvent> { self.send_write(WriteOp::Strategy(run_id, policy, window)).await }
+    /// Persists a forensic paradigm hypothesis attempt and emits `paradigm_recorded`.
+    pub async fn insert_paradigm_attempt(&self, run_id: RunId, attempt: ParadigmAttempt) -> Result<LedgerEvent> { self.send_write(WriteOp::ParadigmAttempt(run_id, Box::new(attempt))).await }
     /// Flushes SQLite WAL and fsyncs the JSONL ledger for `run_id`.
     pub async fn checkpoint(&self, run_id: RunId) -> Result<()> { self.send(|r| PersistCommand::Checkpoint(run_id, r)).await }
     /// Gracefully flushes queued writes, clears idle readers, and stops the writer thread.
@@ -212,6 +215,10 @@ impl PersistenceHandle {
         list_measurement_details(run_id: RunId, candidate_id: CandidateId) -> Vec<MeasurementDetailRow> => |s, _sd| s.list_measurement_details(&run_id, candidate_id);
         /// Counts measurements persisted for `run_id`.
         count_measurements(run_id: RunId) -> u64 => |s, _sd| s.count_measurements(&run_id);
+        /// Lists paradigm attempts newest first.
+        list_paradigm_attempts(run_id: RunId, limit: usize) -> Vec<ParadigmAttempt> => |s, _sd| s.list_paradigm_attempts(&run_id, limit);
+        /// Lists refuted or abandoned paradigm attempts (Dead-End Ledger) newest first.
+        list_dead_ends(run_id: RunId, limit: usize) -> Vec<ParadigmAttempt> => |s, _sd| s.list_dead_ends(&run_id, limit);
     }
 
     async fn read_only<T: Send + 'static>(&self, f: impl FnOnce(&SqliteStore, &Path) -> Result<T> + Send + 'static) -> Result<T> {
@@ -301,7 +308,7 @@ fn handle_write_op(
     let rid = match &op {
         WriteOp::Run(r) => &r.id, WriteOp::Candidate(p) => &p.run_id, WriteOp::Measurement(r, _)
         | WriteOp::Pareto(r, _, _) | WriteOp::Bandit(r, _, _) | WriteOp::Insight(r, _)
-        | WriteOp::TpeTrial(r, _, _) | WriteOp::Strategy(r, _, _) => r,
+        | WriteOp::TpeTrial(r, _, _) | WriteOp::Strategy(r, _, _) | WriteOp::ParadigmAttempt(r, _) => r,
         WriteOp::Island(i) => &i.run_id, WriteOp::MapElite(c) => &c.run_id,
     }.clone();
     let blob = blobs.entry(rid.clone()).or_insert_with(|| BlobStore::for_run_lazy(&cfg.state_dir, &rid));
@@ -347,6 +354,11 @@ fn handle_write_op(
             WriteOp::Strategy(r, p, w) => {
                 store.insert_strategy(&r, &p, w.as_ref())?;
                 (event_kinds::STRATEGY_RECORDED, None, None, format!("{{\"policy\":{},\"window\":{}}}", serde_json::to_string(&serde_json::to_value(&p)?)?, serde_json::to_string(&serde_json::to_value(&w)?)?))
+            }
+            WriteOp::ParadigmAttempt(r, a) => {
+                store.insert_paradigm_attempt(&r, &a)?;
+                let cid = a.candidate_id.as_deref().and_then(|s| s.parse::<CandidateId>().ok());
+                (event_kinds::PARADIGM_RECORDED, cid, None, wrap_json("attempt", &a)?)
             }
         })
     })();

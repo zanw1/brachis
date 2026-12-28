@@ -20,7 +20,7 @@ pub use lexicase::{
     EpsilonLexicaseSelector, EpsilonMode, LexicaseCase, LexicaseState, MetricDirection,
     MetricValue,
 };
-pub use map_elites::{FeatureScaler, MapElitesArchive};
+pub use map_elites::{FeatureScaler, MapElitesArchive, compute_code_size_metrics};
 pub use mcts::{MctsNode, MctsTree};
 pub use pareto::{
     FrontierKey, FrontierType, ParetoArchive, compute_crowding_distances,

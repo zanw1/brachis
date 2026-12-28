@@ -1,4 +1,4 @@
-//! Tool registry (8 core Workspace-First tools + 11 `openevolve-mcp` compat primitives),
+//! Tool registry (10 core Workspace-First tools + 11 `openevolve-mcp` compat primitives),
 //! JSON Schema 2020-12 definitions, annotations, S14 zero-secret guard, and dispatch.
 
 use std::sync::Arc;
@@ -19,17 +19,19 @@ fn build_tool<In: schemars::JsonSchema, Out: schemars::JsonSchema>(
         .with_annotations(ToolAnnotations::with_title(title).read_only(ro).destructive(destr).idempotent(idem).open_world(false))
 }
 
-/// Returns all 19 registered MCP tools (8 core + 11 compat; `evolve_status` serves both).
+/// Returns all 21 registered MCP tools (10 core + 11 compat; `evolve_status` serves both).
 pub fn list_tools() -> Vec<Tool> {
     vec![
-        build_tool::<RunInitParams, RunInitOutput>("evolve_run_init", "Initialize a Workspace-First evolution run without modifying workspace files. Returns compact run metadata and summary resource_link.", "Initialize Evolution Run", false, false, false),
-        build_tool::<NextTaskParams, NextTaskOutput>("evolve_next_task", "Return metadata-only parent, <=2 inspirations, Top-3 profiler hotspots, <=5 recent failures, and optional TPE suggestion. Never dumps full source or modifies workspace files.", "Next Evolution Task", true, false, false),
-        build_tool::<EvaluateParams, EvaluateOutput>("evolve_evaluate", "Read workspace-relative candidate_paths edited natively by the client, SHA-256 hash, diff, run evaluator+profiler, commit to archive, and return compact deltas with error_excerpt (<=800 chars) and resource_links. Supports async_mode via SEP-2663 Tasks or fallback job_id.", "Evaluate Workspace Candidate", false, false, false),
-        build_tool::<EvalPollParams, EvalPollOutput>("evolve_eval_poll", "Poll status/result or cooperatively cancel an async evaluation job_id or SEP-2663 task_id.", "Poll Async Evaluation", false, false, true),
-        build_tool::<TpeSuggestParams, TpeSuggestOutput>("evolve_tpe_suggest", "Suggest next hyperparameter trial via TPE/Sobol/CMA-ES/NSGA-II without mutating workspace files.", "Suggest TPE Parameters", false, false, false),
+        build_tool::<RunInitParams, RunInitOutput>("evolve_run_init", "Initialize a Workspace-First evolution run without modifying workspace files. Supports multi-file candidate_paths, sandbox_mode (local|trusted_host|docker), max_code_length (default 262144; 0=unlimited), and automatic seed evaluation when evaluator_path is set.", "Initialize Evolution Run", false, false, false),
+        build_tool::<NextTaskParams, NextTaskOutput>("evolve_next_task", "Return metadata-only parent, <=2 inspirations, search_mode directive, Amdahl bottlenecks, dead-ends, specialist pairs, ReEvo contrast pair, MCTS node id, EvoX/AdaEvolve signals, Top-3 hotspots, and <=5 recent failures (incl. rejected regressions). Never dumps full source or modifies workspace files.", "Next Evolution Task", true, false, false),
+        build_tool::<EvaluateParams, EvaluateOutput>("evolve_evaluate", "Read workspace-relative candidate_paths edited natively by the client (staged side-by-side without concatenation), SHA-256 hash, diff per file, run evaluator+profiler, commit to archive, and return compact deltas, top scalars, bottlenecks, compile-tax warning, and resource_links. Supports paradigm/search_mode/MCTS/TPE closed loops and async_mode with cooperative cancellation.", "Evaluate Workspace Candidate", false, false, false),
+        build_tool::<EvalPollParams, EvalPollOutput>("evolve_eval_poll", "Poll status/result or cooperatively cancel an async evaluation job_id or SEP-2663 task_id (waiting boundedly for child/container reap).", "Poll Async Evaluation", false, false, true),
+        build_tool::<RecordInsightParams, RecordInsightOutput>("evolve_record_insight", "Persist meta-scratchpad insights (summary, avoid/promising patterns, short/long-term notes) and/or a ParadigmAttempt into the Dead-End Ledger.", "Record Insight / Paradigm", false, false, false),
+        build_tool::<ProbeParams, ProbeOutput>("evolve_probe", "Lightweight non-polluting diagnostic/ablation tool: decompose (4-phase wait4 compile/load tax), ab_bench (interleaved A/B Welch + Mann-Whitney timing), or record_only (persist micro-benchmark into paradigm_ledger). Never modifies the main archive.", "Diagnostic Probe & A/B Bench", false, false, false),
+        build_tool::<TpeSuggestParams, TpeSuggestOutput>("evolve_tpe_suggest", "Suggest next hyperparameter trial via TPE/Sobol/CMA-ES/NSGA-II without mutating workspace files. Pass returned trial_id back as tpe_trial_id in evolve_evaluate to close the loop.", "Suggest TPE Parameters", false, false, false),
         build_tool::<StatusParams, StatusOutput>("evolve_status", "Return compact snapshot of an evolution run/session: total programs, per-island stats, best metadata, and summary resource_link. Accepts run_id or session_id.", "Run Status", true, false, true),
         build_tool::<SearchArchiveParams, SearchArchiveOutput>("evolve_search_archive", "Paginated metadata search over archived candidates (default limit=5, max 20) with source resource_links.", "Search Archive", true, false, true),
-        build_tool::<HandoffBriefParams, HandoffBriefOutput>("evolve_handoff_brief", "Generate a stateless 1-2 KB Fork-and-Flush Markdown brief for continuing optimization in a fresh agent context.", "Fork-and-Flush Handoff Brief", true, false, true),
+        build_tool::<HandoffBriefParams, HandoffBriefOutput>("evolve_handoff_brief", "Generate a stateless <=2.5 KB Fork-and-Flush Markdown brief (incl. Next SearchMode, Amdahl bottlenecks, dead-ends, and specialist pair) for continuing in a fresh agent context.", "Fork-and-Flush Handoff Brief", true, false, true),
         build_tool::<CompatInitParams, CompatInitOutput>("evolve_init", "Compatibility alias for openevolve-mcp: create a session seeded with initial_program_path and authoritative feature_dimensions. Rejects credential/secret keys in config.", "Init Compat Session", false, false, false),
         build_tool::<CompatProposeParams, CompatProposeOutput>("evolve_propose", "Sample parent + inspirations from an island (openevolve-mcp compat). Oversized code is truncated with resource_link. Renders bounded preview prompt when include_rendered_prompt=true.", "Propose Parent (Compat)", true, false, false),
         build_tool::<CompatCommitParams, CompatCommitOutput>("evolve_commit", "Submit a mutated child program with numeric metrics covering all feature_dimensions (rejects booleans, secrets, and artifacts >32 KB). Auto-checks island migration.", "Commit Program (Compat)", false, false, false),
@@ -68,6 +70,7 @@ fn eval_links(out: &EvaluateOutput) -> Vec<ContentBlock> {
         make_resource_link(&out.diff_uri, "candidate-diff", "Unified diff", "text/x-diff"),
         make_resource_link(&out.profile_uri, "candidate-profile", "Profiler hotspots", "application/json"),
         make_resource_link(&out.log_uri, "candidate-log", "Evaluation log", "text/plain"),
+        make_resource_link(&out.artifacts_uri, "candidate-artifacts", "Evaluation artifacts & telemetry", "application/json"),
     ]
 }
 
@@ -83,7 +86,7 @@ pub async fn call_tool(
 ) -> Result<CallToolResponse, McpError> {
     let name = request.name.as_ref();
     // S14 zero-secret guard enforced on ALL mutating MCP tools over raw JSON arguments.
-    if matches!(name, "evolve_run_init" | "evolve_evaluate" | "evolve_commit" | "evolve_init")
+    if matches!(name, "evolve_run_init" | "evolve_evaluate" | "evolve_record_insight" | "evolve_probe" | "evolve_commit" | "evolve_init")
         && let Some(ref map) = request.arguments
         && let Err(msg) = reject_secret_keys(&serde_json::Value::Object(map.clone()))
     {
@@ -100,15 +103,25 @@ pub async fn call_tool(
             if !args.async_mode { finish(backend.evaluate_files(args).await, eval_links)? } else {
                 let (run_id, b, label) = (args.run_id.clone(), Arc::clone(backend), format!("evaluating {} file(s) in {}", args.candidate_paths.len(), args.run_id));
                 if client_supports_tasks {
-                    return Ok(CallToolResponse::Task(tasks.spawn_mcp_task(label, async move {
-                        match b.evaluate_files(args).await { Ok(out) => { let ls = eval_links(&out); structured_ok(&out, ls).map_err(|e| e.message.into_owned()) } Err(e) => Ok(tool_err(e)) }
+                    return Ok(CallToolResponse::Task(tasks.spawn_mcp_task_cancellable(label, move |flag| async move {
+                        match b.evaluate_files_cancellable(args, Some(flag)).await {
+                            Ok(out) => { let ls = eval_links(&out); structured_ok(&out, ls).map_err(|e| e.message.into_owned()) }
+                            Err(e) => Ok(tool_err(e)),
+                        }
                     })));
                 }
-                let job_id = tasks.spawn_fallback_job(label, async move { b.evaluate_files(args).await.map_err(|e| e.to_string()) });
+                let job_id = tasks.spawn_fallback_job_cancellable(label, move |flag| async move {
+                    b.evaluate_files_cancellable(args, Some(flag)).await.map_err(|e| e.to_string())
+                });
                 structured_ok(&EvaluateQueuedOutput { run_id, job_id, status: "working".to_owned(), poll_tool: "evolve_eval_poll".to_owned() }, vec![])?
             }
         }
-        "evolve_eval_poll" => { let a: EvalPollParams = parse_args(&request)?; finish(tasks.poll_or_cancel(&a.job_id, a.cancel).map_err(BackendError::NotFound), |o| o.result.as_ref().map(eval_links).unwrap_or_default())? }
+        "evolve_eval_poll" => {
+            let a: EvalPollParams = parse_args(&request)?;
+            finish(tasks.poll_or_cancel_async(&a.job_id, a.cancel).await.map_err(BackendError::NotFound), |o| o.result.as_ref().map(eval_links).unwrap_or_default())?
+        }
+        "evolve_record_insight" => finish(backend.record_insight(parse_args(&request)?).await, |o| vec![make_resource_link(&o.summary_uri, "run-summary", "Run progress summary", "application/json")])?,
+        "evolve_probe" => finish(backend.probe(parse_args(&request)?).await, |_| vec![])?,
         "evolve_tpe_suggest" => finish(backend.tpe_suggest(parse_args(&request)?).await, |_| vec![])?,
         "evolve_status" => finish(backend.status(parse_args(&request)?).await, |o| vec![make_resource_link(&o.summary_uri, "run-summary", "Run summary JSON", "application/json")])?,
         "evolve_search_archive" => finish(backend.search_archive(parse_args(&request)?).await, |o| o.items.iter().map(|i| make_resource_link(&i.source_uri, &i.id, "Candidate source", "text/plain")).collect())?,

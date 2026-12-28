@@ -21,9 +21,9 @@ pub use state::{
     BanditArmDto, BanditDto, BanditStateDto, BudgetDto, CandidateSummaryDto, CurvePointDto,
     DiffLineDto, DiffResponseDto, FeatureBoundDto, HotspotDto, InsightRowDto, InsightsDto,
     IslandDto, LineageTreeDto, MapEliteCellDto, MapElitesDto, MeasurementRowDto,
-    MigrationEventDto, MigrationsDto, ParetoCandidateDto, ParetoDto, ParetoEntryDto,
-    ProgramDetailDto, RunSnapshotDto, RunSummaryDto, SqliteUiDataSource, TreeEdgeDto, TreeNodeDto,
-    UiDataSource, UiError, UiSseEvent, UiState,
+    MigrationEventDto, MigrationsDto, ParadigmAttemptDto, ParetoCandidateDto, ParetoDto,
+    ParetoEntryDto, ProgramDetailDto, RunSnapshotDto, RunSummaryDto, SqliteUiDataSource,
+    TreeEdgeDto, TreeNodeDto, UiDataSource, UiError, UiSseEvent, UiState,
 };
 
 /// Default loopback bind address for the dashboard server.

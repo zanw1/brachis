@@ -15,13 +15,15 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::archive::{
     ArchiveViewConfig, CompositeArchiveIndex, EpsilonMode, FrontierType, LexicaseCase,
-    MetricDirection, MigrationTopology,
+    MetricDirection, MigrationTopology, compute_code_size_metrics,
 };
+use crate::code::novelty::is_literal_only_diff;
 use crate::code::{
     NoveltyIndex, code_sha256, enforce_evolve_blocks, has_evolve_blocks, merge_evolve_blocks,
     substitute_evolve_params,
 };
 use crate::config::{EvolutionConfig, Preset, SandboxMode};
+use crate::eval::python_bridge::validate_candidate_rel_path;
 use crate::error::{EvolveError, Result};
 use crate::eval::{
     CompositeGate, DockerEvalConfig, DockerEvaluator, HardScalarRatchet, InfoClockEProcess,
@@ -33,12 +35,15 @@ use crate::model::{
     AdaptiveSignal, AdmitOutcome, ArmOutcome, CandidateId, CommitMeta, DiffReport, EvalEvidence,
     EvalReport, EvalStatus, EvalTier, EventSeq, GateDecision, GitOid, GlobalProgress,
     InsightSnapshot, IntegrityChecks, IslandId, IslandScope, LedgerEvent, MeasurementTensor,
-    MigrationMove, PreGateVerdict, Program, Proposal, RunId, SandboxHandle,
-    ScopePolicy, SelectionPlan, StrategyPolicy, TpeSpace, TpeTrial, VariationOpKind, WindowMetrics,
+    MigrationMove, ParadigmAttempt, PreGateVerdict, Program, Proposal, RunId, SandboxHandle,
+    ScopePolicy, SearchMode, SelectionPlan, StrategyPolicy, TpeSpace, TpeTrial, VariationOpKind,
+    WindowMetrics,
 };
 use crate::selection::{
-    AdaEvolveController, AsymmetricUcb, DecayedMagnitudeUcb, FixedWeighted, ParentStrategyKind,
-    RhaiPolicySandbox, ThompsonSampler, UnifiedParentSelector, WindowMonitor,
+    AdaEvolveController, AsymmetricUcb, BottleneckItem, DecayedMagnitudeUcb, FixedWeighted,
+    ParadigmScheduler, ParentStrategyKind, RhaiPolicySandbox, SearchModeDirective, SpecialistPair,
+    ThompsonSampler, UnifiedParentSelector, WindowMonitor, compute_amdahl_attribution,
+    find_disjoint_specialist_pair,
 };
 use crate::storage::actor::{
     CandidateCommitBundle, PersistenceConfig, PersistenceEvent, PersistenceHandle,
@@ -59,10 +64,12 @@ use crate::workspace::{GitWorktreeConfig, GitWorktreeStore, check_scope_violatio
 /// Default filename storing persistent circuit-breaker state per run.
 pub const HARD_STOP_FILENAME: &str = ".evolution_state.json";
 /// Maximum byte length emitted by [`EngineHandle::handoff_brief`].
-pub const MAX_HANDOFF_BRIEF_BYTES: usize = 2048;
+pub const MAX_HANDOFF_BRIEF_BYTES: usize = 2560;
 
 const EPROCESS_STATE_KEY: &str = "eprocess_state";
 const SCHEDULER_STATE_KEY: &str = "island_scheduler";
+const PARADIGM_SCHEDULER_KEY: &str = "paradigm_scheduler_state";
+const PHASE_BREAKDOWN_KEY: &str = "phase_breakdown_state";
 const FAST_PROXY_YARDSTICK: &str = "fast-proxy";
 
 /// Multi-armed bandit family selected by a preset profile.
@@ -369,6 +376,13 @@ pub struct TaskTicket {
     pub insights: Option<InsightSnapshot>,
     pub recommended_tier: EvalTier,
     pub strategy_policy: Option<StrategyPolicy>,
+    pub search_mode_directive: SearchModeDirective,
+    pub bottleneck_attribution: Vec<BottleneckItem>,
+    pub compile_tax_pct: Option<f64>,
+    pub dead_ends: Vec<ParadigmAttempt>,
+    pub specialist_pair: Option<SpecialistPair>,
+    pub evox_needs_strategy_evolution: bool,
+    pub ada_exploration_intensity: f64,
 }
 
 /// Complete outcome emitted by Steps 4–8 (`PreGate -> Evaluate -> AcceptGate -> Commit -> MetaHooks`).
@@ -411,6 +425,10 @@ pub struct Governor {
     pub novelty_index: NoveltyIndex,
     pub rhai_sandbox: RhaiPolicySandbox,
     pub eprocess: Option<InfoClockEProcess>,
+    pub paradigm_scheduler: ParadigmScheduler,
+    pub dead_ends: Vec<ParadigmAttempt>,
+    pub active_phase_breakdown_ms: BTreeMap<String, f64>,
+    pub active_compile_tax_ms: Option<f64>,
     pub hard_stops: HardStopState,
     pub strategy: StrategyPolicy,
     pub latest_insight: Option<InsightSnapshot>,
@@ -431,6 +449,9 @@ impl Governor {
         candidates: Vec<Program>,
         scheduler_state: Option<&serde_json::Value>,
         eprocess_state: Option<&serde_json::Value>,
+        paradigm_state: Option<&serde_json::Value>,
+        phase_state: Option<&serde_json::Value>,
+        dead_ends: Vec<ParadigmAttempt>,
         latest_insight: Option<InsightSnapshot>,
         strategy: Option<StrategyPolicy>,
         hard_stops: HardStopState,
@@ -477,6 +498,31 @@ impl Governor {
             }
             ep
         });
+        let paradigm_scheduler: ParadigmScheduler = paradigm_state
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let (mut active_phase_breakdown_ms, mut active_compile_tax_ms) = phase_state
+            .and_then(|v| {
+                let bd: BTreeMap<String, f64> = v
+                    .get("phase_breakdown_ms")
+                    .and_then(|x| serde_json::from_value(x.clone()).ok())
+                    .unwrap_or_default();
+                let tax = v.get("compile_tax_ms").and_then(serde_json::Value::as_f64);
+                (!bd.is_empty() || tax.is_some()).then_some((bd, tax))
+            })
+            .unwrap_or_default();
+        if active_phase_breakdown_ms.is_empty()
+            && let Some(best) = progress_override
+                .as_ref()
+                .and_then(|pr| pr.best_candidate_id)
+                .and_then(|id| archive.get(id))
+                .or_else(|| archive.top_k(&IslandScope::Global, 1).into_iter().next())
+            && let Some(ref rep) = best.eval_report
+            && !rep.measurements.phase_breakdown_ms.is_empty()
+        {
+            active_phase_breakdown_ms = rep.measurements.phase_breakdown_ms.clone();
+            active_compile_tax_ms = rep.measurements.compile_tax_ms;
+        }
         let strategy = strategy.unwrap_or_else(|| StrategyPolicy {
             id: format!("{}-v1", config.preset),
             name: config.preset.to_string(),
@@ -510,6 +556,7 @@ impl Governor {
             adaevolve: AdaEvolveController::new(num_islands, seed),
             window_monitor: WindowMonitor::new(10, 0.01),
             yardstick, novelty_index, rhai_sandbox: RhaiPolicySandbox::default(), eprocess,
+            paradigm_scheduler, dead_ends, active_phase_breakdown_ms, active_compile_tax_ms,
             hard_stops, strategy, latest_insight, progress, evaluator, accept_gate,
             created_at, git_accepted_oid, win: WindowAccum::default(),
         })
@@ -522,7 +569,7 @@ impl Governor {
         let persistence = PersistenceHandle::spawn(PersistenceConfig::from_state_dir(&config.state_dir))?;
         let profile = preset_profile(config.preset, &config);
         let git_accepted_oid = build_workspace_if_git(&config, &profile).and_then(|ws| ws.ensure_accepted_ref().ok());
-        let gov = Self::assemble(config, run_id.clone(), persistence, Vec::new(), None, None, None, None, HardStopState::default(), None, Utc::now(), git_accepted_oid)?;
+        let gov = Self::assemble(config, run_id.clone(), persistence, Vec::new(), None, None, None, None, Vec::new(), None, None, HardStopState::default(), None, Utc::now(), git_accepted_oid)?;
         gov.persistence.upsert_run(gov.to_run_record("running")).await?;
         gov.persistence.insert_strategy(run_id, gov.strategy.clone(), None).await?;
         gov.hard_stops.save(&gov.run_dir())?;
@@ -536,6 +583,9 @@ impl Governor {
         let candidates = persistence.list_candidates(run_id.clone()).await?;
         let sched_state = persistence.get_bandit_state(run_id.clone(), SCHEDULER_STATE_KEY.to_owned()).await?;
         let eproc_state = persistence.get_bandit_state(run_id.clone(), EPROCESS_STATE_KEY.to_owned()).await?;
+        let paradigm_state = persistence.get_bandit_state(run_id.clone(), PARADIGM_SCHEDULER_KEY.to_owned()).await?;
+        let phase_state = persistence.get_bandit_state(run_id.clone(), PHASE_BREAKDOWN_KEY.to_owned()).await?;
+        let dead_ends = persistence.list_dead_ends(run_id.clone(), 20).await.unwrap_or_default();
         let latest_insight = persistence.latest_insight(run_id.clone()).await?;
         let strategy = persistence.list_strategies(run_id.clone()).await?.pop().map(|r| r.policy);
         let run_dir = record.config.state_dir.join("runs").join(sanitize_segment(run_id.as_str()));
@@ -547,7 +597,7 @@ impl Governor {
             best_candidate_id: record.best_candidate_id, baseline_score: record.baseline_score,
             stagnation_steps: record.stagnation_steps, total_cost_usd: record.total_cost_usd, islands: Vec::new(),
         };
-        let mut gov = Self::assemble(record.config, run_id, persistence, candidates, sched_state.as_ref(), eproc_state.as_ref(), latest_insight, strategy, hard_stops, Some(progress), record.created_at, record.git_accepted_oid)?;
+        let mut gov = Self::assemble(record.config, run_id, persistence, candidates, sched_state.as_ref(), eproc_state.as_ref(), paradigm_state.as_ref(), phase_state.as_ref(), dead_ends, latest_insight, strategy, hard_stops, Some(progress), record.created_at, record.git_accepted_oid)?;
         gov.progress.islands = gov.archive.populations();
         Ok(gov)
     }
@@ -601,7 +651,7 @@ impl Governor {
                     island_id: p1.island_id, variation_op: VariationOpKind::GepaMerge, proposed_code: merged,
                     diff_patch: None, rationale: Some(format!("GEPA 3-way block merge of {id1} + {id2} (ancestor {anc_id})")),
                     thought: None, model: Some("gepa-merge-3way".to_owned()), cost_usd: Some(0.0), latency_ms: Some(0),
-                    tpe_trial: None, metadata,
+                    tpe_trial: None, candidate_files: BTreeMap::new(), entrypoint_path: None, paradigm: None, search_mode: None, metadata,
                 });
             }
         }
@@ -611,13 +661,29 @@ impl Governor {
     /// Step 1 & Step 2 (`Schedule -> Select`): picks an island arm, evaluates any sandboxed Rhai policy,
     /// and selects parent + inspirations + variation operator.
     pub fn next_task(&mut self) -> Result<TaskTicket> {
+        self.next_task_for_island(None)
+    }
+
+    /// Step 1 & Step 2 targeting an explicit `island` when supplied (else bandit-selected).
+    pub fn next_task_for_island(&mut self, island: Option<IslandId>) -> Result<TaskTicket> {
         self.hard_stops
             .precheck(self.config.max_iterations, None, self.config.max_cost_usd)
             .map_err(EvolveError::InvalidState)?;
         let num_islands = self.archive.islands.islands.len().max(1);
-        let available: Vec<IslandId> = (0..num_islands).map(IslandId::new).collect();
-        let signal = self.current_signal(None);
-        let island_id = self.scheduler.select_arm(&available, &signal)?;
+        let island_id = match island {
+            Some(req) if req.index() < num_islands => req,
+            Some(req) => {
+                return Err(EvolveError::Validation(format!(
+                    "island {} out of range (num_islands={num_islands})",
+                    req.index()
+                )));
+            }
+            None => {
+                let available: Vec<IslandId> = (0..num_islands).map(IslandId::new).collect();
+                let signal = self.current_signal(None);
+                self.scheduler.select_arm(&available, &signal)?
+            }
+        };
         let mut island_signal = self.current_signal(Some(island_id));
         let mut policy_copy = self.strategy.clone();
         let mut rhai_weights = None;
@@ -643,11 +709,57 @@ impl Governor {
         let parent = selection.parent_id.and_then(|id| self.archive.get(id).cloned());
         let inspirations = selection.inspirations.iter().filter_map(|id| self.archive.get(*id).cloned()).collect();
         let recommended_tier = self.recommended_tier();
+        let specialist_pair = self.find_specialist_pair();
+        let (bottleneck_attribution, compile_tax_pct) = compute_amdahl_attribution(
+            &self.active_phase_breakdown_ms,
+            self.active_compile_tax_ms,
+        );
+        let search_mode_directive = self.paradigm_scheduler.select_mode(
+            self.progress.best_score,
+            !self.active_phase_breakdown_ms.is_empty(),
+            &self.active_phase_breakdown_ms,
+            specialist_pair.clone(),
+            None,
+        );
+        let evox_needs_strategy_evolution = self.needs_strategy_evolution();
+        let ada_exploration_intensity = self
+            .adaevolve
+            .states
+            .get(island_id.index())
+            .map_or(island_signal.exploration_temperature, |s| s.search_intensity());
         Ok(TaskTicket {
-            run_id: self.run_id.clone(), iteration: self.progress.iteration + 1, island_id, selection,
-            parent, inspirations, adaptive_signal: island_signal, insights: self.latest_insight.clone(),
-            recommended_tier, strategy_policy: Some(policy_copy),
+            run_id: self.run_id.clone(),
+            iteration: self.progress.iteration + 1,
+            island_id,
+            selection,
+            parent,
+            inspirations,
+            adaptive_signal: island_signal,
+            insights: self.latest_insight.clone(),
+            recommended_tier,
+            strategy_policy: Some(policy_copy),
+            search_mode_directive,
+            bottleneck_attribution,
+            compile_tax_pct,
+            dead_ends: self.dead_ends.clone(),
+            specialist_pair,
+            evox_needs_strategy_evolution,
+            ada_exploration_intensity,
         })
+    }
+
+    fn find_specialist_pair(&self) -> Option<SpecialistPair> {
+        let with_tasks: Vec<Program> = self
+            .archive
+            .all_programs()
+            .filter(|p| {
+                p.eval_report
+                    .as_ref()
+                    .is_some_and(|r| r.status == EvalStatus::Passed && !r.measurements.per_task_scores.is_empty())
+            })
+            .cloned()
+            .collect();
+        find_disjoint_specialist_pair(&with_tasks)
     }
 
     fn recommended_tier(&self) -> EvalTier {
@@ -666,22 +778,22 @@ impl Governor {
     ) -> Result<(PreGateVerdict, EvalPlan)> {
         let pre_gate = self.run_pre_gate(proposal, proposal.parent_id.and_then(|id| self.archive.get(id)));
         let plan = if let PreGateVerdict::Reject { ref reasons } = pre_gate {
-            EvalPlan::Immediate(reject_report(proposal.id, reasons.clone(), reasons.join("; "), IntegrityChecks {
+            EvalPlan::Immediate(Box::new(reject_report(proposal.id, reasons.clone(), reasons.join("; "), IntegrityChecks {
                 blocks_preserved: !reasons.iter().any(|r| r.contains("EVOLVE-BLOCK")),
                 scope_ok: !reasons.iter().any(|r| r.contains("scope")),
                 notes: reasons.clone(),
                 ..IntegrityChecks::default()
-            }))
+            })))
         } else if let Some(rep) = pre_evaluated {
-            EvalPlan::Immediate(rep)
+            EvalPlan::Immediate(Box::new(rep))
         } else if let Some(ref eval) = self.evaluator {
-            EvalPlan::Run {
+            EvalPlan::Run(Box::new(RunEvalPlan {
                 evaluator: Arc::clone(eval),
                 workspace: self.workspace.clone(),
                 workspace_dir: self.config.workspace_dir.clone(),
                 scope: self.config.scope.clone(),
                 tier: tier_override.unwrap_or_else(|| self.recommended_tier()),
-            }
+            }))
         } else {
             return Err(EvolveError::Config("no evaluator configured and no pre-evaluated report supplied".to_owned()));
         };
@@ -713,8 +825,22 @@ impl Governor {
             id: prop_id, parent_id: prop_parent_id, secondary_parent_ids: prop_secondary_parents,
             island_id: prop_island_id, variation_op: prop_variation_op, proposed_code: prop_code,
             rationale: prop_rationale, thought: prop_thought, cost_usd: prop_cost_usd, tpe_trial: prop_tpe_trial,
+            candidate_files: prop_candidate_files, entrypoint_path: prop_entrypoint_path,
+            paradigm: prop_paradigm, search_mode: prop_search_mode,
             metadata: mut prop_metadata, ..
         } = proposal;
+        let (code_bytes, code_kb, main_kb, file_count) =
+            compute_code_size_metrics(&prop_code, &prop_candidate_files, prop_entrypoint_path.as_deref());
+        metrics.entry("code_bytes".to_owned()).or_insert(code_bytes);
+        metrics.entry("code_kb".to_owned()).or_insert(code_kb);
+        metrics.entry("main_kb".to_owned()).or_insert(main_kb);
+        metrics.entry("file_count".to_owned()).or_insert(file_count);
+        let auto_tpe_id = prop_tpe_trial.as_ref().map(|t| t.trial_id).or_else(|| {
+            prop_metadata.get("tpe_trial_id").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+        });
         let tokens_used = prop_metadata.get("tokens_used").and_then(|v| v.as_u64()).unwrap_or(0);
         let code_hash = code_sha256(&prop_code);
         if let Some(ref trial) = prop_tpe_trial && let Ok(val) = serde_json::to_value(&trial.params) {
@@ -725,12 +851,15 @@ impl Governor {
             island_id: prop_island_id, generation: parent_generation.map_or(0, |g| g + 1), iteration_found: next_iter,
             code: prop_code, language: self.config.language.clone().unwrap_or_else(|| "python".to_owned()),
             code_hash, git_oid: None, metrics, features: BTreeMap::new(), eval_report: None,
-            variation_op: Some(prop_variation_op), migrant: false, offspring_count: 0, metadata: prop_metadata, created_at: Utc::now(),
+            variation_op: Some(prop_variation_op), migrant: false, offspring_count: 0,
+            candidate_files: prop_candidate_files, entrypoint_path: prop_entrypoint_path,
+            paradigm: prop_paradigm, search_mode: prop_search_mode, metadata: prop_metadata, created_at: Utc::now(),
         };
         if let Some(ref me) = self.archive.map_elites {
             program.features = me.resolve_features(&program);
         }
 
+        let prev_best = self.progress.best_score;
         let mut decision = self.accept_gate.decide(&program, &report, &self.progress);
         let mut eprocess_step = None;
         if let Some(ref mut eproc) = self.eprocess
@@ -751,6 +880,7 @@ impl Governor {
         let accepted = matches!(decision, GateDecision::Accept { .. });
         let is_new_best = matches!(decision, GateDecision::Accept { is_new_best: true, .. });
         if is_new_best && let Some(ref mut eproc) = self.eprocess { eproc.reset(); }
+        program.metadata.insert("accepted".to_owned(), serde_json::json!(accepted));
         program.eval_report = Some(report.clone());
 
         let (mut git_oid, mut promoted) = (None, false);
@@ -883,9 +1013,49 @@ impl Governor {
                 serde_json::json!({ "candidate_id": program.id, "git_oid": git_oid, "score": report.primary_score })).await;
         }
 
+        let has_breakdown = !report.measurements.phase_breakdown_ms.is_empty();
+        self.paradigm_scheduler.observe_eval(
+            prop_search_mode,
+            prev_best,
+            report.primary_score,
+            accepted,
+            has_breakdown,
+        );
+        if prop_search_mode == Some(SearchMode::MergeSpecialists)
+            && accepted
+            && let (Some(pid), Some(&sec_id)) = (program.parent_id, program.secondary_parent_ids.first())
+        {
+            self.paradigm_scheduler.mark_pair_merged(pid, sec_id);
+        }
+        if has_breakdown && (is_new_best || (accepted && self.active_phase_breakdown_ms.is_empty())) {
+            self.active_phase_breakdown_ms = report.measurements.phase_breakdown_ms.clone();
+            self.active_compile_tax_ms = report.measurements.compile_tax_ms;
+            let _ = self
+                .persistence
+                .upsert_bandit_state(
+                    self.run_id.clone(),
+                    PHASE_BREAKDOWN_KEY,
+                    serde_json::json!({
+                        "phase_breakdown_ms": self.active_phase_breakdown_ms,
+                        "compile_tax_ms": self.active_compile_tax_ms,
+                    }),
+                )
+                .await;
+        }
+        if let Some(tid) = auto_tpe_id
+            && let Some(score) = report.primary_score.filter(|s| s.is_finite())
+        {
+            let _ = self.tell_tpe_trial_inner(&tid.to_string(), score, Some(program.id), Some(report.status)).await;
+        }
+
         let mut prompt_context = BTreeMap::new();
         if let Some(v) = program.metadata.get("mcts_node_id") {
-            prompt_context.insert("mcts_node_id".to_owned(), v.clone());
+            let norm = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .map(serde_json::Value::from)
+                .unwrap_or_else(|| v.clone());
+            prompt_context.insert("mcts_node_id".to_owned(), norm);
         }
         if let Some(th) = prop_thought.or_else(|| program.metadata.get("thought").and_then(|v| v.as_str()).map(str::to_owned)) {
             prompt_context.insert("thought".to_owned(), serde_json::Value::String(th));
@@ -900,6 +1070,9 @@ impl Governor {
         if !migrations.is_empty() { let _ = self.archive.apply_migrations(&migrations); }
         if let Ok(state_json) = self.scheduler.export_state() {
             let _ = self.persistence.upsert_bandit_state(self.run_id.clone(), SCHEDULER_STATE_KEY, state_json).await;
+        }
+        if let Ok(ps_json) = serde_json::to_value(&self.paradigm_scheduler) {
+            let _ = self.persistence.upsert_bandit_state(self.run_id.clone(), PARADIGM_SCHEDULER_KEY, ps_json).await;
         }
         if let Some(ref ep) = self.eprocess {
             let (t, e_value) = ep.state();
@@ -940,8 +1113,33 @@ impl Governor {
         self.commit_evaluated(proposal, pre_gate, sandbox, report).await
     }
 
-    /// Exports the current best program and metadata to `<out_dir>/best/best_program.<ext>`
-    /// and `<out_dir>/best/best_program_info.json`.
+    async fn tell_tpe_trial_inner(
+        &self,
+        trial_id: &str,
+        score: f64,
+        candidate_id: Option<CandidateId>,
+        status: Option<EvalStatus>,
+    ) -> Result<bool> {
+        if !score.is_finite() {
+            return Err(EvolveError::Validation(format!("tpe trial score must be finite, got {score}")));
+        }
+        let Ok(tid) = trial_id.trim().parse::<u64>() else {
+            return Ok(false);
+        };
+        let trials = self.persistence.list_tpe_trials(self.run_id.clone()).await?;
+        let Some(mut trial) = trials.into_iter().find(|t| t.trial_id == tid) else {
+            return Ok(false);
+        };
+        trial.score = Some(score);
+        trial.state = status.unwrap_or(EvalStatus::Passed);
+        self.persistence
+            .upsert_tpe_trial(self.run_id.clone(), trial, candidate_id)
+            .await?;
+        Ok(true)
+    }
+
+    /// Exports the current best program and metadata to `<out_dir>/best/best_program.<ext>`,
+    /// `<out_dir>/best/best_program_info.json`, and any multi-file `candidate_files` preserving relative paths.
     pub fn export_best_files(&self, out_dir: &Path) -> Result<()> {
         let Some(program) = self
             .progress
@@ -957,6 +1155,14 @@ impl Governor {
         fs::create_dir_all(&best_dir).map_err(|e| EvolveError::io_path(&best_dir, e))?;
         let code_path = best_dir.join(format!("best_program.{ext}"));
         fs::write(&code_path, &program.code).map_err(|e| EvolveError::io_path(&code_path, e))?;
+        for (rel, content) in &program.candidate_files {
+            let safe_rel = validate_candidate_rel_path(rel)?;
+            let dest = best_dir.join(&safe_rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+            }
+            fs::write(&dest, content).map_err(|e| EvolveError::io_path(&dest, e))?;
+        }
         let info = serde_json::json!({
             "id": program.id,
             "generation": program.generation,
@@ -966,6 +1172,8 @@ impl Governor {
             "metrics": program.metrics,
             "features": program.features,
             "language": program.language,
+            "entrypoint_path": program.entrypoint_path,
+            "candidate_files": program.candidate_files.keys().collect::<Vec<_>>(),
             "saved_at": Utc::now(),
         });
         let info_path = best_dir.join("best_program_info.json");
@@ -982,14 +1190,46 @@ impl Governor {
         self.evaluate_and_commit_with_tier(proposal, None, Some(ticket.recommended_tier)).await
     }
 
+    /// Returns the best archived program, falling back to global rank or most recent candidate.
+    fn best_program(&self) -> Option<&Program> {
+        self.progress
+            .best_candidate_id
+            .and_then(|id| self.archive.get(id))
+            .or_else(|| self.archive.top_k(&IslandScope::Global, 1).into_iter().next())
+            .or_else(|| {
+                self.archive
+                    .all_programs()
+                    .max_by_key(|p| (p.iteration_found, p.created_at))
+            })
+    }
+
     fn run_pre_gate(&self, proposal: &Proposal, parent: Option<&Program>) -> PreGateVerdict {
         let mut reasons = Vec::new();
-        if proposal.proposed_code.len() > self.config.prompt.max_code_length {
+        let total_bytes: usize = if !proposal.candidate_files.is_empty() {
+            proposal.candidate_files.values().map(String::len).sum()
+        } else {
+            proposal.proposed_code.len()
+        };
+        if self.config.prompt.max_code_length > 0 && total_bytes > self.config.prompt.max_code_length {
             reasons.push(format!(
-                "code length {} exceeds max_code_length {}",
-                proposal.proposed_code.len(),
+                "code length {total_bytes} exceeds max_code_length {}",
                 self.config.prompt.max_code_length
             ));
+        }
+        let require_structural = proposal.search_mode == Some(SearchMode::ArchitecturalPivot)
+            || proposal
+                .metadata
+                .get("require_structural_change")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+        if require_structural
+            && let Some(p) = parent.or_else(|| self.best_program())
+            && proposal_is_literal_only(p, proposal)
+        {
+            reasons.push(
+                "literal-only tweaks are blocked during architectural_pivot mode; change the algorithm, data structure, or control flow"
+                    .to_owned(),
+            );
         }
         if self.config.scope.enforce_evolve_blocks
             && let Some(p) = parent && has_evolve_blocks(&p.code)
@@ -1083,6 +1323,89 @@ impl EngineHandle {
     pub fn subscribe(&self) -> broadcast::Receiver<PersistenceEvent> { self.persistence.subscribe() }
     pub async fn set_evaluator(&self, evaluator: Arc<dyn EvalPipeline>) { self.inner.lock().await.evaluator = Some(evaluator); }
     pub async fn next_task(&self) -> Result<TaskTicket> { self.inner.lock().await.next_task() }
+    /// Selects the next task targeting `island` when supplied, or the bandit-selected island otherwise.
+    pub async fn next_task_for_island(&self, island: Option<IslandId>) -> Result<TaskTicket> {
+        self.inner.lock().await.next_task_for_island(island)
+    }
+    /// Returns the number of active islands in the archive.
+    pub async fn island_count(&self) -> usize {
+        self.inner.lock().await.archive.islands.islands.len().max(1)
+    }
+    /// Reports an observed score for a persisted TPE trial ID (`true` if found and updated).
+    pub async fn tell_tpe_trial(&self, trial_id: &str, score: f64) -> Result<bool> {
+        self.inner.lock().await.tell_tpe_trial_inner(trial_id, score, None, Some(EvalStatus::Passed)).await
+    }
+    /// Persists a forensic paradigm hypothesis attempt and refreshes the cached dead-end ledger.
+    pub async fn record_paradigm_attempt(&self, attempt: ParadigmAttempt) -> Result<()> {
+        self.persistence
+            .insert_paradigm_attempt(self.run_id.clone(), attempt)
+            .await?;
+        let dead_ends = self
+            .persistence
+            .list_dead_ends(self.run_id.clone(), 20)
+            .await
+            .unwrap_or_default();
+        self.inner.lock().await.dead_ends = dead_ends;
+        Ok(())
+    }
+    /// Lists refuted or abandoned paradigm attempts (Dead-End Ledger) newest first.
+    pub async fn list_dead_ends(&self, limit: usize) -> Result<Vec<ParadigmAttempt>> {
+        self.persistence.list_dead_ends(self.run_id.clone(), limit).await
+    }
+    /// Lists all paradigm attempts newest first.
+    pub async fn list_paradigm_attempts(&self, limit: usize) -> Result<Vec<ParadigmAttempt>> {
+        self.persistence.list_paradigm_attempts(self.run_id.clone(), limit).await
+    }
+    /// Records an external phase-breakdown diagnosis and updates `ParadigmScheduler`'s baseline.
+    pub async fn record_phase_breakdown(
+        &self,
+        breakdown: BTreeMap<String, f64>,
+        compile_tax_ms: Option<f64>,
+    ) -> Result<()> {
+        let (phase_json, ps_json) = {
+            let mut gov = self.inner.lock().await;
+            gov.active_phase_breakdown_ms = breakdown;
+            gov.active_compile_tax_ms = compile_tax_ms;
+            let best_score = gov.progress.best_score;
+            gov.paradigm_scheduler.mark_diagnosed(best_score);
+            (
+                serde_json::json!({
+                    "phase_breakdown_ms": gov.active_phase_breakdown_ms,
+                    "compile_tax_ms": gov.active_compile_tax_ms,
+                }),
+                serde_json::to_value(&gov.paradigm_scheduler)?,
+            )
+        };
+        self.persistence
+            .upsert_bandit_state(self.run_id.clone(), PHASE_BREAKDOWN_KEY, phase_json)
+            .await?;
+        self.persistence
+            .upsert_bandit_state(self.run_id.clone(), PARADIGM_SCHEDULER_KEY, ps_json)
+            .await?;
+        Ok(())
+    }
+    /// Returns `true` when the active parent selector owns an MCTS-AHD tree.
+    pub async fn is_mcts_active(&self) -> bool {
+        self.inner.lock().await.selector.mcts.is_some()
+    }
+    /// Updates the monotonic architectural-pivot cadence and persists scheduler state.
+    pub async fn set_pivot_cadence(&self, cadence: u64) {
+        let ps_json = {
+            let mut gov = self.inner.lock().await;
+            gov.paradigm_scheduler.pivot_cadence = cadence;
+            serde_json::to_value(&gov.paradigm_scheduler).ok()
+        };
+        if let Some(json) = ps_json {
+            let _ = self
+                .persistence
+                .upsert_bandit_state(self.run_id.clone(), PARADIGM_SCHEDULER_KEY, json)
+                .await;
+        }
+    }
+    /// Updates the runtime `max_code_length` pre-gate limit (`0` = unlimited).
+    pub async fn set_max_code_length(&self, limit: usize) {
+        self.inner.lock().await.config.prompt.max_code_length = limit;
+    }
     /// Evaluates and commits `proposal` in three phases without holding the mutex across evaluation.
     pub async fn evaluate_and_commit(&self, proposal: Proposal, pre_evaluated: Option<EvalReport>) -> Result<CommitResult> {
         self.evaluate_and_commit_with_tier(proposal, pre_evaluated, None).await
@@ -1165,7 +1488,8 @@ impl EngineHandle {
                 id: CandidateId::new(), parent_id: None, secondary_parent_ids: Vec::new(), island_id: IslandId::new(0),
                 variation_op: VariationOpKind::TpeSample, proposed_code: cand_code, diff_patch: None,
                 rationale: Some(format!("tpe trial {}", trial.trial_id)), thought: None, model: None,
-                cost_usd: None, latency_ms: None, tpe_trial: Some(trial.clone()), metadata: BTreeMap::new(),
+                cost_usd: None, latency_ms: None, tpe_trial: Some(trial.clone()),
+                candidate_files: BTreeMap::new(), entrypoint_path: None, paradigm: None, search_mode: None, metadata: BTreeMap::new(),
             };
             let handle = SandboxHandle { id: format!("tune-{}", trial.trial_id), worktree_path: wt_dir.clone(), branch: None, base_oid: GitOid::new("HEAD"), created_at: Utc::now() };
             let report = evaluator.evaluate(&proposal, &handle, EvalTier::Fast).await?;
@@ -1219,24 +1543,67 @@ impl EngineHandle {
         gov.persistence.checkpoint(gov.run_id.clone()).await
     }
 
-    /// Generates a compact <=2 KB Fork-and-Flush Markdown handoff brief for fresh agent contexts.
+    /// Generates a compact <=2.5 KB Fork-and-Flush Markdown handoff brief for fresh agent contexts.
     pub async fn handoff_brief(&self) -> Result<String> {
         let gov = self.inner.lock().await;
         let p = &gov.progress;
         let top = gov.archive.top_k(&IslandScope::Global, 3);
+        let specialist_pair = gov.find_specialist_pair();
+        let (bottlenecks, compile_tax_pct) = compute_amdahl_attribution(
+            &gov.active_phase_breakdown_ms,
+            gov.active_compile_tax_ms,
+        );
+        let directive = gov.paradigm_scheduler.select_mode(
+            p.best_score,
+            !gov.active_phase_breakdown_ms.is_empty(),
+            &gov.active_phase_breakdown_ms,
+            specialist_pair.clone(),
+            None,
+        );
         let fmt_opt = |v: Option<f64>| v.map_or_else(|| "none".to_owned(), |x| format!("{x:.6}"));
         let mut out = format!(
-            "# evolve-rs handoff: {}\n- Preset: `{}` | Iter: `{}/{}` | Evals: `{}` (acc `{}`, rej `{}`)\n- Baseline: `{}` | Best: `{}` ({})\n- Stagnation: `{}` | Cost: `${:.4}` | Accepted Ref: `{}`\n\n## Top Elites\n",
+            "# evolve-rs handoff: {}\n- Preset: `{}` | Iter: `{}/{}` | Evals: `{}` (acc `{}`, rej `{}`)\n- Baseline: `{}` | Best: `{}` ({})\n- Stagnation: `{}` | Cost: `${:.4}` | Accepted Ref: `{}`\n\n## Next SearchMode\n- Mode: `{}` (since_pivot=`{}`, since_gain=`{}`)\n- Reason: {}\n",
             p.run_id, gov.config.preset, p.iteration, p.max_iterations, p.total_evaluations, p.accepted_count, p.rejected_count,
             fmt_opt(p.baseline_score), fmt_opt(p.best_score), p.best_candidate_id.map_or_else(|| "none".to_owned(), |id| id.to_string()),
             p.stagnation_steps, p.total_cost_usd, gov.git_accepted_oid.as_ref().map_or_else(|| "none".to_owned(), |o| o.as_str().chars().take(12).collect()),
+            directive.mode.as_str(), directive.evals_since_pivot, directive.evals_since_meaningful_gain, directive.reason,
         );
+        if let Some(ref b) = directive.target_bottleneck {
+            out.push_str(&format!("- Target bottleneck: `{b}`\n"));
+        }
+        if !bottlenecks.is_empty() || compile_tax_pct.is_some() {
+            out.push_str("\n## Amdahl Bottlenecks\n");
+            for item in bottlenecks.iter().take(4) {
+                let tag = if item.is_compile_tax { " [compile]" } else { "" };
+                out.push_str(&format!("- `{}`: {:.2}ms ({:.1}%){tag}\n", item.name, item.ms, item.pct));
+            }
+            if let Some(tax) = compile_tax_pct {
+                out.push_str(&format!("- `compile_tax_pct`: {tax:.1}%\n"));
+            }
+        }
+        if !gov.dead_ends.is_empty() {
+            out.push_str("\n## Refuted Paradigms (Dead-End Ledger)\n");
+            for de in gov.dead_ends.iter().take(4) {
+                let note = de.failure_reason.as_deref().unwrap_or(de.hypothesis.as_str());
+                out.push_str(&format!("- `{}` ({}): {}\n", de.paradigm, de.status.as_str(), note));
+            }
+        }
+        if let Some(ref pair) = specialist_pair {
+            out.push_str(&format!(
+                "\n## Pareto Specialist Pair\n- Primary `{}` (wins: {}) vs Secondary `{}` (wins: {})\n",
+                pair.primary_id,
+                pair.primary_wins.join(", "),
+                pair.secondary_id,
+                pair.secondary_wins.join(", "),
+            ));
+        }
+        out.push_str("\n## Top Elites\n");
         for (i, prog) in top.iter().enumerate() {
             let sc = prog.eval_report.as_ref().and_then(|r| r.primary_score).map_or_else(|| "n/a".to_owned(), |v| format!("{v:.6}"));
             out.push_str(&format!("{}. `{}` island={} score=`{}` op=`{:?}`\n", i + 1, prog.id, prog.island_id, sc, prog.variation_op));
         }
         if let Some(ref ins) = gov.latest_insight {
-            out.push_str(&format!("\n## Insights (iter {})\n{}\n", ins.iteration, ins.summary));
+            out.push_str(&format!("\n## Active Meta-Scratchpad (iter {})\n{}\n", ins.iteration, ins.summary));
             for rec in ins.recommendations.iter().take(3) { out.push_str(&format!("- Try: {rec}\n")); }
             for av in ins.avoid_patterns.iter().take(3) { out.push_str(&format!("- Avoid: {av}\n")); }
         }
@@ -1271,22 +1638,25 @@ impl EngineHandle {
     }
 }
 
+struct RunEvalPlan {
+    evaluator: Arc<dyn EvalPipeline>,
+    workspace: Option<GitWorktreeStore>,
+    workspace_dir: PathBuf,
+    scope: ScopePolicy,
+    tier: EvalTier,
+}
+
 enum EvalPlan {
-    Immediate(EvalReport),
-    Run {
-        evaluator: Arc<dyn EvalPipeline>,
-        workspace: Option<GitWorktreeStore>,
-        workspace_dir: PathBuf,
-        scope: ScopePolicy,
-        tier: EvalTier,
-    },
+    Immediate(Box<EvalReport>),
+    Run(Box<RunEvalPlan>),
 }
 
 async fn execute_eval_plan(proposal: &Proposal, plan: EvalPlan) -> Result<(Option<SandboxHandle>, EvalReport)> {
-    let EvalPlan::Run { evaluator, workspace, workspace_dir, scope, tier } = plan else {
+    let EvalPlan::Run(run) = plan else {
         let EvalPlan::Immediate(rep) = plan else { unreachable!() };
-        return Ok((None, rep));
+        return Ok((None, *rep));
     };
+    let RunEvalPlan { evaluator, workspace, workspace_dir, scope, tier } = *run;
     let sandbox = match &workspace {
         Some(ws) => ws.create_sandbox(proposal.id, &GitOidRef::Head).await.ok(),
         None => None,
@@ -1348,6 +1718,26 @@ fn resolve_best_extension<'a>(config: &'a EvolutionConfig, language: &str) -> &'
     }
 }
 
+fn proposal_is_literal_only(parent: &Program, proposal: &Proposal) -> bool {
+    if !parent.candidate_files.is_empty() && !proposal.candidate_files.is_empty() {
+        if parent.candidate_files.len() != proposal.candidate_files.len() {
+            return false;
+        }
+        for (path, child_src) in &proposal.candidate_files {
+            let Some(parent_src) = parent.candidate_files.get(path) else {
+                return false;
+            };
+            if parent_src != child_src && !is_literal_only_diff(parent_src, child_src, &parent.language) {
+                return false;
+            }
+        }
+        true
+    } else {
+        !proposal.proposed_code.is_empty()
+            && is_literal_only_diff(&parent.code, &proposal.proposed_code, &parent.language)
+    }
+}
+
 fn reject_report(candidate_id: CandidateId, _notes: Vec<String>, msg: String, integrity: IntegrityChecks) -> EvalReport {
     EvalReport {
         candidate_id, status: EvalStatus::Rejected, tier: EvalTier::Smoke, primary_score: None,
@@ -1385,14 +1775,21 @@ fn build_accept_gate(profile: &PresetProfile) -> Box<dyn AcceptanceGate> {
 }
 
 fn default_evaluator_from_config(config: &EvolutionConfig) -> Option<Arc<dyn EvalPipeline>> {
-    let sandbox = SandboxProfile::restricted(vec![config.workspace_dir.clone()]);
+    let mut writable_dirs = vec![config.workspace_dir.clone()];
+    writable_dirs.extend(config.evaluator.sandbox_writable_dirs.iter().cloned());
+    let local_sandbox = SandboxProfile::restricted(writable_dirs)
+        .with_unix_sockets(config.evaluator.allow_unix_sockets.iter().cloned());
+    let makefun_sandbox = match config.evaluator.sandbox_mode {
+        SandboxMode::TrustedHost => None,
+        SandboxMode::Local | SandboxMode::Docker => Some(local_sandbox.clone()),
+    };
     if let Some(ref manifest_path) = config.evaluator.makefun_manifest {
         let mut mf = MakefunConfig {
             timeout: Duration::from_secs(config.evaluator.timeout_secs),
             warmup_runs: config.evaluator.warmup_runs,
             timing_repeats: config.evaluator.timing_repeats,
             max_memory_bytes: config.evaluator.memory_limit_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
-            sandbox: Some(sandbox),
+            sandbox: makefun_sandbox,
             ..MakefunConfig::default()
         };
         if let Ok(raw) = fs::read_to_string(manifest_path)
@@ -1410,57 +1807,94 @@ fn default_evaluator_from_config(config: &EvolutionConfig) -> Option<Arc<dyn Eva
         }
         return Some(Arc::new(MakefunRunner::new(mf)));
     }
-    if config.evaluator.sandbox_mode == SandboxMode::Docker {
-        let image = config.evaluator.docker_image.clone().unwrap_or_else(|| "python:3.12-slim".to_owned());
-        let cmd = match (&config.evaluator.command, &config.evaluator_file) {
-            (Some(c), _) => c.split_whitespace().map(str::to_owned).collect(),
-            (None, Some(f)) => vec!["python3".to_owned(), f.to_string_lossy().into_owned()],
-            (None, None) => return None,
-        };
-        let mut dcfg = DockerEvalConfig::new(image, cmd);
-        dcfg.timeout = Duration::from_secs(config.evaluator.timeout_secs);
-        dcfg.max_parallel = config.evaluator.parallel_evaluations.max(1);
-        if let Some(mb) = config.evaluator.memory_limit_mb { dcfg.memory_mb = mb; }
-        return Some(Arc::new(DockerEvaluator::new(dcfg)));
-    }
-    if let Some(eval_file) = config.evaluator_file.as_ref()
-        && eval_file.extension().and_then(|e| e.to_str()) == Some("py")
-    {
-        let mut bridge = PythonBridgeEvaluator::new(eval_file, Duration::from_secs(config.evaluator.timeout_secs))
-            .with_cascade(config.evaluator.cascade_evaluation, config.evaluator.cascade_thresholds.clone())
-            .with_feature_dimensions(config.database.feature_dimensions.clone())
-            .with_parallel_evaluations(config.evaluator.parallel_evaluations)
-            .with_memory_limit_mb(config.evaluator.memory_limit_mb)
-            .with_evaluator_args(config.evaluator.evaluator_args.clone())
-            .with_max_retries(config.evaluator.max_retries)
-            .with_enable_artifacts(config.evaluator.enable_artifacts)
-            .with_sandbox(sandbox);
-        if let Some(ref py) = config.evaluator.python_bin {
-            bridge = bridge.with_python_bin(py.clone());
-        }
-        if let Some(ext) = config.file_suffix.as_deref() {
-            bridge = bridge.with_suffix(if ext.starts_with('.') { ext.to_owned() } else { format!(".{ext}") });
-        } else if let Some(ext) = config.initial_program.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()) {
-            bridge = bridge.with_suffix(format!(".{ext}"));
-        }
-        return Some(Arc::new(bridge));
-    }
-    if let Some(ref cmd_str) = config.evaluator.command {
-        let mut parts = cmd_str.split_whitespace();
-        if let Some(prog) = parts.next() {
-            let args: Vec<String> = parts.map(str::to_owned).collect();
-            let mut ev = JsonProtocolEvaluator::new(
-                prog,
-                args,
-                Duration::from_secs(config.evaluator.timeout_secs),
-                config.evaluator.parallel_evaluations.max(1),
-            )
-            .with_sandbox(sandbox);
-            if let Some(mb) = config.evaluator.memory_limit_mb {
-                ev = ev.with_memory_limit(mb.saturating_mul(1024 * 1024));
+    match config.evaluator.sandbox_mode {
+        SandboxMode::Docker => {
+            let image = config.evaluator.docker_image.clone().unwrap_or_else(|| "python:3.12-slim".to_owned());
+            let is_py_eval = config.evaluator.command.is_none()
+                && config.evaluator_file.as_ref().is_some_and(|f| f.extension().and_then(|e| e.to_str()) == Some("py"));
+            let cmd = match (&config.evaluator.command, &config.evaluator_file) {
+                (Some(c), _) => c.split_whitespace().map(str::to_owned).collect(),
+                (None, Some(f)) => vec!["python3".to_owned(), f.to_string_lossy().into_owned()],
+                (None, None) => return None,
+            };
+            let mut dcfg = DockerEvalConfig::new(image, cmd);
+            dcfg.timeout = Duration::from_secs(config.evaluator.timeout_secs);
+            dcfg.max_parallel = config.evaluator.parallel_evaluations.max(1);
+            if let Some(mb) = config.evaluator.memory_limit_mb { dcfg.memory_mb = mb; }
+            dcfg.platform = config.evaluator.docker_platform.clone();
+            dcfg.extra_mounts = config.evaluator.docker_extra_mounts.clone();
+            dcfg.env_vars = config.evaluator.docker_env.clone();
+            dcfg.pids_limit = config.evaluator.docker_pids_limit;
+            dcfg.read_only_root = config.evaluator.docker_read_only;
+            if is_py_eval && let Some(ref eval_file) = config.evaluator_file {
+                dcfg.python_bridge = true;
+                dcfg.evaluator_file = Some(eval_file.clone());
+                dcfg.cascade = config.evaluator.cascade_evaluation;
+                dcfg.cascade_thresholds = config.evaluator.cascade_thresholds.clone();
+                dcfg.feature_dimensions = config.database.feature_dimensions.clone();
+                dcfg.evaluator_args = config.evaluator.evaluator_args.clone();
+                dcfg.enable_artifacts = config.evaluator.enable_artifacts;
+                if let Some(ref py) = config.evaluator.python_bin { dcfg.python_bin = py.clone(); }
+                if let Some(ext) = config.file_suffix.as_deref() {
+                    dcfg.program_suffix = if ext.starts_with('.') { ext.to_owned() } else { format!(".{ext}") };
+                } else if let Some(ext) = config.initial_program.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+                    dcfg.program_suffix = format!(".{ext}");
+                }
             }
-            return Some(Arc::new(ev));
+            Some(Arc::new(DockerEvaluator::new(dcfg)))
+        }
+        SandboxMode::Local | SandboxMode::TrustedHost => {
+            let is_trusted = config.evaluator.sandbox_mode == SandboxMode::TrustedHost;
+            if let Some(eval_file) = config.evaluator_file.as_ref()
+                && eval_file.extension().and_then(|e| e.to_str()) == Some("py")
+            {
+                let mut bridge = PythonBridgeEvaluator::new(eval_file, Duration::from_secs(config.evaluator.timeout_secs))
+                    .with_cascade(config.evaluator.cascade_evaluation, config.evaluator.cascade_thresholds.clone())
+                    .with_feature_dimensions(config.database.feature_dimensions.clone())
+                    .with_parallel_evaluations(config.evaluator.parallel_evaluations)
+                    .with_memory_limit_mb(config.evaluator.memory_limit_mb)
+                    .with_evaluator_args(config.evaluator.evaluator_args.clone())
+                    .with_max_retries(config.evaluator.max_retries)
+                    .with_enable_artifacts(config.evaluator.enable_artifacts)
+                    .with_sandbox_mode_label(config.evaluator.sandbox_mode.as_str())
+                    .with_python_isolated_flags(if is_trusted {
+                        config.evaluator.python_isolated_flags.or(Some(false))
+                    } else {
+                        config.evaluator.python_isolated_flags
+                    });
+                if !is_trusted {
+                    bridge = bridge.with_sandbox(local_sandbox.clone());
+                }
+                if let Some(ref py) = config.evaluator.python_bin {
+                    bridge = bridge.with_python_bin(py.clone());
+                }
+                if let Some(ext) = config.file_suffix.as_deref() {
+                    bridge = bridge.with_suffix(if ext.starts_with('.') { ext.to_owned() } else { format!(".{ext}") });
+                } else if let Some(ext) = config.initial_program.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+                    bridge = bridge.with_suffix(format!(".{ext}"));
+                }
+                return Some(Arc::new(bridge));
+            }
+            if let Some(ref cmd_str) = config.evaluator.command {
+                let mut parts = cmd_str.split_whitespace();
+                if let Some(prog) = parts.next() {
+                    let args: Vec<String> = parts.map(str::to_owned).collect();
+                    let mut ev = JsonProtocolEvaluator::new(
+                        prog,
+                        args,
+                        Duration::from_secs(config.evaluator.timeout_secs),
+                        config.evaluator.parallel_evaluations.max(1),
+                    );
+                    if !is_trusted {
+                        ev = ev.with_sandbox(local_sandbox);
+                    }
+                    if let Some(mb) = config.evaluator.memory_limit_mb {
+                        ev = ev.with_memory_limit(mb.saturating_mul(1024 * 1024));
+                    }
+                    return Some(Arc::new(ev));
+                }
+            }
+            None
         }
     }
-    None
 }

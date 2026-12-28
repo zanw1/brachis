@@ -5,10 +5,12 @@
 
 pub mod engine;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
-use evolve_core::code::{apply_diff_blocks, extract_diffs};
+use evolve_core::code::{apply_diff_blocks, code_sha256, diff_stats, extract_diffs, unified_diff};
 use evolve_core::model::Program;
 use rmcp::ErrorData as McpError;
 
@@ -35,13 +37,22 @@ impl BackendError {
     }
 }
 
-/// Async service contract backing all 19 MCP tools and 5 `evolve://` resource templates.
+/// Async service contract backing all 21 MCP tools and 7 `evolve://` resource templates.
 #[async_trait]
 pub trait McpBackend: Send + Sync + 'static {
     async fn list_run_ids(&self) -> Vec<String>;
     async fn run_init(&self, params: RunInitParams) -> Result<RunInitOutput, BackendError>;
     async fn next_task(&self, params: NextTaskParams) -> Result<NextTaskOutput, BackendError>;
     async fn evaluate_files(&self, params: EvaluateParams) -> Result<EvaluateOutput, BackendError>;
+    async fn evaluate_files_cancellable(
+        &self,
+        params: EvaluateParams,
+        _cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<EvaluateOutput, BackendError> {
+        self.evaluate_files(params).await
+    }
+    async fn record_insight(&self, params: RecordInsightParams) -> Result<RecordInsightOutput, BackendError>;
+    async fn probe(&self, params: ProbeParams) -> Result<ProbeOutput, BackendError>;
     async fn tpe_suggest(&self, params: TpeSuggestParams) -> Result<TpeSuggestOutput, BackendError>;
     async fn status(&self, params: StatusParams) -> Result<StatusOutput, BackendError>;
     async fn search_archive(&self, params: SearchArchiveParams) -> Result<SearchArchiveOutput, BackendError>;
@@ -58,6 +69,70 @@ pub trait McpBackend: Send + Sync + 'static {
     async fn compat_list_sessions(&self) -> Result<ListSessionsOutput, BackendError>;
     async fn compat_close(&self, params: CompatCloseParams) -> Result<CompatCloseOutput, BackendError>;
     async fn read_resource(&self, uri: &str) -> Result<(String, String), BackendError>;
+}
+
+/// Returns `true` for built-in MAP-Elites feature dimensions computed without evaluator metrics.
+pub(crate) fn is_builtin_feature_dim(dim: &str) -> bool {
+    matches!(dim, "complexity" | "code_bytes" | "code_kb" | "main_kb" | "file_count" | "diversity" | "score")
+}
+
+/// Computes a canonical SHA-256 over a single file's bytes or a length-prefixed sorted multi-file manifest.
+pub(crate) fn canonical_files_sha256(candidate_files: &BTreeMap<String, String>, fallback_code: &str) -> String {
+    if candidate_files.is_empty() {
+        return code_sha256(fallback_code);
+    }
+    if candidate_files.len() == 1
+        && let Some(only) = candidate_files.values().next()
+    {
+        return code_sha256(only);
+    }
+    let mut manifest = String::new();
+    for (rel, content) in candidate_files {
+        manifest.push_str(rel);
+        manifest.push('\0');
+        manifest.push_str(&content.len().to_string());
+        manifest.push('\0');
+        manifest.push_str(content);
+        manifest.push('\n');
+    }
+    code_sha256(&manifest)
+}
+
+/// Computes `(unified_diff, added_lines, removed_lines)` per file when `candidate_files` is present,
+/// falling back to single-file diff when both sides are empty.
+pub(crate) fn compute_multifile_diff(
+    parent: Option<&Program>,
+    child_files: &BTreeMap<String, String>,
+    child_code: &str,
+) -> (String, usize, usize) {
+    let parent_files = parent.map(|p| &p.candidate_files);
+    let has_multi = !child_files.is_empty() || parent_files.is_some_and(|m| !m.is_empty());
+    if !has_multi {
+        let old = parent.map_or("", |p| p.code.as_str());
+        let (added, removed) = diff_stats(old, child_code);
+        return (unified_diff(old, child_code, "a/program", "b/program"), added, removed);
+    }
+
+    let mut keys = BTreeSet::new();
+    if let Some(pm) = parent_files {
+        keys.extend(pm.keys().cloned());
+    }
+    keys.extend(child_files.keys().cloned());
+
+    let mut full_diff = String::new();
+    let (mut added_total, mut removed_total) = (0usize, 0usize);
+    for rel in keys {
+        let old = parent_files.and_then(|pm| pm.get(&rel)).map_or("", String::as_str);
+        let new = child_files.get(&rel).map_or("", String::as_str);
+        if old == new {
+            continue;
+        }
+        let (add, rem) = diff_stats(old, new);
+        added_total += add;
+        removed_total += rem;
+        full_diff.push_str(&unified_diff(old, new, &format!("a/{rel}"), &format!("b/{rel}")));
+    }
+    (full_diff, added_total, removed_total)
 }
 
 /// Validates OpenEvolve-style `metrics`: rejects bools, non-numbers, non-finite values, and missing dims.
@@ -79,16 +154,6 @@ pub(crate) fn fitness_score(metrics: &BTreeMap<String, f64>, dims: &[String]) ->
     mean(metrics.iter().filter(|(k, v)| !dims.contains(k) && v.is_finite()).map(|(_, &v)| v).collect())
         .or_else(|| mean(metrics.values().copied().filter(|v| v.is_finite()).collect()))
         .unwrap_or(0.0)
-}
-
-/// Formats a language-appropriate section header when concatenating multiple candidate files.
-pub(crate) fn file_section_header(language: &str, rel_path: &str) -> String {
-    let prefix = match language.to_ascii_lowercase().as_str() {
-        "rust" | "rs" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "cuda" | "cu" | "js" | "javascript" | "ts" | "typescript" | "tsx" | "jsx" | "go" | "java" | "swift" | "zig" | "csharp" | "cs" => "//",
-        "sql" | "lua" | "haskell" | "hs" => "--",
-        _ => "#",
-    };
-    format!("{prefix} === {rel_path} ===\n")
 }
 
 /// Applies `SEARCH/REPLACE` diff blocks using `evolve-core`'s canonical parser.

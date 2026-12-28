@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use axum::{Json, http::StatusCode, response::{IntoResponse, Response}};
 use chrono::{DateTime, Utc};
 use evolve_core::{
-    CandidateId, EvalReport, EvalStatus, InsightSnapshot, IslandId, Program, RunId, TpeTrial,
+    CandidateId, EvalReport, EvalStatus, InsightSnapshot, IslandId, ParadigmAttempt,
+    ParadigmScheduler, Program, RunId, TpeTrial, compute_amdahl_attribution,
+    find_disjoint_specialist_pair,
     archive::pareto::{FrontierKey, find_dominator_programs},
     selection::bandit::{BanditStateCodec, SHINKA_STATE_FORMAT},
     storage::{BlobStore, InsightHistoryRow, JsonlLedger, MapEliteCellRow, PersistenceEvent, PersistenceHandle, RunRecord, SqliteStore, StrategyHistoryRow, sanitize_segment},
@@ -20,6 +22,8 @@ pub use evolve_core::storage::{IslandStateRow as IslandDto, MeasurementDetailRow
 /// Default poll interval for cross-process SQLite `PRAGMA data_version` detection.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_DIFF_LINES: usize = 2_000;
+const PARADIGM_SCHEDULER_KEY: &str = "paradigm_scheduler_state";
+const PHASE_BREAKDOWN_KEY: &str = "phase_breakdown_state";
 
 /// Error returned by UI data source operations and REST handlers.
 #[derive(Debug, thiserror::Error)]
@@ -88,7 +92,6 @@ dtos! {
     CurvePointDto { candidate_id: String, iteration: u64, generation: u64, island_id: usize, score: Option<f64>, incumbent_score: Option<f64>, cpu_us: Option<f64>, incumbent_cpu_us: Option<f64>, status: String, accepted: bool, gate_label: String, variation_op: Option<String>, migrant: bool, is_new_best: bool, created_at: DateTime<Utc> }
     CandidateSummaryDto { id: String, parent_id: Option<String>, island_id: usize, generation: u64, iteration_found: u64, score: Option<f64>, cpu_us: Option<f64>, status: String, accepted: bool, variation_op: Option<String>, migrant: bool, offspring_count: u64, language: String, created_at: DateTime<Utc> }
     BudgetDto { total_cost_usd: f64, max_cost_usd: Option<f64>, total_tokens: u64, max_total_tokens: Option<u64>, cost_ratio: Option<f64>, token_ratio: Option<f64> }
-    RunSnapshotDto { run: RunSummaryDto, data_version: i64, archive_fill_ratio: f64, map_elites_occupied: usize, map_elites_capacity: usize, pareto_count: usize, best_cpu_us: Option<f64>, baseline_cpu_us: Option<f64>, feature_dimensions: Vec<String>, feature_bins: usize, budget: BudgetDto, curve: Vec<CurvePointDto>, top_candidates: Vec<CandidateSummaryDto>, islands: Vec<IslandDto>, latest_insight: Option<InsightSnapshot> }
     HotspotDto { function: String, location: String, pct_time: Option<f64>, self_time_ms: Option<f64> }
     ProgramDetailDto { id: String, run_id: String, parent_id: Option<String>, secondary_parent_ids: Vec<String>, island_id: usize, generation: u64, iteration_found: u64, language: String, code_hash: String, git_oid: Option<String>, code: String, code_truncated: bool, score: Option<f64>, cpu_us: Option<f64>, status: String, accepted: bool, gate_label: String, variation_op: Option<String>, migrant: bool, offspring_count: u64, metrics: BTreeMap<String, Value>, features: BTreeMap<String, Value>, per_task_scores: BTreeMap<String, Value>, scalar_scores: BTreeMap<String, Value>, metadata: BTreeMap<String, Value>, error_message: Option<String>, stdout_excerpt: String, stderr_excerpt: String, trace_summary: Option<String>, hotspots: Vec<HotspotDto>, measurements: Vec<MeasurementRowDto>, created_at: DateTime<Utc> }
     DiffLineDto { kind: String, old_line: Option<usize>, new_line: Option<usize>, text: String }
@@ -106,7 +109,86 @@ dtos! {
     BanditDto { run_id: String, budget: BudgetDto, schedulers: Vec<BanditStateDto> }
     MigrationEventDto { seq: Option<u64>, kind: String, candidate_id: Option<String>, from_island: Option<usize>, to_island: Option<usize>, reason: String, timestamp: DateTime<Utc> }
     MigrationsDto { run_id: String, islands: Vec<IslandDto>, migrations: Vec<MigrationEventDto> }
-    InsightsDto { run_id: String, latest: Option<InsightRowDto>, history: Vec<InsightRowDto>, strategies: Vec<StrategyHistoryRow>, tpe_trials: Vec<TpeTrial> }
+}
+/// Aggregated snapshot payload backing the Overview & Curves view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSnapshotDto {
+    pub run: RunSummaryDto,
+    pub data_version: i64,
+    pub archive_fill_ratio: f64,
+    pub map_elites_occupied: usize,
+    pub map_elites_capacity: usize,
+    pub pareto_count: usize,
+    pub best_cpu_us: Option<f64>,
+    pub baseline_cpu_us: Option<f64>,
+    pub feature_dimensions: Vec<String>,
+    pub feature_bins: usize,
+    pub budget: BudgetDto,
+    pub curve: Vec<CurvePointDto>,
+    pub top_candidates: Vec<CandidateSummaryDto>,
+    pub islands: Vec<IslandDto>,
+    pub latest_insight: Option<InsightSnapshot>,
+    #[serde(default)]
+    pub search_mode: Option<String>,
+    #[serde(default)]
+    pub phase_breakdown_ms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub compile_tax_pct: Option<f64>,
+}
+/// Persisted paradigm attempt row formatted for the Dead-End Paradigm Ledger table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParadigmAttemptDto {
+    pub id: String,
+    pub paradigm: String,
+    #[serde(default)]
+    pub search_mode: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub baseline_score: Option<f64>,
+    #[serde(default)]
+    pub achieved_score: Option<f64>,
+    #[serde(default)]
+    pub delta: Option<f64>,
+    pub hypothesis: String,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub evidence_summary: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+impl From<ParadigmAttempt> for ParadigmAttemptDto {
+    fn from(a: ParadigmAttempt) -> Self {
+        let baseline_score = finite_opt(a.baseline_score);
+        let achieved_score = finite_opt(a.achieved_score);
+        let delta = match (achieved_score, baseline_score) {
+            (Some(ach), Some(base)) => finite_opt(Some(ach - base)),
+            _ => None,
+        };
+        Self {
+            id: a.id,
+            paradigm: a.paradigm,
+            search_mode: a.search_mode.map(|m| m.as_str().to_owned()),
+            status: a.status.as_str().to_owned(),
+            baseline_score,
+            achieved_score,
+            delta,
+            hypothesis: a.hypothesis,
+            failure_reason: a.failure_reason,
+            evidence_summary: a.evidence_summary,
+            created_at: a.created_at,
+        }
+    }
+}
+/// Insights, strategy history, TPE trials, and refuted/abandoned paradigm attempts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightsDto {
+    pub run_id: String,
+    pub latest: Option<InsightRowDto>,
+    pub history: Vec<InsightRowDto>,
+    pub strategies: Vec<StrategyHistoryRow>,
+    pub tpe_trials: Vec<TpeTrial>,
+    #[serde(default)]
+    pub dead_ends: Vec<ParadigmAttemptDto>,
 }
 /// Persisted insight history row flattened for backwards-compatible JSON wire format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,7 +312,8 @@ impl UiDataSource for SqliteUiDataSource {
     async fn get_insights(&self, run_id: &str) -> Result<InsightsDto, UiError> {
         self.with_run(run_id, move |_, rid, _, r, s| {
             let history: Vec<InsightRowDto> = s.list_insights(&r.id, 50)?.into_iter().map(|InsightHistoryRow { id, insight }| InsightRowDto { id, insight }).collect();
-            Ok(InsightsDto { run_id: rid, latest: history.first().cloned(), history, strategies: s.list_strategies(&r.id)?, tpe_trials: s.list_tpe_trials(&r.id)? })
+            let dead_ends: Vec<ParadigmAttemptDto> = s.list_dead_ends(&r.id, 50)?.into_iter().map(ParadigmAttemptDto::from).collect();
+            Ok(InsightsDto { run_id: rid, latest: history.first().cloned(), history, strategies: s.list_strategies(&r.id)?, tpe_trials: s.list_tpe_trials(&r.id)?, dead_ends })
         }).await
     }
     async fn poll_data_versions(&self) -> Result<BTreeMap<String, i64>, UiError> {
@@ -273,8 +356,108 @@ fn build_snapshot(ds: &SqliteUiDataSource, path: &Path, run: RunRecord, store: &
     let mut summary = run_to_summary(&run, path.to_string_lossy().into_owned());
     if summary.total_evaluations == 0 && !candidates.is_empty() { summary.total_evaluations = candidates.len() as u64; }
     if summary.best_score.is_none() { summary.best_score = inc_s; }
-    Ok(RunSnapshotDto { run: summary, data_version: ds.read_data_version_for(path), archive_fill_ratio: (cells.len() as f64 / cap as f64).min(1.0), map_elites_occupied: cells.len(), map_elites_capacity: cap, pareto_count, best_cpu_us: inc_c, baseline_cpu_us: base_c, feature_dimensions: dims, feature_bins: bins, budget, curve, top_candidates: top, islands, latest_insight: store.latest_insight(&run.id)? })
+    let blobs = ds.blob_store_for(path, &run.id);
+    let (phase_breakdown_ms, compile_tax_pct) = resolve_phase_breakdown(store, &run, &candidates, blobs.as_ref())?;
+    let search_mode = resolve_search_mode(store, &run, &candidates, summary.best_score, &phase_breakdown_ms, blobs.as_ref())?;
+    Ok(RunSnapshotDto { run: summary, data_version: ds.read_data_version_for(path), archive_fill_ratio: (cells.len() as f64 / cap as f64).min(1.0), map_elites_occupied: cells.len(), map_elites_capacity: cap, pareto_count, best_cpu_us: inc_c, baseline_cpu_us: base_c, feature_dimensions: dims, feature_bins: bins, budget, curve, top_candidates: top, islands, latest_insight: store.latest_insight(&run.id)?, search_mode, phase_breakdown_ms, compile_tax_pct })
 }
+/// Extracts sanitized Amdahl phase breakdown (`ms`) and `compile_tax_pct` from the best/latest
+/// evaluated candidate, falling back to persisted `phase_breakdown_state` in `bandit_states`.
+fn resolve_phase_breakdown(
+    store: &SqliteStore,
+    run: &RunRecord,
+    candidates: &[Program],
+    blobs: Option<&BlobStore>,
+) -> Result<(BTreeMap<String, f64>, Option<f64>), UiError> {
+    let from_prog = |p: &Program| -> Option<(BTreeMap<String, f64>, Option<f64>)> {
+        let m = &p.eval_report.as_ref()?.measurements;
+        let map = sanitize_phase_map(&m.phase_breakdown_ms);
+        (!map.is_empty()).then(|| (map, finite_nonneg(m.compile_tax_ms)))
+    };
+
+    let mut chosen = run.best_candidate_id.and_then(|best_id| {
+        candidates.iter().find(|p| p.id == best_id).and_then(from_prog).or_else(|| {
+            blobs.and_then(|b| store.get_candidate(best_id, Some(b)).ok().flatten()).and_then(|p| from_prog(&p))
+        })
+    });
+
+    if chosen.is_none() {
+        chosen = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| from_prog(p).map(|b| (cand_view(p).0.unwrap_or(f64::NEG_INFINITY), p.iteration_found, idx, b)))
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)))
+            .map(|(_, _, _, b)| b);
+    }
+
+    if chosen.is_none() && let Some(val) = store.get_bandit_state(&run.id, PHASE_BREAKDOWN_KEY)? {
+        let map = val
+            .get("phase_breakdown_ms")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| (k.clone(), x)))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+        if !map.is_empty() {
+            let tax_ms = finite_nonneg(val.get("compile_tax_ms").and_then(Value::as_f64));
+            chosen = Some((map, tax_ms));
+        }
+    }
+
+    let Some((phase_breakdown_ms, compile_tax_ms)) = chosen else {
+        return Ok((BTreeMap::new(), None));
+    };
+    let (_, compile_tax_pct) = compute_amdahl_attribution(&phase_breakdown_ms, compile_tax_ms);
+    Ok((phase_breakdown_ms, finite_opt(compile_tax_pct)))
+}
+/// Resolves active `search_mode` from persisted `paradigm_scheduler_state` or the latest candidate.
+fn resolve_search_mode(
+    store: &SqliteStore,
+    run: &RunRecord,
+    candidates: &[Program],
+    best_score: Option<f64>,
+    phase_breakdown_ms: &BTreeMap<String, f64>,
+    blobs: Option<&BlobStore>,
+) -> Result<Option<String>, UiError> {
+    if let Some(val) = store.get_bandit_state(&run.id, PARADIGM_SCHEDULER_KEY)? {
+        if let Some(explicit) = val
+            .get("search_mode")
+            .or_else(|| val.get("mode"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(explicit.to_owned()));
+        }
+        if let Ok(sched) = serde_json::from_value::<ParadigmScheduler>(val) {
+            let specialist_pair = find_disjoint_specialist_pair(candidates);
+            let directive = sched.select_mode(
+                best_score,
+                !phase_breakdown_ms.is_empty(),
+                phase_breakdown_ms,
+                specialist_pair,
+                None,
+            );
+            return Ok(Some(directive.mode.as_str().to_owned()));
+        }
+    }
+
+    if let Some(mode) = candidates.iter().rev().find_map(|p| p.search_mode.map(|m| m.as_str().to_owned())) {
+        return Ok(Some(mode));
+    }
+    if let (Some(b), Some(last)) = (blobs, candidates.last())
+        && let Some(prog) = store.get_candidate(last.id, Some(b)).ok().flatten()
+    {
+        return Ok(prog.search_mode.map(|m| m.as_str().to_owned()));
+    }
+    Ok(None)
+}
+fn sanitize_phase_map(m: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    m.iter().filter(|(_, v)| v.is_finite() && **v >= 0.0).map(|(k, v)| (k.clone(), *v)).collect()
+}
+fn finite_nonneg(v: Option<f64>) -> Option<f64> { v.filter(|x| x.is_finite() && *x >= 0.0) }
 fn run_to_summary(r: &RunRecord, db_path: String) -> RunSummaryDto {
     RunSummaryDto { id: r.id.as_str().into(), name: r.name.clone(), preset: r.preset.clone(), status: r.status.clone(), baseline_score: finite_opt(r.baseline_score), best_score: finite_opt(r.best_score), best_candidate_id: r.best_candidate_id.map(|c| c.to_string()), iteration: r.iteration, max_iterations: r.max_iterations, total_evaluations: r.total_evaluations, accepted_count: r.accepted_count, rejected_count: r.rejected_count, stagnation_steps: r.stagnation_steps, total_cost_usd: finite_zero(r.total_cost_usd), max_cost_usd: finite_opt(r.config.max_cost_usd), num_islands: r.config.database.num_islands, db_path, created_at: r.created_at, updated_at: r.updated_at }
 }

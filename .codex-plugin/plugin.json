@@ -1,7 +1,7 @@
 {
   "name": "evolve-rs",
   "version": "0.1.0",
-  "description": "Unified Workspace-First evolutionary optimization plugin for Codex: 19-tool evolve-mcp server (zero evolve-llm dependency) and the bundled evolve-mcp skill.",
+  "description": "evolve-rs v0.2: Unified Workspace-First evolutionary optimization plugin for Codex with a 21-tool evolve-mcp server (zero evolve-llm dependency, 7 evolve:// resources, 3 prompts) and diagnostic-first evolve-mcp skill.",
   "license": "Apache-2.0",
   "keywords": [
     "evolution",
@@ -20,8 +20,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "evolve-rs",
-    "shortDescription": "Workspace-First evolutionary optimization engine & evolve-mcp skill.",
-    "longDescription": "Provides the Reference-over-Value evolve-mcp server (8 core tools + 11 OpenEvolve-compatible tools, 5 evolve:// resources, 3 prompts) alongside the progressive-disclosure evolve-mcp skill.",
+    "shortDescription": "v0.2 Workspace-First evolutionary optimization engine & 21-tool evolve-mcp skill.",
+    "longDescription": "Provides the Reference-over-Value evolve-mcp server (8 core + 2 search-intelligence + 11 OpenEvolve-compatible tools, 7 evolve:// resources, 3 prompts) with diagnostic-first 4-phase scheduling, multi-file staging, and the evolve-mcp skill.",
     "developerName": "evolve-rs",
     "category": "Developer Tools",
     "capabilities": [
@@ -29,8 +29,8 @@
       "Write"
     ],
     "defaultPrompt": [
-      "$evolve-mcp Start a Workspace-First run, inspect evolve_next_task, and evaluate native edits",
-      "$evolve-mcp Inspect archive hotspots and propose a targeted edit using ?lines= slices",
+      "$evolve-mcp Initialize a run, run evolve_probe(mode=\"decompose\"), and follow evolve_next_task.search_mode",
+      "$evolve-mcp Inspect archive hotspots and dead-end paradigms before targeted multi-file edits",
       "$evolve-mcp Generate a Fork-and-Flush handoff brief for continuing in a clean context"
     ],
     "brandColor": "#0F766E"

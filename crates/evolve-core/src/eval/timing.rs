@@ -1,11 +1,14 @@
 //! Process-group isolated execution with exact `libc::wait4` CPU timing and null-entry calibration.
+use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
 use crate::error::{EvolveError, Result};
 use crate::eval::sandbox::{self, SandboxProfile};
@@ -17,11 +20,12 @@ pub struct ProcessSpec {
     pub env: Vec<(String, String)>, pub env_clear: bool, pub stdin_bytes: Option<Vec<u8>>,
     pub timeout: Duration, pub grace_period: Duration, pub max_memory_bytes: Option<u64>,
     pub max_capture_bytes: usize, pub sandbox: Option<SandboxProfile>, pub rlimits: RlimitConfig,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 impl ProcessSpec {
     /// Builds a default [`ProcessSpec`] for the given executable and arguments.
     pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
-        Self { program: program.into(), args, cwd: None, env: Vec::new(), env_clear: false, stdin_bytes: None, timeout: Duration::from_secs(30), grace_period: Duration::from_millis(150), max_memory_bytes: None, max_capture_bytes: 512 * 1024, sandbox: None, rlimits: RlimitConfig::default() }
+        Self { program: program.into(), args, cwd: None, env: Vec::new(), env_clear: false, stdin_bytes: None, timeout: Duration::from_secs(30), grace_period: Duration::from_millis(150), max_memory_bytes: None, max_capture_bytes: 512 * 1024, sandbox: None, rlimits: RlimitConfig::default(), cancel_flag: None }
     }
 }
 
@@ -33,6 +37,7 @@ pub struct RlimitConfig { pub cpu_secs: Option<u64>, pub nofile: Option<u64>, pu
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimedOutput {
     pub exit_code: Option<i32>, pub signal: Option<i32>, pub timed_out: bool, pub memory_exceeded: bool,
+    pub cancelled: bool,
     pub wall_time_us: u64, pub user_cpu_us: u64, pub sys_cpu_us: u64, pub total_cpu_us: u64,
     pub max_rss_bytes: u64, pub stdout: Vec<u8>, pub stderr: Vec<u8>,
     pub stdout_truncated: bool, pub stderr_truncated: bool, pub sandbox_warning: Option<String>,
@@ -40,8 +45,8 @@ pub struct TimedOutput {
 impl TimedOutput {
     /// Computes net CPU microseconds after subtracting a null-entry calibration baseline.
     pub fn net_cpu_us(&self, null_entry_us: u64) -> u64 { self.total_cpu_us.saturating_sub(null_entry_us) }
-    /// Returns `true` if the child exited cleanly with code 0 and without timeout/OOM kill.
-    pub fn succeeded(&self) -> bool { !self.timed_out && !self.memory_exceeded && self.exit_code == Some(0) }
+    /// Returns `true` if the child exited cleanly with code 0 and without timeout/OOM/cancel kill.
+    pub fn succeeded(&self) -> bool { !self.timed_out && !self.memory_exceeded && !self.cancelled && self.exit_code == Some(0) }
 }
 
 /// Normalizes `rusage.ru_maxrss` across Unix platforms (Linux reports KiB, macOS reports bytes).
@@ -107,6 +112,13 @@ impl Drop for ProcessGroupGuard {
 
 /// Spawns and measures a child process synchronously via `std::process::Command` + `libc::wait4`.
 pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
+    if spec.cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Ok(TimedOutput {
+            exit_code: None, signal: None, timed_out: false, memory_exceeded: false, cancelled: true,
+            wall_time_us: 0, user_cpu_us: 0, sys_cpu_us: 0, total_cpu_us: 0, max_rss_bytes: 0,
+            stdout: Vec::new(), stderr: Vec::new(), stdout_truncated: false, stderr_truncated: false, sandbox_warning: None,
+        });
+    }
     let (program, args, sandbox_warning) = match &spec.sandbox {
         Some(p) => sandbox::wrap_command(&spec.program, &spec.args, p)?,
         None => (spec.program.clone(), spec.args.clone(), None),
@@ -145,8 +157,13 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
     let stderr_h = child.stderr.take().map(|p| thread::spawn(move || read_capped(p, cap)));
     drop(child);
 
-    let (mut timed_out, mut memory_exceeded, mut sleep) = (false, false, Duration::from_millis(1));
+    let (mut timed_out, mut memory_exceeded, mut cancelled, mut sleep) = (false, false, false, Duration::from_millis(1));
     while !guard.try_reap()? {
+        if spec.cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            cancelled = true;
+            guard.kill_group_and_reap(spec.grace_period);
+            break;
+        }
         if start.elapsed() >= spec.timeout { timed_out = true; guard.kill_group_and_reap(spec.grace_period); break; }
         if let Some(lim) = spec.max_memory_bytes && let Some(fp) = sandbox::query_process_memory_bytes(pid) && fp > lim {
             memory_exceeded = true; guard.kill_group_and_reap(spec.grace_period); break;
@@ -161,7 +178,7 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
     if let Some(h) = stdin_h { let _ = h.join(); }
     let (stdout, stdout_truncated) = stdout_h.and_then(|h| h.join().ok()).unwrap_or_default();
     let (stderr, stderr_truncated) = stderr_h.and_then(|h| h.join().ok()).unwrap_or_default();
-    Ok(TimedOutput { exit_code, signal, timed_out, memory_exceeded, wall_time_us, user_cpu_us, sys_cpu_us, total_cpu_us, max_rss_bytes: normalize_max_rss_bytes(guard.rusage.ru_maxrss), stdout, stderr, stdout_truncated, stderr_truncated, sandbox_warning })
+    Ok(TimedOutput { exit_code, signal, timed_out, memory_exceeded, cancelled, wall_time_us, user_cpu_us, sys_cpu_us, total_cpu_us, max_rss_bytes: normalize_max_rss_bytes(guard.rusage.ru_maxrss), stdout, stderr, stdout_truncated, stderr_truncated, sandbox_warning })
 }
 
 fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
@@ -227,4 +244,266 @@ pub fn measure_null_entry_us(probe: &ProcessSpec, repeats: usize) -> Result<u64>
     let mut best = u64::MAX;
     for _ in 0..repeats.max(1) { best = best.min(run_timed_process_blocking(probe)?.total_cpu_us); }
     Ok(if best == u64::MAX { 0 } else { best })
+}
+
+/// 4-phase compile/load-tax decomposition measured with kernel `libc::wait4` CPU timing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecomposeReport {
+    pub null_entry_ms: f64,
+    pub imports_only_ms: f64,
+    pub compile_load_ms: f64,
+    pub full_solve_ms: f64,
+    pub compile_tax_pct: f64,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+struct TempScriptGuard(PathBuf);
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Splits top-level Python imports into `(future_imports, other_imports)` so `sys.path` can be
+/// injected after `__future__` directives and before module imports.
+fn extract_python_imports(source: &str) -> (String, String) {
+    let mut future_lines = Vec::new();
+    let mut other_lines = Vec::new();
+    let mut in_paren_import = false;
+    let mut in_future_import = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if in_paren_import {
+            if in_future_import {
+                future_lines.push(trimmed.to_owned());
+            } else {
+                other_lines.push(trimmed.to_owned());
+            }
+            if trimmed.contains(')') {
+                in_paren_import = false;
+                in_future_import = false;
+            }
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+            let is_future = trimmed.starts_with("from __future__ import ");
+            if trimmed.contains('(') && !trimmed.contains(')') {
+                in_paren_import = true;
+                in_future_import = is_future;
+            }
+            if is_future {
+                future_lines.push(trimmed.to_owned());
+            } else {
+                other_lines.push(trimmed.to_owned());
+            }
+        }
+    }
+    (future_lines.join("\n"), other_lines.join("\n"))
+}
+
+fn format_phase_failure_note(prefix: &str, out: &TimedOutput) -> String {
+    let err_raw = String::from_utf8_lossy(&out.stderr);
+    let err_line = err_raw
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    let base = format!(
+        "{prefix} exited {:?} (timed_out={}, cancelled={})",
+        out.exit_code, out.timed_out, out.cancelled
+    );
+    if err_line.is_empty() {
+        base
+    } else {
+        format!("{base}: {}", err_line.chars().take(160).collect::<String>())
+    }
+}
+
+/// Measures null-entry, imports-only, compile+load, and full-solve CPU phases for a Python script.
+pub fn decompose_python_script(
+    python_bin: &str,
+    script_path: &Path,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    repeats: usize,
+    sandbox: Option<&SandboxProfile>,
+    isolated_flags: bool,
+) -> Result<DecomposeReport> {
+    let src = fs::read_to_string(script_path).map_err(|e| EvolveError::io_path(script_path, e))?;
+    let base_flags = |tail: Vec<String>| -> Vec<String> {
+        let mut args = if isolated_flags { vec!["-P".into(), "-s".into()] } else { Vec::new() };
+        args.extend(tail);
+        args
+    };
+    let make_spec = |args: Vec<String>| {
+        let mut s = ProcessSpec::new(python_bin, base_flags(args));
+        s.cwd = cwd.map(Path::to_path_buf);
+        s.timeout = timeout;
+        s.sandbox = sandbox.cloned();
+        s
+    };
+    let repeats = repeats.max(1);
+    let mut notes = Vec::new();
+    let probe_min = |args: Vec<String>, label: &str, notes: &mut Vec<String>| -> Result<u64> {
+        let spec = make_spec(args);
+        let warm = run_timed_process_blocking(&spec)?;
+        if !warm.succeeded() {
+            notes.push(format_phase_failure_note(&format!("{label} warmup"), &warm));
+        }
+        let mut best = u64::MAX;
+        for _ in 0..repeats {
+            let out = run_timed_process_blocking(&spec)?;
+            if !out.succeeded() {
+                notes.push(format_phase_failure_note(label, &out));
+            }
+            best = best.min(out.total_cpu_us);
+        }
+        Ok(if best == u64::MAX { 0 } else { best })
+    };
+
+    let tag = uuid::Uuid::now_v7().simple();
+    let tmp_dir = std::env::temp_dir();
+    let imports_path = tmp_dir.join(format!("evolve-decomp-imports-{tag}.py"));
+    let compile_path = tmp_dir.join(format!("evolve-decomp-compile-{tag}.py"));
+    let script_dir = script_path
+        .canonicalize()
+        .ok()
+        .or_else(|| cwd.and_then(|c| c.join(script_path).canonicalize().ok()))
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| {
+            script_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| cwd.map(Path::to_path_buf));
+    let sys_path_setup = match script_dir {
+        Some(ref dir) => {
+            let dir_lit = serde_json::to_string(&dir.to_string_lossy())?;
+            format!("import sys\nif {dir_lit} not in sys.path:\n    sys.path.insert(0, {dir_lit})\n")
+        }
+        None => String::new(),
+    };
+    let (future_imports, other_imports) = extract_python_imports(&src);
+    let mut imports_code = String::new();
+    if !future_imports.is_empty() {
+        imports_code.push_str(&future_imports);
+        imports_code.push('\n');
+    }
+    imports_code.push_str(&sys_path_setup);
+    if !other_imports.is_empty() {
+        imports_code.push_str(&other_imports);
+        imports_code.push('\n');
+    } else if imports_code.is_empty() {
+        imports_code.push_str("pass\n");
+    }
+    let target_lit = serde_json::to_string(&script_path.to_string_lossy())?;
+    let compile_code = format!(
+        "import ast\n{sys_path_setup}with open({target_lit}, 'rb') as _f:\n    _src = _f.read()\n_tree = ast.parse(_src, {target_lit})\n_code = compile(_tree, {target_lit}, 'exec')\nexec(_code, {{'__name__': '_evolve_probe', '__file__': {target_lit}}})\n"
+    );
+    fs::write(&imports_path, &imports_code).map_err(|e| EvolveError::io_path(&imports_path, e))?;
+    let _imports_guard = TempScriptGuard(imports_path.clone());
+    fs::write(&compile_path, &compile_code).map_err(|e| EvolveError::io_path(&compile_path, e))?;
+    let _compile_guard = TempScriptGuard(compile_path.clone());
+
+    let null_us = probe_min(vec!["-c".into(), "pass".into()], "null_entry", &mut notes)?;
+    let imports_raw_us = probe_min(vec![imports_path.to_string_lossy().into_owned()], "imports_only", &mut notes)?;
+    let compile_raw_us = probe_min(vec![compile_path.to_string_lossy().into_owned()], "compile_load", &mut notes)?;
+    let full_raw_us = probe_min(vec![script_path.to_string_lossy().into_owned()], "full_solve", &mut notes)?;
+
+    let null_entry_ms = null_us as f64 / 1000.0;
+    let imports_only_ms = imports_raw_us.saturating_sub(null_us) as f64 / 1000.0;
+    let compile_load_ms = compile_raw_us.saturating_sub(null_us) as f64 / 1000.0;
+    let full_solve_ms = full_raw_us.saturating_sub(null_us) as f64 / 1000.0;
+    if imports_raw_us < null_us || compile_raw_us < null_us || full_raw_us < null_us {
+        notes.push("one or more phases finished below null_entry baseline and were clamped to 0.0 ms".to_owned());
+    }
+    let compile_tax_pct = if full_solve_ms > 0.0 {
+        (compile_load_ms / full_solve_ms * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    Ok(DecomposeReport { null_entry_ms, imports_only_ms, compile_load_ms, full_solve_ms, compile_tax_pct, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_flag_terminates_process_group_promptly() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&flag);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let mut spec = ProcessSpec::new("python3", vec!["-c".into(), "import time; time.sleep(15)".into()]);
+        spec.timeout = Duration::from_secs(10);
+        spec.grace_period = Duration::from_millis(50);
+        spec.cancel_flag = Some(flag);
+        let start = Instant::now();
+        let out = run_timed_process_blocking(&spec).expect("cancelled run");
+        let _ = t.join();
+        assert!(out.cancelled);
+        assert!(!out.succeeded());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn decompose_python_script_reports_four_phases() {
+        let path = std::env::temp_dir().join(format!("evolve-decomp-src-{}.py", uuid::Uuid::now_v7().simple()));
+        fs::write(&path, "import math\n\ndef work():\n    return sum(math.sqrt(i) for i in range(50000))\n\nwork()\n").expect("write script");
+        let rep = decompose_python_script("python3", &path, None, Duration::from_secs(10), 2, None, false).expect("decompose");
+        let _ = fs::remove_file(&path);
+        assert!(rep.null_entry_ms >= 0.0 && rep.null_entry_ms.is_finite());
+        assert!(rep.imports_only_ms >= 0.0 && rep.imports_only_ms.is_finite());
+        assert!(rep.compile_load_ms >= 0.0 && rep.compile_load_ms.is_finite());
+        assert!(rep.full_solve_ms >= 0.0 && rep.full_solve_ms.is_finite());
+        assert!((0.0..=100.0).contains(&rep.compile_tax_pct));
+    }
+
+    #[test]
+    fn decompose_python_script_supports_sibling_imports() {
+        let dir = std::env::temp_dir().join(format!("evolve-decomp-multi-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).expect("create tempdir");
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(dir.clone());
+        let helper_path = dir.join("helper.py");
+        let main_path = dir.join("main.py");
+        let marker_path = dir.join("main_runs.txt");
+        let marker_lit = serde_json::to_string(&marker_path.to_string_lossy()).expect("json path");
+        fs::write(&helper_path, "def compute(n):\n    return sum(i * i for i in range(n))\n").expect("write helper");
+        fs::write(
+            &main_path,
+            format!(
+                "from __future__ import annotations\nimport helper\n\ndef solve() -> int:\n    return helper.compute(10000)\n\nif __name__ == '__main__':\n    assert solve() > 0\n    with open({marker_lit}, 'a', encoding='utf-8') as _f:\n        _f.write('1\\n')\n"
+            ),
+        )
+        .expect("write main");
+        let rep = decompose_python_script("python3", &main_path, None, Duration::from_secs(10), 2, None, false)
+            .expect("decompose multi-file");
+        assert!(
+            rep.notes.iter().all(|n| !n.contains("exited")),
+            "unexpected phase failures in notes: {:?}",
+            rep.notes
+        );
+        let marker = fs::read_to_string(&marker_path).expect("read main marker");
+        assert_eq!(marker.lines().count(), 3, "compile_load must not invoke __main__ guard");
+        assert!(rep.null_entry_ms >= 0.0 && rep.null_entry_ms.is_finite());
+        assert!(rep.imports_only_ms >= 0.0 && rep.imports_only_ms.is_finite());
+        assert!(rep.compile_load_ms >= 0.0 && rep.compile_load_ms.is_finite());
+        assert!(rep.full_solve_ms >= 0.0 && rep.full_solve_ms.is_finite());
+        assert!((0.0..=100.0).contains(&rep.compile_tax_pct));
+    }
 }

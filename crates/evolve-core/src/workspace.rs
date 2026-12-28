@@ -351,7 +351,33 @@ impl WorkspaceStore for GitWorktreeStore {
     async fn apply_and_diff(&self, handle: &SandboxHandle, proposal: &Proposal, policy: &ScopePolicy) -> Result<DiffReport> {
         let (this, handle, proposal, policy) = (self.clone(), handle.clone(), proposal.clone(), policy.clone());
         run_blocking("apply_and_diff", move || {
-            if let Some(target_path) = this.resolve_target_file(&handle.worktree_path, &proposal)? {
+            if !proposal.candidate_files.is_empty() {
+                let mut rel_paths = Vec::with_capacity(proposal.candidate_files.len());
+                for rel_str in proposal.candidate_files.keys() {
+                    let rel = Path::new(rel_str);
+                    if rel_str.is_empty()
+                        || rel.is_absolute()
+                        || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+                    {
+                        return Err(EvolveError::Validation(format!("candidate_file escapes worktree: {rel_str}")));
+                    }
+                    rel_paths.push(normalize_rel(rel_str));
+                }
+                let violations = check_scope_violations(&rel_paths, &policy, this.config.strict_empty_scope);
+                if !violations.is_empty() {
+                    return Err(EvolveError::Validation(format!(
+                        "candidate_files violate ScopePolicy: {}",
+                        violations.join(", ")
+                    )));
+                }
+                for (rel_str, content) in &proposal.candidate_files {
+                    let dest = handle.worktree_path.join(rel_str);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+                    }
+                    fs::write(&dest, content).map_err(|e| EvolveError::io_path(&dest, e))?;
+                }
+            } else if let Some(target_path) = this.resolve_target_file(&handle.worktree_path, &proposal)? {
                 fs::write(&target_path, &proposal.proposed_code).map_err(|e| EvolveError::io_path(&target_path, e))?;
             }
             this.verify_scope(&handle.worktree_path, &handle.base_oid, &policy)
@@ -377,5 +403,58 @@ impl WorkspaceStore for GitWorktreeStore {
     async fn cleanup(&self, handle: &SandboxHandle) -> Result<()> {
         let (this, handle) = (self.clone(), handle.clone());
         run_blocking("cleanup", move || this.discard_worktree(&handle)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use crate::model::{IslandId, VariationOpKind};
+
+    #[tokio::test]
+    async fn apply_and_diff_writes_multifile_and_blocks_traversal_and_scope() {
+        let base = std::env::temp_dir().join(format!("evolve-ws-mf-{}", uuid::Uuid::now_v7().simple()));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "t"]);
+        run_git(&["config", "user.email", "t@local"]);
+        fs::write(repo.join("main.py"), "x = 1\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let store = GitWorktreeStore::new(GitWorktreeConfig::new(&repo, base.join(".evolve")));
+        let wt = store.create_sandbox(CandidateId::new(), &GitOidRef::Head).await.unwrap();
+        let policy = ScopePolicy { allowed_paths: vec!["src/".to_owned(), "main.py".to_owned()], ..ScopePolicy::default() };
+
+        let mk_prop = |files: BTreeMap<String, String>| Proposal {
+            id: CandidateId::new(), parent_id: None, secondary_parent_ids: Vec::new(),
+            island_id: IslandId::new(0), variation_op: VariationOpKind::Diff, proposed_code: String::new(),
+            diff_patch: None, rationale: None, thought: None, model: None, cost_usd: None, latency_ms: None,
+            tpe_trial: None, candidate_files: files, entrypoint_path: Some("main.py".to_owned()),
+            paradigm: None, search_mode: None, metadata: BTreeMap::new(),
+        };
+
+        let ok_prop = mk_prop(BTreeMap::from([
+            ("main.py".to_owned(), "x = 2\n".to_owned()),
+            ("src/helper.py".to_owned(), "def h(): return 3\n".to_owned()),
+        ]));
+        let diff = store.apply_and_diff(&wt, &ok_prop, &policy).await.expect("apply ok");
+        assert!(diff.outside_scope_paths.is_empty());
+        assert!(wt.worktree_path.join("src/helper.py").is_file());
+
+        let trav = mk_prop(BTreeMap::from([("../evil.py".to_owned(), "bad".to_owned())]));
+        assert!(store.apply_and_diff(&wt, &trav, &policy).await.is_err());
+
+        let oos = mk_prop(BTreeMap::from([("README.md".to_owned(), "bad".to_owned())]));
+        assert!(store.apply_and_diff(&wt, &oos, &policy).await.is_err());
+        assert!(!wt.worktree_path.join("README.md").exists());
+
+        let _ = store.cleanup(&wt).await;
+        let _ = fs::remove_dir_all(&base);
     }
 }

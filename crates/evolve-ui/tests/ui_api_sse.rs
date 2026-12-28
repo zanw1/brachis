@@ -9,11 +9,12 @@ use std::time::Duration;
 use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
+use evolve_core::ParadigmScheduler;
 use evolve_core::config::{EvolutionConfig, Preset};
 use evolve_core::model::{
     CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, GitOid, InsightSnapshot,
-    IntegrityChecks, IslandId, MeasurementTensor, Program, RunId, StrategyPolicy, TpeTrial,
-    VariationOpKind, WindowMetrics,
+    IntegrityChecks, IslandId, MeasurementTensor, ParadigmAttempt, ParadigmStatus, Program, RunId,
+    SearchMode, StrategyPolicy, TpeTrial, VariationOpKind, WindowMetrics,
 };
 use evolve_core::storage::ledger::JsonlLedger;
 use evolve_core::storage::sqlite::{
@@ -112,6 +113,8 @@ fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> SeededRun 
                 runtime_ms: Some(cpu_us / 1000.0),
                 cost_usd: Some(0.15),
                 artifacts: BTreeMap::new(),
+                phase_breakdown_ms: BTreeMap::new(),
+                compile_tax_ms: None,
             },
             evidence: EvalEvidence {
                 stdout: "ok output".to_owned(),
@@ -145,6 +148,10 @@ fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> SeededRun 
         variation_op: Some(VariationOpKind::Seed),
         migrant: false,
         offspring_count: 2,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::from([("total_tokens".to_owned(), json!(1200)), ("max_total_tokens".to_owned(), json!(10000))]),
         created_at: now,
     };
@@ -173,6 +180,10 @@ fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> SeededRun 
         variation_op: Some(VariationOpKind::Diff),
         migrant: false,
         offspring_count: 1,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::from([("gate_decision".to_owned(), json!("accept")), ("total_tokens".to_owned(), json!(2100))]),
         created_at: now,
     };
@@ -202,6 +213,10 @@ fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> SeededRun 
         variation_op: Some(VariationOpKind::E1Explore),
         migrant: false,
         offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::from([("accepted".to_owned(), json!(false)), ("total_tokens".to_owned(), json!(900))]),
         created_at: now,
     };
@@ -224,6 +239,10 @@ fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> SeededRun 
         variation_op: Some(VariationOpKind::Merge3Way),
         migrant: true,
         offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::from([
             ("from_island".to_owned(), json!(0)),
             ("migration_reason".to_owned(), json!("ring snapshot migration")),
@@ -666,6 +685,10 @@ async fn sse_poll_detects_cross_process_wal_data_version_changes() {
         variation_op: Some(VariationOpKind::Diff),
         migrant: false,
         offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     };
@@ -741,4 +764,250 @@ async fn dashboard_router_merges_cleanly_with_mcp_route() {
     assert_eq!(mcp_resp.status(), 200);
     let body: Value = mcp_resp.json().await.unwrap();
     assert_eq!(body["result"]["ok"], true);
+}
+
+#[tokio::test]
+async fn snapshot_and_insights_expose_v2_paradigm_and_phase_fields() {
+    let tmp = TestDir::new("evolve-ui-v2");
+    let db_path = tmp.path().join("runs").join("run-v2").join("evolve.db");
+    let seeded = seed_wal_db(&db_path, tmp.path(), "run-v2");
+
+    // Populate v0.2 phase_breakdown_ms, compile_tax_ms, search_mode, paradigm_scheduler_state, and paradigm_ledger.
+    let store = SqliteStore::open(&db_path).expect("reopen wal db");
+    let run_id = RunId::from_slug(&seeded.run_id);
+    let mut best = store
+        .get_candidate(seeded.merge_id, None)
+        .expect("get merge")
+        .expect("merge exists");
+    best.paradigm = Some("simd_tiled".to_owned());
+    best.search_mode = Some(SearchMode::StructuralRefactor);
+    if let Some(rep) = best.eval_report.as_mut() {
+        rep.measurements.phase_breakdown_ms = BTreeMap::from([
+            ("compile_ms".to_owned(), 25.0),
+            ("kernel_ms".to_owned(), 75.0),
+        ]);
+        rep.measurements.compile_tax_ms = Some(25.0);
+    }
+    store.upsert_candidate(&best, None).expect("update merge candidate");
+
+    let mut sched = ParadigmScheduler::new();
+    sched.pivot_cadence = 6;
+    sched.evals_since_pivot = 6;
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "paradigm_scheduler_state",
+            &serde_json::to_value(&sched).expect("serialize scheduler"),
+        )
+        .expect("upsert paradigm_scheduler_state");
+
+    let now = Utc::now();
+    store
+        .insert_paradigm_attempt(
+            &run_id,
+            &ParadigmAttempt {
+                id: "pa-won".to_owned(),
+                run_id: seeded.run_id.clone(),
+                paradigm: "simd_tiled".to_owned(),
+                search_mode: Some(SearchMode::StructuralRefactor),
+                hypothesis: "Vectorize inner accumulator".to_owned(),
+                candidate_id: Some(seeded.merge_id.to_string()),
+                status: ParadigmStatus::Won,
+                baseline_score: Some(1.0),
+                achieved_score: Some(1.42),
+                bottleneck_delta: Some("-49% kernel".to_owned()),
+                failure_reason: None,
+                evidence_summary: Some("Passed full suite".to_owned()),
+                created_at: now,
+            },
+        )
+        .expect("insert won attempt");
+    store
+        .insert_paradigm_attempt(
+            &run_id,
+            &ParadigmAttempt {
+                id: "pa-refuted".to_owned(),
+                run_id: seeded.run_id.clone(),
+                paradigm: "lookup_table".to_owned(),
+                search_mode: Some(SearchMode::ArchitecturalPivot),
+                hypothesis: "Replace math with 16MB LUT".to_owned(),
+                candidate_id: Some(seeded.rejected_id.to_string()),
+                status: ParadigmStatus::Refuted,
+                baseline_score: Some(1.0),
+                achieved_score: Some(0.92),
+                bottleneck_delta: Some("+30% cache miss".to_owned()),
+                failure_reason: Some("L3 thrashing exceeded compute savings".to_owned()),
+                evidence_summary: Some("3/3 runs regressed".to_owned()),
+                created_at: now,
+            },
+        )
+        .expect("insert refuted attempt");
+    store
+        .insert_paradigm_attempt(
+            &run_id,
+            &ParadigmAttempt {
+                id: "pa-abandoned".to_owned(),
+                run_id: seeded.run_id.clone(),
+                paradigm: "gpu_offload".to_owned(),
+                search_mode: Some(SearchMode::ArchitecturalPivot),
+                hypothesis: "Offload tiny kernel to GPU".to_owned(),
+                candidate_id: None,
+                status: ParadigmStatus::Abandoned,
+                baseline_score: Some(1.0),
+                achieved_score: None,
+                bottleneck_delta: None,
+                failure_reason: Some("Transfer latency dominated".to_owned()),
+                evidence_summary: None,
+                created_at: now,
+            },
+        )
+        .expect("insert abandoned attempt");
+    drop(store);
+
+    // Seed a second run without `paradigm_scheduler_state` to verify fallback to candidate.search_mode
+    // and `phase_breakdown_state` in `bandit_states`.
+    let fb_db = tmp.path().join("runs").join("run-fallback").join("evolve.db");
+    let fb = seed_wal_db(&fb_db, tmp.path(), "run-fallback");
+    let fb_store = SqliteStore::open(&fb_db).expect("reopen fallback db");
+    let fb_run_id = RunId::from_slug(&fb.run_id);
+    let mut fb_best = fb_store
+        .get_candidate(fb.merge_id, None)
+        .expect("get fb merge")
+        .expect("fb merge exists");
+    fb_best.search_mode = Some(SearchMode::LocalTune);
+    fb_store.upsert_candidate(&fb_best, None).expect("update fb merge");
+    fb_store
+        .upsert_bandit_state(
+            &fb_run_id,
+            "phase_breakdown_state",
+            &json!({
+                "phase_breakdown_ms": { "compile": 40.0, "run": 60.0 },
+                "compile_tax_ms": 40.0
+            }),
+        )
+        .expect("upsert phase_breakdown_state");
+    drop(fb_store);
+
+    let base = spawn_server(router(UiState::from_state_dir(tmp.path()))).await;
+    let client = reqwest::Client::new();
+
+    // Primary v0.2 run: scheduler-derived search_mode + candidate phase breakdown + filtered dead_ends.
+    let snap: Value = client
+        .get(format!("{base}/api/runs/{}/snapshot", seeded.run_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["search_mode"], "architectural_pivot");
+    assert_eq!(snap["phase_breakdown_ms"]["compile_ms"], 25.0);
+    assert_eq!(snap["phase_breakdown_ms"]["kernel_ms"], 75.0);
+    let tax = snap["compile_tax_pct"].as_f64().expect("compile_tax_pct present");
+    assert!((tax - 25.0).abs() < 1e-6, "expected 25.0%, got {tax}");
+
+    let ins: Value = client
+        .get(format!("{base}/api/runs/{}/insights", seeded.run_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dead_ends = ins["dead_ends"].as_array().expect("dead_ends array");
+    assert_eq!(dead_ends.len(), 2, "only refuted and abandoned attempts should appear");
+    let refuted = dead_ends.iter().find(|d| d["id"] == "pa-refuted").expect("refuted row");
+    assert_eq!(refuted["paradigm"], "lookup_table");
+    assert_eq!(refuted["search_mode"], "architectural_pivot");
+    assert_eq!(refuted["status"], "refuted");
+    assert_eq!(refuted["baseline_score"], 1.0);
+    assert_eq!(refuted["achieved_score"], 0.92);
+    assert!((refuted["delta"].as_f64().unwrap() - (-0.08)).abs() < 1e-6);
+    assert_eq!(refuted["hypothesis"], "Replace math with 16MB LUT");
+    assert_eq!(refuted["failure_reason"], "L3 thrashing exceeded compute savings");
+    assert_eq!(refuted["evidence_summary"], "3/3 runs regressed");
+    assert!(refuted["created_at"].is_string());
+
+    let abandoned = dead_ends.iter().find(|d| d["id"] == "pa-abandoned").expect("abandoned row");
+    assert_eq!(abandoned["status"], "abandoned");
+    assert!(abandoned["delta"].is_null());
+
+    // Fallback run: candidate.search_mode + bandit_states phase_breakdown_state.
+    let fb_snap: Value = client
+        .get(format!("{base}/api/runs/{}/snapshot", fb.run_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fb_snap["search_mode"], "local_tune");
+    assert_eq!(fb_snap["phase_breakdown_ms"]["compile"], 40.0);
+    assert_eq!(fb_snap["phase_breakdown_ms"]["run"], 60.0);
+    let fb_tax = fb_snap["compile_tax_pct"].as_f64().expect("fallback compile_tax_pct");
+    assert!((fb_tax - 40.0).abs() < 1e-6, "expected 40.0%, got {fb_tax}");
+}
+
+#[tokio::test]
+async fn legacy_db_without_paradigm_ledger_serves_empty_v2_fields() {
+    let tmp = TestDir::new("evolve-ui-legacy");
+    let db_path = tmp.path().join("runs").join("run-legacy").join("evolve.db");
+    let seeded = seed_wal_db(&db_path, tmp.path(), "run-legacy");
+
+    // Simulate pre-v0.2 DB by dropping paradigm_ledger (read-only open skips DDL migrations).
+    let store = SqliteStore::open(&db_path).expect("reopen wal db");
+    store
+        .connection()
+        .execute_batch("DROP TABLE paradigm_ledger;")
+        .expect("drop paradigm_ledger");
+    drop(store);
+
+    let base = spawn_server(router(UiState::from_state_dir(tmp.path()))).await;
+    let client = reqwest::Client::new();
+
+    let snap_resp = client
+        .get(format!("{base}/api/runs/{}/snapshot", seeded.run_id))
+        .send()
+        .await
+        .expect("GET legacy snapshot");
+    assert_eq!(snap_resp.status(), 200);
+    let snap: Value = snap_resp.json().await.unwrap();
+    assert!(snap["search_mode"].is_null());
+    assert_eq!(snap["phase_breakdown_ms"], json!({}));
+    assert!(snap["compile_tax_pct"].is_null());
+
+    let ins_resp = client
+        .get(format!("{base}/api/runs/{}/insights", seeded.run_id))
+        .send()
+        .await
+        .expect("GET legacy insights");
+    assert_eq!(ins_resp.status(), 200);
+    let ins: Value = ins_resp.json().await.unwrap();
+    assert_eq!(ins["dead_ends"], json!([]));
+}
+
+#[tokio::test]
+async fn index_html_exposes_bilingual_toggle_and_strict_csp_headers() {
+    let tmp = TestDir::new("evolve-ui-i18n-csp");
+    let base = spawn_server(router(UiState::from_state_dir(tmp.path()))).await;
+    let resp = reqwest::get(format!("{base}/")).await.expect("GET /");
+    assert_eq!(resp.status(), 200);
+
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .expect("CSP header present")
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("default-src 'self'"), "csp missing default-src: {csp}");
+    assert!(csp.contains("object-src 'none'"), "csp missing object-src: {csp}");
+    assert!(csp.contains("base-uri 'none'"), "csp missing base-uri: {csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "csp missing frame-ancestors: {csp}");
+    assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(resp.headers().get("referrer-policy").unwrap(), "no-referrer");
+
+    let html = resp.text().await.expect("read index html");
+    assert!(html.contains(r#"id="lang-toggle""#), "missing EN/中文 toggle button");
+    assert!(html.contains("evolve_ui_lang"), "missing localStorage key evolve_ui_lang");
 }

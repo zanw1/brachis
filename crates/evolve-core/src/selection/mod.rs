@@ -4,6 +4,7 @@
 pub mod adaevolve;
 pub mod bandit;
 pub mod evox;
+pub mod paradigm;
 pub mod parent;
 
 pub use adaevolve::{AdaEvolveController, AdaptiveIslandState};
@@ -15,6 +16,10 @@ pub use evox::{
     PolicyEvalResult, RhaiPolicySandbox, StrategyPolicyIr, WindowMonitor,
     frontier_weighted_fitness, frontier_weighted_fitness_raw_log, policy_script_hash,
     validate_policy_ir,
+};
+pub use paradigm::{
+    BottleneckItem, ParadigmScheduler, SearchModeDirective, SpecialistPair,
+    compute_amdahl_attribution, find_disjoint_specialist_pair,
 };
 pub use parent::{
     ParentStrategyKind, UnifiedParentSelector, power_law_probs, rank_inverse_probs,

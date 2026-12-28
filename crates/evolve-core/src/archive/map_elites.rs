@@ -367,10 +367,42 @@ fn compute_layout(dims: &[String], bins: &BTreeMap<String, usize>, def: usize) -
     (db, ds, total)
 }
 
+/// Computes built-in candidate size metrics `(code_bytes, code_kb, main_kb, file_count)`.
+pub fn compute_code_size_metrics(
+    code: &str,
+    candidate_files: &BTreeMap<String, String>,
+    entrypoint_path: Option<&str>,
+) -> (f64, f64, f64, f64) {
+    if !candidate_files.is_empty() {
+        let code_bytes = candidate_files.values().map(String::len).sum::<usize>() as f64;
+        let main_bytes = entrypoint_path
+            .and_then(|ep| candidate_files.get(ep))
+            .or_else(|| candidate_files.get("main.py"))
+            .or_else(|| candidate_files.get("solution.py"))
+            .map(String::len)
+            .unwrap_or_else(|| {
+                if !code.is_empty() {
+                    code.len()
+                } else {
+                    candidate_files.values().next().map_or(0, String::len)
+                }
+            }) as f64;
+        let file_count = candidate_files.len() as f64;
+        (code_bytes, code_bytes / 1024.0, main_bytes / 1024.0, file_count)
+    } else {
+        let code_bytes = code.len() as f64;
+        (code_bytes, code_bytes / 1024.0, code_bytes / 1024.0, 1.0)
+    }
+}
+
 fn raw_feature_value(store: &CandidateStore, refs: &[String], dims: &[String], p: &Program, dim: &str) -> Result<f64> {
     if let Some(&v) = p.features.get(dim).or_else(|| p.metrics.get(dim)) { return Ok(v); }
     match dim {
         "complexity" => Ok(p.code.len() as f64),
+        "code_bytes" => Ok(compute_code_size_metrics(&p.code, &p.candidate_files, p.entrypoint_path.as_deref()).0),
+        "code_kb" => Ok(compute_code_size_metrics(&p.code, &p.candidate_files, p.entrypoint_path.as_deref()).1),
+        "main_kb" => Ok(compute_code_size_metrics(&p.code, &p.candidate_files, p.entrypoint_path.as_deref()).2),
+        "file_count" => Ok(compute_code_size_metrics(&p.code, &p.candidate_files, p.entrypoint_path.as_deref()).3),
         "diversity" => {
             if store.len() < 2 { return Ok(0.0); }
             let (mut tot, mut cnt) = (0.0, 0usize);
@@ -522,6 +554,10 @@ mod tests {
             variation_op: None,
             migrant: false,
             offspring_count: 0,
+            candidate_files: BTreeMap::new(),
+            entrypoint_path: None,
+            paradigm: None,
+            search_mode: None,
             metadata: BTreeMap::new(),
             created_at: Utc::now(),
         }

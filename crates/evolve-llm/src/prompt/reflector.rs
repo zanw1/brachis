@@ -261,7 +261,8 @@ impl Mutator for LlmVariationOperator {
             id: CandidateId::new(), parent_id: plan.parent_id, secondary_parent_ids: plan.secondary_parents.clone(),
             island_id: plan.island_id, variation_op: plan.variation_op, proposed_code, diff_patch,
             rationale: extract_changes_description(&resp.text), thought: resp.thought, model: Some(resp.model),
-            cost_usd: Some(resp.cost_usd), latency_ms: Some(resp.latency_ms), tpe_trial: plan.tpe_trial.clone(), metadata,
+            cost_usd: Some(resp.cost_usd), latency_ms: Some(resp.latency_ms), tpe_trial: plan.tpe_trial.clone(),
+            candidate_files: BTreeMap::new(), entrypoint_path: None, paradigm: None, search_mode: None, metadata,
         };
         forward_mcts_context(plan, &mut prop);
         Ok(prop)

@@ -109,6 +109,19 @@ pub enum SandboxMode {
     #[default]
     Local,
     Docker,
+    #[serde(alias = "host_unsandboxed", alias = "none")]
+    TrustedHost,
+}
+
+impl SandboxMode {
+    /// Returns the canonical snake_case identifier recorded in telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Docker => "docker",
+            Self::TrustedHost => "trusted_host",
+        }
+    }
 }
 
 /// MAP-Elites bin configuration accepting either a uniform integer or per-dimension map.
@@ -276,10 +289,36 @@ pub struct EvaluatorConfig {
     pub timing_repeats: usize,
     pub sandbox_mode: SandboxMode,
     pub docker_image: Option<String>,
+    #[serde(default)]
+    pub docker_platform: Option<String>,
+    #[serde(default)]
+    pub docker_extra_mounts: Vec<String>,
+    #[serde(default)]
+    pub docker_env: BTreeMap<String, String>,
+    #[serde(default = "default_docker_pids_limit")]
+    pub docker_pids_limit: Option<u32>,
+    #[serde(default = "default_true")]
+    pub docker_read_only: bool,
+    #[serde(default)]
+    pub allow_unix_sockets: Vec<PathBuf>,
+    #[serde(default)]
+    pub sandbox_writable_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub exclusive_benchmark: bool,
+    #[serde(default)]
+    pub python_isolated_flags: Option<bool>,
     pub makefun_manifest: Option<PathBuf>,
     pub enable_profiler: bool,
     pub memory_limit_mb: Option<u64>,
     pub max_processes: Option<u32>,
+}
+
+const fn default_docker_pids_limit() -> Option<u32> {
+    Some(128)
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for EvaluatorConfig {
@@ -302,6 +341,15 @@ impl Default for EvaluatorConfig {
             timing_repeats: 3,
             sandbox_mode: SandboxMode::Local,
             docker_image: None,
+            docker_platform: None,
+            docker_extra_mounts: Vec::new(),
+            docker_env: BTreeMap::new(),
+            docker_pids_limit: default_docker_pids_limit(),
+            docker_read_only: true,
+            allow_unix_sockets: Vec::new(),
+            sandbox_writable_dirs: Vec::new(),
+            exclusive_benchmark: false,
+            python_isolated_flags: None,
             makefun_manifest: None,
             enable_profiler: false,
             memory_limit_mb: None,
@@ -858,5 +906,27 @@ impl OpenEvolveYaml {
             );
         }
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_mode_trusted_host_aliases_and_evaluator_defaults() {
+        for raw in ["\"trusted_host\"", "\"host_unsandboxed\"", "\"none\""] {
+            let parsed: SandboxMode = serde_json::from_str(raw).expect("parse sandbox mode");
+            assert_eq!(parsed, SandboxMode::TrustedHost);
+            assert_eq!(parsed.as_str(), "trusted_host");
+        }
+        let cfg = EvolutionConfig::from_toml_str("").expect("default toml");
+        assert_eq!(cfg.evaluator.docker_pids_limit, Some(128));
+        assert!(cfg.evaluator.docker_read_only);
+        assert!(!cfg.evaluator.exclusive_benchmark);
+        assert_eq!(cfg.evaluator.python_isolated_flags, None);
+        assert!(cfg.evaluator.allow_unix_sockets.is_empty());
+        assert!(cfg.evaluator.sandbox_writable_dirs.is_empty());
+        assert_eq!(cfg.prompt.max_code_length, 20_000);
     }
 }

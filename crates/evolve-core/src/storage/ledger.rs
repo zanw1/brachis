@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{EvolveError, Result};
 use crate::model::{
-    CandidateId, EvalReport, EventSeq, GitOid, InsightSnapshot, IslandId, LedgerEvent, Program,
-    RunId, StrategyPolicy, TpeTrial,
+    CandidateId, EvalReport, EventSeq, GitOid, InsightSnapshot, IslandId, LedgerEvent,
+    ParadigmAttempt, Program, RunId, StrategyPolicy, TpeTrial,
 };
 use crate::storage::blobs::{hex_encode, sanitize_segment};
 use crate::traits::ForensicLedger;
@@ -33,6 +33,7 @@ pub mod event_kinds {
     pub const STRATEGY_RECORDED: &str = "strategy_recorded";
     pub const CHECKPOINT_CREATED: &str = "checkpoint_created";
     pub const CANDIDATE_PROMOTED: &str = "candidate_promoted";
+    pub const PARADIGM_RECORDED: &str = crate::model::EVENT_PARADIGM_RECORDED;
 }
 
 /// Lossless state reconstructed by replaying a run's append-only JSONL ledger.
@@ -57,6 +58,8 @@ pub struct ReplayState {
     pub insights: Vec<InsightSnapshot>,
     pub tpe_trials: BTreeMap<u64, TpeTrial>,
     pub strategies: Vec<StrategyPolicy>,
+    #[serde(default)]
+    pub paradigms: Vec<ParadigmAttempt>,
 }
 
 /// Buffered single-writer handle kept open per run inside the persistence actor.
@@ -369,6 +372,7 @@ fn apply_event_to_state(state: &mut ReplayState, kind: &str, mut payload: serde_
         event_kinds::INSIGHT_RECORDED => if let Some(ins) = take_typed!("insight", InsightSnapshot) { state.insights.push(ins); },
         event_kinds::TPE_TRIAL_RECORDED => if let Some(t) = take_typed!("trial", TpeTrial) { state.tpe_trials.insert(t.trial_id, t); },
         event_kinds::STRATEGY_RECORDED => if let Some(p) = take_typed!("policy", StrategyPolicy) { state.strategies.push(p); },
+        event_kinds::PARADIGM_RECORDED => if let Some(a) = take_typed!("attempt", ParadigmAttempt) { state.paradigms.push(a); },
         event_kinds::CANDIDATE_PROMOTED => {
             if let Some(s) = m.get("git_oid").and_then(|v| v.as_str()) { state.accepted_oid = Some(GitOid::new(s)); }
             if let Some(c) = m.get("candidate_id").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()) { state.best_candidate_id = Some(c); }

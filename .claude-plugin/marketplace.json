@@ -2,7 +2,7 @@
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "evolve-rs",
   "version": "0.1.0",
-  "description": "evolve-rs — Unified Workspace-First evolutionary optimization engine, 19-tool MCP server, and cross-client evolve-mcp skill.",
+  "description": "evolve-rs v0.2 — Unified Workspace-First evolutionary optimization engine, 21-tool MCP server, and cross-client evolve-mcp skill.",
   "owner": {
     "name": "zanw1",
     "url": "https://github.com/zanw1/evolve-rs"
@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "evolve-rs",
-      "description": "19-tool Workspace-First MCP server (evolve-mcp: 8 core + 11 OpenEvolve-compatible tools, 5 evolve:// resources, 3 prompts) with the bundled evolve-mcp skill.",
+      "description": "evolve-rs v0.2: 21-tool Workspace-First MCP server (8 core + 2 search-intelligence + 11 OpenEvolve-compatible tools, 7 evolve:// resources, 3 prompts) with diagnostic-first scheduling and the bundled evolve-mcp skill.",
       "version": "0.1.0",
       "source": "./",
       "category": "productivity"

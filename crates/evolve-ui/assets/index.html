@@ -6,7 +6,7 @@
 <title>evolve-rs · Evolution Lab Console</title>
 <style>
 :root {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --radius: 6px;
   --radius-sm: 4px;
@@ -155,6 +155,7 @@ html, body {
 .tag.warn { border-color: var(--amber); color: var(--amber-text); background: var(--amber-bg); }
 .tag.err { border-color: var(--red); color: var(--red-text); background: var(--red-bg); }
 .tag.info { border-color: var(--sky); color: var(--sky-text); background: var(--sky-bg); }
+.panel-title.no-upper, .tag.no-upper { text-transform: none; }
 
 .sse-dot {
   width: 6px;
@@ -562,6 +563,56 @@ tr.selected td { background: var(--accent-bg); }
   vertical-align: middle;
 }
 
+.phase-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.phase-row {
+  display: grid;
+  grid-template-columns: minmax(96px, 160px) minmax(80px, 1fr) minmax(112px, auto);
+  align-items: center;
+  gap: 10px;
+}
+
+.phase-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phase-track {
+  height: 10px;
+}
+
+.phase-stats {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: right;
+  white-space: nowrap;
+}
+
+td.wrap-cell {
+  white-space: normal;
+  min-width: 170px;
+  max-width: 360px;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
+#lang-toggle {
+  min-width: 44px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .tooltip {
   position: fixed;
   z-index: 999;
@@ -594,7 +645,12 @@ tr.selected td { background: var(--accent-bg); }
   .tab-btn { padding: 0 8px; font-size: 11px; }
   main { padding: 10px 8px 24px; }
   .topbar { padding: 6px 8px; }
-  select { max-width: 128px; }
+  .topbar-controls { gap: 4px; }
+  .topbar-controls button { padding: 4px 6px; font-size: 11px; }
+  #lang-toggle { min-width: 34px; }
+  select { max-width: 108px; padding: 4px 5px; font-size: 11px; }
+  .phase-row { grid-template-columns: minmax(76px, 110px) minmax(60px, 1fr) minmax(92px, auto); gap: 6px; }
+  .phase-stats { font-size: 10px; }
 }
 </style>
 </head>
@@ -604,25 +660,27 @@ tr.selected td { background: var(--accent-bg); }
   <div class="brand">
     <span class="brand-dot" aria-hidden="true"></span>
     <span>evolve-rs</span>
-    <span class="tag">LAB</span>
+    <span id="labBadge" class="tag">LAB</span>
     <span id="presetBadge" class="tag hidden"></span>
     <span id="statusBadge" class="tag hidden"></span>
+    <span id="searchModeBadge" class="tag hidden"></span>
   </div>
   <div class="topbar-controls">
-    <label for="runSelect" class="tag" style="border:none;background:transparent;padding:0;">Run</label>
+    <label for="runSelect" id="runLabel" class="tag" style="border:none;background:transparent;padding:0;">Run</label>
     <select id="runSelect" aria-label="Select evolution run"></select>
     <span id="sseBadge" class="tag warn" aria-live="polite">
       <span class="sse-dot" aria-hidden="true"></span>
       <span id="sseText">CONNECTING</span>
     </span>
     <button id="refreshBtn" type="button" title="Refresh active view">Refresh</button>
+    <button id="lang-toggle" type="button" title="Switch language to Chinese" aria-label="Switch language to Chinese">中文</button>
     <button id="themeBtn" type="button" title="Toggle dark/light theme">Light</button>
   </div>
 </header>
 
 <section id="kpiStrip" class="kpi-strip" aria-label="Key telemetry metrics"></section>
 
-<nav class="tabs" role="tablist" aria-label="Dashboard views">
+<nav id="tabNav" class="tabs" role="tablist" aria-label="Dashboard views">
   <button class="tab-btn" role="tab" type="button" data-tab="overview" aria-selected="true">Overview &amp; Curves</button>
   <button class="tab-btn" role="tab" type="button" data-tab="map-elites" aria-selected="false">MAP-Elites</button>
   <button class="tab-btn" role="tab" type="button" data-tab="pareto" aria-selected="false">GEPA Pareto</button>
@@ -641,8 +699,583 @@ tr.selected td { background: var(--accent-bg); }
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const ISLAND_COLORS = ["#14b8a6", "#38bdf8", "#f59e0b", "#fb7185", "#a3e635", "#e879f9", "#f97316", "#94a3b8"];
+  const LANG_STORAGE_KEY = "evolve_ui_lang";
+
+  const I18N = {
+    en: {
+      page_title: "evolve-rs · Evolution Lab Console",
+      brand_lab: "LAB",
+      run_label: "Run",
+      run_select_aria: "Select evolution run",
+      no_runs_found: "No runs found",
+      refresh: "Refresh",
+      refresh_title: "Refresh active view",
+      lang_btn_label: "中文",
+      lang_btn_aria: "Switch language to Chinese",
+      theme_light: "Light",
+      theme_dark: "Dark",
+      theme_title: "Toggle dark/light theme",
+      kpi_strip_aria: "Key telemetry metrics",
+      tabs_aria: "Dashboard views",
+      tab_overview: "Overview & Curves",
+      tab_map_elites: "MAP-Elites",
+      tab_pareto: "GEPA Pareto",
+      tab_lineage: "Lineage & Diff",
+      tab_islands: "Islands & Migrations",
+      tab_bandit: "Bandit & Insights",
+      sse_connecting: "CONNECTING",
+      sse_live: "LIVE",
+      sse_live_sse: "LIVE · SSE",
+      sse_live_wal: "LIVE · WAL",
+      sse_polling: "POLLING",
+      sse_connected: "CONNECTED",
+      sse_resync: "RESYNC",
+      sse_reconnecting: "RECONNECTING",
+      sse_offline: "OFFLINE",
+      status_running: "running",
+      status_completed: "completed",
+      status_failed: "failed",
+      status_paused: "paused",
+      status_halted: "halted",
+      status_initializing: "initializing",
+      status_stopped: "stopped",
+      status_cancelled: "cancelled",
+      status_canceled: "canceled",
+      status_error: "error",
+      status_accept: "accept",
+      status_accepted: "accepted",
+      status_rejected: "rejected",
+      status_passed: "passed",
+      status_timeout: "timeout",
+      status_pending: "pending",
+      preset_tip: "Preset: {preset}",
+      mode_prefix: "Mode",
+      mode_diagnose: "Diagnose",
+      mode_architectural_pivot: "Architectural Pivot",
+      mode_structural_refactor: "Structural Refactor",
+      mode_merge_specialists: "Merge Specialists",
+      mode_local_tune: "Local Tune",
+      mode_tip: "Search Mode: {mode}",
+      kpi_best_score: "Best Score",
+      kpi_net_cpu: "Net CPU",
+      kpi_evaluations: "Evaluations",
+      kpi_iteration: "Iteration",
+      kpi_cost: "Cost (USD)",
+      kpi_archive_fill: "Archive Fill",
+      kpi_no_active_run: "no active run",
+      kpi_waiting_eval: "waiting for eval",
+      kpi_acc_rej: "acc {acc} · rej {rej}",
+      kpi_stagnation: "stagnation {n}",
+      kpi_budget_empty: "budget —",
+      kpi_islands_empty: "islands 0",
+      kpi_baseline: "baseline {v}",
+      kpi_vs_base: "{v} vs base",
+      kpi_base_cpu: "base {v}",
+      kpi_cap: "cap {v}",
+      kpi_tokens: "tokens {n}",
+      kpi_fill_sub: "{occ} / {cap} · pareto {p}",
+      err_title: "Telemetry Error",
+      err_load_runs: "Failed to load runs: {msg}",
+      err_refresh_run: "Failed to refresh run data: {msg}",
+      err_load_candidate: "Failed to load candidate {id}: {msg}",
+      empty_no_runs_title: "No evolution runs discovered",
+      empty_no_runs_sub: "Start an evolution run or point --dir at a workspace containing evolve.db or runs/<id>/evolve.db.",
+      empty_awaiting_title: "Run initialized — awaiting first evaluation",
+      empty_awaiting_sub: "Live SSE listener is active. Charts and tables populate automatically as candidates commit.",
+      ov_fitness_title: "Fitness & Incumbent Ratchet",
+      ov_fitness_aria: "Fitness Progression (higher is better)",
+      ov_evals_count: "{n} evals",
+      ov_incumbent_ratchet: "Incumbent Ratchet",
+      ov_accepted: "Accepted",
+      ov_rejected_failed: "Rejected / Failed",
+      ov_rejected: "Rejected",
+      ov_click_diff: "Click any point to inspect diff",
+      ov_cpu_title: "Net CPU Time (µs)",
+      ov_cpu_aria: "Net CPU (µs) Progression (lower is better)",
+      ov_best_cpu: "Best {v}",
+      ov_best_cpu_ratchet: "Best CPU Ratchet",
+      ov_no_cpu: "No CPU/runtime telemetry recorded for this run yet.",
+      ov_no_finite: "No finite values for {key}.",
+      ov_iter_tick: "it {n}",
+      ov_new_best: "★ NEW BEST",
+      ov_top_candidates: "Top Candidates",
+      ov_data_version: "data_version {v}",
+      ov_phase_title: "Amdahl Cost & Compile-Tax Breakdown",
+      ov_phase_total: "Total {ms}",
+      ov_compile_tax: "Compile Tax {pct}",
+      ov_phase_bottleneck: "Bottleneck: {phase} ({pct})",
+      phase_compile: "Compile",
+      phase_build: "Build",
+      phase_eval: "Evaluate",
+      phase_evaluate: "Evaluate",
+      phase_run: "Run",
+      phase_bench: "Benchmark",
+      phase_benchmark: "Benchmark",
+      phase_profile: "Profile",
+      phase_llm: "LLM",
+      phase_generate: "Generate",
+      phase_diff: "Diff / Patch",
+      phase_gate: "Gate",
+      phase_pre_gate: "Pre-Gate",
+      phase_parse: "Parse",
+      phase_sandbox: "Sandbox",
+      phase_setup: "Setup",
+      phase_io: "I/O",
+      phase_reflect: "Reflect",
+      phase_other: "Other",
+      col_id: "ID",
+      col_iter: "Iter",
+      col_island: "Island",
+      col_score: "Score",
+      col_net_cpu: "Net CPU",
+      col_gate: "Gate",
+      col_op: "Op",
+      col_flag: "Flag",
+      flag_migrant: "migrant",
+      tip_id: "id",
+      tip_iter: "iter",
+      tip_score: "score",
+      tip_cpu: "cpu",
+      tip_gate: "gate",
+      tip_op: "op",
+      tip_status: "status",
+      tip_cell: "cell",
+      tip_bin: "bin",
+      tip_candidate: "candidate",
+      tip_gen: "gen",
+      tip_keys: "keys",
+      me_loading_title: "Loading MAP-Elites archive",
+      me_loading_sub: "Querying cell occupancy…",
+      me_title: "MAP-Elites Archive ({scaling})",
+      me_x_aria: "X feature",
+      me_y_aria: "Y feature",
+      me_island_aria: "Island filter",
+      me_all_islands: "All Islands",
+      me_island_n: "Island {n}",
+      me_fill: "Fill: {pct} ({occ}/{cap})",
+      me_range: "Range: {min} → {max}",
+      me_empty: "No MAP-Elites cells persisted yet for this selection.",
+      me_empty_bin: "empty bin {x},{y}",
+      me_cell_aria: "cell {x},{y} score {s}",
+      pa_loading_title: "Loading Pareto frontier",
+      pa_loading_sub: "Querying non-dominated entries…",
+      pa_title: "GEPA Pareto Frontier",
+      pa_type_aria: "Frontier type",
+      pa_all: "All ({source})",
+      pa_x_aria: "Pareto X axis",
+      pa_y_aria: "Pareto Y axis",
+      pa_winners: "{n} winners",
+      pa_dominated: "{n} dominated",
+      pa_source: "source: {source}",
+      pa_empty: "No candidates available for Pareto analysis.",
+      pa_no_axes: "Select numeric axes with recorded values.",
+      pa_matrix_title: "Coverage Matrix (Non-Dominated vs Pruned)",
+      pa_showing_dims: "showing {n} dims",
+      pa_col_candidate: "Candidate",
+      pa_col_status: "Status",
+      pa_col_score: "Score",
+      pa_col_keys: "Frontier Keys",
+      pa_badge_winner: "winner",
+      pa_badge_pruned: "pruned",
+      pa_tip_winner: "WINNER",
+      pa_tip_pruned: "PRUNED",
+      lin_title: "Lineage DAG (parent & 3-way merge)",
+      lin_counts: "{nodes} nodes · {edges} edges",
+      lin_loading: "loading",
+      lin_empty: "No lineage nodes recorded yet.",
+      lin_legend_parent: "Primary Parent",
+      lin_legend_merge: "3-Way Merge / Best Halo",
+      lin_legend_accepted: "Accepted",
+      lin_svg_aria: "Evolution lineage DAG",
+      lin_gen_tick: "gen {g}",
+      lin_node_aria: "node {id} score {s}",
+      ins_title: "Candidate Inspector",
+      ins_empty: "Click a node in the lineage tree or evaluation curve.",
+      ins_hotspots: "Top-5 Profiler Hotspots",
+      ins_tab_diff: "Diff",
+      ins_tab_code: "Source",
+      ins_tab_logs: "Logs",
+      ins_split: "Side-by-Side",
+      ins_unified: "Unified",
+      ins_empty_val: "(empty)",
+      ins_error_prefix: "ERROR: {msg}",
+      ins_candidate_id: "Candidate {id}",
+      ins_meta_score: "Score",
+      ins_meta_cpu: "Net CPU",
+      ins_meta_gate: "Gate",
+      ins_meta_island_gen: "Island / Gen",
+      ins_meta_parent: "Parent",
+      ins_seed: "SEED",
+      ins_meta_op_lang: "Op / Lang",
+      ins_meta_sha: "SHA-256",
+      ins_meta_git: "Git OID",
+      ins_seed_program: "seed program",
+      ins_truncated: "truncated",
+      ins_no_diff: "No textual changes versus parent.",
+      isl_loading_title: "Loading islands",
+      isl_loading_sub: "Querying AdaEvolve state & migrations…",
+      isl_title: "Island {n}",
+      isl_tag: "size {size} · gen {gen}",
+      isl_best_mean: "Best / Mean",
+      isl_div_stag: "Diversity / Stag",
+      isl_rmsprop: "AdaEvolve G_t (RMSProp signal)",
+      isl_explore: "Dynamic Exploration I_t",
+      isl_fill_ratio: "Archive Fill Ratio",
+      isl_empty_title: "No islands persisted yet",
+      isl_empty_sub: "Island telemetry appears once the run writes to the islands table.",
+      isl_mig_title: "Migration History",
+      isl_mig_events: "{n} events",
+      isl_col_seq: "Seq",
+      isl_col_kind: "Kind",
+      isl_col_route: "Route",
+      isl_col_candidate: "Candidate",
+      isl_col_reason: "Reason",
+      isl_col_time: "Time",
+      isl_mig_empty: "No cross-island migrations recorded yet.",
+      ban_budget_title: "Budget Meter",
+      ban_usd_spend: "USD Spend",
+      ban_total_tokens: "Total Tokens",
+      ban_uncapped: "(uncapped)",
+      ban_title: "Bandit: {name}",
+      ban_non_finite: "non-finite: {n}",
+      ban_col_arm: "Arm",
+      ban_col_score: "Score",
+      ban_col_counts: "Sub / Comp / Eff",
+      ban_col_vloss: "V-Loss",
+      ban_col_failed: "Failed",
+      ban_col_ema: "Failure EMA",
+      ban_col_mean_cost: "Mean Cost",
+      ban_col_total_cost: "Total Cost",
+      ban_empty: "No bandit scheduler state persisted yet.",
+      in_title: "Meta-Scratchpad & ReEvo Insights",
+      in_iter: "iter {n}",
+      in_summary: "Distilled Summary",
+      in_recs: "Recommendations",
+      in_promising: "Promising Patterns",
+      in_avoid: "Avoid Patterns",
+      in_notes: "Short-Term / Long-Term Notes",
+      in_none: "None",
+      in_empty: "No meta-reflection insights recorded yet.",
+      de_title: "Dead-End Paradigm Ledger",
+      de_entries: "{n} entries",
+      de_col_paradigm: "Paradigm",
+      de_col_status: "Status",
+      de_col_delta_score: "Delta / Score",
+      de_col_hypothesis: "Hypothesis",
+      de_col_reason: "Failure Reason",
+      de_status_dead_end: "dead end",
+      de_status_rejected: "rejected",
+      de_status_failed: "failed",
+      de_status_abandoned: "abandoned",
+      de_status_superseded: "superseded",
+      de_status_parked: "parked",
+      de_status_inconclusive: "inconclusive",
+      de_status_active: "active",
+      de_status_promising: "promising",
+      de_status_accepted: "accepted",
+      st_title: "Strategy Evolution",
+      st_col_version: "Version",
+      st_col_name: "Name",
+      st_col_score: "Score",
+      tpe_title: "TPE Trials",
+      tpe_col_trial: "Trial",
+      tpe_col_state: "State",
+      tpe_col_score: "Score",
+      tpe_col_params: "Params",
+    },
+    zh: {
+      page_title: "evolve-rs · 演化实验控制台",
+      brand_lab: "实验室",
+      run_label: "运行",
+      run_select_aria: "选择演化运行",
+      no_runs_found: "暂无运行记录",
+      refresh: "刷新",
+      refresh_title: "刷新当前视图",
+      lang_btn_label: "EN",
+      lang_btn_aria: "切换语言为英文",
+      theme_light: "浅色",
+      theme_dark: "深色",
+      theme_title: "切换深色/浅色主题",
+      kpi_strip_aria: "关键遥测指标",
+      tabs_aria: "控制台视图",
+      tab_overview: "总览与曲线",
+      tab_map_elites: "MAP-Elites 网格",
+      tab_pareto: "GEPA 帕累托前沿",
+      tab_lineage: "谱系与差异",
+      tab_islands: "岛屿与迁移",
+      tab_bandit: "算子与洞察",
+      sse_connecting: "连接中",
+      sse_live: "实时",
+      sse_live_sse: "实时 · SSE",
+      sse_live_wal: "实时 · WAL",
+      sse_polling: "轮询",
+      sse_connected: "已连接",
+      sse_resync: "重新同步",
+      sse_reconnecting: "重连中",
+      sse_offline: "离线",
+      status_running: "运行中",
+      status_completed: "已完成",
+      status_failed: "失败",
+      status_paused: "已暂停",
+      status_halted: "已停止",
+      status_initializing: "初始化中",
+      status_stopped: "已终止",
+      status_cancelled: "已取消",
+      status_canceled: "已取消",
+      status_error: "错误",
+      status_accept: "通过",
+      status_accepted: "已通过",
+      status_rejected: "已拒绝",
+      status_passed: "通过",
+      status_timeout: "超时",
+      status_pending: "待评估",
+      preset_tip: "预设：{preset}",
+      mode_prefix: "模式",
+      mode_diagnose: "诊断分析",
+      mode_architectural_pivot: "架构转向",
+      mode_structural_refactor: "结构重构",
+      mode_merge_specialists: "专长融合",
+      mode_local_tune: "局部调优",
+      mode_tip: "搜索模式：{mode}",
+      kpi_best_score: "最优得分",
+      kpi_net_cpu: "净 CPU",
+      kpi_evaluations: "评估次数",
+      kpi_iteration: "迭代进度",
+      kpi_cost: "费用 (USD)",
+      kpi_archive_fill: "存档填充",
+      kpi_no_active_run: "暂无活跃运行",
+      kpi_waiting_eval: "等待评估",
+      kpi_acc_rej: "通过 {acc} · 拒绝 {rej}",
+      kpi_stagnation: "停滞 {n}",
+      kpi_budget_empty: "预算 —",
+      kpi_islands_empty: "岛屿 0",
+      kpi_baseline: "基线 {v}",
+      kpi_vs_base: "{v} 较基线",
+      kpi_base_cpu: "基线 {v}",
+      kpi_cap: "上限 {v}",
+      kpi_tokens: "Token {n}",
+      kpi_fill_sub: "{occ} / {cap} · 帕累托 {p}",
+      err_title: "遥测错误",
+      err_load_runs: "加载运行列表失败：{msg}",
+      err_refresh_run: "刷新运行数据失败：{msg}",
+      err_load_candidate: "加载候选体 {id} 失败：{msg}",
+      empty_no_runs_title: "未发现演化运行记录",
+      empty_no_runs_sub: "请启动一次演化运行，或将 --dir 指向包含 evolve.db 或 runs/<id>/evolve.db 的工作区。",
+      empty_awaiting_title: "运行已初始化 — 等待首次评估",
+      empty_awaiting_sub: "实时 SSE 监听已启用，候选体提交后图表与表格将自动更新。",
+      ov_fitness_title: "适应度与最优棘轮曲线",
+      ov_fitness_aria: "适应度演进（越高越好）",
+      ov_evals_count: "{n} 次评估",
+      ov_incumbent_ratchet: "当前最优棘轮",
+      ov_accepted: "已通过",
+      ov_rejected_failed: "已拒绝 / 失败",
+      ov_rejected: "已拒绝",
+      ov_click_diff: "点击任意数据点查看差异",
+      ov_cpu_title: "净 CPU 耗时 (µs)",
+      ov_cpu_aria: "净 CPU 耗时 (µs) 演进（越低越好）",
+      ov_best_cpu: "最佳 {v}",
+      ov_best_cpu_ratchet: "最佳 CPU 棘轮",
+      ov_no_cpu: "当前运行暂未记录 CPU/运行时遥测数据。",
+      ov_no_finite: "{key} 暂无有效数值。",
+      ov_iter_tick: "迭代 {n}",
+      ov_new_best: "★ 新最优",
+      ov_top_candidates: "最佳候选体",
+      ov_data_version: "数据版本 {v}",
+      ov_phase_title: "阿姆达尔耗时与编译税拆解",
+      ov_phase_total: "总计 {ms}",
+      ov_compile_tax: "编译税 {pct}",
+      ov_phase_bottleneck: "主要瓶颈：{phase} ({pct})",
+      phase_compile: "编译",
+      phase_build: "构建",
+      phase_eval: "评估",
+      phase_evaluate: "评估",
+      phase_run: "运行",
+      phase_bench: "基准测试",
+      phase_benchmark: "基准测试",
+      phase_profile: "性能剖析",
+      phase_llm: "LLM 推理",
+      phase_generate: "候选生成",
+      phase_diff: "差异补丁",
+      phase_gate: "门禁校验",
+      phase_pre_gate: "前置门禁",
+      phase_parse: "解析",
+      phase_sandbox: "沙箱",
+      phase_setup: "准备",
+      phase_io: "I/O",
+      phase_reflect: "反思总结",
+      phase_other: "其他",
+      col_id: "ID",
+      col_iter: "迭代",
+      col_island: "岛屿",
+      col_score: "得分",
+      col_net_cpu: "净 CPU",
+      col_gate: "门禁",
+      col_op: "算子",
+      col_flag: "标记",
+      flag_migrant: "迁移",
+      tip_id: "ID",
+      tip_iter: "迭代",
+      tip_score: "得分",
+      tip_cpu: "CPU",
+      tip_gate: "门禁",
+      tip_op: "算子",
+      tip_status: "状态",
+      tip_cell: "网格",
+      tip_bin: "分桶",
+      tip_candidate: "候选体",
+      tip_gen: "代际",
+      tip_keys: "前沿键",
+      me_loading_title: "正在加载 MAP-Elites 存档",
+      me_loading_sub: "正在查询网格占用情况…",
+      me_title: "MAP-Elites 存档（{scaling}）",
+      me_x_aria: "X 轴特征",
+      me_y_aria: "Y 轴特征",
+      me_island_aria: "岛屿筛选",
+      me_all_islands: "全部岛屿",
+      me_island_n: "岛屿 {n}",
+      me_fill: "填充率：{pct} ({occ}/{cap})",
+      me_range: "范围：{min} → {max}",
+      me_empty: "当前筛选条件下暂无已持久化的 MAP-Elites 网格。",
+      me_empty_bin: "空网格 {x},{y}",
+      me_cell_aria: "网格 {x},{y} 得分 {s}",
+      pa_loading_title: "正在加载帕累托前沿",
+      pa_loading_sub: "正在查询非支配解…",
+      pa_title: "GEPA 帕累托前沿",
+      pa_type_aria: "前沿类型",
+      pa_all: "全部（{source}）",
+      pa_x_aria: "帕累托 X 轴",
+      pa_y_aria: "帕累托 Y 轴",
+      pa_winners: "{n} 个优胜解",
+      pa_dominated: "{n} 个被支配解",
+      pa_source: "来源：{source}",
+      pa_empty: "暂无可用于帕累托分析的候选体。",
+      pa_no_axes: "请选择包含有效数值的坐标轴。",
+      pa_matrix_title: "覆盖矩阵（非支配解 vs 已淘汰）",
+      pa_showing_dims: "显示 {n} 个维度",
+      pa_col_candidate: "候选体",
+      pa_col_status: "状态",
+      pa_col_score: "得分",
+      pa_col_keys: "前沿键",
+      pa_badge_winner: "优胜",
+      pa_badge_pruned: "已淘汰",
+      pa_tip_winner: "优胜",
+      pa_tip_pruned: "已淘汰",
+      lin_title: "谱系 DAG（父代与三方融合）",
+      lin_counts: "{nodes} 节点 · {edges} 边",
+      lin_loading: "加载中",
+      lin_empty: "暂未记录谱系节点。",
+      lin_legend_parent: "主父代",
+      lin_legend_merge: "三方融合 / 最优光环",
+      lin_legend_accepted: "已通过",
+      lin_svg_aria: "演化谱系 DAG",
+      lin_gen_tick: "代 {g}",
+      lin_node_aria: "节点 {id} 得分 {s}",
+      ins_title: "候选体详情",
+      ins_empty: "请点击谱系树节点或评估曲线上的数据点。",
+      ins_hotspots: "Top-5 性能热点",
+      ins_tab_diff: "差异",
+      ins_tab_code: "源码",
+      ins_tab_logs: "日志",
+      ins_split: "并排",
+      ins_unified: "统一",
+      ins_empty_val: "（空）",
+      ins_error_prefix: "错误：{msg}",
+      ins_candidate_id: "候选体 {id}",
+      ins_meta_score: "得分",
+      ins_meta_cpu: "净 CPU",
+      ins_meta_gate: "门禁",
+      ins_meta_island_gen: "岛屿 / 代际",
+      ins_meta_parent: "父代",
+      ins_seed: "种子",
+      ins_meta_op_lang: "算子 / 语言",
+      ins_meta_sha: "SHA-256",
+      ins_meta_git: "Git OID",
+      ins_seed_program: "种子程序",
+      ins_truncated: "已截断",
+      ins_no_diff: "相对父代无文本变更。",
+      isl_loading_title: "正在加载岛屿状态",
+      isl_loading_sub: "正在查询 AdaEvolve 状态与迁移记录…",
+      isl_title: "岛屿 {n}",
+      isl_tag: "规模 {size} · 第 {gen} 代",
+      isl_best_mean: "最优 / 均值",
+      isl_div_stag: "多样性 / 停滞",
+      isl_rmsprop: "AdaEvolve G_t（RMSProp 信号）",
+      isl_explore: "动态探索强度 I_t",
+      isl_fill_ratio: "存档填充率",
+      isl_empty_title: "暂未持久化岛屿数据",
+      isl_empty_sub: "运行写入 islands 表后将自动显示岛屿遥测信息。",
+      isl_mig_title: "迁移历史",
+      isl_mig_events: "{n} 条记录",
+      isl_col_seq: "序号",
+      isl_col_kind: "类型",
+      isl_col_route: "路径",
+      isl_col_candidate: "候选体",
+      isl_col_reason: "原因",
+      isl_col_time: "时间",
+      isl_mig_empty: "暂未记录跨岛迁移事件。",
+      ban_budget_title: "预算仪表",
+      ban_usd_spend: "USD 开销",
+      ban_total_tokens: "总 Token 数",
+      ban_uncapped: "（无上限）",
+      ban_title: "算子调度：{name}",
+      ban_non_finite: "非有限值：{n}",
+      ban_col_arm: "算子臂",
+      ban_col_score: "得分",
+      ban_col_counts: "提交 / 完成 / 有效",
+      ban_col_vloss: "虚拟损失",
+      ban_col_failed: "失败",
+      ban_col_ema: "失败 EMA",
+      ban_col_mean_cost: "均价",
+      ban_col_total_cost: "总费用",
+      ban_empty: "暂未持久化算子调度器状态。",
+      in_title: "元记忆本与 ReEvo 洞察",
+      in_iter: "第 {n} 轮",
+      in_summary: "提炼摘要",
+      in_recs: "优化建议",
+      in_promising: "有效模式",
+      in_avoid: "需避免模式",
+      in_notes: "短期 / 长期笔记",
+      in_none: "无",
+      in_empty: "暂未记录元反思洞察。",
+      de_title: "死胡同范式台账",
+      de_entries: "{n} 条记录",
+      de_col_paradigm: "范式",
+      de_col_status: "状态",
+      de_col_delta_score: "收益 / 得分",
+      de_col_hypothesis: "假设",
+      de_col_reason: "失败原因",
+      de_status_dead_end: "死胡同",
+      de_status_rejected: "已拒绝",
+      de_status_failed: "失败",
+      de_status_abandoned: "已放弃",
+      de_status_superseded: "已替代",
+      de_status_parked: "已搁置",
+      de_status_inconclusive: "无定论",
+      de_status_active: "进行中",
+      de_status_promising: "有潜力",
+      de_status_accepted: "已采纳",
+      st_title: "策略演化",
+      st_col_version: "版本",
+      st_col_name: "名称",
+      st_col_score: "得分",
+      tpe_title: "TPE 试验",
+      tpe_col_trial: "试验",
+      tpe_col_state: "状态",
+      tpe_col_score: "得分",
+      tpe_col_params: "参数",
+    },
+  };
+
+  const SEARCH_MODE_META = {
+    diagnose: { key: "mode_diagnose", cls: "info" },
+    architectural_pivot: { key: "mode_architectural_pivot", cls: "warn" },
+    structural_refactor: { key: "mode_structural_refactor", cls: "info" },
+    merge_specialists: { key: "mode_merge_specialists", cls: "ok" },
+    local_tune: { key: "mode_local_tune", cls: "" },
+  };
 
   const state = {
+    lang: "en",
     theme: "dark",
     runs: [],
     runId: null,
@@ -669,8 +1302,110 @@ tr.selected td { background: var(--accent-bg); }
     },
     sse: null,
     sseStatus: "connecting",
+    sseLabelKey: "sse_connecting",
+    lastError: null,
     refreshTimer: null,
   };
+
+  function normalizeLang(raw) {
+    if (!raw) return "en";
+    const s = String(raw).toLowerCase();
+    return s === "zh" || s.startsWith("zh-") ? "zh" : "en";
+  }
+
+  function t(key, vars) {
+    const dict = I18N[state.lang] || I18N.en;
+    let out = dict[key] !== undefined ? dict[key] : (I18N.en[key] !== undefined ? I18N.en[key] : key);
+    if (vars) {
+      out = out.replace(/\{(\w+)\}/g, (_, name) => (vars[name] !== undefined && vars[name] !== null ? String(vars[name]) : ""));
+    }
+    return out;
+  }
+
+  function statusText(raw) {
+    if (!raw) return "—";
+    const key = "status_" + String(raw).toLowerCase();
+    return I18N.en[key] !== undefined ? t(key) : String(raw);
+  }
+
+  function deadEndStatusInfo(raw) {
+    const norm = String(raw || "").toLowerCase().replace(/[\s-]+/g, "_");
+    const key = "de_status_" + norm;
+    const label = I18N.en[key] !== undefined ? t(key) : (raw || "—");
+    let cls = "";
+    if (norm === "dead_end" || norm === "rejected" || norm === "failed" || norm === "abandoned") cls = "err";
+    else if (norm === "superseded" || norm === "parked" || norm === "inconclusive") cls = "warn";
+    else if (norm === "active" || norm === "promising" || norm === "accepted") cls = "ok";
+    return { label, cls };
+  }
+
+  function phaseLabel(raw) {
+    const norm = String(raw || "").toLowerCase().replace(/_ms$/, "").replace(/[\s-]+/g, "_");
+    const key = "phase_" + norm;
+    return I18N.en[key] !== undefined ? t(key) : String(raw);
+  }
+
+  function isCompilePhase(raw) {
+    const norm = String(raw || "").toLowerCase();
+    return norm.includes("compile") || norm.includes("build") || norm.includes("link");
+  }
+
+  function formatMs(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    const n = Number(v);
+    if (n >= 100) return Math.round(n).toLocaleString() + " ms";
+    return n.toFixed(1).replace(/\.0$/, "") + " ms";
+  }
+
+  function applyStaticTranslations() {
+    document.documentElement.setAttribute("lang", state.lang === "zh" ? "zh-CN" : "en");
+    document.title = t("page_title");
+    document.getElementById("labBadge").textContent = t("brand_lab");
+    document.getElementById("runLabel").textContent = t("run_label");
+    document.getElementById("runSelect").setAttribute("aria-label", t("run_select_aria"));
+    const refreshBtn = document.getElementById("refreshBtn");
+    refreshBtn.textContent = t("refresh");
+    refreshBtn.setAttribute("title", t("refresh_title"));
+    const langBtn = document.getElementById("lang-toggle");
+    langBtn.textContent = t("lang_btn_label");
+    langBtn.setAttribute("aria-label", t("lang_btn_aria"));
+    langBtn.setAttribute("title", t("lang_btn_aria"));
+    const themeBtn = document.getElementById("themeBtn");
+    themeBtn.textContent = state.theme === "dark" ? t("theme_light") : t("theme_dark");
+    themeBtn.setAttribute("title", t("theme_title"));
+    document.getElementById("kpiStrip").setAttribute("aria-label", t("kpi_strip_aria"));
+    document.getElementById("tabNav").setAttribute("aria-label", t("tabs_aria"));
+
+    const tabKeys = {
+      overview: "tab_overview",
+      "map-elites": "tab_map_elites",
+      pareto: "tab_pareto",
+      lineage: "tab_lineage",
+      islands: "tab_islands",
+      bandit: "tab_bandit",
+    };
+    for (const btn of document.querySelectorAll(".tab-btn")) {
+      const k = tabKeys[btn.dataset.tab];
+      if (k) btn.textContent = t(k);
+    }
+
+    if (state.runs.length === 0) {
+      const select = document.getElementById("runSelect");
+      select.replaceChildren(el("option", { value: "" }, t("no_runs_found")));
+    }
+
+    setSseBadge(state.sseStatus, state.sseLabelKey);
+    renderHeaderBadges(state.cache.snapshot ? state.cache.snapshot.run : null, state.cache.snapshot);
+    renderKpis(state.cache.snapshot);
+    if (state.lastError) renderError(state.lastError);
+    else renderActiveTab();
+  }
+
+  function setLang(lang) {
+    state.lang = normalizeLang(lang);
+    try { localStorage.setItem(LANG_STORAGE_KEY, state.lang); } catch (_) {}
+    applyStaticTranslations();
+  }
 
   // Safe DOM builder — never touches innerHTML.
   function el(tag, attrs, ...children) {
@@ -787,17 +1522,18 @@ tr.selected td { background: var(--accent-bg); }
     state.theme = theme === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", state.theme);
     const btn = document.getElementById("themeBtn");
-    btn.textContent = state.theme === "dark" ? "Light" : "Dark";
+    btn.textContent = state.theme === "dark" ? t("theme_light") : t("theme_dark");
     try { localStorage.setItem("evolve-ui-theme", state.theme); } catch (_) {}
     renderActiveTab();
   }
 
-  function setSseBadge(kind, label) {
+  function setSseBadge(kind, labelKey) {
     state.sseStatus = kind;
+    state.sseLabelKey = labelKey;
     const badge = document.getElementById("sseBadge");
     const txt = document.getElementById("sseText");
     badge.className = "tag " + (kind === "ok" ? "ok" : kind === "info" ? "info" : kind === "err" ? "err" : "warn");
-    txt.textContent = label;
+    txt.textContent = t(labelKey);
   }
 
   async function apiGet(path) {
@@ -816,14 +1552,15 @@ tr.selected td { background: var(--accent-bg); }
   async function loadRuns() {
     try {
       const runs = await apiGet("/api/runs");
+      state.lastError = null;
       state.runs = runs;
       const select = document.getElementById("runSelect");
       select.replaceChildren();
       if (runs.length === 0) {
-        select.appendChild(el("option", { value: "" }, "No runs found"));
+        select.appendChild(el("option", { value: "" }, t("no_runs_found")));
         state.runId = null;
         state.cache.snapshot = null;
-        renderHeaderBadges(null);
+        renderHeaderBadges(null, null);
         renderKpis(null);
         renderActiveTab();
         return;
@@ -846,7 +1583,7 @@ tr.selected td { background: var(--accent-bg); }
       connectSse();
       await refreshRunData(true);
     } catch (err) {
-      renderError("Failed to load runs: " + err.message);
+      setError({ kind: "load_runs", msg: err.message });
     }
   }
 
@@ -855,8 +1592,9 @@ tr.selected td { background: var(--accent-bg); }
     const rid = encodeURIComponent(state.runId);
     try {
       const snap = await apiGet("/api/runs/" + rid + "/snapshot");
+      state.lastError = null;
       state.cache.snapshot = snap;
-      renderHeaderBadges(snap.run);
+      renderHeaderBadges(snap.run, snap);
       renderKpis(snap);
 
       const tasks = [];
@@ -888,7 +1626,7 @@ tr.selected td { background: var(--accent-bg); }
       }
       renderActiveTab();
     } catch (err) {
-      renderError("Failed to refresh run data: " + err.message);
+      setError({ kind: "refresh", msg: err.message });
     }
   }
 
@@ -906,12 +1644,13 @@ tr.selected td { background: var(--accent-bg); }
         apiGet("/api/runs/" + rid + "/diff/" + encPid),
         state.cache.tree ? Promise.resolve(state.cache.tree) : apiGet("/api/runs/" + rid + "/tree"),
       ]);
+      state.lastError = null;
       state.cache.program = prog;
       state.cache.diff = diff;
       state.cache.tree = tree;
       renderActiveTab();
     } catch (err) {
-      renderError("Failed to load candidate " + shortId(pid) + ": " + err.message);
+      setError({ kind: "candidate", id: shortId(pid), msg: err.message });
     }
   }
 
@@ -933,14 +1672,15 @@ tr.selected td { background: var(--accent-bg); }
     const url = state.runId ? "/events?run_id=" + encodeURIComponent(state.runId) : "/events";
     const es = new EventSource(url);
     state.sse = es;
-    setSseBadge("warn", "CONNECTING");
+    setSseBadge("warn", "sse_connecting");
 
     es.addEventListener("connected", (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        setSseBadge("ok", d.mode === "broadcast" ? "LIVE · SSE" : "LIVE · WAL");
+        const key = d.mode === "broadcast" ? "sse_live_sse" : d.mode === "poll" ? "sse_polling" : "sse_live_wal";
+        setSseBadge("ok", key);
       } catch (_) {
-        setSseBadge("ok", "CONNECTED");
+        setSseBadge("ok", "sse_connected");
       }
     });
 
@@ -949,17 +1689,17 @@ tr.selected td { background: var(--accent-bg); }
     });
 
     es.addEventListener("resync", () => {
-      setSseBadge("info", "RESYNC");
+      setSseBadge("info", "sse_resync");
       scheduleRefresh(true);
       window.setTimeout(() => {
         if (state.sse === es && es.readyState === EventSource.OPEN) {
-          setSseBadge("ok", "LIVE · SSE");
+          setSseBadge("ok", "sse_live_sse");
         }
       }, 900);
     });
 
     es.onerror = () => {
-      setSseBadge("err", "RECONNECTING");
+      setSseBadge("err", "sse_reconnecting");
     };
   }
 
@@ -971,34 +1711,50 @@ tr.selected td { background: var(--accent-bg); }
     }, 120);
   }
 
-  function renderHeaderBadges(run) {
+  function renderHeaderBadges(run, snap) {
     const presetEl = document.getElementById("presetBadge");
     const statusEl = document.getElementById("statusBadge");
+    const modeEl = document.getElementById("searchModeBadge");
     if (!run) {
       presetEl.classList.add("hidden");
       statusEl.classList.add("hidden");
+      modeEl.classList.add("hidden");
       return;
     }
     presetEl.textContent = run.preset;
+    presetEl.setAttribute("title", t("preset_tip", { preset: run.preset }));
     presetEl.classList.remove("hidden");
-    statusEl.textContent = run.status;
+    statusEl.textContent = statusText(run.status);
     statusEl.className = "tag " + (
       run.status === "running" ? "ok" :
       run.status === "completed" ? "info" :
       run.status === "failed" ? "err" : "warn"
     );
+
+    const searchMode = snap && typeof snap.search_mode === "string" && snap.search_mode.trim()
+      ? snap.search_mode.trim()
+      : null;
+    if (searchMode) {
+      const meta = SEARCH_MODE_META[searchMode.toLowerCase()];
+      const label = meta ? t(meta.key) : searchMode;
+      modeEl.textContent = t("mode_prefix") + ": " + label;
+      modeEl.setAttribute("title", t("mode_tip", { mode: searchMode }));
+      modeEl.className = "tag" + (meta && meta.cls ? " " + meta.cls : "");
+    } else {
+      modeEl.classList.add("hidden");
+    }
   }
 
   function renderKpis(snap) {
     const strip = document.getElementById("kpiStrip");
     if (!snap) {
       strip.replaceChildren(
-        kpi("Best Score", "—", "no active run"),
-        kpi("Net CPU", "—", "waiting for eval"),
-        kpi("Evaluations", "0", "acc 0 · rej 0"),
-        kpi("Iteration", "0 / 0", "stagnation 0"),
-        kpi("Cost (USD)", "$0.0000", "budget —"),
-        kpi("Archive Fill", "—", "islands 0")
+        kpi(t("kpi_best_score"), "—", t("kpi_no_active_run")),
+        kpi(t("kpi_net_cpu"), "—", t("kpi_waiting_eval")),
+        kpi(t("kpi_evaluations"), "0", t("kpi_acc_rej", { acc: 0, rej: 0 })),
+        kpi(t("kpi_iteration"), "0 / 0", t("kpi_stagnation", { n: 0 })),
+        kpi(t("kpi_cost"), "$0.0000", t("kpi_budget_empty")),
+        kpi(t("kpi_archive_fill"), "—", t("kpi_islands_empty"))
       );
       return;
     }
@@ -1007,21 +1763,21 @@ tr.selected td { background: var(--accent-bg); }
       ? (r.best_score - r.baseline_score)
       : null;
     const deltaTxt = delta === null
-      ? "baseline " + fmtNum(r.baseline_score)
-      : (delta >= 0 ? "+" : "") + fmtNum(delta) + " vs base";
+      ? t("kpi_baseline", { v: fmtNum(r.baseline_score) })
+      : t("kpi_vs_base", { v: (delta >= 0 ? "+" : "") + fmtNum(delta) });
     const cpuSub = (snap.baseline_cpu_us && snap.best_cpu_us && snap.best_cpu_us > 0)
-      ? (snap.baseline_cpu_us / snap.best_cpu_us).toFixed(2) + "x vs base"
-      : "base " + fmtCpu(snap.baseline_cpu_us);
+      ? t("kpi_vs_base", { v: (snap.baseline_cpu_us / snap.best_cpu_us).toFixed(2) + "x" })
+      : t("kpi_base_cpu", { v: fmtCpu(snap.baseline_cpu_us) });
     const budgetSub = snap.budget.max_cost_usd
-      ? "cap " + fmtUsd(snap.budget.max_cost_usd)
-      : "tokens " + snap.budget.total_tokens;
+      ? t("kpi_cap", { v: fmtUsd(snap.budget.max_cost_usd) })
+      : t("kpi_tokens", { n: snap.budget.total_tokens });
     strip.replaceChildren(
-      kpi("Best Score", fmtNum(r.best_score, 5), deltaTxt),
-      kpi("Best Net CPU", fmtCpu(snap.best_cpu_us), cpuSub),
-      kpi("Evaluations", String(r.total_evaluations), "acc " + r.accepted_count + " · rej " + r.rejected_count),
-      kpi("Iteration", r.iteration + " / " + r.max_iterations, "stag " + r.stagnation_steps),
-      kpi("Total Cost", fmtUsd(r.total_cost_usd), budgetSub),
-      kpi("MAP-Elites Fill", fmtPct(snap.archive_fill_ratio), snap.map_elites_occupied + " / " + snap.map_elites_capacity + " · pareto " + snap.pareto_count)
+      kpi(t("kpi_best_score"), fmtNum(r.best_score, 5), deltaTxt),
+      kpi(t("kpi_net_cpu"), fmtCpu(snap.best_cpu_us), cpuSub),
+      kpi(t("kpi_evaluations"), String(r.total_evaluations), t("kpi_acc_rej", { acc: r.accepted_count, rej: r.rejected_count })),
+      kpi(t("kpi_iteration"), r.iteration + " / " + r.max_iterations, t("kpi_stagnation", { n: r.stagnation_steps })),
+      kpi(t("kpi_cost"), fmtUsd(r.total_cost_usd), budgetSub),
+      kpi(t("kpi_archive_fill"), fmtPct(snap.archive_fill_ratio), t("kpi_fill_sub", { occ: snap.map_elites_occupied, cap: snap.map_elites_capacity, p: snap.pareto_count }))
     );
   }
 
@@ -1033,12 +1789,24 @@ tr.selected td { background: var(--accent-bg); }
     );
   }
 
-  function renderError(msg) {
+  function setError(errObj) {
+    state.lastError = errObj;
+    renderError(errObj);
+  }
+
+  function renderError(errObj) {
+    const msg = typeof errObj === "string"
+      ? errObj
+      : errObj.kind === "load_runs"
+        ? t("err_load_runs", { msg: errObj.msg })
+        : errObj.kind === "candidate"
+          ? t("err_load_candidate", { id: errObj.id, msg: errObj.msg })
+          : t("err_refresh_run", { msg: errObj.msg });
     const main = document.getElementById("mainContent");
     main.replaceChildren(
       el("div", { class: "panel" },
         el("div", { class: "panel-body empty-state" },
-          el("h2", null, "Telemetry Error"),
+          el("h2", null, t("err_title")),
           el("p", { class: "mono" }, msg)
         )
       )
@@ -1061,8 +1829,8 @@ tr.selected td { background: var(--accent-bg); }
     if (!state.runId || !state.cache.snapshot) {
       main.replaceChildren(
         renderEmptyState(
-          "No evolution runs discovered",
-          "Start an evolution run or point --dir at a workspace containing evolve.db or runs/<id>/evolve.db.",
+          t("empty_no_runs_title"),
+          t("empty_no_runs_sub"),
           "evolve run --config evolve.toml --with-ui"
         )
       );
@@ -1080,19 +1848,79 @@ tr.selected td { background: var(--accent-bg); }
   }
 
   // ---------- View 1: Overview & Curves ----------
+  function normalizePhaseBreakdown(raw) {
+    const out = [];
+    if (!raw || typeof raw !== "object") return out;
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (!item || typeof item !== "object") continue;
+        const name = item.phase || item.name || item.key;
+        const ms = Number(item.ms !== undefined ? item.ms : item.duration_ms);
+        if (name && Number.isFinite(ms) && ms >= 0) out.push({ name: String(name), ms });
+      }
+    } else {
+      for (const [name, val] of Object.entries(raw)) {
+        const ms = Number(val);
+        if (name && Number.isFinite(ms) && ms >= 0) out.push({ name, ms });
+      }
+    }
+    out.sort((a, b) => b.ms - a.ms);
+    return out;
+  }
+
+  function renderPhaseBreakdownCard(snap) {
+    const entries = normalizePhaseBreakdown(snap.phase_breakdown_ms);
+    if (entries.length === 0) return null;
+    const totalMs = entries.reduce((acc, item) => acc + item.ms, 0);
+    const compileTax = (snap.compile_tax_pct !== null && snap.compile_tax_pct !== undefined && Number.isFinite(Number(snap.compile_tax_pct)))
+      ? Number(snap.compile_tax_pct)
+      : null;
+    const taxCls = compileTax === null ? "" : (compileTax >= 50 ? "err" : compileTax >= 25 ? "warn" : "ok");
+    const top = entries[0];
+    const barPalette = ["", "sky", "amber"];
+
+    return el("div", { class: "panel", id: "phaseBreakdownPanel" },
+      el("div", { class: "panel-head" },
+        el("span", { class: "panel-title" }, t("ov_phase_title")),
+        el("div", { class: "panel-controls" },
+          compileTax !== null ? el("span", { class: "tag " + taxCls }, t("ov_compile_tax", { pct: compileTax.toFixed(1) + "%" })) : null,
+          el("span", { class: "tag no-upper" }, t("ov_phase_total", { ms: formatMs(totalMs) }))
+        )
+      ),
+      el("div", { class: "panel-body" },
+        el("div", { class: "phase-list" }, entries.map((item, idx) => {
+          const share = totalMs > 0 ? (item.ms / totalMs) * 100 : 0;
+          const fillCls = isCompilePhase(item.name) ? (share >= 50 ? "red" : "amber") : barPalette[idx % barPalette.length];
+          return el("div", { class: "phase-row" },
+            el("span", { class: "phase-name", title: item.name }, phaseLabel(item.name)),
+            el("div", { class: "bar-track phase-track" },
+              el("div", { class: "bar-fill " + fillCls, style: "width:" + Math.max(0, Math.min(100, share)).toFixed(1) + "%" })
+            ),
+            el("span", { class: "phase-stats" }, formatMs(item.ms) + " · " + share.toFixed(1) + "%")
+          );
+        })),
+        totalMs > 0 && top ? el("div", { class: "legend-row" },
+          el("span", { class: "mono" }, t("ov_phase_bottleneck", { phase: phaseLabel(top.name), pct: ((top.ms / totalMs) * 100).toFixed(1) + "%" }))
+        ) : null
+      )
+    );
+  }
+
   function renderOverview(snap) {
+    const phaseCard = renderPhaseBreakdownCard(snap);
     if (!snap.curve || snap.curve.length === 0) {
-      return renderEmptyState(
-        "Run initialized — awaiting first evaluation",
-        "Live SSE listener is active. Charts and tables populate automatically as candidates commit.",
+      const empty = renderEmptyState(
+        t("empty_awaiting_title"),
+        t("empty_awaiting_sub"),
         "run=" + snap.run.id + " · preset=" + snap.run.preset
       );
+      return phaseCard ? el("div", { class: "stack" }, phaseCard, empty) : empty;
     }
-    const fitChart = buildCurveChart(snap.curve, "score", "Fitness Progression (higher is better)", false);
+    const fitChart = buildCurveChart(snap.curve, "score", t("ov_fitness_aria"), false);
     const hasCpu = snap.curve.some((p) => p.cpu_us !== null);
     const cpuChart = hasCpu
-      ? buildCurveChart(snap.curve, "cpu_us", "Net CPU (µs) Progression (lower is better)", true)
-      : el("div", { class: "empty-state" }, el("p", null, "No CPU/runtime telemetry recorded for this run yet."));
+      ? buildCurveChart(snap.curve, "cpu_us", t("ov_cpu_aria"), true)
+      : el("div", { class: "empty-state" }, el("p", null, t("ov_no_cpu")));
 
     const topRows = (snap.top_candidates || []).map((c) =>
       el("tr", {
@@ -1104,9 +1932,9 @@ tr.selected td { background: var(--accent-bg); }
         el("td", { class: "mono" }, "I" + c.island_id),
         el("td", { class: "mono" }, fmtNum(c.score, 5)),
         el("td", { class: "mono" }, fmtCpu(c.cpu_us)),
-        el("td", null, el("span", { class: "tag " + (c.accepted ? "ok" : "err") }, c.accepted ? "accept" : c.status)),
+        el("td", null, el("span", { class: "tag " + (c.accepted ? "ok" : "err") }, c.accepted ? t("status_accept") : statusText(c.status))),
         el("td", { class: "mono" }, c.variation_op || "—"),
-        el("td", null, c.migrant ? el("span", { class: "tag warn" }, "migrant") : "")
+        el("td", null, c.migrant ? el("span", { class: "tag warn" }, t("flag_migrant")) : "")
       )
     );
 
@@ -1114,50 +1942,51 @@ tr.selected td { background: var(--accent-bg); }
       el("div", { class: "grid-2" },
         el("div", { class: "panel" },
           el("div", { class: "panel-head" },
-            el("span", { class: "panel-title" }, "Fitness & Incumbent Ratchet"),
-            el("span", { class: "tag" }, snap.curve.length + " evals")
+            el("span", { class: "panel-title" }, t("ov_fitness_title")),
+            el("span", { class: "tag" }, t("ov_evals_count", { n: snap.curve.length }))
           ),
           el("div", { class: "panel-body" },
             el("div", { class: "chart-wrap" }, fitChart),
             el("div", { class: "legend-row" },
-              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--amber)" }), "Incumbent Ratchet"),
-              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), "Accepted"),
-              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--red)" }), "Rejected / Failed"),
-              el("span", { class: "mono", style: "margin-left:auto" }, "Click any point to inspect diff")
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--amber)" }), t("ov_incumbent_ratchet")),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), t("ov_accepted")),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--red)" }), t("ov_rejected_failed")),
+              el("span", { class: "mono", style: "margin-left:auto" }, t("ov_click_diff"))
             )
           )
         ),
         el("div", { class: "panel" },
           el("div", { class: "panel-head" },
-            el("span", { class: "panel-title" }, "Net CPU Time (µs)"),
-            el("span", { class: "tag info" }, "Best " + fmtCpu(snap.best_cpu_us))
+            el("span", { class: "panel-title no-upper" }, t("ov_cpu_title")),
+            el("span", { class: "tag info no-upper" }, t("ov_best_cpu", { v: fmtCpu(snap.best_cpu_us) }))
           ),
           el("div", { class: "panel-body" },
             el("div", { class: "chart-wrap" }, cpuChart),
             el("div", { class: "legend-row" },
-              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--sky)" }), "Best CPU Ratchet"),
-              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), "Accepted"),
-              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--red)" }), "Rejected")
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--sky)" }), t("ov_best_cpu_ratchet")),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), t("ov_accepted")),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--red)" }), t("ov_rejected"))
             )
           )
         )
       ),
+      phaseCard,
       el("div", { class: "panel" },
         el("div", { class: "panel-head" },
-          el("span", { class: "panel-title" }, "Top Candidates"),
-          el("span", { class: "tag" }, "data_version " + snap.data_version)
+          el("span", { class: "panel-title" }, t("ov_top_candidates")),
+          el("span", { class: "tag no-upper" }, t("ov_data_version", { v: snap.data_version }))
         ),
         el("div", { class: "table-wrap" },
           el("table", null,
             el("thead", null, el("tr", null,
-              el("th", null, "ID"),
-              el("th", null, "Iter"),
-              el("th", null, "Island"),
-              el("th", null, "Score"),
-              el("th", null, "Net CPU"),
-              el("th", null, "Gate"),
-              el("th", null, "Op"),
-              el("th", null, "Flag")
+              el("th", null, t("col_id")),
+              el("th", null, t("col_iter")),
+              el("th", null, t("col_island")),
+              el("th", null, t("col_score")),
+              el("th", null, t("col_net_cpu")),
+              el("th", null, t("col_gate")),
+              el("th", null, t("col_op")),
+              el("th", null, t("col_flag"))
             )),
             el("tbody", null, topRows)
           )
@@ -1171,7 +2000,7 @@ tr.selected td { background: var(--accent-bg); }
     const iw = W - P.l - P.r, ih = H - P.t - P.b;
     const valid = points.filter((p) => p[key] !== null && Number.isFinite(p[key]));
     if (valid.length === 0) {
-      return el("div", { class: "empty-state" }, el("p", null, "No finite values for " + key + "."));
+      return el("div", { class: "empty-state" }, el("p", null, t("ov_no_finite", { key })));
     }
     const maxIter = Math.max(1, ...valid.map((p) => p.iteration));
     const vals = valid.map((p) => p[key]);
@@ -1201,7 +2030,7 @@ tr.selected td { background: var(--accent-bg); }
     for (let i = 0; i <= 4; i++) {
       const xVal = Math.round((maxIter * i) / 4);
       const x = sx(xVal);
-      svg.appendChild(svgEl("text", { x, y: H - 8, "text-anchor": "middle", fill: dimCol, "font-size": 10 }, "it " + xVal));
+      svg.appendChild(svgEl("text", { x, y: H - 8, "text-anchor": "middle", fill: dimCol, "font-size": 10 }, t("ov_iter_tick", { n: xVal })));
     }
 
     // Incumbent step line
@@ -1230,10 +2059,10 @@ tr.selected td { background: var(--accent-bg); }
         ? svgEl("circle", { cx: x, cy: y, r: p.is_new_best ? 5 : 3.5, fill: col, stroke: p.migrant ? cssVar("--amber") : cssVar("--bg"), "stroke-width": p.migrant ? 1.8 : 1, style: "cursor:pointer", tabindex: 0 })
         : svgEl("circle", { cx: x, cy: y, r: 3.3, fill: "none", stroke: rejCol, "stroke-width": 1.6, style: "cursor:pointer", tabindex: 0 });
       const tip = [
-        "id: " + shortId(p.candidate_id) + " · iter " + p.iteration + " · I" + p.island_id,
-        "score: " + fmtNum(p.score, 5) + (p.is_new_best ? " ★ NEW BEST" : ""),
-        "cpu: " + fmtCpu(p.cpu_us),
-        "gate: " + p.gate_label + " · op: " + (p.variation_op || "—"),
+        t("tip_id") + ": " + shortId(p.candidate_id) + " · " + t("tip_iter") + " " + p.iteration + " · I" + p.island_id,
+        t("tip_score") + ": " + fmtNum(p.score, 5) + (p.is_new_best ? " " + t("ov_new_best") : ""),
+        t("tip_cpu") + ": " + fmtCpu(p.cpu_us),
+        t("tip_gate") + ": " + p.gate_label + " · " + t("tip_op") + ": " + (p.variation_op || "—"),
       ].join("\n");
       bindTip(dot, tip);
       dot.addEventListener("click", () => selectProgram(p.candidate_id, true));
@@ -1245,7 +2074,7 @@ tr.selected td { background: var(--accent-bg); }
 
   // ---------- View 2: MAP-Elites Heatmap ----------
   function renderMapElites(data) {
-    if (!data) return renderEmptyState("Loading MAP-Elites archive", "Querying cell occupancy…");
+    if (!data) return renderEmptyState(t("me_loading_title"), t("me_loading_sub"));
     const dims = data.available_dimensions && data.available_dimensions.length > 0
       ? data.available_dimensions
       : ["complexity", "diversity"];
@@ -1275,15 +2104,15 @@ tr.selected td { background: var(--accent-bg); }
     }
 
     const controls = el("div", { class: "panel-controls" },
-      el("select", { "aria-label": "X feature", onchange: (e) => { state.mapX = e.target.value; renderActiveTab(); } },
+      el("select", { "aria-label": t("me_x_aria"), onchange: (e) => { state.mapX = e.target.value; renderActiveTab(); } },
         dims.map((d) => el("option", { value: d, selected: d === state.mapX }, "X: " + d))
       ),
-      el("select", { "aria-label": "Y feature", onchange: (e) => { state.mapY = e.target.value; renderActiveTab(); } },
+      el("select", { "aria-label": t("me_y_aria"), onchange: (e) => { state.mapY = e.target.value; renderActiveTab(); } },
         dims.map((d) => el("option", { value: d, selected: d === state.mapY }, "Y: " + d))
       ),
-      el("select", { "aria-label": "Island filter", onchange: (e) => { state.mapIsland = e.target.value; refreshRunData(false); } },
-        el("option", { value: "all", selected: state.mapIsland === "all" }, "All Islands"),
-        (data.islands || []).map((i) => el("option", { value: String(i), selected: state.mapIsland === String(i) }, "Island " + i))
+      el("select", { "aria-label": t("me_island_aria"), onchange: (e) => { state.mapIsland = e.target.value; refreshRunData(false); } },
+        el("option", { value: "all", selected: state.mapIsland === "all" }, t("me_all_islands")),
+        (data.islands || []).map((i) => el("option", { value: String(i), selected: state.mapIsland === String(i) }, t("me_island_n", { n: i })))
       )
     );
 
@@ -1293,28 +2122,28 @@ tr.selected td { background: var(--accent-bg); }
       for (let x = 0; x < bins; x++) {
         const cell = grid.get(x + ":" + y);
         if (!cell) {
-          gridEl.appendChild(el("div", { class: "hm-cell empty", "aria-label": "empty bin " + x + "," + y }));
+          gridEl.appendChild(el("div", { class: "hm-cell empty", "aria-label": t("me_empty_bin", { x, y }) }));
           continue;
         }
-        const t = (maxScore > minScore && cell.score !== null)
+        const tVal = (maxScore > minScore && cell.score !== null)
           ? Math.max(0, Math.min(1, (cell.score - minScore) / (maxScore - minScore)))
           : 0.7;
-        const bg = thermalColor(t);
+        const bg = thermalColor(tVal);
         const ink = contrastInk(bg);
         const box = el("div", {
           class: "hm-cell",
           style: "background:" + bg + ";color:" + ink + ";border-color:" + (cell.migrant ? cssVar("--amber") : "transparent"),
           tabindex: 0,
           role: "button",
-          "aria-label": "cell " + x + "," + y + " score " + fmtNum(cell.score, 3),
+          "aria-label": t("me_cell_aria", { x, y, s: fmtNum(cell.score, 3) }),
           onclick: () => selectProgram(cell.candidate_id, true),
           onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectProgram(cell.candidate_id, true); } },
         }, fmtNum(cell.score, 2));
         bindTip(box, [
-          "cell: " + cell.cell_key + " (bin " + x + "," + y + ")",
-          "candidate: " + shortId(cell.candidate_id) + " · I" + cell.island_id + " · g" + cell.generation,
-          "score: " + fmtNum(cell.score, 5),
-          "cpu: " + fmtCpu(cell.cpu_us) + " · op: " + (cell.variation_op || "—"),
+          t("tip_cell") + ": " + cell.cell_key + " (" + t("tip_bin") + " " + x + "," + y + ")",
+          t("tip_candidate") + ": " + shortId(cell.candidate_id) + " · I" + cell.island_id + " · g" + cell.generation,
+          t("tip_score") + ": " + fmtNum(cell.score, 5),
+          t("tip_cpu") + ": " + fmtCpu(cell.cpu_us) + " · " + t("tip_op") + ": " + (cell.variation_op || "—"),
           state.mapX + "=" + fmtNum(cell.features[state.mapX], 3) + " · " + state.mapY + "=" + fmtNum(cell.features[state.mapY], 3),
         ].join("\n"));
         gridEl.appendChild(box);
@@ -1326,20 +2155,20 @@ tr.selected td { background: var(--accent-bg); }
     return el("div", { class: "stack" },
       el("div", { class: "panel" },
         el("div", { class: "panel-head" },
-          el("span", { class: "panel-title" }, "MAP-Elites Archive (" + data.scaling + ")"),
+          el("span", { class: "panel-title" }, t("me_title", { scaling: data.scaling })),
           controls
         ),
         el("div", { class: "panel-body" },
           el("div", { style: "display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap;" },
-            el("span", { class: "mono" }, "Fill: " + fmtPct(data.fill_rate) + " (" + data.occupied_cells + "/" + data.total_capacity + ")"),
+            el("span", { class: "mono" }, t("me_fill", { pct: fmtPct(data.fill_rate), occ: data.occupied_cells, cap: data.total_capacity })),
             el("div", { class: "bar-track", style: "max-width:260px;" },
               el("div", { class: "bar-fill", style: "width:" + Math.round(data.fill_rate * 100) + "%" })
             ),
-            el("span", { class: "mono", style: "color:var(--text-muted);" }, "Range: " + fmtNum(minScore, 4) + " → " + fmtNum(maxScore, 4))
+            el("span", { class: "mono", style: "color:var(--text-muted);" }, t("me_range", { min: fmtNum(minScore, 4), max: fmtNum(maxScore, 4) }))
           ),
           (data.cells && data.cells.length > 0)
             ? el("div", { class: "heatmap-wrap" }, gridEl)
-            : el("div", { class: "empty-state" }, el("p", null, "No MAP-Elites cells persisted yet for this selection."))
+            : el("div", { class: "empty-state" }, el("p", null, t("me_empty")))
         )
       )
     );
@@ -1390,7 +2219,7 @@ tr.selected td { background: var(--accent-bg); }
 
   // ---------- View 3: GEPA Pareto Frontier ----------
   function renderPareto(data) {
-    if (!data) return renderEmptyState("Loading Pareto frontier", "Querying non-dominated entries…");
+    if (!data) return renderEmptyState(t("pa_loading_title"), t("pa_loading_sub"));
     const dims = (data.dimensions && data.dimensions.length > 0) ? data.dimensions : [];
     const fallbackDims = ["score", "cpu_us"].filter((d) => data.candidates.some((c) => c[d] !== null));
     const allDims = Array.from(new Set([...dims, ...fallbackDims]));
@@ -1398,14 +2227,14 @@ tr.selected td { background: var(--accent-bg); }
     if (!state.paretoY || !allDims.includes(state.paretoY)) state.paretoY = allDims[1] || allDims[0] || "cpu_us";
 
     const controls = el("div", { class: "panel-controls" },
-      el("select", { "aria-label": "Frontier type", onchange: (e) => { state.paretoType = e.target.value; refreshRunData(false); } },
-        el("option", { value: "", selected: state.paretoType === "" }, "All (" + data.source + ")"),
+      el("select", { "aria-label": t("pa_type_aria"), onchange: (e) => { state.paretoType = e.target.value; refreshRunData(false); } },
+        el("option", { value: "", selected: state.paretoType === "" }, t("pa_all", { source: data.source })),
         (data.frontier_types || []).map((ft) => el("option", { value: ft, selected: state.paretoType === ft }, ft))
       ),
-      allDims.length > 0 ? el("select", { "aria-label": "Pareto X axis", onchange: (e) => { state.paretoX = e.target.value; renderActiveTab(); } },
+      allDims.length > 0 ? el("select", { "aria-label": t("pa_x_aria"), onchange: (e) => { state.paretoX = e.target.value; renderActiveTab(); } },
         allDims.map((d) => el("option", { value: d, selected: d === state.paretoX }, "X: " + d))
       ) : null,
-      allDims.length > 0 ? el("select", { "aria-label": "Pareto Y axis", onchange: (e) => { state.paretoY = e.target.value; renderActiveTab(); } },
+      allDims.length > 0 ? el("select", { "aria-label": t("pa_y_aria"), onchange: (e) => { state.paretoY = e.target.value; renderActiveTab(); } },
         allDims.map((d) => el("option", { value: d, selected: d === state.paretoY }, "Y: " + d))
       ) : null
     );
@@ -1417,38 +2246,38 @@ tr.selected td { background: var(--accent-bg); }
     return el("div", { class: "stack" },
       el("div", { class: "panel" },
         el("div", { class: "panel-head" },
-          el("span", { class: "panel-title" }, "GEPA Pareto Frontier"),
+          el("span", { class: "panel-title" }, t("pa_title")),
           controls
         ),
         el("div", { class: "panel-body" },
           el("div", { class: "legend-row", style: "margin-top:0;margin-bottom:8px;" },
-            el("span", { class: "tag ok" }, data.frontier_count + " winners"),
-            el("span", { class: "tag" }, data.dominated_count + " dominated"),
-            el("span", { class: "tag info" }, "source: " + data.source)
+            el("span", { class: "tag ok" }, t("pa_winners", { n: data.frontier_count })),
+            el("span", { class: "tag" }, t("pa_dominated", { n: data.dominated_count })),
+            el("span", { class: "tag info" }, t("pa_source", { source: data.source }))
           ),
           (data.candidates && data.candidates.length > 0)
             ? el("div", { class: "chart-wrap" }, scatter)
-            : el("div", { class: "empty-state" }, el("p", null, "No candidates available for Pareto analysis."))
+            : el("div", { class: "empty-state" }, el("p", null, t("pa_empty")))
         )
       ),
       el("div", { class: "panel" },
         el("div", { class: "panel-head" },
-          el("span", { class: "panel-title" }, "Coverage Matrix (Non-Dominated vs Pruned)"),
-          el("span", { class: "tag" }, "showing " + matrixCols.length + " dims")
+          el("span", { class: "panel-title" }, t("pa_matrix_title")),
+          el("span", { class: "tag" }, t("pa_showing_dims", { n: matrixCols.length }))
         ),
         el("div", { class: "table-wrap" },
           el("table", null,
             el("thead", null, el("tr", null,
-              el("th", null, "Candidate"),
-              el("th", null, "Status"),
-              el("th", null, "Score"),
-              el("th", null, "Frontier Keys"),
+              el("th", null, t("pa_col_candidate")),
+              el("th", null, t("pa_col_status")),
+              el("th", null, t("pa_col_score")),
+              el("th", null, t("pa_col_keys")),
               matrixCols.map((d) => el("th", null, d))
             )),
             el("tbody", null, sortedCands.map((c) =>
               el("tr", { class: "clickable", onclick: () => selectProgram(c.candidate_id, true) },
                 el("td", { class: "mono" }, shortId(c.candidate_id)),
-                el("td", null, el("span", { class: "tag " + (c.is_frontier ? "ok" : "") }, c.is_frontier ? "winner" : "pruned")),
+                el("td", null, el("span", { class: "tag " + (c.is_frontier ? "ok" : "") }, c.is_frontier ? t("pa_badge_winner") : t("pa_badge_pruned"))),
                 el("td", { class: "mono" }, fmtNum(c.score, 4)),
                 el("td", { class: "mono" }, (c.frontier_keys || []).slice(0, 3).join(", ") || "—"),
                 matrixCols.map((d) => el("td", { class: "mono" }, fmtNum(getCandDim(c, d), 3)))
@@ -1472,7 +2301,7 @@ tr.selected td { background: var(--accent-bg); }
     const iw = W - P.l - P.r, ih = H - P.t - P.b;
     const pts = cands.map((c) => ({ c, x: getCandDim(c, xDim), y: getCandDim(c, yDim) }))
       .filter((p) => p.x !== null && p.y !== null && Number.isFinite(p.x) && Number.isFinite(p.y));
-    if (pts.length === 0) return el("div", { class: "empty-state" }, el("p", null, "Select numeric axes with recorded values."));
+    if (pts.length === 0) return el("div", { class: "empty-state" }, el("p", null, t("pa_no_axes")));
 
     let minX = Math.min(...pts.map((p) => p.x)), maxX = Math.max(...pts.map((p) => p.x));
     let minY = Math.min(...pts.map((p) => p.y)), maxY = Math.max(...pts.map((p) => p.y));
@@ -1481,7 +2310,7 @@ tr.selected td { background: var(--accent-bg); }
     const sx = (x) => P.l + ((x - minX) / (maxX - minX)) * iw;
     const sy = (y) => P.t + ih - ((y - minY) / (maxY - minY)) * ih;
 
-    const svg = svgEl("svg", { class: "chart-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Pareto scatter " + xDim + " vs " + yDim });
+    const svg = svgEl("svg", { class: "chart-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": t("pa_title") + " " + xDim + " vs " + yDim });
     const borderCol = cssVar("--border");
     const dimCol = cssVar("--text-dim");
     for (let i = 0; i <= 4; i++) {
@@ -1505,13 +2334,13 @@ tr.selected td { background: var(--accent-bg); }
     // Dominated first, winners on top
     for (const p of pts.filter((z) => !z.c.is_frontier)) {
       const dot = svgEl("circle", { cx: sx(p.x), cy: sy(p.y), r: 4, fill: "none", stroke: cssVar("--slate"), "stroke-width": 1.4, style: "cursor:pointer" });
-      bindTip(dot, "PRUNED " + shortId(p.c.candidate_id) + "\n" + xDim + "=" + fmtNum(p.x, 4) + "\n" + yDim + "=" + fmtNum(p.y, 4));
+      bindTip(dot, t("pa_tip_pruned") + " " + shortId(p.c.candidate_id) + "\n" + xDim + "=" + fmtNum(p.x, 4) + "\n" + yDim + "=" + fmtNum(p.y, 4));
       dot.addEventListener("click", () => selectProgram(p.c.candidate_id, true));
       svg.appendChild(dot);
     }
     for (const p of winners) {
       const dot = svgEl("circle", { cx: sx(p.x), cy: sy(p.y), r: 6, fill: cssVar("--accent"), stroke: cssVar("--amber"), "stroke-width": 1.6, style: "cursor:pointer" });
-      bindTip(dot, "WINNER " + shortId(p.c.candidate_id) + "\n" + xDim + "=" + fmtNum(p.x, 4) + "\n" + yDim + "=" + fmtNum(p.y, 4) + "\nkeys: " + (p.c.frontier_keys || []).join(", "));
+      bindTip(dot, t("pa_tip_winner") + " " + shortId(p.c.candidate_id) + "\n" + xDim + "=" + fmtNum(p.x, 4) + "\n" + yDim + "=" + fmtNum(p.y, 4) + "\n" + t("tip_keys") + ": " + (p.c.frontier_keys || []).join(", "));
       dot.addEventListener("click", () => selectProgram(p.c.candidate_id, true));
       svg.appendChild(dot);
     }
@@ -1522,17 +2351,17 @@ tr.selected td { background: var(--accent-bg); }
   function renderLineage(tree, prog, diff) {
     const dagPanel = el("div", { class: "panel" },
       el("div", { class: "panel-head" },
-        el("span", { class: "panel-title" }, "Lineage DAG (parent & 3-way merge)"),
-        el("span", { class: "tag" }, tree ? (tree.nodes.length + " nodes · " + tree.edges.length + " edges") : "loading")
+        el("span", { class: "panel-title" }, t("lin_title")),
+        el("span", { class: "tag" }, tree ? t("lin_counts", { nodes: tree.nodes.length, edges: tree.edges.length }) : t("lin_loading"))
       ),
       el("div", { class: "panel-body" },
         tree && tree.nodes.length > 0
           ? el("div", { class: "chart-wrap" }, buildLineageSvg(tree))
-          : el("div", { class: "empty-state" }, el("p", null, "No lineage nodes recorded yet.")),
+          : el("div", { class: "empty-state" }, el("p", null, t("lin_empty"))),
         el("div", { class: "legend-row" },
-          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--border-strong)" }), "Primary Parent"),
-          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--amber)" }), "3-Way Merge / Best Halo"),
-          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), "Accepted")
+          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--border-strong)" }), t("lin_legend_parent")),
+          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--amber)" }), t("lin_legend_merge")),
+          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), t("lin_legend_accepted"))
         )
       )
     );
@@ -1563,9 +2392,9 @@ tr.selected td { background: var(--accent-bg); }
       });
     });
 
-    const svg = svgEl("svg", { class: "chart-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Evolution lineage DAG" });
+    const svg = svgEl("svg", { class: "chart-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": t("lin_svg_aria") });
     gens.forEach((g, gi) => {
-      svg.appendChild(svgEl("text", { x: padX + gi * colW, y: 18, "text-anchor": "middle", fill: cssVar("--text-dim"), "font-size": 10 }, "gen " + g));
+      svg.appendChild(svgEl("text", { x: padX + gi * colW, y: 18, "text-anchor": "middle", fill: cssVar("--text-dim"), "font-size": 10 }, t("lin_gen_tick", { g })));
     });
 
     for (const e of tree.edges) {
@@ -1585,7 +2414,7 @@ tr.selected td { background: var(--accent-bg); }
     for (const [id, item] of pos.entries()) {
       const n = item.n;
       const selected = state.selectedPid === id;
-      const g = svgEl("g", { style: "cursor:pointer", tabindex: 0, role: "button", "aria-label": "node " + shortId(id) + " score " + fmtNum(n.score, 4) });
+      const g = svgEl("g", { style: "cursor:pointer", tabindex: 0, role: "button", "aria-label": t("lin_node_aria", { id: shortId(id), s: fmtNum(n.score, 4) }) });
       if (n.is_best || selected) {
         g.appendChild(svgEl("circle", { cx: item.x, cy: item.y, r: selected ? 17 : 15, fill: "none", stroke: selected ? cssVar("--sky") : cssVar("--amber"), "stroke-width": 2 }));
       }
@@ -1594,9 +2423,9 @@ tr.selected td { background: var(--accent-bg); }
       g.appendChild(svgEl("text", { x: item.x, y: item.y + 27, "text-anchor": "middle", fill: cssVar("--text-muted"), "font-size": 9 }, shortId(id).slice(0, 6) + " " + fmtNum(n.score, 2)));
       bindTip(g, [
         id,
-        "gen " + n.generation + " · iter " + n.iteration_found + " · I" + n.island_id,
-        "score: " + fmtNum(n.score, 5) + " · cpu: " + fmtCpu(n.cpu_us),
-        "op: " + (n.variation_op || "—") + " · status: " + n.status,
+        t("tip_gen") + " " + n.generation + " · " + t("tip_iter") + " " + n.iteration_found + " · I" + n.island_id,
+        t("tip_score") + ": " + fmtNum(n.score, 5) + " · " + t("tip_cpu") + ": " + fmtCpu(n.cpu_us),
+        t("tip_op") + ": " + (n.variation_op || "—") + " · " + t("tip_status") + ": " + statusText(n.status),
       ].join("\n"));
       g.addEventListener("click", () => selectProgram(id, false));
       g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectProgram(id, false); } });
@@ -1608,14 +2437,14 @@ tr.selected td { background: var(--accent-bg); }
   function renderInspector(prog, diff) {
     if (!prog) {
       return el("div", { class: "panel" },
-        el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "Candidate Inspector")),
-        el("div", { class: "panel-body empty-state" }, el("p", null, "Click a node in the lineage tree or evaluation curve."))
+        el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, t("ins_title"))),
+        el("div", { class: "panel-body empty-state" }, el("p", null, t("ins_empty")))
       );
     }
 
     const hotspots = (prog.hotspots || []).length > 0
       ? el("div", { style: "margin-bottom:10px;" },
-          el("div", { class: "kpi-label", style: "margin-bottom:4px;" }, "Top-5 Profiler Hotspots"),
+          el("div", { class: "kpi-label", style: "margin-bottom:4px;" }, t("ins_hotspots")),
           prog.hotspots.map((h) =>
             el("div", { style: "margin-bottom:5px;" },
               el("div", { style: "display:flex;justify-content:space-between;gap:8px;", class: "mono" },
@@ -1631,23 +2460,23 @@ tr.selected td { background: var(--accent-bg); }
       : null;
 
     const tabBtns = el("div", { class: "panel-controls" },
-      el("button", { class: state.detailTab === "diff" ? "active" : "", type: "button", onclick: () => { state.detailTab = "diff"; renderActiveTab(); } }, "Diff"),
-      el("button", { class: state.detailTab === "code" ? "active" : "", type: "button", onclick: () => { state.detailTab = "code"; renderActiveTab(); } }, "Source"),
-      el("button", { class: state.detailTab === "logs" ? "active" : "", type: "button", onclick: () => { state.detailTab = "logs"; renderActiveTab(); } }, "Logs"),
+      el("button", { class: state.detailTab === "diff" ? "active" : "", type: "button", onclick: () => { state.detailTab = "diff"; renderActiveTab(); } }, t("ins_tab_diff")),
+      el("button", { class: state.detailTab === "code" ? "active" : "", type: "button", onclick: () => { state.detailTab = "code"; renderActiveTab(); } }, t("ins_tab_code")),
+      el("button", { class: state.detailTab === "logs" ? "active" : "", type: "button", onclick: () => { state.detailTab = "logs"; renderActiveTab(); } }, t("ins_tab_logs")),
       state.detailTab === "diff" ? el("button", {
         type: "button",
         onclick: () => { state.diffMode = state.diffMode === "unified" ? "split" : "unified"; renderActiveTab(); },
-      }, state.diffMode === "unified" ? "Side-by-Side" : "Unified") : null
+      }, state.diffMode === "unified" ? t("ins_split") : t("ins_unified")) : null
     );
 
     let subBody;
     if (state.detailTab === "code") {
-      subBody = el("pre", { class: "code-pre" }, prog.code || "(empty)");
+      subBody = el("pre", { class: "code-pre" }, prog.code || t("ins_empty_val"));
     } else if (state.detailTab === "logs") {
       subBody = el("div", { class: "stack" },
-        prog.error_message ? el("div", { class: "tag err" }, "ERROR: " + prog.error_message) : null,
-        el("div", null, el("div", { class: "kpi-label" }, "stdout"), el("pre", { class: "code-pre" }, prog.stdout_excerpt || "(empty)")),
-        el("div", null, el("div", { class: "kpi-label" }, "stderr"), el("pre", { class: "code-pre" }, prog.stderr_excerpt || "(empty)"))
+        prog.error_message ? el("div", { class: "tag err" }, t("ins_error_prefix", { msg: prog.error_message })) : null,
+        el("div", null, el("div", { class: "kpi-label" }, "stdout"), el("pre", { class: "code-pre" }, prog.stdout_excerpt || t("ins_empty_val"))),
+        el("div", null, el("div", { class: "kpi-label" }, "stderr"), el("pre", { class: "code-pre" }, prog.stderr_excerpt || t("ins_empty_val")))
       );
     } else {
       subBody = renderDiffView(diff);
@@ -1655,26 +2484,26 @@ tr.selected td { background: var(--accent-bg); }
 
     return el("div", { class: "panel" },
       el("div", { class: "panel-head" },
-        el("span", { class: "panel-title mono" }, "Candidate " + shortId(prog.id)),
+        el("span", { class: "panel-title mono" }, t("ins_candidate_id", { id: shortId(prog.id) })),
         tabBtns
       ),
       el("div", { class: "panel-body" },
         el("div", { class: "meta-grid" },
-          metaCell("Score", fmtNum(prog.score, 6)),
-          metaCell("Net CPU", fmtCpu(prog.cpu_us)),
-          metaCell("Gate", prog.gate_label + " (" + prog.status + ")"),
-          metaCell("Island / Gen", "I" + prog.island_id + " · g" + prog.generation + " · it" + prog.iteration_found),
-          metaCell("Parent", prog.parent_id ? shortId(prog.parent_id) : "SEED"),
-          metaCell("Op / Lang", (prog.variation_op || "—") + " · " + prog.language),
-          metaCell("SHA-256", shortId(prog.code_hash)),
-          metaCell("Git OID", prog.git_oid ? shortId(prog.git_oid) : "—")
+          metaCell(t("ins_meta_score"), fmtNum(prog.score, 6)),
+          metaCell(t("ins_meta_cpu"), fmtCpu(prog.cpu_us)),
+          metaCell(t("ins_meta_gate"), prog.gate_label + " (" + statusText(prog.status) + ")"),
+          metaCell(t("ins_meta_island_gen"), "I" + prog.island_id + " · g" + prog.generation + " · it" + prog.iteration_found),
+          metaCell(t("ins_meta_parent"), prog.parent_id ? shortId(prog.parent_id) : t("ins_seed")),
+          metaCell(t("ins_meta_op_lang"), (prog.variation_op || "—") + " · " + prog.language),
+          metaCell(t("ins_meta_sha"), shortId(prog.code_hash)),
+          metaCell(t("ins_meta_git"), prog.git_oid ? shortId(prog.git_oid) : "—")
         ),
         hotspots,
         diff ? el("div", { class: "legend-row", style: "margin:0 0 6px;" },
           el("span", { class: "tag ok" }, "+" + diff.added),
           el("span", { class: "tag err" }, "-" + diff.removed),
-          diff.is_seed ? el("span", { class: "tag info" }, "seed program") : null,
-          diff.truncated ? el("span", { class: "tag warn" }, "truncated") : null
+          diff.is_seed ? el("span", { class: "tag info" }, t("ins_seed_program")) : null,
+          diff.truncated ? el("span", { class: "tag warn" }, t("ins_truncated")) : null
         ) : null,
         subBody
       )
@@ -1687,7 +2516,7 @@ tr.selected td { background: var(--accent-bg); }
 
   function renderDiffView(diff) {
     if (!diff || !diff.lines || diff.lines.length === 0) {
-      return el("div", { class: "empty-state" }, el("p", null, "No textual changes versus parent."));
+      return el("div", { class: "empty-state" }, el("p", null, t("ins_no_diff")));
     }
     if (state.diffMode === "split") {
       const rows = buildSplitRows(diff.lines);
@@ -1748,7 +2577,7 @@ tr.selected td { background: var(--accent-bg); }
 
   // ---------- View 5: Islands & Migrations ----------
   function renderIslands(data) {
-    if (!data) return renderEmptyState("Loading islands", "Querying AdaEvolve state & migrations…");
+    if (!data) return renderEmptyState(t("isl_loading_title"), t("isl_loading_sub"));
     const islands = data.islands || [];
     const maxG = Math.max(0.001, ...islands.map((i) => i.rmsprop_g || 0));
 
@@ -1756,21 +2585,21 @@ tr.selected td { background: var(--accent-bg); }
       ? el("div", { class: "grid-2" }, islands.map((isl) =>
           el("div", { class: "panel" },
             el("div", { class: "panel-head" },
-              el("span", { class: "panel-title" }, "Island " + isl.island_id),
-              el("span", { class: "tag", style: "border-color:" + islandColor(isl.island_id) }, "size " + isl.size + " · gen " + isl.generation)
+              el("span", { class: "panel-title" }, t("isl_title", { n: isl.island_id })),
+              el("span", { class: "tag", style: "border-color:" + islandColor(isl.island_id) }, t("isl_tag", { size: isl.size, gen: isl.generation }))
             ),
             el("div", { class: "panel-body" },
               el("div", { class: "meta-grid" },
-                metaCell("Best / Mean", fmtNum(isl.best_score, 4) + " / " + fmtNum(isl.mean_score, 4)),
-                metaCell("Diversity / Stag", fmtNum(isl.diversity, 3) + " / " + isl.stagnation_steps)
+                metaCell(t("isl_best_mean"), fmtNum(isl.best_score, 4) + " / " + fmtNum(isl.mean_score, 4)),
+                metaCell(t("isl_div_stag"), fmtNum(isl.diversity, 3) + " / " + isl.stagnation_steps)
               ),
-              meterRow("AdaEvolve G_t (RMSProp signal)", isl.rmsprop_g / maxG, fmtNum(isl.rmsprop_g, 5), "sky"),
-              meterRow("Dynamic Exploration I_t", Math.max(0, Math.min(1, isl.local_exploration_i)), fmtNum(isl.local_exploration_i, 4), "amber"),
-              meterRow("Archive Fill Ratio", Math.max(0, Math.min(1, isl.archive_fill_ratio)), fmtPct(isl.archive_fill_ratio), "")
+              meterRow(t("isl_rmsprop"), isl.rmsprop_g / maxG, fmtNum(isl.rmsprop_g, 5), "sky"),
+              meterRow(t("isl_explore"), Math.max(0, Math.min(1, isl.local_exploration_i)), fmtNum(isl.local_exploration_i, 4), "amber"),
+              meterRow(t("isl_fill_ratio"), Math.max(0, Math.min(1, isl.archive_fill_ratio)), fmtPct(isl.archive_fill_ratio), "")
             )
           )
         ))
-      : renderEmptyState("No islands persisted yet", "Island telemetry appears once the run writes to the islands table.");
+      : renderEmptyState(t("isl_empty_title"), t("isl_empty_sub"));
 
     const migRows = (data.migrations || []).map((m) =>
       el("tr", null,
@@ -1778,7 +2607,7 @@ tr.selected td { background: var(--accent-bg); }
         el("td", null, el("span", { class: "tag warn" }, m.kind)),
         el("td", { class: "mono" }, (m.from_island !== null && m.from_island !== undefined ? "I" + m.from_island : "—") + " → " + (m.to_island !== null && m.to_island !== undefined ? "I" + m.to_island : "—")),
         el("td", { class: "mono" }, m.candidate_id ? el("button", { type: "button", onclick: () => selectProgram(m.candidate_id, true) }, shortId(m.candidate_id)) : "—"),
-        el("td", null, m.reason),
+        el("td", { class: "wrap-cell" }, m.reason),
         el("td", { class: "mono" }, String(m.timestamp || "").replace("T", " ").slice(0, 19))
       )
     );
@@ -1787,24 +2616,24 @@ tr.selected td { background: var(--accent-bg); }
       islandCards,
       el("div", { class: "panel" },
         el("div", { class: "panel-head" },
-          el("span", { class: "panel-title" }, "Migration History"),
-          el("span", { class: "tag" }, migRows.length + " events")
+          el("span", { class: "panel-title" }, t("isl_mig_title")),
+          el("span", { class: "tag" }, t("isl_mig_events", { n: migRows.length }))
         ),
         migRows.length > 0
           ? el("div", { class: "table-wrap" },
               el("table", null,
                 el("thead", null, el("tr", null,
-                  el("th", null, "Seq"),
-                  el("th", null, "Kind"),
-                  el("th", null, "Route"),
-                  el("th", null, "Candidate"),
-                  el("th", null, "Reason"),
-                  el("th", null, "Time")
+                  el("th", null, t("isl_col_seq")),
+                  el("th", null, t("isl_col_kind")),
+                  el("th", null, t("isl_col_route")),
+                  el("th", null, t("isl_col_candidate")),
+                  el("th", null, t("isl_col_reason")),
+                  el("th", null, t("isl_col_time"))
                 )),
                 el("tbody", null, migRows)
               )
             )
-          : el("div", { class: "panel-body empty-state" }, el("p", null, "No cross-island migrations recorded yet."))
+          : el("div", { class: "panel-body empty-state" }, el("p", null, t("isl_mig_empty")))
       )
     );
   }
@@ -1823,6 +2652,44 @@ tr.selected td { background: var(--accent-bg); }
   }
 
   // ---------- View 6: Bandit, Cost & Insights ----------
+  function renderDeadEndLedger(insights) {
+    const deadEnds = insights && Array.isArray(insights.dead_ends) ? insights.dead_ends : [];
+    if (deadEnds.length === 0) return null;
+
+    return el("div", { class: "panel", id: "deadEndLedgerPanel" },
+      el("div", { class: "panel-head" },
+        el("span", { class: "panel-title" }, t("de_title")),
+        el("span", { class: "tag warn" }, t("de_entries", { n: deadEnds.length }))
+      ),
+      el("div", { class: "table-wrap" },
+        el("table", null,
+          el("thead", null, el("tr", null,
+            el("th", null, t("de_col_paradigm")),
+            el("th", null, t("de_col_status")),
+            el("th", null, t("de_col_delta_score")),
+            el("th", null, t("de_col_hypothesis")),
+            el("th", null, t("de_col_reason"))
+          )),
+          el("tbody", null, deadEnds.map((d) => {
+            const st = deadEndStatusInfo(d.status);
+            const hasDelta = d.delta !== null && d.delta !== undefined && Number.isFinite(Number(d.delta));
+            const hasScore = d.achieved_score !== null && d.achieved_score !== undefined && Number.isFinite(Number(d.achieved_score));
+            const deltaStr = hasDelta ? ((Number(d.delta) >= 0 ? "+" : "") + fmtNum(d.delta, 4)) : null;
+            const scoreStr = hasScore ? fmtNum(d.achieved_score, 4) : null;
+            const metricTxt = deltaStr && scoreStr ? (deltaStr + " / " + scoreStr) : (deltaStr || scoreStr || "—");
+            return el("tr", null,
+              el("td", { class: "mono" }, d.paradigm || "—"),
+              el("td", null, el("span", { class: "tag" + (st.cls ? " " + st.cls : "") }, st.label)),
+              el("td", { class: "mono" }, metricTxt),
+              el("td", { class: "wrap-cell" }, d.hypothesis || "—"),
+              el("td", { class: "wrap-cell" }, d.failure_reason || "—")
+            );
+          }))
+        )
+      )
+    );
+  }
+
   function renderBanditAndInsights(bandit, insights) {
     const b = bandit ? bandit.budget : null;
     const costRatio = b && b.cost_ratio !== null ? b.cost_ratio : 0;
@@ -1831,19 +2698,19 @@ tr.selected td { background: var(--accent-bg); }
     const tokCls = tokRatio >= 0.95 ? "red" : tokRatio >= 0.75 ? "amber" : "sky";
 
     const budgetPanel = el("div", { class: "panel" },
-      el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "Budget Meter")),
+      el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, t("ban_budget_title"))),
       el("div", { class: "panel-body" },
         el("div", { class: "grid-2" },
           meterRow(
-            "USD Spend",
+            t("ban_usd_spend"),
             b && b.max_cost_usd ? costRatio : (b && b.total_cost_usd > 0 ? 0.1 : 0),
-            b ? (fmtUsd(b.total_cost_usd) + (b.max_cost_usd ? " / " + fmtUsd(b.max_cost_usd) : " (uncapped)")) : "—",
+            b ? (fmtUsd(b.total_cost_usd) + (b.max_cost_usd ? " / " + fmtUsd(b.max_cost_usd) : " " + t("ban_uncapped"))) : "—",
             costCls
           ),
           meterRow(
-            "Total Tokens",
+            t("ban_total_tokens"),
             b && b.max_total_tokens ? tokRatio : 0,
-            b ? (String(b.total_tokens) + (b.max_total_tokens ? " / " + b.max_total_tokens : " (uncapped)")) : "—",
+            b ? (String(b.total_tokens) + (b.max_total_tokens ? " / " + b.max_total_tokens : " " + t("ban_uncapped"))) : "—",
             tokCls
           )
         )
@@ -1854,24 +2721,24 @@ tr.selected td { background: var(--accent-bg); }
       ? bandit.schedulers.map((s) =>
           el("div", { class: "panel" },
             el("div", { class: "panel-head" },
-              el("span", { class: "panel-title" }, "Bandit: " + s.name),
+              el("span", { class: "panel-title" }, t("ban_title", { name: s.name })),
               el("div", { class: "panel-controls" },
                 el("span", { class: "tag info" }, s.format),
-                s.non_finite_fields.length > 0 ? el("span", { class: "tag warn" }, "non-finite: " + s.non_finite_fields.length) : null
+                s.non_finite_fields.length > 0 ? el("span", { class: "tag warn" }, t("ban_non_finite", { n: s.non_finite_fields.length })) : null
               )
             ),
             s.arms.length > 0
               ? el("div", { class: "table-wrap" },
                   el("table", null,
                     el("thead", null, el("tr", null,
-                      el("th", null, "Arm"),
-                      el("th", null, "Score"),
-                      el("th", null, "Sub / Comp / Eff"),
-                      el("th", null, "V-Loss"),
-                      el("th", null, "Failed"),
-                      el("th", null, "Failure EMA"),
-                      el("th", null, "Mean Cost"),
-                      el("th", null, "Total Cost")
+                      el("th", null, t("ban_col_arm")),
+                      el("th", null, t("ban_col_score")),
+                      el("th", null, t("ban_col_counts")),
+                      el("th", null, t("ban_col_vloss")),
+                      el("th", null, t("ban_col_failed")),
+                      el("th", null, t("ban_col_ema")),
+                      el("th", null, t("ban_col_mean_cost")),
+                      el("th", null, t("ban_col_total_cost"))
                     )),
                     el("tbody", null, s.arms.map((a) =>
                       el("tr", null,
@@ -1890,36 +2757,37 @@ tr.selected td { background: var(--accent-bg); }
               : el("div", { class: "panel-body" }, el("pre", { class: "code-pre" }, JSON.stringify(s.raw_state, null, 2)))
           )
         )
-      : [el("div", { class: "panel" }, el("div", { class: "panel-body empty-state" }, el("p", null, "No bandit scheduler state persisted yet.")))];
+      : [el("div", { class: "panel" }, el("div", { class: "panel-body empty-state" }, el("p", null, t("ban_empty"))))];
 
     const latest = insights ? insights.latest : null;
     const insightPanel = el("div", { class: "panel" },
       el("div", { class: "panel-head" },
-        el("span", { class: "panel-title" }, "Meta-Scratchpad & ReEvo Insights"),
-        latest ? el("span", { class: "tag ok" }, "iter " + latest.iteration) : null
+        el("span", { class: "panel-title" }, t("in_title")),
+        latest ? el("span", { class: "tag ok" }, t("in_iter", { n: latest.iteration })) : null
       ),
       latest
         ? el("div", { class: "panel-body stack" },
-            el("div", null, el("div", { class: "kpi-label" }, "Distilled Summary"), el("p", { style: "margin:4px 0 0;" }, latest.summary)),
+            el("div", null, el("div", { class: "kpi-label" }, t("in_summary")), el("p", { style: "margin:4px 0 0;" }, latest.summary)),
             el("div", { class: "grid-2" },
-              noteBox("Recommendations", latest.recommendations),
-              noteBox("Promising Patterns", latest.promising_patterns),
-              noteBox("Avoid Patterns", latest.avoid_patterns),
-              noteBox("Short-Term / Long-Term Notes", [...latest.short_term_notes, ...latest.long_term_notes])
+              noteBox(t("in_recs"), latest.recommendations),
+              noteBox(t("in_promising"), latest.promising_patterns),
+              noteBox(t("in_avoid"), latest.avoid_patterns),
+              noteBox(t("in_notes"), [...latest.short_term_notes, ...latest.long_term_notes])
             )
           )
-        : el("div", { class: "panel-body empty-state" }, el("p", null, "No meta-reflection insights recorded yet."))
+        : el("div", { class: "panel-body empty-state" }, el("p", null, t("in_empty")))
     );
 
+    const deadEndPanel = renderDeadEndLedger(insights);
     const tpeCount = insights && insights.tpe_trials ? insights.tpe_trials.length : 0;
     const stratCount = insights && insights.strategies ? insights.strategies.length : 0;
     const extraPanel = (tpeCount > 0 || stratCount > 0)
       ? el("div", { class: "grid-2" },
           el("div", { class: "panel" },
-            el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "Strategy Evolution"), el("span", { class: "tag" }, String(stratCount))),
+            el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, t("st_title")), el("span", { class: "tag" }, String(stratCount))),
             el("div", { class: "table-wrap" },
               el("table", null,
-                el("thead", null, el("tr", null, el("th", null, "Version"), el("th", null, "Name"), el("th", null, "Score"))),
+                el("thead", null, el("tr", null, el("th", null, t("st_col_version")), el("th", null, t("st_col_name")), el("th", null, t("st_col_score")))),
                 el("tbody", null, (insights.strategies || []).map((st) =>
                   el("tr", null,
                     el("td", { class: "mono" }, "v" + st.policy.version),
@@ -1931,10 +2799,10 @@ tr.selected td { background: var(--accent-bg); }
             )
           ),
           el("div", { class: "panel" },
-            el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "TPE Trials"), el("span", { class: "tag" }, String(tpeCount))),
+            el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, t("tpe_title")), el("span", { class: "tag" }, String(tpeCount))),
             el("div", { class: "table-wrap" },
               el("table", null,
-                el("thead", null, el("tr", null, el("th", null, "Trial"), el("th", null, "State"), el("th", null, "Score"), el("th", null, "Params"))),
+                el("thead", null, el("tr", null, el("th", null, t("tpe_col_trial")), el("th", null, t("tpe_col_state")), el("th", null, t("tpe_col_score")), el("th", null, t("tpe_col_params")))),
                 el("tbody", null, (insights.tpe_trials || []).slice(-20).reverse().map((tr) =>
                   el("tr", null,
                     el("td", { class: "mono" }, "#" + tr.trial_id),
@@ -1949,7 +2817,7 @@ tr.selected td { background: var(--accent-bg); }
         )
       : null;
 
-    return el("div", { class: "stack" }, budgetPanel, ...schedPanels, insightPanel, extraPanel);
+    return el("div", { class: "stack" }, budgetPanel, ...schedPanels, insightPanel, deadEndPanel, extraPanel);
   }
 
   function noteBox(title, items) {
@@ -1957,18 +2825,25 @@ tr.selected td { background: var(--accent-bg); }
       el("div", { class: "k" }, title),
       (items && items.length > 0)
         ? el("ul", { class: "note-list" }, items.map((s) => el("li", null, s)))
-        : el("div", { style: "color:var(--text-dim);margin-top:4px;font-size:11px;" }, "None")
+        : el("div", { style: "color:var(--text-dim);margin-top:4px;font-size:11px;" }, t("in_none"))
     );
   }
 
   // ---------- Wire controls ----------
   function init() {
     try {
+      const savedLang = localStorage.getItem(LANG_STORAGE_KEY);
+      if (savedLang) state.lang = normalizeLang(savedLang);
+    } catch (_) {}
+    try {
       const saved = localStorage.getItem("evolve-ui-theme");
       if (saved === "light" || saved === "dark") state.theme = saved;
     } catch (_) {}
     document.documentElement.setAttribute("data-theme", state.theme);
-    document.getElementById("themeBtn").textContent = state.theme === "dark" ? "Light" : "Dark";
+
+    document.getElementById("lang-toggle").addEventListener("click", () => {
+      setLang(state.lang === "en" ? "zh" : "en");
+    });
 
     document.getElementById("themeBtn").addEventListener("click", () => {
       setTheme(state.theme === "dark" ? "light" : "dark");
@@ -1982,6 +2857,7 @@ tr.selected td { background: var(--accent-bg); }
     document.getElementById("runSelect").addEventListener("change", (ev) => {
       state.runId = ev.target.value || null;
       state.selectedPid = null;
+      state.lastError = null;
       state.cache = { snapshot: null, mapElites: null, pareto: null, tree: null, bandit: null, migrations: null, insights: null, program: null, diff: null };
       connectSse();
       refreshRunData(true);
@@ -2005,7 +2881,7 @@ tr.selected td { background: var(--accent-bg); }
       });
     });
 
-    renderKpis(null);
+    applyStaticTranslations();
     loadRuns();
   }
 

@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::Args;
 use evolve_core::eval::{
+    DecomposeReport,
+    decompose_python_script,
     docker::{DockerEvalConfig, DockerEvaluator},
     gates::{MannWhitneyResult, WelchResult, mann_whitney_u, welch_ttest},
     makefun::{MakefunConfig, MakefunRunner, compute_sample_stats, verify_compliance},
@@ -48,6 +50,8 @@ pub struct BenchArgs {
     #[arg(long)] pub makefun_manifest: Option<PathBuf>,
     /// Run `evolve_core::eval::makefun::verify_compliance` on the entry directory and fail on violations.
     #[arg(long)] pub verify_compliance: bool,
+    /// Measure 4-phase Python compile/load-tax decomposition (`null_entry`, `imports_only`, `compile_load`, `full_solve`).
+    #[arg(long)] pub decompose: bool,
     /// Emit machine-readable JSON report.
     #[arg(long)] pub json: bool,
 }
@@ -81,6 +85,9 @@ pub async fn exec(args: BenchArgs) -> Result<()> {
         }
     } else if args.entry.is_dir() && let Some(c) = &compliance {
         if args.json { json_out = Some(serde_json::to_value(c)?); }
+    } else if args.decompose {
+        let report = run_decompose(&args)?;
+        if args.json { json_out = Some(serde_json::to_value(&report)?); } else { print!("{}", format_decompose_table(&args.entry, &report)); }
     } else if args.sandbox == SandboxArg::Docker {
         let base = measure_docker(&args.entry, &stdin_bytes, &args).await?;
         let cand = match &args.compare { Some(p) => Some(measure_docker(p, &stdin_bytes, &args).await?), None => None };
@@ -154,7 +161,7 @@ async fn measure_docker(path: &Path, stdin_bytes: &[u8], args: &BenchArgs) -> Re
     let mut dcfg = DockerEvalConfig::new(args.docker_image.clone().unwrap_or_else(|| "python:3.12-slim".to_owned()), vec!["python3".into(), "-c".into(), py.into()]);
     dcfg.timeout = Duration::from_secs(args.timeout_secs.max(1));
     let metadata = BTreeMap::from([("cmd".into(), serde_json::json!(cmd_args)), ("stdin".into(), serde_json::json!(String::from_utf8_lossy(stdin_bytes))), ("warmup".into(), serde_json::json!(args.warmup)), ("repeats".into(), serde_json::json!(args.repeats.max(1))), ("null_repeats".into(), serde_json::json!(args.null_repeats.max(1)))]);
-    let proposal = Proposal { id: CandidateId::new(), parent_id: None, secondary_parent_ids: Vec::new(), island_id: IslandId::new(0), variation_op: VariationOpKind::Seed, proposed_code: fs::read_to_string(path).unwrap_or_default(), diff_patch: None, rationale: None, thought: None, model: None, cost_usd: None, latency_ms: None, tpe_trial: None, metadata };
+    let proposal = Proposal { id: CandidateId::new(), parent_id: None, secondary_parent_ids: Vec::new(), island_id: IslandId::new(0), variation_op: VariationOpKind::Seed, proposed_code: fs::read_to_string(path).unwrap_or_default(), diff_patch: None, rationale: None, thought: None, model: None, cost_usd: None, latency_ms: None, tpe_trial: None, candidate_files: BTreeMap::new(), entrypoint_path: None, paradigm: None, search_mode: None, metadata };
     let sandbox = SandboxHandle { id: "bench-docker".into(), worktree_path: wt, branch: None, base_oid: GitOid::new("HEAD"), created_at: Utc::now() };
     DockerEvaluator::new(dcfg).evaluate(&proposal, &sandbox, EvalTier::Full).await.map_err(Into::into)
 }
@@ -197,4 +204,160 @@ fn measure_entry(path: &Path, stdin_bytes: &[u8], args: &BenchArgs) -> Result<Be
 
 fn detect_interpreter(path: &Path) -> Option<String> {
     match path.extension().and_then(|e| e.to_str()) { Some("py") => Some("python3".to_owned()), Some("sh") => Some("sh".to_owned()), Some("js" | "mjs") => Some("node".to_owned()), _ => None }
+}
+
+/// Runs 4-phase Python compile/load-tax decomposition under the sandbox selected by `--sandbox`.
+fn run_decompose(args: &BenchArgs) -> Result<DecomposeReport> {
+    let script_path = args.entry.canonicalize().unwrap_or_else(|_| args.entry.clone());
+    let script_dir = entry_dir(&script_path);
+    let sandbox = match args.sandbox {
+        SandboxArg::Local => SandboxProfile::restricted(vec![script_dir.to_path_buf()]),
+        SandboxArg::Docker => anyhow::bail!("--decompose requires --sandbox local (Docker decomposition is not supported)"),
+    };
+    let python_bin = args.interpreter.as_deref().unwrap_or("python3");
+    // Keep isolated_flags=false so Python resolves sibling imports relative to script_dir under SandboxProfile.
+    decompose_python_script(
+        python_bin,
+        &script_path,
+        Some(script_dir),
+        Duration::from_secs(args.timeout_secs.max(1)),
+        args.repeats.max(1),
+        Some(&sandbox),
+        false,
+    )
+    .map_err(Into::into)
+}
+
+/// Formats a 4-phase compile/load-tax decomposition report as an aligned table.
+fn format_decompose_table(entry: &Path, report: &DecomposeReport) -> String {
+    let mut out = format!(
+        "Decompose: {}\n\
+         {:<18} {:>12}\n\
+         {:-<18} {:-<12}\n\
+         {:<18} {:>9.3} ms\n\
+         {:<18} {:>9.3} ms\n\
+         {:<18} {:>9.3} ms\n\
+         {:<18} {:>9.3} ms\n\
+         {:<18} {:>10.1} %\n",
+        entry.display(),
+        "phase", "value",
+        "", "",
+        "null_entry_ms", report.null_entry_ms,
+        "imports_only_ms", report.imports_only_ms,
+        "compile_load_ms", report.compile_load_ms,
+        "full_solve_ms", report.full_solve_ms,
+        "compile_tax_pct", report.compile_tax_pct,
+    );
+    if report.notes.is_empty() {
+        out.push_str("notes: none\n");
+    } else {
+        out.push_str("notes:\n");
+        for note in &report.notes {
+            out.push_str(&format!("  - {note}\n"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestBenchCli {
+        #[command(flatten)]
+        bench: BenchArgs,
+    }
+
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn decompose_flag_defaults_false_and_parses_options() {
+        let default_cli = TestBenchCli::try_parse_from(["bench", "--entry", "solve.py"]).expect("parse default");
+        assert!(!default_cli.bench.decompose);
+
+        let cli = TestBenchCli::try_parse_from([
+            "bench",
+            "--entry",
+            "solve.py",
+            "--decompose",
+            "--interpreter",
+            "python3",
+            "--repeats",
+            "2",
+            "--timeout-secs",
+            "15",
+            "--sandbox",
+            "local",
+            "--json",
+        ])
+        .expect("parse decompose");
+        assert!(cli.bench.decompose);
+        assert_eq!(cli.bench.interpreter.as_deref(), Some("python3"));
+        assert_eq!(cli.bench.repeats, 2);
+        assert_eq!(cli.bench.timeout_secs, 15);
+        assert_eq!(cli.bench.sandbox, SandboxArg::Local);
+        assert!(cli.bench.json);
+    }
+
+    #[test]
+    fn run_decompose_rejects_docker_sandbox() {
+        let cli = TestBenchCli::try_parse_from([
+            "bench",
+            "--entry",
+            "solve.py",
+            "--decompose",
+            "--sandbox",
+            "docker",
+        ])
+        .expect("parse docker decompose");
+        let err = run_decompose(&cli.bench).expect_err("docker decompose should fail");
+        assert!(err.to_string().contains("--sandbox local"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn run_decompose_measures_temp_python_script_and_formats_outputs() {
+        let script = std::env::temp_dir().join(format!("evolve-cli-bench-decomp-{}.py", uuid::Uuid::now_v7().simple()));
+        fs::write(
+            &script,
+            "import math\n\ndef compute():\n    return sum(math.sqrt(i) for i in range(10000))\n\ncompute()\n",
+        )
+        .expect("write temp script");
+        let _guard = TempFileGuard(script.clone());
+
+        let cli = TestBenchCli::try_parse_from([
+            "bench",
+            "--entry",
+            &script.to_string_lossy(),
+            "--decompose",
+            "--repeats",
+            "2",
+            "--timeout-secs",
+            "10",
+            "--json",
+        ])
+        .expect("parse args");
+        let report = run_decompose(&cli.bench).expect("decompose temp script");
+        assert!(report.null_entry_ms >= 0.0 && report.null_entry_ms.is_finite());
+        assert!(report.imports_only_ms >= 0.0 && report.imports_only_ms.is_finite());
+        assert!(report.compile_load_ms >= 0.0 && report.compile_load_ms.is_finite());
+        assert!(report.full_solve_ms >= 0.0 && report.full_solve_ms.is_finite());
+        assert!((0.0..=100.0).contains(&report.compile_tax_pct));
+
+        let json = serde_json::to_value(&report).expect("serialize report");
+        for key in ["null_entry_ms", "imports_only_ms", "compile_load_ms", "full_solve_ms", "compile_tax_pct", "notes"] {
+            assert!(json.get(key).is_some(), "missing json key {key}: {json}");
+        }
+
+        let table = format_decompose_table(&script, &report);
+        for label in ["null_entry_ms", "imports_only_ms", "compile_load_ms", "full_solve_ms", "compile_tax_pct", "notes"] {
+            assert!(table.contains(label), "missing label {label} in table:\n{table}");
+        }
+    }
 }

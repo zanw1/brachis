@@ -9,7 +9,7 @@ pub mod python_bridge;
 pub mod sandbox;
 pub mod timing;
 pub mod yardstick;
-pub use docker::{DockerEvalConfig, DockerEvaluator, docker_available};
+pub use docker::{DockerEvalConfig, DockerEvaluator, docker_available, docker_available_async};
 pub use gates::{
     CompositeGate, EProcessStep, FixedSampleWelch, HardScalarRatchet, InfoClockEProcess,
     MannWhitneyResult, MannWhitneyUGate, NullModelAblationGate, StatisticalPromoteGate,
@@ -29,7 +29,8 @@ pub use protocol::{JsonProtocolEvaluator, ProtocolRequest, ProtocolResponse};
 pub use python_bridge::{PYTHON_BRIDGE_SCRIPT, PythonBridgeEvaluator};
 pub use sandbox::{SandboxProfile, query_process_memory_bytes, render_sbpl_profile, seatbelt_available, wrap_command};
 pub use timing::{
-    BoundedTimingRunner, NullCalibrator, ProcessSpec, RlimitConfig, TimedOutput,
-    measure_null_entry_us, normalize_max_rss_bytes, run_timed_process_blocking, rusage_cpu_us,
+    BoundedTimingRunner, DecomposeReport, NullCalibrator, ProcessSpec, RlimitConfig, TimedOutput,
+    decompose_python_script, measure_null_entry_us, normalize_max_rss_bytes,
+    run_timed_process_blocking, rusage_cpu_us,
 };
 pub use yardstick::{YardstickEntry, YardstickRegistry, kendall_tau_b, spearman_rho};

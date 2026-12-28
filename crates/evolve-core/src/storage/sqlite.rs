@@ -13,7 +13,8 @@ use crate::config::EvolutionConfig;
 use crate::error::{EvolveError, Result};
 use crate::model::{
     CandidateId, EvalReport, EvalStatus, EvalTier, GitOid, InsightSnapshot, IslandId,
-    PopulationDescriptor, Program, RunId, StrategyPolicy, TpeTrial, VariationOpKind, WindowMetrics,
+    ParadigmAttempt, ParadigmStatus, PopulationDescriptor, Program, RunId, SearchMode,
+    StrategyPolicy, TpeTrial, VariationOpKind, WindowMetrics,
 };
 use crate::storage::blobs::{BlobStore, EXTERNALIZE_THRESHOLD_BYTES};
 
@@ -49,6 +50,10 @@ pub struct CandidateQuery {
     pub min_score: Option<f64>,
     pub variation_op: Option<VariationOpKind>,
     pub text_contains: Option<String>,
+    #[serde(default)]
+    pub include_non_accepted: bool,
+    #[serde(default)]
+    pub order_by_recent: bool,
     pub limit: usize,
     pub offset: usize,
 }
@@ -110,8 +115,59 @@ pub struct BanditStateRow { pub name: String, pub state: serde_json::Value, pub 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyHistoryRow { pub policy: StrategyPolicy, pub window: Option<WindowMetrics>, pub created_at: DateTime<Utc> }
 
-/// SQLite persistence store backing the 10-table `evolve-rs` schema.
-pub struct SqliteStore { conn: Connection }
+/// Persisted v0.2 structured candidate payload (externalized to `BlobStore` when >64 KB).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CandidatePayload {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    candidate_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entrypoint_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paradigm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_mode: Option<SearchMode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    phase_breakdown_ms: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compile_tax_ms: Option<f64>,
+}
+
+impl CandidatePayload {
+    fn from_program(p: &Program) -> Option<Self> {
+        let phase_breakdown_ms = p
+            .eval_report
+            .as_ref()
+            .map(|r| r.measurements.phase_breakdown_ms.clone())
+            .unwrap_or_default();
+        let compile_tax_ms = p.eval_report.as_ref().and_then(|r| r.measurements.compile_tax_ms);
+        if p.candidate_files.is_empty()
+            && p.entrypoint_path.is_none()
+            && p.paradigm.is_none()
+            && p.search_mode.is_none()
+            && phase_breakdown_ms.is_empty()
+            && compile_tax_ms.is_none()
+        {
+            None
+        } else {
+            Some(Self {
+                candidate_files: p.candidate_files.clone(),
+                entrypoint_path: p.entrypoint_path.clone(),
+                paradigm: p.paradigm.clone(),
+                search_mode: p.search_mode,
+                phase_breakdown_ms,
+                compile_tax_ms,
+            })
+        }
+    }
+}
+
+/// SQLite persistence store backing the `evolve-rs` schema (incl. `paradigm_ledger`).
+pub struct SqliteStore {
+    conn: Connection,
+    has_accepted_col: bool,
+    has_payload_cols: bool,
+    has_paradigm_table: bool,
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, name TEXT, preset TEXT NOT NULL, status TEXT NOT NULL, config_json TEXT NOT NULL, workspace_dir TEXT NOT NULL, baseline_score REAL, best_score REAL, best_candidate_id TEXT, iteration INTEGER NOT NULL DEFAULT 0, max_iterations INTEGER NOT NULL, total_evaluations INTEGER NOT NULL DEFAULT 0, accepted_count INTEGER NOT NULL DEFAULT 0, rejected_count INTEGER NOT NULL DEFAULT 0, stagnation_steps INTEGER NOT NULL DEFAULT 0, total_cost_usd REAL NOT NULL DEFAULT 0.0, git_accepted_oid TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -124,6 +180,7 @@ CREATE TABLE IF NOT EXISTS bandit_states (run_id TEXT NOT NULL REFERENCES runs(i
 CREATE TABLE IF NOT EXISTS insights (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, iteration INTEGER NOT NULL, summary TEXT NOT NULL, recommendations_json TEXT NOT NULL DEFAULT '[]', avoid_patterns_json TEXT NOT NULL DEFAULT '[]', promising_patterns_json TEXT NOT NULL DEFAULT '[]', short_term_notes_json TEXT NOT NULL DEFAULT '[]', long_term_notes_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tpe_trials (run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, trial_id INTEGER NOT NULL, params_json TEXT NOT NULL, score REAL, state TEXT NOT NULL, candidate_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY (run_id, trial_id));
 CREATE TABLE IF NOT EXISTS strategy_history (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, strategy_id TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL, score REAL, policy_json TEXT NOT NULL, window_json TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS paradigm_ledger (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, paradigm TEXT NOT NULL, search_mode TEXT, hypothesis TEXT NOT NULL, candidate_id TEXT, status TEXT NOT NULL, baseline_score REAL, achieved_score REAL, bottleneck_delta TEXT, failure_reason TEXT, evidence_summary TEXT, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_runs_updated_at ON runs(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_candidates_run_score ON candidates(run_id, primary_score DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_candidates_run_island_score ON candidates(run_id, island_id, primary_score DESC, created_at DESC);
@@ -140,10 +197,13 @@ CREATE INDEX IF NOT EXISTS idx_pareto_run_type ON pareto_frontier(run_id, fronti
 CREATE INDEX IF NOT EXISTS idx_insights_run_iter ON insights(run_id, iteration DESC);
 CREATE INDEX IF NOT EXISTS idx_tpe_trials_run_state_score ON tpe_trials(run_id, state, score DESC);
 CREATE INDEX IF NOT EXISTS idx_strategy_run_version ON strategy_history(run_id, version DESC);
+CREATE INDEX IF NOT EXISTS idx_paradigm_ledger_run_time ON paradigm_ledger(run_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_paradigm_ledger_run_status ON paradigm_ledger(run_id, status, created_at DESC);
 "#;
 
 const RUN_COLS: &str = "id, name, preset, status, config_json, workspace_dir, baseline_score, best_score, best_candidate_id, iteration, max_iterations, total_evaluations, accepted_count, rejected_count, stagnation_steps, total_cost_usd, git_accepted_oid, created_at, updated_at";
 const CAND_COLS: &str = "id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, metrics_json, features_json, eval_report_json, variation_op, migrant, offspring_count, metadata_json, created_at";
+const CAND_COLS_V2: &str = "id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, metrics_json, features_json, eval_report_json, variation_op, migrant, offspring_count, metadata_json, created_at, candidate_payload_json, candidate_payload_blob_hash";
 const WRITE_PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -64000; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;";
 const READ_PRAGMAS: &str = "PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -64000; PRAGMA busy_timeout = 5000;";
 
@@ -152,7 +212,12 @@ impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?; }
-        let store = Self { conn: Connection::open(path)? };
+        let store = Self {
+            conn: Connection::open(path)?,
+            has_accepted_col: false,
+            has_payload_cols: false,
+            has_paradigm_table: false,
+        };
         store.init_write()
     }
 
@@ -161,17 +226,44 @@ impl SqliteStore {
         let conn = Connection::open_with_flags(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(READ_PRAGMAS)?;
-        Ok(Self { conn })
+        let (has_accepted_col, has_payload_cols) = inspect_candidate_cols(&conn)?;
+        let has_paradigm_table = table_exists(&conn, "paradigm_ledger")?;
+        Ok(Self { conn, has_accepted_col, has_payload_cols, has_paradigm_table })
     }
 
     /// Opens an in-memory SQLite store initialized with the full schema (for tests).
-    pub fn open_in_memory() -> Result<Self> { Self { conn: Connection::open_in_memory()? }.init_write() }
+    pub fn open_in_memory() -> Result<Self> {
+        Self {
+            conn: Connection::open_in_memory()?,
+            has_accepted_col: false,
+            has_payload_cols: false,
+            has_paradigm_table: false,
+        }
+        .init_write()
+    }
 
-    fn init_write(self) -> Result<Self> {
+    fn init_write(mut self) -> Result<Self> {
         self.conn.set_prepared_statement_cache_capacity(64);
         self.conn.execute_batch(WRITE_PRAGMAS)?;
         self.conn.execute_batch(SCHEMA_SQL)?;
+        let (has_accepted, has_payload_json, has_payload_blob) = inspect_candidate_col_flags(&self.conn)?;
+        if !has_accepted {
+            self.conn.execute("ALTER TABLE candidates ADD COLUMN accepted INTEGER", [])?;
+        }
+        if !has_payload_json {
+            self.conn.execute("ALTER TABLE candidates ADD COLUMN candidate_payload_json TEXT", [])?;
+        }
+        if !has_payload_blob {
+            self.conn.execute("ALTER TABLE candidates ADD COLUMN candidate_payload_blob_hash TEXT", [])?;
+        }
+        self.has_accepted_col = true;
+        self.has_payload_cols = true;
+        self.has_paradigm_table = true;
         Ok(self)
+    }
+
+    fn cand_cols(&self) -> &'static str {
+        if self.has_payload_cols { CAND_COLS_V2 } else { CAND_COLS }
     }
 
     /// Borrows the underlying `rusqlite::Connection`.
@@ -224,17 +316,36 @@ impl SqliteStore {
         self.query_vec(&format!("SELECT {RUN_COLS} FROM runs ORDER BY updated_at DESC LIMIT ?1"), params![limit.max(1) as i64], parse_run_row)
     }
 
-    /// Upserts a candidate program, optionally externalizing large source code into `blobs`.
+    /// Upserts a candidate program, optionally externalizing large source code and payload JSON into `blobs`.
     pub fn upsert_candidate(&self, p: &Program, blobs: Option<&BlobStore>) -> Result<()> {
         let (inline, blob_hash) = match blobs { Some(s) => s.maybe_externalize_str(&p.code)?, None => (Some(p.code.clone()), None) };
+        let (payload_inline, payload_blob_hash) = match CandidatePayload::from_program(p) {
+            Some(payload) => {
+                let raw = serde_json::to_string(&payload)?;
+                match blobs {
+                    Some(s) => s.maybe_externalize_str(&raw)?,
+                    None => (Some(raw), None),
+                }
+            }
+            None => (None, None),
+        };
         let variation_op = p.variation_op.map(enum_to_str).transpose()?;
         let primary_score = p.eval_report.as_ref().and_then(|r| r.primary_score)
             .or_else(|| p.metrics.get("combined_score").copied()).or_else(|| p.metrics.get("score").copied());
         let status = match &p.eval_report { Some(r) => enum_to_str(r.status)?, None => "pending".to_owned() };
+        let accepted_col: Option<i64> = p
+            .metadata
+            .get("accepted")
+            .and_then(serde_json::Value::as_bool)
+            .map(i64::from)
+            .or(match status.as_str() {
+                "failed" | "rejected" | "timed_out" | "error" => Some(0),
+                _ => None,
+            });
         self.exec_cached(
-            "INSERT INTO candidates (id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, primary_score, metrics_json, features_json, eval_report_json, variation_op, status, migrant, offspring_count, metadata_json, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
-             ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, secondary_parents_json=excluded.secondary_parents_json, island_id=excluded.island_id, generation=excluded.generation, iteration_found=excluded.iteration_found, code=excluded.code, code_blob_hash=excluded.code_blob_hash, language=excluded.language, code_hash=excluded.code_hash, git_oid=excluded.git_oid, primary_score=excluded.primary_score, metrics_json=excluded.metrics_json, features_json=excluded.features_json, eval_report_json=excluded.eval_report_json, variation_op=excluded.variation_op, status=excluded.status, migrant=excluded.migrant, offspring_count=excluded.offspring_count, metadata_json=excluded.metadata_json",
+            "INSERT INTO candidates (id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, primary_score, metrics_json, features_json, eval_report_json, variation_op, status, accepted, migrant, offspring_count, metadata_json, candidate_payload_json, candidate_payload_blob_hash, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+             ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, secondary_parents_json=excluded.secondary_parents_json, island_id=excluded.island_id, generation=excluded.generation, iteration_found=excluded.iteration_found, code=excluded.code, code_blob_hash=excluded.code_blob_hash, language=excluded.language, code_hash=excluded.code_hash, git_oid=excluded.git_oid, primary_score=excluded.primary_score, metrics_json=excluded.metrics_json, features_json=excluded.features_json, eval_report_json=excluded.eval_report_json, variation_op=excluded.variation_op, status=excluded.status, accepted=excluded.accepted, migrant=excluded.migrant, offspring_count=excluded.offspring_count, metadata_json=excluded.metadata_json, candidate_payload_json=excluded.candidate_payload_json, candidate_payload_blob_hash=excluded.candidate_payload_blob_hash",
             params![
                 p.id.to_string(), p.run_id.as_str(), p.parent_id.map(|c| c.to_string()),
                 serde_json::to_string(&p.secondary_parent_ids)?, p.island_id.index() as i64,
@@ -242,28 +353,42 @@ impl SqliteStore {
                 p.code_hash, p.git_oid.as_ref().map(GitOid::as_str), primary_score,
                 serde_json::to_string(&p.metrics)?, serde_json::to_string(&p.features)?,
                 p.eval_report.as_ref().map(serde_json::to_string).transpose()?, variation_op,
-                status, i64::from(p.migrant), p.offspring_count as i64,
-                serde_json::to_string(&p.metadata)?, p.created_at.to_rfc3339(),
+                status, accepted_col, i64::from(p.migrant), p.offspring_count as i64,
+                serde_json::to_string(&p.metadata)?, payload_inline, payload_blob_hash,
+                p.created_at.to_rfc3339(),
             ],
         )
     }
 
-    /// Reads a candidate program by ID, hydrating externalized source code if `blobs` is supplied.
+    /// Reads a candidate program by ID, hydrating externalized source code and payload JSON if `blobs` is supplied.
     pub fn get_candidate(&self, id: CandidateId, blobs: Option<&BlobStore>) -> Result<Option<Program>> {
-        self.query_opt(&format!("SELECT {CAND_COLS} FROM candidates WHERE id = ?1"), params![id.to_string()], |r| parse_candidate_row(r, blobs))
+        let cols = self.cand_cols();
+        let has_payload = self.has_payload_cols;
+        self.query_opt(&format!("SELECT {cols} FROM candidates WHERE id = ?1"), params![id.to_string()], |r| parse_candidate_row(r, blobs, has_payload))
     }
 
     /// Returns all candidates for a run ordered by `iteration_found ASC, created_at ASC`.
     pub fn list_candidates_for_run(&self, run_id: &RunId, blobs: Option<&BlobStore>) -> Result<Vec<Program>> {
-        self.query_vec(&format!("SELECT {CAND_COLS} FROM candidates WHERE run_id = ?1 ORDER BY iteration_found ASC, created_at ASC"), params![run_id.as_str()], |r| parse_candidate_row(r, blobs))
+        let cols = self.cand_cols();
+        let has_payload = self.has_payload_cols;
+        self.query_vec(&format!("SELECT {cols} FROM candidates WHERE run_id = ?1 ORDER BY iteration_found ASC, created_at ASC"), params![run_id.as_str()], |r| parse_candidate_row(r, blobs, has_payload))
     }
 
-    /// Queries candidates with SQL-pushed island, status, score, operator, and substring filters.
+    /// Queries candidates with SQL-pushed island, status, non-accepted, score, operator, substring, and ordering filters.
     pub fn search_candidates(&self, run_id: &RunId, q: &CandidateQuery, blobs: Option<&BlobStore>) -> Result<Vec<Program>> {
-        let mut sql = format!("SELECT {CAND_COLS} FROM candidates WHERE run_id = ?");
+        let cols = self.cand_cols();
+        let has_payload = self.has_payload_cols;
+        let mut sql = format!("SELECT {cols} FROM candidates WHERE run_id = ?");
         let mut binds = vec![SqlVal::Text(run_id.as_str().to_owned())];
         if let Some(isl) = q.island_id { sql.push_str(" AND island_id = ?"); binds.push(SqlVal::Integer(isl.index() as i64)); }
         if let Some(st) = q.status { sql.push_str(" AND status = ?"); binds.push(SqlVal::Text(enum_to_str(st)?)); }
+        if q.include_non_accepted {
+            if self.has_accepted_col {
+                sql.push_str(" AND (status IN ('failed','rejected','timed_out','error') OR accepted = 0)");
+            } else {
+                sql.push_str(" AND status IN ('failed','rejected','timed_out','error')");
+            }
+        }
         if let Some(ms) = q.min_score { sql.push_str(" AND primary_score >= ?"); binds.push(SqlVal::Real(ms)); }
         if let Some(op) = q.variation_op { sql.push_str(" AND variation_op = ?"); binds.push(SqlVal::Text(enum_to_str(op)?)); }
         if let Some(needle) = &q.text_contains && !needle.is_empty() {
@@ -272,11 +397,15 @@ impl SqliteStore {
             binds.push(SqlVal::Text(pat.clone()));
             binds.push(SqlVal::Text(pat));
         }
-        // SQLite sorts NULLs last under DESC, matching COALESCE(primary_score, -1e308) while preserving index order.
-        sql.push_str(" ORDER BY primary_score DESC, created_at DESC LIMIT ? OFFSET ?");
+        if q.order_by_recent {
+            sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
+        } else {
+            // SQLite sorts NULLs last under DESC, matching COALESCE(primary_score, -1e308) while preserving index order.
+            sql.push_str(" ORDER BY primary_score DESC, created_at DESC LIMIT ? OFFSET ?");
+        }
         binds.push(SqlVal::Integer(if q.limit == 0 { 50 } else { q.limit } as i64));
         binds.push(SqlVal::Integer(q.offset as i64));
-        self.query_vec(&sql, params_from_iter(binds), |r| parse_candidate_row(r, blobs))
+        self.query_vec(&sql, params_from_iter(binds), |r| parse_candidate_row(r, blobs, has_payload))
     }
 
     /// Inserts an evaluation measurement row, externalizing oversized evidence JSON when `blobs` is supplied.
@@ -494,6 +623,58 @@ impl SqliteStore {
         )
     }
 
+    /// Inserts or updates a forensic paradigm attempt in `paradigm_ledger`.
+    pub fn insert_paradigm_attempt(&self, run_id: &RunId, attempt: &ParadigmAttempt) -> Result<()> {
+        let search_mode = attempt.search_mode.map(enum_to_str).transpose()?;
+        let status = enum_to_str(attempt.status)?;
+        self.exec_cached(
+            "INSERT INTO paradigm_ledger (id, run_id, paradigm, search_mode, hypothesis, candidate_id, status, baseline_score, achieved_score, bottleneck_delta, failure_reason, evidence_summary, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET paradigm=excluded.paradigm, search_mode=excluded.search_mode, hypothesis=excluded.hypothesis, candidate_id=excluded.candidate_id, status=excluded.status, baseline_score=excluded.baseline_score, achieved_score=excluded.achieved_score, bottleneck_delta=excluded.bottleneck_delta, failure_reason=excluded.failure_reason, evidence_summary=excluded.evidence_summary, created_at=excluded.created_at",
+            params![
+                attempt.id,
+                run_id.as_str(),
+                attempt.paradigm,
+                search_mode,
+                attempt.hypothesis,
+                attempt.candidate_id,
+                status,
+                attempt.baseline_score,
+                attempt.achieved_score,
+                attempt.bottleneck_delta,
+                attempt.failure_reason,
+                attempt.evidence_summary,
+                attempt.created_at.to_rfc3339(),
+            ],
+        )
+    }
+
+    /// Lists paradigm attempts for `run_id` ordered newest first, bounded by `limit`.
+    pub fn list_paradigm_attempts(&self, run_id: &RunId, limit: usize) -> Result<Vec<ParadigmAttempt>> {
+        if !self.has_paradigm_table || limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.query_vec(
+            "SELECT id, run_id, paradigm, search_mode, hypothesis, candidate_id, status, baseline_score, achieved_score, bottleneck_delta, failure_reason, evidence_summary, created_at
+             FROM paradigm_ledger WHERE run_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+            params![run_id.as_str(), limit as i64],
+            parse_paradigm_row,
+        )
+    }
+
+    /// Lists refuted or abandoned paradigm attempts (Dead-End Ledger) newest first.
+    pub fn list_dead_ends(&self, run_id: &RunId, limit: usize) -> Result<Vec<ParadigmAttempt>> {
+        if !self.has_paradigm_table || limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.query_vec(
+            "SELECT id, run_id, paradigm, search_mode, hypothesis, candidate_id, status, baseline_score, achieved_score, bottleneck_delta, failure_reason, evidence_summary, created_at
+             FROM paradigm_ledger WHERE run_id = ?1 AND status IN ('refuted','abandoned') ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+            params![run_id.as_str(), limit as i64],
+            parse_paradigm_row,
+        )
+    }
+
     /// Returns core table names sorted alphabetically (useful for diagnostics and tests).
     pub fn table_names(&self) -> Result<Vec<String>> {
         self.query_vec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name", [], |r| r.get(0))
@@ -514,12 +695,34 @@ fn parse_run_row(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     })
 }
 
-fn parse_candidate_row(r: &Row<'_>, blobs: Option<&BlobStore>) -> rusqlite::Result<Program> {
+fn parse_candidate_row(r: &Row<'_>, blobs: Option<&BlobStore>, has_payload_cols: bool) -> rusqlite::Result<Program> {
     let code = match (col_opt_str(r, 7)?, col_opt_str(r, 8)?, blobs) {
         (Some(s), _, _) => s.to_owned(),
         (None, Some(h), Some(b)) => b.get_str(h).map_err(|e| sql_err(8, std::io::Error::other(e.to_string())))?,
         _ => String::new(),
     };
+    let payload: CandidatePayload = if has_payload_cols {
+        let raw = match (col_opt_str(r, 20)?, col_opt_str(r, 21)?, blobs) {
+            (Some(s), _, _) => Some(s.to_owned()),
+            (None, Some(h), Some(b)) => Some(b.get_str(h).map_err(|e| sql_err(21, std::io::Error::other(e.to_string())))?),
+            _ => None,
+        };
+        match raw {
+            Some(s) if !s.is_empty() => serde_json::from_str(&s).map_err(|e| sql_err(20, e))?,
+            _ => CandidatePayload::default(),
+        }
+    } else {
+        CandidatePayload::default()
+    };
+    let mut eval_report: Option<EvalReport> = col_opt_str(r, 14)?.map(serde_json::from_str).transpose().map_err(|e| sql_err(14, e))?;
+    if let Some(ref mut rep) = eval_report {
+        if rep.measurements.phase_breakdown_ms.is_empty() && !payload.phase_breakdown_ms.is_empty() {
+            rep.measurements.phase_breakdown_ms = payload.phase_breakdown_ms;
+        }
+        if rep.measurements.compile_tax_ms.is_none() && payload.compile_tax_ms.is_some() {
+            rep.measurements.compile_tax_ms = payload.compile_tax_ms;
+        }
+    }
     Ok(Program {
         id: parse_cid_sql(col_str(r, 0)?, 0)?, run_id: RunId(r.get(1)?),
         parent_id: col_opt_str(r, 2)?.map(|s| parse_cid_sql(s, 2)).transpose()?,
@@ -529,11 +732,65 @@ fn parse_candidate_row(r: &Row<'_>, blobs: Option<&BlobStore>) -> rusqlite::Resu
         code, language: r.get(9)?, code_hash: r.get(10)?,
         git_oid: r.get::<_, Option<String>>(11)?.map(GitOid::new),
         metrics: json_map_sql(col_str(r, 12)?, 12)?, features: json_map_sql(col_str(r, 13)?, 13)?,
-        eval_report: col_opt_str(r, 14)?.map(serde_json::from_str).transpose().map_err(|e| sql_err(14, e))?,
+        eval_report,
         variation_op: col_opt_str(r, 15)?.map(|s| enum_from_sql(s, 15)).transpose()?,
         migrant: r.get::<_, i64>(16)? != 0, offspring_count: r.get::<_, i64>(17)? as u64,
+        candidate_files: payload.candidate_files,
+        entrypoint_path: payload.entrypoint_path,
+        paradigm: payload.paradigm,
+        search_mode: payload.search_mode,
         metadata: json_map_sql(col_str(r, 18)?, 18)?, created_at: parse_dt_sql(col_str(r, 19)?, 19)?,
     })
+}
+
+fn parse_paradigm_row(r: &Row<'_>) -> rusqlite::Result<ParadigmAttempt> {
+    Ok(ParadigmAttempt {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        paradigm: r.get(2)?,
+        search_mode: col_opt_str(r, 3)?.map(|s| enum_from_sql::<SearchMode>(s, 3)).transpose()?,
+        hypothesis: r.get(4)?,
+        candidate_id: r.get(5)?,
+        status: enum_from_sql::<ParadigmStatus>(col_str(r, 6)?, 6)?,
+        baseline_score: r.get(7)?,
+        achieved_score: r.get(8)?,
+        bottleneck_delta: r.get(9)?,
+        failure_reason: r.get(10)?,
+        evidence_summary: r.get(11)?,
+        created_at: parse_dt_sql(col_str(r, 12)?, 12)?,
+    })
+}
+
+fn inspect_candidate_col_flags(conn: &Connection) -> Result<(bool, bool, bool)> {
+    let mut stmt = conn.prepare("PRAGMA table_info(candidates)")?;
+    let mut rows = stmt.query([])?;
+    let (mut accepted, mut pjson, mut pblob) = (false, false, false);
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        match name.as_str() {
+            "accepted" => accepted = true,
+            "candidate_payload_json" => pjson = true,
+            "candidate_payload_blob_hash" => pblob = true,
+            _ => {}
+        }
+    }
+    Ok((accepted, pjson, pblob))
+}
+
+fn inspect_candidate_cols(conn: &Connection) -> Result<(bool, bool)> {
+    let (accepted, pjson, pblob) = inspect_candidate_col_flags(conn)?;
+    Ok((accepted, pjson && pblob))
+}
+
+fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name = ?1",
+            params![table_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 fn sql_err(col: usize, e: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {

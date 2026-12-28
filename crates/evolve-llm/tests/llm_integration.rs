@@ -701,6 +701,10 @@ fn seed_baseline(run_id: &RunId) -> Program {
         variation_op: Some(VariationOpKind::Seed),
         migrant: false,
         offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -1051,7 +1055,8 @@ async fn wired_mechanisms_gepa_template_hotspots_mcts_align_and_evox_validation(
         island_id: IslandId::new(0), variation_op: VariationOpKind::Seed,
         proposed_code: "def solve():\n    return 0\n".to_owned(), diff_patch: None,
         rationale: Some("seed".to_owned()), thought: None, model: None,
-        cost_usd: Some(0.0), latency_ms: Some(0), tpe_trial: None, metadata: BTreeMap::new(),
+        cost_usd: Some(0.0), latency_ms: Some(0), tpe_trial: None,
+        candidate_files: BTreeMap::new(), entrypoint_path: None, paradigm: None, search_mode: None, metadata: BTreeMap::new(),
     };
     let _ = engine.evaluate_and_commit(seed, None).await.expect("seed commit");
     let refl = Arc::new(LlmMetaReflector::new(provider.clone(), "gpt-4.1-mini", MetaReflectionMode::Shinka3Stage, 3));
@@ -1179,6 +1184,10 @@ def evaluate(path):
         cost_usd: None,
         latency_ms: None,
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     };
     let sandbox = SandboxHandle {
@@ -1370,6 +1379,10 @@ async fn run_engine_halts_cleanly_on_target_score_without_spinning() {
                 cost_usd: Some(0.0),
                 latency_ms: Some(1),
                 tpe_trial: None,
+                candidate_files: BTreeMap::new(),
+                entrypoint_path: None,
+                paradigm: None,
+                search_mode: None,
                 metadata: BTreeMap::new(),
             })
         }
@@ -1403,6 +1416,10 @@ async fn run_engine_halts_cleanly_on_target_score_without_spinning() {
         cost_usd: Some(0.0),
         latency_ms: Some(0),
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     };
     let _ = engine.evaluate_and_commit(seed, None).await.expect("seed");

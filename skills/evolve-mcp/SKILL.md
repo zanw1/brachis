@@ -1,51 +1,45 @@
 ---
 name: evolve-mcp
-description: Drive the Workspace-First evolve-mcp server (19 tools, 5 evolve:// resources, 3 prompts) to optimize algorithms and code with native workspace edits, statistical gates, and bounded <400-token context discipline.
+description: Drive the 21-tool evolve-mcp server (7 evolve:// resources, 3 prompts) with diagnostic-first 4-phase search, multi-file staging, and <400-token context discipline.
 ---
 
 # evolve-mcp
 
-Use `evolve-mcp` as a **Workspace-First** evolutionary optimization backend. Edit candidate source files natively in your workspace; let the server manage archives, diffs, profiler hotspots, TPE parameter hints, and SQLite/JSONL lineage.
-
-## Quick Setup
+Workspace-First optimization backend: edit files natively; the server tracks archives, diffs, compile-tax breakdowns, dead-end paradigms, TPE trials, and SQLite/JSONL lineage.
 
 ```bash
-evolve init-skills --target all --scope global   # installs evolve-mcp + prints client snippets
-evolve mcp --transport stdio --state-dir .evolve # stdio (stdout = JSON-RPC only, logs = stderr)
-evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui  # Streamable HTTP /mcp + live UI
+evolve init-skills --target all --scope global
+evolve mcp --transport stdio --state-dir .evolve            # stdout = JSON-RPC only
+evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui # /mcp + EN/中文 UI
 ```
 
-## Core 8-Tool Workspace-First Loop
+## 4-Phase Diagnostic-First Workflow
 
-1. `evolve_run_init` — register a run (`workspace_dir`, `run_name`, `preset`, `initial_program_path`, `num_islands`) without modifying workspace files.
-2. `evolve_next_task` — fetch metadata-only parent, up to 2 inspirations, Top-3 profiler hotspots, up to 5 recent failures, and optional TPE trial (`include_tpe: true`).
-3. Edit candidate files directly with your native file editor (never pass full code blobs into `evolve_run_init`).
-4. `evolve_evaluate` — hash, diff, execute evaluator + profiler, and commit `candidate_paths` (`parent_id`, `hypothesis`; set `async_mode: true` for long runs).
-5. `evolve_eval_poll` — poll or cancel an async `job_id` / SEP-2663 `task_id`.
-6. `evolve_tpe_suggest` — request hyperparameter trials (TPE / Sobol / CMA-ES / NSGA-II) for tunable constants without mutating files.
-7. `evolve_status` / `evolve_search_archive` — inspect compact run snapshots or paginated archive metadata (`limit` default `5`, max `20`).
-8. `evolve_handoff_brief` — emit a stateless 1–2 KB Fork-and-Flush Markdown brief after stagnation (e.g., 5 non-improving evaluations) to resume in a fresh context.
+- **Phase 0 — Diagnose** (no premature `include_tpe: true`): call `evolve_probe(mode="decompose")` (or inspect `phase_breakdown_ms`) before mutating. Quantify `null_entry_ms`, `imports_only_ms`, `compile_load_ms`, `full_solve_ms`, and Amdahl `%`.
+- **Phase 1 — Architectural & Algorithmic Search**: configure `sandbox_mode: "trusted_host"` (Docker-backed harnesses) or `"docker"` (native hardened container); pass co-evolving files in `candidate_paths` (MCP default `max_code_length: 262144`, `0` = unlimited). Honor `evolve_next_task.search_mode` (`diagnose`, `architectural_pivot`, `structural_refactor`, `merge_specialists`, `local_tune`). Log refuted ideas via `evolve_record_insight` or `evolve_probe(mode="record_only")`.
+- **Phase 2 — Specialist Synthesis**: when `specialist_pairs` win disjoint buckets, synthesize adaptive dispatch or merge.
+- **Phase 3 — Late-Stage Tuning**: only after entering `local_tune`, tune `EVOLVE-PARAM(...)` via closed-loop `evolve_tpe_suggest` -> `evolve_evaluate(tpe_trial_id=...)`.
 
-## 11 OpenEvolve-Compatible Tools
+## Tools (21)
 
-`evolve_init`, `evolve_resume`, `evolve_propose`, `evolve_commit`, `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_best`, `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`. (`evolve_status` serves both `run_id` and `session_id`.)
+- **Core (8)**: `evolve_run_init`, `evolve_next_task`, `evolve_evaluate`, `evolve_eval_poll`, `evolve_tpe_suggest`, `evolve_status`, `evolve_search_archive`, `evolve_handoff_brief`.
+- **Search-Intelligence (2)**: `evolve_probe`, `evolve_record_insight`.
+- **OpenEvolve-Compat (11)**: `evolve_init`, `evolve_resume`, `evolve_propose`, `evolve_commit`, `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_best`, `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`.
 
-## Progressive `evolve://` Resources & 3 Prompts
+## Resources (7 `evolve://`) & Prompts (3)
 
-Never dump full files or logs into context. Follow `resource_link` URIs and slice lines lazily:
+Slice lazily via `resource_link` URIs:
+- `evolve://runs/{run_id}/summary` · `.../programs/{id}/source{?lines}` (`?lines=40-90`)
+- `.../programs/{id}/diff` · `.../profile` · `.../log` · `.../artifacts`
+- `evolve://docs/evaluator-contract`
 
-- `evolve://runs/{run_id}/summary` — compact JSON snapshot
-- `evolve://runs/{run_id}/programs/{id}/source{?lines}` — 1-indexed inclusive slice (e.g. `?lines=40-90`)
-- `evolve://runs/{run_id}/programs/{id}/diff` — unified diff vs parent
-- `evolve://runs/{run_id}/programs/{id}/profile` — profiler hotspot report
-- `evolve://runs/{run_id}/programs/{id}/log` — stdout/stderr/traceback log
+Prompts: `evolve_loop`, `evolve_postmortem`, `evolve_flush_restart`.
 
-Built-in MCP prompts: `evolve_loop` (`run_id`, optional `goal`), `evolve_postmortem` (`run_id`, optional `program_id`), `evolve_flush_restart` (`run_id`).
+## Python Evaluator Contract
 
-## Operating Rules
+Set `evaluator_path` in `evolve_run_init` (auto-evaluates seed if `seed_metrics` omitted). Define `evaluate(program_path)` or `evaluate_stage1..3(program_path)`. Env vars: `EVOLVE_CANDIDATE_DIR`, `EVOLVE_CANDIDATE_FILES`, `EVOLVE_WORKSPACE_DIR`. Return keys: `combined_score`, `per_task_scores` / `case_scores` / `bucket_scores`, `timing_ms` / `phase_breakdown_ms`, `compile_load_ms`, `hotspots`, `samples`, `null_model_delta`, `error`, `artifacts`. Spec: `evolve://docs/evaluator-contract`.
 
-- **<400-token discipline**: keep tool calls minimal; request `?lines=start-end` only for lines you plan to inspect or edit.
-- **Zero-secret input guard**: never pass API keys, tokens, or credentials in tool arguments (`evolve_run_init`, `evolve_evaluate`, `evolve_init`, `evolve_commit` reject secret-like keys).
-- **Clean stdio transport**: in `stdio` mode, `stdout` is strictly JSON-RPC frames; keep `EVOLVE_LOG` diagnostics on `stderr`.
-- **CLI checks**: run `evolve bench --entry <file> --warmup 1 --repeats 5 --null-repeats 3` for wait4 net-CPU timing, or `evolve tune <target> --eval-cmd <cmd> --algo tpe --trials 30` for constant sweeps.
-- **Fork-and-Flush**: on stagnation, call `evolve_handoff_brief`, open a fresh context, and continue strictly from persisted run state.
+## Rules
+
+- Keep calls `<400` tokens (`?lines=start-end`); no secrets in tool args; `EVOLVE_LOG` to `stderr` in `stdio` mode.
+- CLI: `evolve bench --decompose` for 4-phase timing. On stagnation: `evolve_handoff_brief` + fresh context (Fork-and-Flush).

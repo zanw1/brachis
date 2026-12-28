@@ -230,6 +230,10 @@ mod tests {
             variation_op: None,
             migrant: false,
             offspring_count: 0,
+            candidate_files: BTreeMap::new(),
+            entrypoint_path: None,
+            paradigm: None,
+            search_mode: None,
             metadata: BTreeMap::new(),
             created_at: Utc::now(),
         }

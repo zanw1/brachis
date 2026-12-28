@@ -184,7 +184,8 @@ pub async fn exec(args: RunArgs) -> Result<()> {
         let seed = Proposal {
             id: CandidateId::new(), parent_id: None, secondary_parent_ids: Vec::new(), island_id: IslandId::new(0),
             variation_op: VariationOpKind::Seed, proposed_code, diff_patch: None, rationale: Some("initial seed baseline".to_owned()),
-            thought: None, model: None, cost_usd: Some(0.0), latency_ms: Some(0), tpe_trial: None, metadata: BTreeMap::new(),
+            thought: None, model: None, cost_usd: Some(0.0), latency_ms: Some(0), tpe_trial: None,
+            candidate_files: BTreeMap::new(), entrypoint_path: None, paradigm: None, search_mode: None, metadata: BTreeMap::new(),
         };
         let _ = engine.evaluate_and_commit(seed, None).await?;
     }
@@ -543,6 +544,10 @@ mod tests {
             cost_usd: None,
             latency_ms: None,
             tpe_trial: None,
+            candidate_files: BTreeMap::new(),
+            entrypoint_path: None,
+            paradigm: None,
+            search_mode: None,
             metadata: BTreeMap::new(),
         };
         let sb = SandboxHandle {

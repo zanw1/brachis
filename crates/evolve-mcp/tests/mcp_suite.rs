@@ -15,7 +15,7 @@ use evolve_core::model::{EvalEvidence, EvalReport, EvalStatus, EvalTier, Measure
 use evolve_core::traits::EvalPipeline;
 use evolve_mcp::backend::{McpBackend, engine::EngineMcpBackend};
 use evolve_mcp::prompts;
-use evolve_mcp::resources::parse_resource_uri;
+use evolve_mcp::resources::{list_resource_templates, parse_resource_uri};
 use evolve_mcp::server::{HttpConfig, router};
 use evolve_mcp::skills_install::{
     ALL_SKILL_NAMES, SkillScope, SkillTarget, install_skills, resolve_skills_dir,
@@ -23,7 +23,7 @@ use evolve_mcp::skills_install::{
 use evolve_mcp::tasks::EvalTaskCoordinator;
 use evolve_mcp::tools;
 use evolve_mcp::types::{
-    ARTIFACT_SIZE_CAP_BYTES, MAX_ERROR_EXCERPT_CHARS, estimate_tokens,
+    ARTIFACT_SIZE_CAP_BYTES, MAX_ERROR_EXCERPT_CHARS, MAX_HANDOFF_BRIEF_BYTES, estimate_tokens,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResponse, GetPromptRequestParams};
 use serde_json::{Map, Value, json};
@@ -108,15 +108,17 @@ async fn invoke(
 }
 
 #[test]
-fn tool_catalog_has_all_19_tools_schemas_and_annotations() {
+fn tool_catalog_has_all_21_tools_schemas_and_annotations() {
     let catalog = tools::list_tools();
-    assert_eq!(catalog.len(), 19, "expected 8 core + 11 compat tools");
+    assert_eq!(catalog.len(), 21, "expected 10 core + 11 compat tools");
     let expected = [
-        // 8 Core
+        // 10 Core
         "evolve_run_init",
         "evolve_next_task",
         "evolve_evaluate",
         "evolve_eval_poll",
+        "evolve_record_insight",
+        "evolve_probe",
         "evolve_tpe_suggest",
         "evolve_status",
         "evolve_search_archive",
@@ -165,6 +167,20 @@ fn tool_catalog_has_all_19_tools_schemas_and_annotations() {
             "{name} should emit JSON Schema 2020-12"
         );
     }
+    // Verify strong enum schemas self-document valid values.
+    let init_schema = serde_json::to_string(&*tools::get_tool("evolve_run_init").unwrap().input_schema).unwrap();
+    for tok in ["hybrid", "evolution_kernel", "trusted_host", "docker", "local"] {
+        assert!(init_schema.contains(tok), "evolve_run_init schema missing {tok}: {init_schema}");
+    }
+    let eval_schema = serde_json::to_string(&*tools::get_tool("evolve_evaluate").unwrap().input_schema).unwrap();
+    for tok in ["fast", "medium", "full", "architectural_pivot", "merge_specialists", "local_tune"] {
+        assert!(eval_schema.contains(tok), "evolve_evaluate schema missing {tok}: {eval_schema}");
+    }
+    let probe_schema = serde_json::to_string(&*tools::get_tool("evolve_probe").unwrap().input_schema).unwrap();
+    for tok in ["decompose", "ab_bench", "record_only", "proposed", "won", "refuted", "abandoned"] {
+        assert!(probe_schema.contains(tok), "evolve_probe schema missing {tok}: {probe_schema}");
+    }
+    assert_eq!(list_resource_templates().len(), 7);
 }
 
 #[tokio::test]
@@ -288,7 +304,7 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     assert_eq!(eval_val["sha256"], orig_sha);
     assert_eq!(eval_val["delta_vs_parent"], 32.5);
     assert!(estimate_tokens(&eval_val.to_string()) < 400);
-    assert_eq!(eval_links.iter().filter(|c| c.as_resource_link().is_some()).count(), 3);
+    assert_eq!(eval_links.iter().filter(|c| c.as_resource_link().is_some()).count(), 4);
     let cand_id = eval_val["candidate_id"].as_str().unwrap().to_owned();
 
     // Verify error_excerpt <= 800 chars on huge traceback
@@ -372,7 +388,7 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     assert!(estimate_tokens(&arc_val.to_string()) < 400);
     assert_eq!(arc_links.iter().filter(|c| c.as_resource_link().is_some()).count(), 2);
 
-    // 7. evolve_handoff_brief (<= 2048 bytes)
+    // 7. evolve_handoff_brief (<= 2560 bytes)
     let (brief_val, _, is_err) = invoke(
         &backend,
         &tasks,
@@ -382,7 +398,7 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     )
     .await;
     assert!(!is_err);
-    assert!(brief_val["byte_len"].as_u64().unwrap() <= 2048);
+    assert!(brief_val["byte_len"].as_u64().unwrap() <= MAX_HANDOFF_BRIEF_BYTES as u64);
 
     // 8. Resources including line-slicing query and Top-3 hotspot truncation
     let (_, sliced) = backend
@@ -398,11 +414,24 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     assert!(prof.contains("solve"));
     assert!(!prof.contains("\"cold\""), "hotspots must be capped to Top-3: {prof}");
 
-    // 9. Prompts
+    // 9. Prompts enforce 4-phase flow with no premature include_tpe=true in Step 1.
     assert_eq!(prompts::list_prompts().len(), 3);
     for pname in ["evolve_loop", "evolve_postmortem", "evolve_flush_restart"] {
         let res = prompts::get_prompt(&GetPromptRequestParams::new(pname.to_owned())).unwrap();
         assert!(!res.messages.is_empty());
+        let txt = serde_json::to_string(&res.messages).unwrap();
+        assert!(txt.contains("Diagnose"), "{pname} missing Diagnose phase");
+        assert!(txt.contains("Specialist Merge"), "{pname} missing Specialist Merge phase");
+        if pname == "evolve_loop" || pname == "evolve_flush_restart" {
+            assert!(
+                !txt.contains("1. **Diagnose**: Call `evolve_next_task(run_id=\"<run_id>\", include_tpe=true)`"),
+                "{pname} must not ask for include_tpe=true in Step 1"
+            );
+            assert!(
+                !txt.contains("evolve_next_task(run_id=\\\"<run_id>\\\", include_tpe=true)"),
+                "{pname} must not pass include_tpe=true prematurely"
+            );
+        }
     }
 
     // Confirm workspace file was NEVER overwritten or modified!
@@ -899,7 +928,7 @@ fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
         );
         if parsed.get("id") == Some(&json!(2)) {
             let tools_arr = parsed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools_arr.len(), 19);
+            assert_eq!(tools_arr.len(), 21);
             saw_list_tools = true;
         }
         if parsed.get("id") == Some(&json!(3)) {
@@ -1134,7 +1163,7 @@ async fn engine_backend_integrates_with_real_governor_handle() {
     )
     .await;
     assert!(!is_err);
-    assert!(brief_val["byte_len"].as_u64().unwrap() <= 2048);
+    assert!(brief_val["byte_len"].as_u64().unwrap() <= MAX_HANDOFF_BRIEF_BYTES as u64);
 
     // Ensure Command & Stdio imports used by real subprocess probe test
     let _ = (Command::new("true"), Stdio::null());
@@ -1275,4 +1304,627 @@ async fn engine_backend_integrates_with_real_governor_handle() {
     let _ = fs::remove_dir_all(&eng_ckpt);
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn seed_autoeval_with_custom_feature_dimensions() {
+    let ws = temp_dir("seed-autoeval-ws");
+    let state = temp_dir("seed-autoeval-state");
+    fs::write(ws.join("seed.py"), "def solve(x):\n    return x * 3\n").unwrap();
+    fs::write(
+        ws.join("evaluator.py"),
+        r#"def evaluate(program_path):
+    src = open(program_path, "r", encoding="utf-8").read()
+    ns = {}
+    exec(compile(src, program_path, "exec"), ns)
+    val = ns["solve"](4)
+    return {
+        "combined_score": float(val),
+        "synth_host_ms": 1.25,
+        "phase_breakdown_ms": {"compile": 0.4, "solve": 0.85},
+        "compile_load_ms": 0.4,
+        "artifacts": {"note": "seed-ok"},
+    }
+"#,
+    )
+    .unwrap();
+
+    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let tasks = EvalTaskCoordinator::new();
+
+    // Exact session 3a7e138f L1577 repro: custom feature_dimensions with omitted seed_metrics.
+    let (init_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_run_init",
+        json!({
+            "workspace_dir": ws.display().to_string(),
+            "run_name": "seed-custom-dims",
+            "initial_program_path": "seed.py",
+            "evaluator_path": "evaluator.py",
+            "feature_dimensions": ["code_kb", "synth_host_ms"],
+            "sandbox_mode": "trusted_host",
+            "num_islands": 2
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "seed auto-eval failed: {init_val}");
+    assert_eq!(init_val["sandbox_mode"], "trusted_host");
+    assert_eq!(init_val["seed_evaluated"], true);
+    let seed_id = init_val["seed_id"].as_str().unwrap().to_owned();
+
+    let (st_val, _, is_err) = invoke(&backend, &tasks, "evolve_status", json!({ "run_id": "seed-custom-dims" }), false).await;
+    assert!(!is_err);
+    assert_eq!(st_val["best_score"], 12.0);
+    assert_eq!(st_val["best"]["metrics"]["synth_host_ms"], 1.25);
+
+    // Omitting both evaluator_path and seed_metrics with custom dim avoids fake Passed MAP-Elites crash.
+    let (pend_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_run_init",
+        json!({
+            "workspace_dir": ws.display().to_string(),
+            "run_name": "seed-pending-custom",
+            "initial_program_path": "seed.py",
+            "feature_dimensions": ["code_kb", "synth_host_ms"]
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "pending custom-dim seed init must not crash: {pend_val}");
+    assert_eq!(pend_val["seed_evaluated"], false);
+
+    // Verify artifacts resource on auto-evaluated seed.
+    let (mime, art_json) = backend
+        .read_resource(&format!("evolve://runs/seed-custom-dims/programs/{seed_id}/artifacts"))
+        .await
+        .unwrap();
+    assert_eq!(mime, "application/json");
+    let art_val: Value = serde_json::from_str(&art_json).unwrap();
+    assert_eq!(art_val["artifacts"]["note"], "seed-ok");
+    assert_eq!(art_val["phase_breakdown_ms"]["solve"], 0.85);
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn multifile_30kb_staging_without_concatenation_and_per_file_diff() {
+    let ws = temp_dir("multifile-30kb-ws");
+    let state = temp_dir("multifile-30kb-state");
+
+    let seed_main = "from helper_mod import SCALE\n\ndef solve(x):\n    return x * SCALE\n";
+    let seed_helper = "SCALE = 2\n";
+    fs::write(ws.join("main.py"), seed_main).unwrap();
+    fs::write(ws.join("helper_mod.py"), seed_helper).unwrap();
+
+    // 18 KB main.py + 12 KB helper_mod.py = ~30 KB (> old 20 KB cap, << 262144 MCP default).
+    let mut big_main = String::from("import os, sys\nfrom helper_mod import SCALE\n\ndef solve(x):\n    return x * (SCALE + 3)\n");
+    while big_main.len() < 18 * 1024 {
+        big_main.push_str("# main module padding line for 30kb multi-file staging test\n");
+    }
+    let mut big_helper = String::from("SCALE = 5\n");
+    while big_helper.len() < 12 * 1024 {
+        big_helper.push_str("# helper module padding line for side-by-side import test\n");
+    }
+    fs::write(ws.join("cand_main.py"), &big_main).unwrap();
+    fs::write(ws.join("helper_big.py"), &big_helper).unwrap();
+
+    // Subdirectory module layout: staged side-by-side without concatenation.
+    fs::create_dir_all(ws.join("pkg_seed")).unwrap();
+    fs::create_dir_all(ws.join("pkg_cand")).unwrap();
+    fs::write(ws.join("pkg_seed/main.py"), seed_main).unwrap();
+    fs::write(ws.join("pkg_seed/helper_mod.py"), seed_helper).unwrap();
+    fs::write(ws.join("pkg_cand/main.py"), &big_main).unwrap();
+    fs::write(ws.join("pkg_cand/helper_mod.py"), &big_helper).unwrap();
+
+    fs::write(
+        ws.join("evaluator.py"),
+        r#"import importlib.util, json, os, sys
+def evaluate(program_path):
+    cdir = os.environ["EVOLVE_CANDIDATE_DIR"]
+    files = json.loads(os.environ["EVOLVE_CANDIDATE_FILES"])
+    src = open(program_path, "r", encoding="utf-8").read()
+    assert "=== helper_mod.py ===" not in src, "files must NOT be concatenated"
+    assert len(files) == 2, f"expected 2 staged files, got {files}"
+    entry_dir = os.path.dirname(os.path.abspath(program_path))
+    sys.path.insert(0, entry_dir)
+    try:
+        sys.modules.pop("helper_mod", None)
+        spec = importlib.util.spec_from_file_location("cand_mod", program_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        score = float(mod.solve(4))
+    finally:
+        sys.path.pop(0)
+    return {
+        "combined_score": score,
+        "per_task_scores": {"t1": score, "t2": score * 0.5},
+        "phase_breakdown_ms": {"compile_load_ms": 1.2, "solve_ms": 0.6},
+        "artifacts": {"staged_files": files},
+    }
+"#,
+    )
+    .unwrap();
+
+    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let tasks = EvalTaskCoordinator::new();
+
+    let (init_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_run_init",
+        json!({
+            "workspace_dir": ws.display().to_string(),
+            "run_name": "mf-30kb",
+            "candidate_paths": ["pkg_seed/main.py", "pkg_seed/helper_mod.py"],
+            "evaluator_path": "evaluator.py",
+            "sandbox_mode": "trusted_host",
+            "feature_dimensions": ["code_kb", "file_count"]
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "multifile init failed: {init_val}");
+    assert_eq!(init_val["seed_evaluated"], true);
+    let seed_id = init_val["seed_id"].as_str().unwrap().to_owned();
+
+    let (eval_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_evaluate",
+        json!({
+            "run_id": "mf-30kb",
+            "candidate_paths": ["pkg_cand/main.py", "pkg_cand/helper_mod.py"],
+            "parent_id": seed_id,
+            "hypothesis": "30kb side-by-side multifile module",
+            "tier": "full"
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "multifile eval failed: {eval_val}");
+    assert_eq!(eval_val["status"], "passed", "eval_val={eval_val}");
+    assert_eq!(eval_val["accepted"], true);
+    assert_eq!(eval_val["score"], 32.0);
+    assert_eq!(eval_val["file_count"], 2);
+    assert!(eval_val["code_kb"].as_f64().unwrap() >= 29.0);
+    assert_eq!(eval_val["compile_tax_warning"], true, "main_kb grew > 2 KB vs seed");
+    assert_eq!(eval_val["top_bottlenecks"][0]["name"], "compile_load_ms");
+    let cand_id = eval_val["candidate_id"].as_str().unwrap().to_owned();
+
+    // Per-file unified diff resource covers both candidate files.
+    let (diff_mime, diff_text) = backend
+        .read_resource(&format!("evolve://runs/mf-30kb/programs/{cand_id}/diff"))
+        .await
+        .unwrap();
+    assert_eq!(diff_mime, "text/x-diff");
+    assert!(diff_text.contains("a/pkg_cand/main.py"), "missing main diff: {diff_text}");
+    assert!(diff_text.contains("a/pkg_cand/helper_mod.py"), "missing helper diff: {diff_text}");
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn record_insight_probe_modes_and_handoff_dead_ends() {
+    let ws = temp_dir("probe-ws");
+    let state = temp_dir("probe-state");
+    fs::write(ws.join("seed.py"), "import math\nprint(sum(math.sqrt(i) for i in range(1000)))\n").unwrap();
+    fs::write(ws.join("fast.py"), "print(sum(range(5000)))\n").unwrap();
+    fs::write(ws.join("slow.py"), "import math\nprint(sum(math.sqrt(i * 1.1) for i in range(400000)))\n").unwrap();
+
+    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let tasks = EvalTaskCoordinator::new();
+
+    let (init_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_run_init",
+        json!({
+            "workspace_dir": ws.display().to_string(),
+            "run_name": "probe-run",
+            "initial_program_path": "seed.py",
+            "sandbox_mode": "trusted_host",
+            "python_bin": "python3"
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "init failed: {init_val}");
+
+    // Zero-secret guard on both new write tools.
+    let (_, _, ins_sec) = invoke(
+        &backend,
+        &tasks,
+        "evolve_record_insight",
+        json!({ "run_id": "probe-run", "summary": "bad", "api_key": "sk-no" }),
+        false,
+    )
+    .await;
+    assert!(ins_sec);
+    let (_, _, probe_sec) = invoke(
+        &backend,
+        &tasks,
+        "evolve_probe",
+        json!({ "run_id": "probe-run", "mode": "record_only", "paradigm": "x", "password": "pw" }),
+        false,
+    )
+    .await;
+    assert!(probe_sec);
+
+    // 1. evolve_record_insight records insight + refuted paradigm.
+    let (ins_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_record_insight",
+        json!({
+            "run_id": "probe-run",
+            "summary": "Keep inner loop allocation-free",
+            "avoid_patterns": ["per-row regex compile"],
+            "promising_patterns": ["precomputed lookup table"],
+            "short_term_notes": ["test table packing"],
+            "long_term_notes": ["compile tax dominates small inputs"],
+            "paradigm": "ctypes_codegen",
+            "search_mode": "architectural_pivot",
+            "status": "refuted",
+            "hypothesis": "Emit C code via ctypes at runtime",
+            "failure_reason": "gcc startup cost blew latency budget"
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "record_insight failed: {ins_val}");
+    assert_eq!(ins_val["insight_recorded"], true);
+    assert_eq!(ins_val["paradigm_status"], "refuted");
+    assert_eq!(ins_val["dead_end_count"], 1);
+    assert!(ins_val["paradigm_attempt_id"].is_string());
+
+    // 2. evolve_probe(mode="record_only") persists directly into paradigm_ledger.
+    let (rec_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_probe",
+        json!({
+            "run_id": "probe-run",
+            "mode": "record_only",
+            "paradigm": "cython_bridge",
+            "status": "abandoned",
+            "hypothesis": "Compile hot path via Cython",
+            "evidence_summary": "build took 4.2s",
+            "failure_reason": "too slow to compile",
+            "baseline_score": 1.0,
+            "achieved_score": 0.8
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "record_only failed: {rec_val}");
+    assert_eq!(rec_val["archive_modified"], false);
+    assert!(rec_val["paradigm_attempt_id"].is_string());
+
+    // 3. evolve_probe(mode="decompose", persist_breakdown=true)
+    let (dec_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_probe",
+        json!({
+            "run_id": "probe-run",
+            "mode": "decompose",
+            "target_path": "slow.py",
+            "repeats": 2,
+            "persist_breakdown": true
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "decompose failed: {dec_val}");
+    assert_eq!(dec_val["archive_modified"], false);
+    assert_eq!(dec_val["breakdown_persisted"], true);
+    assert!(dec_val["decompose"]["full_solve_ms"].as_f64().unwrap() >= 0.0);
+
+    // 4. evolve_probe(mode="ab_bench")
+    let (ab_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_probe",
+        json!({
+            "run_id": "probe-run",
+            "mode": "ab_bench",
+            "target_path": "fast.py",
+            "compare_path": "slow.py",
+            "warmup": 1,
+            "repeats": 4,
+            "null_repeats": 2
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "ab_bench failed: {ab_val}");
+    assert_eq!(ab_val["archive_modified"], false);
+    assert_eq!(ab_val["ab_bench"]["repeats"], 4);
+    assert_eq!(ab_val["ab_bench"]["target_samples_ms"].as_array().unwrap().len(), 4);
+    assert!(ab_val["ab_bench"]["speedup"].as_f64().unwrap() > 1.0, "ab_val={ab_val}");
+
+    // Confirm archive stayed at 1 program (seed only — zero pollution).
+    let (st_val, _, _) = invoke(&backend, &tasks, "evolve_status", json!({ "run_id": "probe-run" }), false).await;
+    assert_eq!(st_val["num_programs"], 1);
+
+    // Dead-ends + bottleneck_attribution surfaced in evolve_next_task & evolve_handoff_brief.
+    let (task_val, _, is_err) = invoke(&backend, &tasks, "evolve_next_task", json!({ "run_id": "probe-run" }), false).await;
+    assert!(!is_err, "next_task failed: {task_val}");
+    assert!(task_val["dead_ends"].as_array().unwrap().len() >= 2);
+    assert!(!task_val["bottleneck_attribution"].as_array().unwrap().is_empty());
+    assert!(task_val["insight_excerpt"].as_str().unwrap().contains("allocation-free"));
+
+    let (brief_val, _, is_err) = invoke(&backend, &tasks, "evolve_handoff_brief", json!({ "run_id": "probe-run" }), false).await;
+    assert!(!is_err);
+    let brief = brief_val["brief"].as_str().unwrap();
+    assert!(brief.contains("ctypes_codegen"), "brief missing dead-end: {brief}");
+    assert!(brief.contains("Amdahl Bottlenecks"), "brief missing bottlenecks: {brief}");
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn tier_island_pivot_failures_tpe_loop_and_enriched_resources() {
+    let ws = temp_dir("v2-wiring-ws");
+    fs::write(ws.join("seed.py"), "def solve(x):\n    return x * 2 + 1\n").unwrap();
+    fs::write(ws.join("literal_tweak.py"), "def solve(x):\n    return x * 2 + 2\n").unwrap();
+    fs::write(ws.join("struct_good.py"), "def solve(x):\n    acc = 0\n    for _ in range(3):\n        acc += x\n    return acc + 10\n").unwrap();
+    fs::write(ws.join("struct_regress.py"), "def solve(x):\n    if x < 0:\n        return 0\n    return x - 5\n").unwrap();
+
+    type TierEvalFn = Arc<dyn Fn(&Proposal, EvalTier) -> evolve_core::error::Result<EvalReport> + Send + Sync>;
+
+    let seen_tiers = Arc::new(std::sync::Mutex::new(Vec::<EvalTier>::new()));
+    let tiers_cb = Arc::clone(&seen_tiers);
+    let eval_cb: TierEvalFn = Arc::new(move |prop, tier| {
+        tiers_cb.lock().unwrap().push(tier);
+        let code = &prop.proposed_code;
+        let (score, status, err) = if code.contains("x - 5") {
+            (Some(1.0), EvalStatus::Passed, None)
+        } else {
+            (Some(25.0), EvalStatus::Passed, None)
+        };
+        Ok(EvalReport {
+            candidate_id: prop.id,
+            status,
+            tier,
+            primary_score: score,
+            measurements: MeasurementTensor {
+                scalar_scores: BTreeMap::from([("combined_score".to_owned(), score.unwrap())]),
+                per_task_scores: BTreeMap::from([("case_a".to_owned(), score.unwrap())]),
+                phase_breakdown_ms: BTreeMap::from([("solve_ms".to_owned(), 4.0), ("compile_load_ms".to_owned(), 1.0)]),
+                compile_tax_ms: Some(1.0),
+                ..Default::default()
+            },
+            evidence: EvalEvidence {
+                stdout: "hello-stdout\n".to_owned(),
+                stderr: "hello-stderr\n".to_owned(),
+                artifacts: BTreeMap::from([("detail".to_owned(), "art-value".to_owned())]),
+                raw_json: Some(json!({ "custom_flag": true })),
+                ..Default::default()
+            },
+            integrity: Default::default(),
+            duration_ms: 2,
+            evaluated_at: Utc::now(),
+            error_message: err,
+        })
+    });
+
+    struct TierEval(TierEvalFn);
+    #[async_trait]
+    impl EvalPipeline for TierEval {
+        async fn evaluate(&self, proposal: &Proposal, _sandbox: &SandboxHandle, tier: EvalTier) -> evolve_core::error::Result<EvalReport> {
+            (self.0)(proposal, tier)
+        }
+    }
+
+    let state = temp_dir("v2-wiring-state");
+    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state).with_evaluator(Arc::new(TierEval(eval_cb))));
+    let tasks = EvalTaskCoordinator::new();
+
+    let (init_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_run_init",
+        json!({
+            "workspace_dir": ws.display().to_string(),
+            "run_name": "wiring-run",
+            "initial_program_path": "seed.py",
+            "num_islands": 3,
+            "seed_metrics": { "combined_score": 10.0, "complexity": 10.0 }
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "init failed: {init_val}");
+    let seed_id = init_val["seed_id"].as_str().unwrap().to_owned();
+
+    // NextTaskParams.island_id respected (and out-of-range rejected).
+    let (task_i2, _, is_err) = invoke(&backend, &tasks, "evolve_next_task", json!({ "run_id": "wiring-run", "island_id": 2 }), false).await;
+    assert!(!is_err, "island_id=2 failed: {task_i2}");
+    assert_eq!(task_i2["island_id"], 2);
+    let (_, _, bad_isl) = invoke(&backend, &tasks, "evolve_next_task", json!({ "run_id": "wiring-run", "island_id": 99 }), false).await;
+    assert!(bad_isl, "out-of-range island_id must error");
+
+    // architectural_pivot rejects literal-only tweak and records dead-end.
+    let (piv_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_evaluate",
+        json!({
+            "run_id": "wiring-run",
+            "candidate_paths": ["literal_tweak.py"],
+            "parent_id": seed_id,
+            "hypothesis": "tiny constant bump",
+            "search_mode": "architectural_pivot",
+            "paradigm": "constant_bump",
+            "tier": "fast"
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "literal pivot call errored: {piv_val}");
+    assert_eq!(piv_val["accepted"], false);
+    assert!(piv_val["error_excerpt"].as_str().unwrap().contains("literal-only"));
+
+    // Omitting parent_id in architectural_pivot must resolve default parent and still block literal-only tweaks.
+    let (piv_no_parent, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_evaluate",
+        json!({
+            "run_id": "wiring-run",
+            "candidate_paths": ["literal_tweak.py"],
+            "hypothesis": "tiny constant bump without parent_id",
+            "search_mode": "architectural_pivot",
+            "paradigm": "constant_bump_no_parent",
+            "tier": "fast"
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "literal pivot without parent_id errored: {piv_no_parent}");
+    assert_eq!(piv_no_parent["accepted"], false);
+    assert_eq!(piv_no_parent["added_lines"], piv_val["added_lines"], "expected diff against default parent: {piv_no_parent}");
+    assert_eq!(piv_no_parent["removed_lines"], piv_val["removed_lines"], "expected diff against default parent: {piv_no_parent}");
+    assert!(piv_no_parent["error_excerpt"].as_str().unwrap().contains("literal-only"));
+
+    // TPE suggest -> evaluate with tpe_trial_id + tier="full" closes loop.
+    let (tpe_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_tpe_suggest",
+        json!({
+            "run_id": "wiring-run",
+            "algorithm": "tpe",
+            "params": [{ "name": "k", "kind": "int", "low": 1, "high": 5 }]
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err);
+    let trial_id = tpe_val["trial_id"].as_u64().unwrap();
+
+    let (good_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_evaluate",
+        json!({
+            "run_id": "wiring-run",
+            "candidate_paths": ["struct_good.py"],
+            "parent_id": seed_id,
+            "hypothesis": "loop accumulator rewrite",
+            "search_mode": "architectural_pivot",
+            "paradigm": "loop_accumulator",
+            "tier": "full",
+            "tpe_trial_id": trial_id
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "good eval failed: {good_val}");
+    assert_eq!(good_val["accepted"], true);
+    let good_id = good_val["candidate_id"].as_str().unwrap().to_owned();
+    assert!(seen_tiers.lock().unwrap().contains(&EvalTier::Full), "EvaluateParams.tier=full must reach evaluator");
+
+    // Non-accepted regression (status=passed, accepted=false) surfaced in recent_failures.
+    let (reg_val, _, is_err) = invoke(
+        &backend,
+        &tasks,
+        "evolve_evaluate",
+        json!({
+            "run_id": "wiring-run",
+            "candidate_paths": ["struct_regress.py"],
+            "parent_id": good_id,
+            "hypothesis": "branchy regression test",
+            "paradigm": "branch_prune",
+            "tier": "fast"
+        }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "reg eval failed: {reg_val}");
+    assert_eq!(reg_val["accepted"], false);
+    assert!(seen_tiers.lock().unwrap().contains(&EvalTier::Fast));
+
+    let (next_val, _, is_err) = invoke(&backend, &tasks, "evolve_next_task", json!({ "run_id": "wiring-run" }), false).await;
+    assert!(!is_err);
+    let fails = next_val["recent_failures"].as_array().unwrap();
+    assert!(!fails.is_empty());
+    assert_eq!(fails[0]["status"], "rejected");
+    assert_eq!(fails[0]["hypothesis"], "branchy regression test");
+    assert_eq!(fails[0]["paradigm"], "branch_prune");
+    assert!(fails[0]["score_delta"].as_f64().unwrap() < 0.0);
+    assert!(fails.iter().any(|f| f["paradigm"] == "constant_bump"));
+    assert!(next_val["dead_ends"].as_array().unwrap().iter().any(|d| d["paradigm"] == "constant_bump"));
+
+    // Verify evolve://docs/evaluator-contract, /artifacts, and enriched /log.
+    let (doc_mime, doc_md) = backend.read_resource("evolve://docs/evaluator-contract").await.unwrap();
+    assert_eq!(doc_mime, "text/markdown");
+    for needle in ["EVOLVE_CANDIDATE_DIR", "trusted_host", "docker", "262144", "phase_breakdown_ms"] {
+        assert!(doc_md.contains(needle), "docs missing {needle}");
+    }
+    let (art_mime, art_body) = backend
+        .read_resource(&format!("evolve://runs/wiring-run/programs/{good_id}/artifacts"))
+        .await
+        .unwrap();
+    assert_eq!(art_mime, "application/json");
+    let art_json: Value = serde_json::from_str(&art_body).unwrap();
+    assert_eq!(art_json["artifacts"]["detail"], "art-value");
+    assert_eq!(art_json["per_task_scores"]["case_a"], 25.0);
+    assert_eq!(art_json["raw_json"]["custom_flag"], true);
+
+    let (_, log_text) = backend
+        .read_resource(&format!("evolve://runs/wiring-run/programs/{good_id}/log"))
+        .await
+        .unwrap();
+    for section in ["=== STDOUT ===", "=== STDERR ===", "=== ERROR ===", "=== SCALAR_SCORES ===", "=== PHASE_BREAKDOWN_MS ===", "=== ARTIFACTS ===", "=== RAW_JSON ==="] {
+        assert!(log_text.contains(section), "enriched /log missing {section}: {log_text}");
+    }
+
+    // Confirm TPE trial_id closed loop persisted score=25.0 and state=Passed.
+    let reopened = evolve_core::governor::EngineHandle::open_run(&state, evolve_core::model::RunId::from_slug("wiring-run"))
+        .await
+        .unwrap();
+    let trials = reopened.list_tpe_trials().await.unwrap();
+    let closed = trials.iter().find(|t| t.trial_id == trial_id).expect("persisted TPE trial");
+    assert_eq!(closed.score, Some(25.0));
+    assert_eq!(closed.state, EvalStatus::Passed);
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&state);
+}
+
+#[tokio::test]
+async fn cooperative_cancel_sets_flag_and_waits_for_reap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let reaped = Arc::new(AtomicBool::new(false));
+    let (sc, rp) = (Arc::clone(&saw_cancel), Arc::clone(&reaped));
+
+    let tasks = EvalTaskCoordinator::new();
+    let job_id = tasks.spawn_fallback_job_cancellable("slow-job".to_owned(), move |flag| async move {
+        for _ in 0..100 {
+            if flag.load(Ordering::SeqCst) {
+                sc.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                rp.store(true, Ordering::SeqCst);
+                return Err("cancelled".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err("timed out waiting for cancel".to_owned())
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let poll = tasks.poll_or_cancel_async(&job_id, true).await.unwrap();
+    assert_eq!(poll.status, "cancelled");
+    assert!(saw_cancel.load(Ordering::SeqCst), "worker must observe cooperative cancel_flag");
+    assert!(reaped.load(Ordering::SeqCst), "poll_or_cancel_async must wait for worker reap before returning");
 }

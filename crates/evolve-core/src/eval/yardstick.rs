@@ -36,8 +36,14 @@ impl YardstickRegistry {
         }
         Some(report)
     }
-    /// Returns `true` if `name` is registered and has not been invalidated by rank drift.
-    pub fn is_active(&self, name: &str) -> bool { self.entries.get(name).is_some_and(|e| !e.invalidated) }
+    /// Returns `true` only once `name` has at least `min_samples` observations and calibrated rank agreement.
+    pub fn is_active(&self, name: &str) -> bool {
+        self.entries.get(name).is_some_and(|e| {
+            !e.invalidated
+                && e.observations.len() >= e.min_samples
+                && evaluate_entry_fidelity(e).is_reliable
+        })
+    }
     /// Computes the current [`FidelityReport`] for `name`.
     pub fn fidelity(&self, name: &str) -> Option<FidelityReport> { self.entries.get(name).map(evaluate_entry_fidelity) }
     /// Returns all registered yardstick entries.
@@ -107,4 +113,27 @@ fn average_ranks(values: &[f64]) -> Vec<f64> {
         i = j;
     }
     ranks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_active_requires_min_samples_and_calibrated_rank() {
+        let mut reg = YardstickRegistry::new();
+        reg.register("fast-proxy", EvalTier::Fast, 0.5, 3);
+        assert!(!reg.is_active("fast-proxy"), "0 observations must be inactive");
+        reg.record_pair("fast-proxy", 1.0, 1.0);
+        reg.record_pair("fast-proxy", 2.0, 2.0);
+        assert!(!reg.is_active("fast-proxy"), "2 < 3 observations must be inactive");
+        reg.record_pair("fast-proxy", 3.0, 3.0);
+        assert!(reg.is_active("fast-proxy"), "3 correlated observations must activate");
+        let mut drift = YardstickRegistry::new();
+        drift.register("fast-proxy", EvalTier::Fast, 0.5, 3);
+        for (p, r) in [(1.0, 3.0), (2.0, 2.0), (3.0, 1.0)] {
+            drift.record_pair("fast-proxy", p, r);
+        }
+        assert!(!drift.is_active("fast-proxy"));
+    }
 }

@@ -5,14 +5,33 @@ use crate::error::Result;
 /// Filesystem and network isolation policy for evaluated candidate subprocesses.
 #[derive(Debug, Clone)]
 pub struct SandboxProfile {
-    pub enabled: bool, pub writable_dirs: Vec<PathBuf>, pub allow_network: bool, pub strict: bool, pub extra_read_dirs: Vec<PathBuf>,
+    pub enabled: bool,
+    pub writable_dirs: Vec<PathBuf>,
+    pub allow_network: bool,
+    pub strict: bool,
+    pub extra_read_dirs: Vec<PathBuf>,
+    pub allow_unix_sockets: Vec<PathBuf>,
 }
 impl Default for SandboxProfile {
-    fn default() -> Self { Self { enabled: true, writable_dirs: Vec::new(), allow_network: false, strict: false, extra_read_dirs: Vec::new() } }
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            writable_dirs: Vec::new(),
+            allow_network: false,
+            strict: false,
+            extra_read_dirs: Vec::new(),
+            allow_unix_sockets: Vec::new(),
+        }
+    }
 }
 impl SandboxProfile {
     /// Creates a sandbox profile permitting writes strictly inside `writable_dirs` with network denied.
     pub fn restricted(writable_dirs: Vec<PathBuf>) -> Self { Self { writable_dirs, ..Self::default() } }
+    /// Appends allowlisted Unix domain socket paths while keeping TCP/UDP network access denied.
+    pub fn with_unix_sockets(mut self, sockets: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.allow_unix_sockets.extend(sockets);
+        self
+    }
     /// Clones this profile while appending extra writable directories.
     pub(crate) fn with_writable_dirs(&self, dirs: &[PathBuf]) -> Self {
         let mut p = self.clone();
@@ -47,6 +66,23 @@ pub fn render_sbpl_profile(profile: &SandboxProfile) -> String {
         }
     }
     sbpl.push_str(if profile.allow_network { "(allow network*)\n" } else { "(deny network*)\n" });
+    // Emit allowlisted Unix sockets after `(deny network*)` so SBPL permits them while blocking TCP/UDP.
+    for sock in &profile.allow_unix_sockets {
+        let abs = std::fs::canonicalize(sock).unwrap_or_else(|_| sock.clone()).to_string_lossy().into_owned();
+        let mut candidates = vec![abs.clone()];
+        if let Some(rest) = abs.strip_prefix("/private/") {
+            candidates.push(format!("/{rest}"));
+        } else if abs.starts_with("/tmp/") || abs == "/tmp" || abs.starts_with("/var/") {
+            candidates.push(format!("/private{abs}"));
+        }
+        for path in candidates {
+            let escaped = esc(&path);
+            sbpl.push_str(&format!(
+                "(allow network-outbound (local unix-socket (path-literal \"{escaped}\")))\n\
+                 (allow file-write* (literal \"{escaped}\"))\n"
+            ));
+        }
+    }
     sbpl
 }
 
@@ -88,4 +124,87 @@ pub fn query_process_memory_bytes(pid: libc::pid_t) -> Option<u64> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { let _ = pid; None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sbpl_emits_unix_socket_allowlist_after_deny_network() {
+        let sock = PathBuf::from("/tmp/evolve-test-allow.sock");
+        let profile = SandboxProfile::restricted(vec![PathBuf::from("/tmp/evolve-ws")])
+            .with_unix_sockets([sock]);
+        let sbpl = render_sbpl_profile(&profile);
+        let deny_idx = sbpl.find("(deny network*)").expect("deny network* present");
+        let allow_rule = "(allow network-outbound (local unix-socket (path-literal \"/tmp/evolve-test-allow.sock\")))";
+        let allow_idx = sbpl.find(allow_rule).expect("unix socket allow rule present");
+        assert!(allow_idx > deny_idx, "unix socket allow rule must follow (deny network*)");
+        assert!(sbpl.contains("(allow file-write* (literal \"/tmp/evolve-test-allow.sock\"))"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_allows_unix_socket_while_blocking_tcp() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+        if !seatbelt_available() {
+            return;
+        }
+        let sock_path = std::env::temp_dir().join(format!("evolve-sb-sock-{}.sock", uuid::Uuid::now_v7().simple()));
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let srv = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 4];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(b"pong");
+                        break;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let profile = SandboxProfile::restricted(Vec::new()).with_unix_sockets([sock_path.clone()]);
+        let sbpl_dbg = render_sbpl_profile(&profile);
+        let py = format!(
+            r#"import json, socket
+out = {{}}
+try:
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.settimeout(2.0)
+    u.connect({:?})
+    u.sendall(b'ping')
+    out['unix'] = u.recv(4).decode()
+    u.close()
+except Exception as e:
+    out['unix_err'] = repr(e)
+try:
+    t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    t.settimeout(0.5)
+    t.connect(('1.1.1.1', 80))
+    out['tcp_blocked'] = False
+except OSError:
+    out['tcp_blocked'] = True
+print(json.dumps(out))
+"#,
+            sock_path.to_string_lossy().into_owned(),
+        );
+        let (prog, args, _) = wrap_command("python3", &["-c".into(), py], &profile).expect("wrap");
+        let output = Command::new(prog).args(args).output().expect("run sandbox-exec");
+        let _ = srv.join();
+        let _ = std::fs::remove_file(&sock_path);
+        assert!(output.status.success(), "stderr={} sbpl={sbpl_dbg}", String::from_utf8_lossy(&output.stderr));
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("parse json");
+        assert_eq!(parsed["tcp_blocked"], true);
+        assert_eq!(parsed["unix"], "pong", "seatbelt unix socket connect failed: {parsed} sbpl={sbpl_dbg}");
+    }
 }

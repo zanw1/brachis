@@ -225,6 +225,10 @@ fn make_program(run_id: &RunId, tag: u64, idx: usize, island: usize, score: f64,
         variation_op: Some(op),
         migrant: false,
         offspring_count: (idx % 7) as u64,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -635,6 +639,7 @@ fn bench_sqlite_commit_batch_500() -> Value {
             text_contains: if i % 10 == 0 { Some(format!("cand_{}", i % 50)) } else { None },
             limit: 20,
             offset: 0,
+            ..Default::default()
         })
         .collect();
 

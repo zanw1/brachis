@@ -376,6 +376,125 @@ impl NoveltyIndex {
     }
 }
 
+/// Returns `true` when `parent` and `child` have identical normalized token sequences
+/// after stripping comments/whitespace and replacing numeric & string literals with `<LIT>`.
+pub fn is_literal_only_diff(parent: &str, child: &str, language: &str) -> bool {
+    normalize_structural_tokens(parent, language) == normalize_structural_tokens(child, language)
+}
+
+/// Computes structural token change ratio in `[0.0, 1.0]` ignoring comments, whitespace,
+/// and numeric/string literal values (`0.0` = structurally identical, `1.0` = completely different).
+pub fn structural_change_ratio(parent: &str, child: &str, language: &str) -> f64 {
+    let ta = normalize_structural_tokens(parent, language);
+    let tb = normalize_structural_tokens(child, language);
+    if ta == tb {
+        return 0.0;
+    }
+    if ta.is_empty() || tb.is_empty() {
+        return 1.0;
+    }
+    let ta_refs: Vec<&str> = ta.iter().map(String::as_str).collect();
+    let tb_refs: Vec<&str> = tb.iter().map(String::as_str).collect();
+    (1.0 - TextDiff::from_slices(&ta_refs, &tb_refs).ratio() as f64).clamp(0.0, 1.0)
+}
+
+fn normalize_structural_tokens(code: &str, language: &str) -> Vec<String> {
+    let lang = language.trim().to_ascii_lowercase();
+    let hash_comments = matches!(lang.as_str(), "python" | "py" | "sh" | "bash" | "zsh" | "ruby" | "rb" | "yaml" | "yml" | "toml" | "r");
+    let dash_comments = matches!(lang.as_str(), "sql" | "lua" | "haskell" | "hs");
+    let is_python = matches!(lang.as_str(), "python" | "py");
+    let slash_comments = !hash_comments && !dash_comments;
+
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comments.
+        if (hash_comments || !slash_comments && !dash_comments) && b == b'#' {
+            while i < len && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if dash_comments && b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        // String / char literals (including Python triple-quoted strings/docstrings).
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            if is_python && i + 2 < len && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                i += 3;
+                while i < len {
+                    if bytes[i] == b'\\' { i = (i + 2).min(len); continue; }
+                    if i + 2 < len && bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' { i = (i + 2).min(len); continue; }
+                    if bytes[i] == quote { i += 1; break; }
+                    if bytes[i] == b'\n' { break; }
+                    i += 1;
+                }
+            }
+            tokens.push("<LIT>".to_owned());
+            continue;
+        }
+        // Numeric literals (integers, hex/bin/oct, floats, scientific notation, underscores, suffixes).
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+                    if (c == b'e' || c == b'E') && i + 1 < len && (bytes[i + 1] == b'+' || bytes[i + 1] == b'-') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            tokens.push("<LIT>".to_owned());
+            continue;
+        }
+        // Identifiers / keywords.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            tokens.push(code[start..i].to_owned());
+            continue;
+        }
+        // Non-ASCII UTF-8 character or single-byte operator/punctuation.
+        let ch = code[i..].chars().next().unwrap();
+        tokens.push(ch.to_string());
+        i += ch.len_utf8();
+    }
+    tokens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +537,16 @@ mod tests {
         strict.insert(id1, base);
         let near = "def solve(xs):\n    total = 0\n    for x in xs:\n        total += x * 3\n    return total\n";
         assert!(!strict.check(near, VariationOpKind::Diff).is_novel);
+    }
+
+    #[test]
+    fn structural_diff_detects_literal_only_vs_algorithm_changes() {
+        let p = "def solve(xs):  # old comment\n    return sum(xs) * 2 + 1.5\n";
+        let lit = "def solve(xs): # new comment\n    return sum(xs)*3 + 4.25\n";
+        let alg = "def solve(xs):\n    return max(xs) - min(xs)\n";
+        assert!(is_literal_only_diff(p, lit, "python"));
+        assert!((structural_change_ratio(p, lit, "python") - 0.0).abs() < 1e-12);
+        assert!(!is_literal_only_diff(p, alg, "python"));
+        assert!(structural_change_ratio(p, alg, "python") > 0.15);
     }
 }

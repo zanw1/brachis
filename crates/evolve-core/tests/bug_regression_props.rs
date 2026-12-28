@@ -73,6 +73,10 @@ fn mk_prog(island: usize, code: &str, score: f64, generation: u64) -> Program {
         variation_op: Some(VariationOpKind::Diff),
         migrant: false,
         offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -108,6 +112,10 @@ fn mk_proposal(island: usize, code: &str) -> Proposal {
         cost_usd: Some(0.0),
         latency_ms: Some(1),
         tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
     }
 }
@@ -607,7 +615,8 @@ proptest! {
             drop(gov);
 
             let reopened = Governor::open_run(&cfg.state_dir, run_id).await.expect("open");
-            assert!(reopened.yardstick.is_active("fast-proxy"), "missing fast-proxy after open_run");
+            assert!(reopened.yardstick.fidelity("fast-proxy").is_some(), "missing fast-proxy after open_run");
+            assert!(!reopened.yardstick.is_active("fast-proxy"), "fast-proxy with 2 < 3 samples must not be active");
             assert_eq!(reopened.eprocess.as_ref().unwrap().state(), ep_before);
             assert_eq!(reopened.hard_stops, hs_before);
         });

@@ -132,7 +132,7 @@ impl UnifiedParentSelector {
     fn pick_inspirations(&mut self, pool: &[&Program], exclude: CandidateId) -> Vec<CandidateId> {
         let (n, target) = (pool.len(), self.num_inspirations);
         if target == 0 || n <= 1 { return Vec::new(); }
-        if n <= target + 1 { return pool.iter().map(|p| p.id).filter(|&id| id != exclude).collect(); }
+        if n <= target + 1 { return pool.iter().map(|p| p.id).filter(|&id| id != exclude).take(target).collect(); }
         let mut out = Vec::with_capacity(target);
         self.picked_buf.clear();
         if target * 4 < n {
@@ -274,7 +274,12 @@ impl ParentSelector for UnifiedParentSelector {
                 }
             }
         };
-        let inspirations = self.pick_inspirations(&island_progs, parent_id);
+        let inspirations = if island_progs.len() <= 1 && self.num_inspirations > 0 {
+            let global_progs = archive.top_k(&IslandScope::Global, 1024);
+            self.pick_inspirations(&global_progs, parent_id)
+        } else {
+            self.pick_inspirations(&island_progs, parent_id)
+        };
         Ok(SelectionPlan { island_id, parent_id: Some(parent_id), inspirations, secondary_parents, variation_op: chosen_op, prompt_context, tpe_trial: None, strategy_id: None })
     }
 

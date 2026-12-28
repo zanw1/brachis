@@ -244,6 +244,10 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
             variation_op: None,
             migrant: false,
             offspring_count: 0,
+            candidate_files: BTreeMap::new(),
+            entrypoint_path: None,
+            paradigm: None,
+            search_mode: None,
             metadata,
             created_at,
         };

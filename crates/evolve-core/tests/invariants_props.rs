@@ -79,6 +79,10 @@ fn mk_prog(island: usize, code: &str, score: f64, c: f64, d: f64) -> Program {
         variation_op: None,
         migrant: false,
         offspring_count: 0,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -474,4 +478,196 @@ fn evolve_block_marker_strict_vs_comment_substring() {
     assert_eq!(blocks[0].content, "x = 1");
     assert!(has_evolve_blocks(real));
     assert!(!immutable_regions_identical(real, "# changed\n# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\n"));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn paradigm_scheduler_anti_tuning_collapse_proptest(
+        tweak_count in 5usize..10,
+        tweak_pct in 0.0005f64..0.004,
+    ) {
+        use evolve_core::model::{
+            EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks, MeasurementTensor,
+            ParadigmAttempt, ParadigmStatus, PreGateVerdict, Proposal, SearchMode, VariationOpKind,
+        };
+        use evolve_core::selection::{ParadigmScheduler, find_disjoint_specialist_pair};
+        use evolve_core::storage::ledger::event_kinds;
+
+        let mut sched = ParadigmScheduler::new();
+        sched.pivot_cadence = 6;
+        sched.stagnation_window = 6;
+        let phases = BTreeMap::from([("compile_load_ms".to_owned(), 25.0), ("solve_ms".to_owned(), 75.0)]);
+        sched.observe_eval(Some(SearchMode::Diagnose), None, Some(1.0), true, true);
+        let mut cur = 1.0;
+        for _ in 0..tweak_count {
+            let next = cur * (1.0 + tweak_pct); // strictly < 0.5% min_meaningful_delta
+            sched.observe_eval(Some(SearchMode::LocalTune), Some(cur), Some(next), true, true);
+            cur = next;
+        }
+        // Micro-tweaks never reset evals_since_pivot or evals_since_meaningful_gain.
+        prop_assert!(sched.evals_since_pivot >= 6);
+        prop_assert_eq!(sched.evals_since_meaningful_gain, tweak_count as u64);
+        prop_assert_eq!(
+            sched.select_mode(Some(cur), true, &phases, None, None).mode,
+            SearchMode::ArchitecturalPivot
+        );
+
+        // Disjoint Pareto pair takes priority as MergeSpecialists.
+        let mk_spec = |score: f64, t1: f64, t2: f64| {
+            let id = CandidateId::new();
+            let mut p = mk_prog(0, "def f(): return 1\n", score, 10.0, 1.0);
+            p.id = id;
+            p.eval_report = Some(EvalReport {
+                candidate_id: id,
+                status: EvalStatus::Passed,
+                tier: EvalTier::Full,
+                primary_score: Some(score),
+                measurements: MeasurementTensor {
+                    per_task_scores: BTreeMap::from([("t1".into(), t1), ("t2".into(), t2)]),
+                    phase_breakdown_ms: phases.clone(),
+                    ..MeasurementTensor::default()
+                },
+                evidence: EvalEvidence::default(),
+                integrity: IntegrityChecks::default(),
+                duration_ms: 5,
+                evaluated_at: Utc::now(),
+                error_message: None,
+            });
+            p
+        };
+        let pair = find_disjoint_specialist_pair(&[mk_spec(2.0, 10.0, 1.0), mk_spec(1.8, 1.0, 9.0)])
+            .expect("disjoint specialist pair");
+        prop_assert_eq!(
+            sched.select_mode(Some(cur), true, &phases, Some(pair), None).mode,
+            SearchMode::MergeSpecialists
+        );
+
+        // Governor pre-gate rejects literal-only diff during ArchitecturalPivot, and persists paradigm_ledger + JSONL replay.
+        let tmp = TempDir::new("paradigm-anti");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cfg = EvolutionConfig {
+                workspace_dir: tmp.0.clone(),
+                state_dir: tmp.0.join("state"),
+                ..EvolutionConfig::default()
+            };
+            let handle = evolve_core::EngineHandle::init_run(cfg.clone()).await.unwrap();
+            let parent = Proposal {
+                id: CandidateId::new(),
+                parent_id: None,
+                secondary_parent_ids: Vec::new(),
+                island_id: IslandId::new(0),
+                variation_op: VariationOpKind::Seed,
+                proposed_code: "def solve(x):\n    return x * 2 + 1\n".to_owned(),
+                diff_patch: None,
+                rationale: None,
+                thought: None,
+                model: None,
+                cost_usd: None,
+                latency_ms: None,
+                tpe_trial: None,
+                candidate_files: BTreeMap::new(),
+                entrypoint_path: None,
+                paradigm: Some("baseline".to_owned()),
+                search_mode: Some(SearchMode::Diagnose),
+                metadata: BTreeMap::new(),
+            };
+            let parent_rep = EvalReport {
+                candidate_id: parent.id,
+                status: EvalStatus::Passed,
+                tier: EvalTier::Full,
+                primary_score: Some(1.0),
+                measurements: MeasurementTensor {
+                    phase_breakdown_ms: phases.clone(),
+                    ..MeasurementTensor::default()
+                },
+                evidence: EvalEvidence::default(),
+                integrity: IntegrityChecks::default(),
+                duration_ms: 5,
+                evaluated_at: Utc::now(),
+                error_message: None,
+            };
+            handle.evaluate_and_commit(parent.clone(), Some(parent_rep)).await.unwrap();
+
+            let lit_only = Proposal {
+                id: CandidateId::new(),
+                parent_id: Some(parent.id),
+                secondary_parent_ids: Vec::new(),
+                island_id: IslandId::new(0),
+                variation_op: VariationOpKind::Diff,
+                proposed_code: "def solve(x):\n    return x * 3 + 7\n".to_owned(),
+                diff_patch: None,
+                rationale: None,
+                thought: None,
+                model: None,
+                cost_usd: None,
+                latency_ms: None,
+                tpe_trial: None,
+                candidate_files: BTreeMap::new(),
+                entrypoint_path: None,
+                paradigm: Some("literal_tweak".to_owned()),
+                search_mode: Some(SearchMode::ArchitecturalPivot),
+                metadata: BTreeMap::new(),
+            };
+            let rejected = handle.evaluate_and_commit(lit_only.clone(), None).await.unwrap();
+            match rejected.pre_gate {
+                PreGateVerdict::Reject { ref reasons } => {
+                    assert!(reasons.iter().any(|r| r.contains("architectural_pivot")), "reasons={reasons:?}");
+                }
+                other => panic!("expected pre-gate reject for literal-only pivot, got {other:?}"),
+            }
+
+            // Omitting parent_id must still enforce the literal-only gate against the archived best program.
+            let mut lit_no_parent = lit_only.clone();
+            lit_no_parent.id = CandidateId::new();
+            lit_no_parent.parent_id = None;
+            let rejected_no_parent = handle.evaluate_and_commit(lit_no_parent, None).await.unwrap();
+            match rejected_no_parent.pre_gate {
+                PreGateVerdict::Reject { ref reasons } => {
+                    assert!(reasons.iter().any(|r| r.contains("architectural_pivot")), "reasons={reasons:?}");
+                }
+                other => panic!("expected pre-gate reject for literal-only pivot without parent_id, got {other:?}"),
+            }
+
+            // require_structural_change metadata without parent_id must likewise reject literal-only tweaks.
+            let mut req_struct_no_parent = lit_only;
+            req_struct_no_parent.id = CandidateId::new();
+            req_struct_no_parent.parent_id = None;
+            req_struct_no_parent.search_mode = Some(SearchMode::LocalTune);
+            req_struct_no_parent
+                .metadata
+                .insert("require_structural_change".to_owned(), serde_json::json!(true));
+            let rejected_meta = handle.evaluate_and_commit(req_struct_no_parent, None).await.unwrap();
+            match rejected_meta.pre_gate {
+                PreGateVerdict::Reject { ref reasons } => {
+                    assert!(reasons.iter().any(|r| r.contains("architectural_pivot")), "reasons={reasons:?}");
+                }
+                other => panic!("expected pre-gate reject for require_structural_change without parent_id, got {other:?}"),
+            }
+
+            let attempt = ParadigmAttempt {
+                id: "att-1".to_owned(),
+                run_id: handle.run_id().to_string(),
+                paradigm: "literal_tweak".to_owned(),
+                search_mode: Some(SearchMode::ArchitecturalPivot),
+                hypothesis: "bump constants".to_owned(),
+                candidate_id: Some(parent.id.to_string()),
+                status: ParadigmStatus::Refuted,
+                baseline_score: Some(1.0),
+                achieved_score: Some(1.0),
+                bottleneck_delta: None,
+                failure_reason: Some("blocked literal-only".to_owned()),
+                evidence_summary: None,
+                created_at: Utc::now(),
+            };
+            handle.record_paradigm_attempt(attempt).await.unwrap();
+            assert_eq!(event_kinds::PARADIGM_RECORDED, "paradigm_recorded");
+            let dead = handle.list_dead_ends(10).await.unwrap();
+            assert_eq!(dead.len(), 1);
+            let replay = handle.replay().await.unwrap();
+            assert_eq!(replay.paradigms.len(), 1);
+        });
+    }
 }
