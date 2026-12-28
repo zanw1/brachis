@@ -1,0 +1,38 @@
+{
+  "name": "evolve-rs",
+  "version": "0.1.0",
+  "description": "Unified Workspace-First evolutionary optimization plugin for Codex: 19-tool evolve-mcp server (zero evolve-llm dependency) and the bundled evolve-mcp skill.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "evolution",
+    "optimization",
+    "mcp",
+    "openevolve",
+    "shinka",
+    "gepa",
+    "adaevolve",
+    "eoh",
+    "reevo",
+    "mcts-ahd",
+    "benchmarking"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "evolve-rs",
+    "shortDescription": "Workspace-First evolutionary optimization engine & evolve-mcp skill.",
+    "longDescription": "Provides the Reference-over-Value evolve-mcp server (8 core tools + 11 OpenEvolve-compatible tools, 5 evolve:// resources, 3 prompts) alongside the progressive-disclosure evolve-mcp skill.",
+    "developerName": "evolve-rs",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "$evolve-mcp Start a Workspace-First run, inspect evolve_next_task, and evaluate native edits",
+      "$evolve-mcp Inspect archive hotspots and propose a targeted edit using ?lines= slices",
+      "$evolve-mcp Generate a Fork-and-Flush handoff brief for continuing in a clean context"
+    ],
+    "brandColor": "#0F766E"
+  }
+}

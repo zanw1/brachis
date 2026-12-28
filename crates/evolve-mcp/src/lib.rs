@@ -1,0 +1,36 @@
+//! MCP server crate (`rmcp 3.17`) and cross-client skill installer for `evolve-rs`.
+//!
+//! In stdio transport mode, `stdout` carries exclusively JSON-RPC frames;
+//! all tracing MUST go to `stderr`. This crate MUST NEVER depend on `evolve-llm`.
+
+pub mod backend;
+pub mod prompts;
+pub mod resources;
+pub mod server;
+pub mod skills_install;
+pub mod tasks;
+pub mod tools;
+pub mod types;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub use backend::McpBackend;
+pub use backend::engine::EngineMcpBackend;
+pub use evolve_core;
+pub use server::{EvolveMcpServer, HttpConfig, router, run_http, run_stdio};
+
+/// Initializes tracing directed strictly to `std::io::stderr` for MCP stdio safety.
+pub fn init_stderr_tracing(default_filter: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
+/// Constructs the default production backend backed by `evolve_core::governor::EngineHandle`.
+pub fn default_backend(state_dir: impl Into<PathBuf>) -> Arc<dyn McpBackend> {
+    Arc::new(EngineMcpBackend::new(state_dir))
+}

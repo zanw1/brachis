@@ -1,0 +1,2436 @@
+{
+  "adaevolve": {
+    "params": {
+      "decay": 0.9,
+      "epsilon": 1e-08,
+      "intensity_max": 0.7,
+      "intensity_min": 0.1,
+      "min_visits": 3,
+      "ucb_exploration": 1.41
+    },
+    "trace": [
+      {
+        "G": [
+          0.09999999999999998,
+          0.0
+        ],
+        "I": [
+          0.5558481505128289,
+          0.6999400059994
+        ],
+        "decayed_rewards": [
+          1.0,
+          0.0
+        ],
+        "decayed_visits": [
+          1.0,
+          0.0
+        ],
+        "delta_local": 1.0,
+        "dim": 0,
+        "fitness": 10.0,
+        "global_best": 10.0,
+        "kind": "eval",
+        "raw_visits": [
+          1,
+          0
+        ],
+        "selected_ucb": null,
+        "ucb_scores": [
+          2.173902001732354,
+          "Infinity"
+        ]
+      },
+      {
+        "G": [
+          0.09399999999199998,
+          0.0
+        ],
+        "I": [
+          0.5592091370974107,
+          0.6999400059994
+        ],
+        "decayed_rewards": [
+          1.0999999998,
+          0.0
+        ],
+        "decayed_visits": [
+          1.9,
+          0.0
+        ],
+        "delta_local": 0.1999999998,
+        "dim": 0,
+        "fitness": 12.0,
+        "global_best": 12.0,
+        "kind": "eval",
+        "raw_visits": [
+          2,
+          0
+        ],
+        "selected_ucb": null,
+        "ucb_scores": [
+          1.6239715525098848,
+          "Infinity"
+        ]
+      },
+      {
+        "G": [
+          0.09399999999199998,
+          0.0
+        ],
+        "I": [
+          0.5592091370974107,
+          0.6999400059994
+        ],
+        "decayed_rewards": [
+          0.9899999998200001,
+          0.0
+        ],
+        "decayed_visits": [
+          2.71,
+          0.0
+        ],
+        "delta_local": 0.0,
+        "dim": 0,
+        "fitness": 11.0,
+        "global_best": 12.0,
+        "kind": "eval",
+        "raw_visits": [
+          3,
+          0
+        ],
+        "selected_ucb": null,
+        "ucb_scores": [
+          1.3238006238287912,
+          "Infinity"
+        ]
+      },
+      {
+        "G": [
+          0.09399999999199998,
+          0.09999999999999998
+        ],
+        "I": [
+          0.5592091370974107,
+          0.5558481505128289
+        ],
+        "decayed_rewards": [
+          0.9899999998200001,
+          1.0
+        ],
+        "decayed_visits": [
+          2.71,
+          1.0
+        ],
+        "delta_local": 1.0,
+        "dim": 1,
+        "fitness": 2.0,
+        "global_best": 12.0,
+        "kind": "eval",
+        "raw_visits": [
+          3,
+          1
+        ],
+        "selected_ucb": null,
+        "ucb_scores": [
+          1.3980645933117926,
+          2.7887771000631227
+        ]
+      },
+      {
+        "G": [
+          0.09399999999199998,
+          0.18999999899999997
+        ],
+        "I": [
+          0.5592091370974107,
+          0.517859334511196
+        ],
+        "decayed_rewards": [
+          0.9899999998200001,
+          1.0666666665277778
+        ],
+        "decayed_visits": [
+          2.71,
+          1.9
+        ],
+        "delta_local": 0.999999995,
+        "dim": 1,
+        "fitness": 4.0,
+        "global_best": 12.0,
+        "kind": "eval",
+        "raw_visits": [
+          3,
+          2
+        ],
+        "selected_ucb": null,
+        "ucb_scores": [
+          1.4549920461097414,
+          1.8959815320403464
+        ]
+      },
+      {
+        "G": [
+          0.09399999999199998,
+          0.27099999909999994
+        ],
+        "I": [
+          0.5592091370974107,
+          0.49458715543329124
+        ],
+        "decayed_rewards": [
+          0.9899999998200001,
+          1.8766666657777775
+        ],
+        "decayed_visits": [
+          2.71,
+          2.71
+        ],
+        "delta_local": 1.0,
+        "dim": 1,
+        "fitness": 15.0,
+        "global_best": 15.0,
+        "kind": "eval",
+        "raw_visits": [
+          3,
+          3
+        ],
+        "selected_ucb": 1,
+        "ucb_scores": [
+          1.5008992534450696,
+          1.8280825250162054
+        ]
+      },
+      {
+        "G": [
+          0.09084999998238333,
+          0.27099999909999994
+        ],
+        "I": [
+          0.5610372239888429,
+          0.49458715543329124
+        ],
+        "decayed_rewards": [
+          0.9899999998200001,
+          1.8766666657777775
+        ],
+        "decayed_visits": [
+          2.71,
+          2.71
+        ],
+        "delta_local": 0.24999999979166665,
+        "dim": 0,
+        "fitness": 15.0,
+        "global_best": 15.0,
+        "kind": "external",
+        "raw_visits": [
+          3,
+          3
+        ],
+        "selected_ucb": 1,
+        "ucb_scores": [
+          1.5008992534450696,
+          1.8280825250162054
+        ]
+      }
+    ]
+  },
+  "algotune": {
+    "harmonic_mean": [
+      {
+        "hmean": 1.0,
+        "speedups": []
+      },
+      {
+        "hmean": 2.0,
+        "speedups": [
+          2.0,
+          2.0,
+          2.0
+        ]
+      },
+      {
+        "hmean": 1.7142857142857142,
+        "speedups": [
+          1.0,
+          2.0,
+          4.0
+        ]
+      },
+      {
+        "hmean": 1.999999999999e-12,
+        "speedups": [
+          0.0,
+          2.0
+        ]
+      }
+    ],
+    "speedups": [
+      {
+        "baseline_ms": 25.0,
+        "solver_ms": 10.0,
+        "speedup": 2.5,
+        "valid": true
+      },
+      {
+        "baseline_ms": 25.0,
+        "solver_ms": 10.0,
+        "speedup": null,
+        "valid": false
+      },
+      {
+        "baseline_ms": 25.0,
+        "solver_ms": 0.0,
+        "speedup": "Infinity",
+        "valid": true
+      },
+      {
+        "baseline_ms": 0.0,
+        "solver_ms": 5.0,
+        "speedup": null,
+        "valid": true
+      }
+    ]
+  },
+  "eoh": {
+    "rank_prob": [
+      {
+        "formula": "1/(r+N)",
+        "n": 1,
+        "probs": [
+          1.0
+        ]
+      },
+      {
+        "formula": "1/(r+N)",
+        "n": 2,
+        "probs": [
+          0.6000000000000001,
+          0.4
+        ]
+      },
+      {
+        "formula": "1/(r+N)",
+        "n": 4,
+        "probs": [
+          0.329153605015674,
+          0.2633228840125392,
+          0.219435736677116,
+          0.18808777429467086
+        ]
+      },
+      {
+        "formula": "1/(r+N)",
+        "n": 5,
+        "probs": [
+          0.2682277807344332,
+          0.22352315061202765,
+          0.19159127195316655,
+          0.16764236295902074,
+          0.14901543374135176
+        ]
+      },
+      {
+        "formula": "1/(r+N)",
+        "n": 10,
+        "probs": [
+          0.13912629183383546,
+          0.1264784471216686,
+          0.11593857652819621,
+          0.10702022448756575,
+          0.09937592273845389,
+          0.09275086122255698,
+          0.08695393239614717,
+          0.0818389951963738,
+          0.0772923843521308,
+          0.07322436412307129
+        ]
+      }
+    ]
+  },
+  "evolution_kernel": {
+    "hard_stops_trace": [
+      {
+        "allowed_before": true,
+        "reason_before": null,
+        "state_after": {
+          "consecutive_failures": 1,
+          "halt_reason": null,
+          "halted": false,
+          "iterations": 1,
+          "total_tokens": 100,
+          "total_usd": 0.2
+        },
+        "step": {
+          "accepted": false,
+          "cost_usd": 0.2,
+          "tokens_used": 100
+        }
+      },
+      {
+        "allowed_before": true,
+        "reason_before": null,
+        "state_after": {
+          "consecutive_failures": 0,
+          "halt_reason": null,
+          "halted": false,
+          "iterations": 2,
+          "total_tokens": 300,
+          "total_usd": 0.5
+        },
+        "step": {
+          "accepted": true,
+          "cost_usd": 0.3,
+          "tokens_used": 200
+        }
+      },
+      {
+        "allowed_before": true,
+        "reason_before": null,
+        "state_after": {
+          "consecutive_failures": 1,
+          "halt_reason": null,
+          "halted": false,
+          "iterations": 3,
+          "total_tokens": 450,
+          "total_usd": 0.9
+        },
+        "step": {
+          "accepted": false,
+          "cost_usd": 0.4,
+          "tokens_used": 150
+        }
+      },
+      {
+        "allowed_before": true,
+        "reason_before": null,
+        "state_after": {
+          "consecutive_failures": 2,
+          "halt_reason": "max_consecutive_failures reached (2)",
+          "halted": true,
+          "iterations": 4,
+          "total_tokens": 550,
+          "total_usd": 1.1
+        },
+        "step": {
+          "accepted": false,
+          "cost_usd": 0.2,
+          "tokens_used": 100
+        }
+      }
+    ],
+    "scope_check": [
+      {
+        "allowed": [
+          "src/"
+        ],
+        "changed": [
+          "src/a.py"
+        ],
+        "ok": true,
+        "violations": []
+      },
+      {
+        "allowed": [
+          "src/"
+        ],
+        "changed": [
+          "src/../secret.txt"
+        ],
+        "ok": false,
+        "violations": [
+          "src/../secret.txt"
+        ]
+      },
+      {
+        "allowed": [
+          "src/"
+        ],
+        "changed": [
+          "./src\\sub/b.rs"
+        ],
+        "ok": true,
+        "violations": []
+      },
+      {
+        "allowed": [
+          "src/"
+        ],
+        "changed": [
+          "src"
+        ],
+        "ok": false,
+        "violations": [
+          "src"
+        ]
+      },
+      {
+        "allowed": [],
+        "changed": [
+          "README.md"
+        ],
+        "ok": false,
+        "violations": [
+          "README.md"
+        ]
+      },
+      {
+        "allowed": [],
+        "changed": [],
+        "ok": true,
+        "violations": []
+      },
+      {
+        "allowed": [
+          "src/a.py"
+        ],
+        "changed": [
+          "src/a.py",
+          "tests/t.py"
+        ],
+        "ok": false,
+        "violations": [
+          "tests/t.py"
+        ]
+      }
+    ]
+  },
+  "evox": {
+    "log_window_scorer": [
+      {
+        "input": {
+          "horizon": 10,
+          "name": "positive_gain",
+          "scores": [
+            2.0,
+            2.5,
+            4.0,
+            3.5
+          ],
+          "start": 2.0
+        },
+        "metrics": {
+          "combined_score": 1.3272789515619996,
+          "search_horizon": 10,
+          "search_window_end_score": 4.0,
+          "search_window_start_score": 2.0,
+          "window_start_iteration": null
+        },
+        "name": "positive_gain"
+      },
+      {
+        "input": {
+          "horizon": 9,
+          "name": "zero_start",
+          "scores": [
+            0.0,
+            1.0,
+            1.5
+          ],
+          "start": 0.0
+        },
+        "metrics": {
+          "combined_score": 0.5,
+          "search_horizon": 9,
+          "search_window_end_score": 1.5,
+          "search_window_start_score": 0.0,
+          "window_start_iteration": null
+        },
+        "name": "zero_start"
+      },
+      {
+        "input": {
+          "horizon": 4,
+          "name": "negative_start",
+          "scores": [
+            -3.0,
+            -1.0,
+            0.5
+          ],
+          "start": -3.0
+        },
+        "metrics": {
+          "combined_score": 1.75,
+          "search_horizon": 4,
+          "search_window_end_score": 0.5,
+          "search_window_start_score": -3.0,
+          "window_start_iteration": null
+        },
+        "name": "negative_start"
+      },
+      {
+        "input": {
+          "horizon": null,
+          "name": "flat_no_gain",
+          "scores": [
+            4.0,
+            4.5,
+            5.0
+          ],
+          "start": 5.0
+        },
+        "metrics": {
+          "combined_score": 0.0,
+          "search_horizon": 3,
+          "search_window_end_score": 5.0,
+          "search_window_start_score": 5.0,
+          "window_start_iteration": null
+        },
+        "name": "flat_no_gain"
+      }
+    ]
+  },
+  "gepa": {
+    "frontier_modes": {
+      "candidates": [
+        {
+          "idx": 0,
+          "objs": {
+            "e0": {
+              "acc": 0.5,
+              "spd": 0.2
+            },
+            "e1": {
+              "acc": 0.8,
+              "spd": 0.6
+            },
+            "e2": {
+              "acc": 0.3,
+              "spd": 0.9
+            }
+          },
+          "scores": {
+            "e0": 0.5,
+            "e1": 0.8,
+            "e2": 0.3
+          }
+        },
+        {
+          "idx": 1,
+          "objs": {
+            "e0": {
+              "acc": 0.9,
+              "spd": 0.4
+            },
+            "e1": {
+              "acc": 0.8,
+              "spd": 0.5
+            },
+            "e2": {
+              "acc": 0.2,
+              "spd": 0.3
+            }
+          },
+          "scores": {
+            "e0": 0.9,
+            "e1": 0.8,
+            "e2": 0.2
+          }
+        },
+        {
+          "idx": 2,
+          "objs": {
+            "e0": {
+              "acc": 0.4,
+              "spd": 0.9
+            },
+            "e1": {
+              "acc": 0.7,
+              "spd": 0.9
+            },
+            "e2": {
+              "acc": 0.8,
+              "spd": 0.9
+            }
+          },
+          "scores": {
+            "e0": 0.4,
+            "e1": 0.7,
+            "e2": 0.8
+          }
+        }
+      ],
+      "cartesian": {
+        "e0:acc": [
+          1
+        ],
+        "e0:spd": [
+          2
+        ],
+        "e1:acc": [
+          0,
+          1
+        ],
+        "e1:spd": [
+          2
+        ],
+        "e2:acc": [
+          2
+        ],
+        "e2:spd": [
+          0,
+          2
+        ]
+      },
+      "hybrid": {
+        "objective:acc": [
+          1,
+          2
+        ],
+        "objective:spd": [
+          2
+        ],
+        "val_id:e0": [
+          1
+        ],
+        "val_id:e1": [
+          0,
+          1
+        ],
+        "val_id:e2": [
+          2
+        ]
+      },
+      "instance": {
+        "e0": [
+          1
+        ],
+        "e1": [
+          0,
+          1
+        ],
+        "e2": [
+          2
+        ]
+      },
+      "objective": {
+        "acc": [
+          1,
+          2
+        ],
+        "spd": [
+          2
+        ]
+      }
+    },
+    "merge_3way": {
+      "agg_scores": [
+        0.5,
+        0.8,
+        0.7,
+        0.6
+      ],
+      "ancestor_beats_descendant_rejected": true,
+      "candidates": [
+        {
+          "cot": "C0",
+          "fmt": "F0",
+          "sys": "S0"
+        },
+        {
+          "cot": "C1",
+          "fmt": "F0",
+          "sys": "S1"
+        },
+        {
+          "cot": "C2",
+          "fmt": "F2",
+          "sys": "S0"
+        },
+        {
+          "cot": "C0",
+          "fmt": "F0",
+          "sys": "S0"
+        }
+      ],
+      "desirable_0_0_3": false,
+      "desirable_0_1_2": true,
+      "merge_0_1_2": {
+        "merged": {
+          "cot": "C1",
+          "fmt": "F2",
+          "sys": "S1"
+        },
+        "source_by_predictor": {
+          "cot": 1,
+          "fmt": 2,
+          "sys": 1
+        }
+      }
+    },
+    "remove_dominated_programs": {
+      "input_front": {
+        "e0": [
+          0,
+          1
+        ],
+        "e1": [
+          1,
+          2
+        ],
+        "e2": [
+          0,
+          2,
+          3
+        ],
+        "e3": [
+          2
+        ]
+      },
+      "pruned_front": {
+        "e0": [
+          1
+        ],
+        "e1": [
+          1,
+          2
+        ],
+        "e2": [
+          2
+        ],
+        "e3": [
+          2
+        ]
+      },
+      "sampling_frequencies": {
+        "1": 2,
+        "2": 3
+      },
+      "scores": {
+        "0": 0.4,
+        "1": 0.7,
+        "2": 0.6,
+        "3": 0.2
+      }
+    }
+  },
+  "mcts_ahd": {
+    "alpha": 0.5,
+    "flat_q_uct": 0.08325546111576977,
+    "lambda_0": 0.2,
+    "n1_q_after_max_backup": 10.0,
+    "n1_visits": 2,
+    "n2_q": 6.0,
+    "n2_visits": 1,
+    "pool_rank_prob": [
+      {
+        "formula": "1/(r+1+N)",
+        "n": 1,
+        "probs": [
+          1.0
+        ]
+      },
+      {
+        "formula": "1/(r+1+N)",
+        "n": 2,
+        "probs": [
+          0.5714285714285715,
+          0.4285714285714286
+        ]
+      },
+      {
+        "formula": "1/(r+1+N)",
+        "n": 4,
+        "probs": [
+          0.3151969981238274,
+          0.2626641651031895,
+          0.225140712945591,
+          0.19699812382739212
+        ]
+      },
+      {
+        "formula": "1/(r+1+N)",
+        "n": 5,
+        "probs": [
+          0.2581438229870928,
+          0.22126613398893671,
+          0.19360786724031964,
+          0.17209588199139522,
+          0.1548862937922557
+        ]
+      },
+      {
+        "formula": "1/(r+1+N)",
+        "n": 10,
+        "probs": [
+          0.1359344769788911,
+          0.12460660389731684,
+          0.11502148052060017,
+          0.10680566048341443,
+          0.09968528311785348,
+          0.09345495292298764,
+          0.08795760275104718,
+          0.0830710692648779,
+          0.07869890772462117,
+          0.07476396233839011
+        ]
+      }
+    ],
+    "progressive_widening_note": "llm4ad-next stores alpha but does not enforce it in mcts_tree.py/mcts_ahd.py",
+    "progressive_widening_paper_formula": [
+      {
+        "alpha": 0.5,
+        "max_children_floor": 1,
+        "visits": 1
+      },
+      {
+        "alpha": 0.5,
+        "max_children_floor": 1,
+        "visits": 2
+      },
+      {
+        "alpha": 0.5,
+        "max_children_floor": 1,
+        "visits": 3
+      },
+      {
+        "alpha": 0.5,
+        "max_children_floor": 2,
+        "visits": 4
+      },
+      {
+        "alpha": 0.5,
+        "max_children_floor": 2,
+        "visits": 8
+      },
+      {
+        "alpha": 0.5,
+        "max_children_floor": 3,
+        "visits": 9
+      },
+      {
+        "alpha": 0.5,
+        "max_children_floor": 4,
+        "visits": 16
+      }
+    ],
+    "q_max": 10.0,
+    "q_min": 0.0,
+    "root_q": 10.0,
+    "root_visits": 3,
+    "uct_vectors": [
+      {
+        "eval_remain": 1.0,
+        "uct_n1": 1.1665109222315395,
+        "uct_n1_1": 1.209629414793641,
+        "uct_n2": 0.835482004503095
+      },
+      {
+        "eval_remain": 0.5,
+        "uct_n1": 1.0832554611157699,
+        "uct_n1_1": 1.1048147073968204,
+        "uct_n2": 0.7177410022515475
+      },
+      {
+        "eval_remain": 0.0,
+        "uct_n1": 1.0,
+        "uct_n1_1": 1.0,
+        "uct_n2": 0.6
+      }
+    ]
+  },
+  "openevolve": {
+    "epsilon_lexicase": {
+      "fixed_picks_seed42": {
+        "cases": [
+          [
+            "err1",
+            "min"
+          ],
+          [
+            "acc2",
+            "max"
+          ]
+        ],
+        "epsilon": 0.25,
+        "picks": [
+          "c_a",
+          "c_a",
+          "c_a",
+          "c_a",
+          "c_a"
+        ],
+        "seed": 42
+      },
+      "large_int_exact_picks": {
+        "candidates": {
+          "p_best": {
+            "big": 9007199254740992
+          },
+          "p_edge": {
+            "big": 9007199254740995
+          },
+          "p_worse": {
+            "big": 9007199254740996
+          }
+        },
+        "cases": [
+          [
+            "big",
+            "min"
+          ]
+        ],
+        "epsilon": 3,
+        "picks": [
+          "p_edge",
+          "p_best",
+          "p_edge",
+          "p_best",
+          "p_best"
+        ],
+        "seed": 7
+      },
+      "mad_example": {
+        "best": 1.0,
+        "errors_min": [
+          1.0,
+          1.2,
+          5.0
+        ],
+        "mad": 0.19999999999999996,
+        "median": 1.2,
+        "threshold": 1.2
+      },
+      "mad_picks_seed42": {
+        "candidates": {
+          "c_a": {
+            "acc2": 0.9,
+            "err1": 1.0
+          },
+          "c_b": {
+            "acc2": 0.95,
+            "err1": 1.2
+          },
+          "c_c": {
+            "acc2": 0.4,
+            "err1": 5.0
+          },
+          "c_d": {
+            "acc2": "NaN",
+            "err1": true
+          }
+        },
+        "cases": [
+          [
+            "err1",
+            "min"
+          ],
+          [
+            "acc2",
+            "max"
+          ]
+        ],
+        "picks": [
+          "c_a",
+          "c_a",
+          "c_b",
+          "c_a",
+          "c_a"
+        ],
+        "seed": 42
+      },
+      "overflow_safe_median": {
+        "inputs": [
+          1e+308,
+          1e+308
+        ],
+        "median": 1e+308
+      }
+    },
+    "evolve_blocks": {
+      "missing_block_raises": true,
+      "no_block_unchanged": "x = 2\n",
+      "python_enforced": "def header():\n    return 1\n# EVOLVE-BLOCK-START\ndef solve(x):\n    return x * 2\n# EVOLVE-BLOCK-END\ndef footer():\n    return 2\n",
+      "python_original": "def header():\n    return 1\n# EVOLVE-BLOCK-START\ndef solve(x):\n    return x + 1\n# EVOLVE-BLOCK-END\ndef footer():\n    return 2\n",
+      "python_parsed": [
+        {
+          "content": "def solve(x):\n    return x + 1",
+          "end_line": 5,
+          "start_line": 2
+        }
+      ],
+      "python_proposed": "def header():\n    return 999  # illegal edit outside block\n# EVOLVE-BLOCK-START\ndef solve(x):\n    return x * 2\n# EVOLVE-BLOCK-END\ndef footer():\n    return -1  # illegal edit outside block\n",
+      "rust_multi_enforced": "// fixed top\n// EVOLVE-BLOCK-START\nlet a = 10;\n// EVOLVE-BLOCK-END\n// middle\n/* EVOLVE-BLOCK-START */\nlet b = 20;\n/* EVOLVE-BLOCK-END */\n// fixed bottom\n",
+      "rust_multi_original": "// fixed top\n// EVOLVE-BLOCK-START\nlet a = 1;\n// EVOLVE-BLOCK-END\n// middle\n/* EVOLVE-BLOCK-START */\nlet b = 2;\n/* EVOLVE-BLOCK-END */\n// fixed bottom\n",
+      "rust_multi_proposed": "// mutated top\n// EVOLVE-BLOCK-START\nlet a = 10;\n// EVOLVE-BLOCK-END\n// mutated middle\n/* EVOLVE-BLOCK-START */\nlet b = 20;\n/* EVOLVE-BLOCK-END */\n// mutated bottom\n"
+    },
+    "fitness_ranking": [
+      {
+        "feature_dims": [
+          "complexity"
+        ],
+        "fitness": 0.8,
+        "is_failed": false,
+        "metrics": {
+          "combined_score": 0.8,
+          "complexity": 99.0
+        },
+        "name": "normal_combined",
+        "rank_key": [
+          1,
+          0.8
+        ]
+      },
+      {
+        "feature_dims": [],
+        "fitness": -5.0,
+        "is_failed": false,
+        "metrics": {
+          "combined_score": -5.0
+        },
+        "name": "negative_valid",
+        "rank_key": [
+          1,
+          -5.0
+        ]
+      },
+      {
+        "feature_dims": [],
+        "fitness": 0.0,
+        "is_failed": true,
+        "metrics": {
+          "combined_score": false,
+          "error": "timeout"
+        },
+        "name": "bool_combined_false",
+        "rank_key": [
+          0,
+          0.0
+        ]
+      },
+      {
+        "feature_dims": [],
+        "fitness": "-Infinity",
+        "is_failed": false,
+        "metrics": {
+          "combined_score": "NaN"
+        },
+        "name": "nan_combined",
+        "rank_key": [
+          0,
+          "-Infinity"
+        ]
+      },
+      {
+        "feature_dims": [],
+        "fitness": 0.0,
+        "is_failed": true,
+        "metrics": {
+          "error": 0.0
+        },
+        "name": "error_zero_only",
+        "rank_key": [
+          0,
+          0.0
+        ]
+      },
+      {
+        "feature_dims": [],
+        "fitness": 0.75,
+        "is_failed": false,
+        "metrics": {
+          "error": 0.0,
+          "score": 1.5
+        },
+        "name": "error_zero_with_score",
+        "rank_key": [
+          1,
+          0.75
+        ]
+      },
+      {
+        "feature_dims": [
+          "complexity"
+        ],
+        "fitness": 0.8,
+        "is_failed": false,
+        "metrics": {
+          "acc": 0.9,
+          "complexity": 100.0,
+          "loss_inv": 0.7
+        },
+        "name": "exclude_feature_dim",
+        "rank_key": [
+          1,
+          0.8
+        ]
+      },
+      {
+        "feature_dims": [],
+        "fitness": 1.0,
+        "is_failed": true,
+        "metrics": {
+          "combined_score": 1.0,
+          "timeout": true
+        },
+        "name": "timeout_true",
+        "rank_key": [
+          0,
+          1.0
+        ]
+      },
+      {
+        "feature_dims": [],
+        "fitness": 0.5,
+        "is_failed": true,
+        "metrics": {
+          "combined_score": 0.5,
+          "stage1_passed": 0.0
+        },
+        "name": "stage1_failed_zero",
+        "rank_key": [
+          0,
+          0.5
+        ]
+      }
+    ],
+    "map_elites_binning": {
+      "auto_bins_cases": [
+        {
+          "archive_size": 100,
+          "dims": 2,
+          "feature_bins": 5,
+          "resolved": 10
+        },
+        {
+          "archive_size": 120,
+          "dims": 2,
+          "feature_bins": 10,
+          "resolved": 11
+        },
+        {
+          "archive_size": 100,
+          "dims": 3,
+          "feature_bins": 10,
+          "resolved": 10
+        }
+      ],
+      "cell_key_example": "3-7-0",
+      "history": [
+        10.0,
+        20.0,
+        20.0,
+        40.0,
+        50.0
+      ],
+      "minmax": [
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": 10.0
+        },
+        {
+          "bin": 2,
+          "scaled": 0.25,
+          "value": 20.0
+        },
+        {
+          "bin": 5,
+          "scaled": 0.5,
+          "value": 30.0
+        },
+        {
+          "bin": 7,
+          "scaled": 0.75,
+          "value": 40.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": 50.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": 100.0
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": -5.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": "Infinity"
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": "-Infinity"
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": "NaN"
+        }
+      ],
+      "minmax_degenerate_same_min_max": {
+        "bin": 5,
+        "scaled": 0.5
+      },
+      "num_bins": 10,
+      "percentile": [
+        {
+          "bin": 2,
+          "scaled": 0.2,
+          "value": 10.0
+        },
+        {
+          "bin": 6,
+          "scaled": 0.6,
+          "value": 20.0
+        },
+        {
+          "bin": 6,
+          "scaled": 0.6,
+          "value": 30.0
+        },
+        {
+          "bin": 8,
+          "scaled": 0.8,
+          "value": 40.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": 50.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": 100.0
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": -5.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": "Infinity"
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": "-Infinity"
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": "NaN"
+        }
+      ],
+      "zscore_evolve_rs_spec": {
+        "mapping": "clamp(((v - mean) / std + 3.0) / 6.0, 0.0, 1.0)",
+        "mean": 28.0,
+        "population_std": 14.696938456699069,
+        "results": [
+          {
+            "bin": 2,
+            "scaled": 0.2958758547680685,
+            "value": 10.0
+          },
+          {
+            "bin": 4,
+            "scaled": 0.4092781576746971,
+            "value": 20.0
+          },
+          {
+            "bin": 5,
+            "scaled": 0.5226804605813257,
+            "value": 30.0
+          },
+          {
+            "bin": 6,
+            "scaled": 0.6360827634879543,
+            "value": 40.0
+          },
+          {
+            "bin": 7,
+            "scaled": 0.749485066394583,
+            "value": 50.0
+          },
+          {
+            "bin": 9,
+            "scaled": 1.0,
+            "value": 100.0
+          },
+          {
+            "bin": 1,
+            "scaled": 0.12577240040812562,
+            "value": -5.0
+          },
+          {
+            "bin": 9,
+            "scaled": 1.0,
+            "value": "Infinity"
+          },
+          {
+            "bin": 0,
+            "scaled": 0.0,
+            "value": "-Infinity"
+          },
+          {
+            "bin": 0,
+            "scaled": 0.0,
+            "value": "NaN"
+          }
+        ]
+      },
+      "zscore_upstream_oe_fallback_is_minmax": [
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": 10.0
+        },
+        {
+          "bin": 2,
+          "scaled": 0.25,
+          "value": 20.0
+        },
+        {
+          "bin": 5,
+          "scaled": 0.5,
+          "value": 30.0
+        },
+        {
+          "bin": 7,
+          "scaled": 0.75,
+          "value": 40.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": 50.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": 100.0
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": -5.0
+        },
+        {
+          "bin": 9,
+          "scaled": 1.0,
+          "value": "Infinity"
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": "-Infinity"
+        },
+        {
+          "bin": 0,
+          "scaled": 0.0,
+          "value": "NaN"
+        }
+      ]
+    },
+    "migration_batch": {
+      "applied_moves": [
+        {
+          "applied": false,
+          "code": "c_best0",
+          "from": 0,
+          "program_id": "i0_a",
+          "skip_reason": "duplicate_code",
+          "to": 1
+        },
+        {
+          "applied": true,
+          "code": "c_best0",
+          "from": 0,
+          "migrant_flag_set": true,
+          "program_id": "i0_a",
+          "to": 2
+        },
+        {
+          "applied": false,
+          "code": "c_best0",
+          "from": 1,
+          "program_id": "i1_a",
+          "skip_reason": "duplicate_code",
+          "to": 2
+        },
+        {
+          "applied": false,
+          "code": "c_best0",
+          "from": 1,
+          "program_id": "i1_a",
+          "skip_reason": "duplicate_code",
+          "to": 0
+        },
+        {
+          "applied": true,
+          "code": "c_neg2",
+          "from": 2,
+          "migrant_flag_set": true,
+          "program_id": "i2_b",
+          "to": 0
+        },
+        {
+          "applied": true,
+          "code": "c_neg2",
+          "from": 2,
+          "migrant_flag_set": true,
+          "program_id": "i2_b",
+          "to": 1
+        }
+      ],
+      "migration_rate": 0.5,
+      "num_islands": 3,
+      "planned_moves": [
+        {
+          "code": "c_best0",
+          "from": 0,
+          "program_id": "i0_a",
+          "to": 1
+        },
+        {
+          "code": "c_best0",
+          "from": 0,
+          "program_id": "i0_a",
+          "to": 2
+        },
+        {
+          "code": "c_best0",
+          "from": 1,
+          "program_id": "i1_a",
+          "to": 2
+        },
+        {
+          "code": "c_best0",
+          "from": 1,
+          "program_id": "i1_a",
+          "to": 0
+        },
+        {
+          "code": "c_neg2",
+          "from": 2,
+          "program_id": "i2_b",
+          "to": 0
+        },
+        {
+          "code": "c_neg2",
+          "from": 2,
+          "program_id": "i2_b",
+          "to": 1
+        }
+      ],
+      "snapshot_islands": [
+        [
+          {
+            "code": "c_best0",
+            "id": "i0_a",
+            "migrant": false,
+            "rank": [
+              1,
+              10.0
+            ]
+          },
+          {
+            "code": "c_mid0",
+            "id": "i0_b",
+            "migrant": false,
+            "rank": [
+              1,
+              5.0
+            ]
+          },
+          {
+            "code": "c_mig_old",
+            "id": "i0_m",
+            "migrant": true,
+            "rank": [
+              1,
+              99.0
+            ]
+          }
+        ],
+        [
+          {
+            "code": "c_best0",
+            "id": "i1_a",
+            "migrant": false,
+            "rank": [
+              1,
+              10.0
+            ]
+          },
+          {
+            "code": "c_only1",
+            "id": "i1_b",
+            "migrant": false,
+            "rank": [
+              1,
+              7.0
+            ]
+          }
+        ],
+        [
+          {
+            "code": "c_fail2",
+            "id": "i2_a",
+            "migrant": false,
+            "rank": [
+              0,
+              0.0
+            ]
+          },
+          {
+            "code": "c_neg2",
+            "id": "i2_b",
+            "migrant": false,
+            "rank": [
+              1,
+              -2.0
+            ]
+          }
+        ]
+      ]
+    },
+    "search_replace": {
+      "applied_code": "def f(x):\n    y = x * 3\n    # =====\n    return y\n",
+      "applied_count": 1,
+      "diff_text": "<<<<<<< SEARCH\n    y = x + 1\n    # =====\n=======\n    y = x * 3\n    # =====\n>>>>>>> REPLACE\n",
+      "extracted_blocks": [
+        [
+          "    y = x + 1\n    # =====",
+          "    y = x * 3\n    # ====="
+        ]
+      ],
+      "malformed_raises": true,
+      "original": "def f(x):\n    y = x + 1  \n    # =====\n    return y\n",
+      "unmatched_raises": true
+    }
+  },
+  "schema_version": 1,
+  "shinkaevolve": {
+    "asymmetric_ucb": {
+      "linear_non_asym_snapshot": {
+        "divs": [
+          1.0,
+          1.0
+        ],
+        "max_cost_observed": "-Infinity",
+        "min_cost_observed": "Infinity",
+        "n_completed": [
+          1.0,
+          1.0
+        ],
+        "n_costs": [
+          0.0,
+          0.0
+        ],
+        "n_failed": [
+          0.0,
+          0.0
+        ],
+        "n_submitted": [
+          0.0,
+          0.0
+        ],
+        "obs_max": 3.0,
+        "obs_min": -1.0,
+        "posterior": [
+          0.2,
+          0.8
+        ],
+        "recent_delivered": [
+          0.0,
+          0.0
+        ],
+        "recent_failed": [
+          0.0,
+          0.0
+        ],
+        "reliability": [
+          1.0,
+          1.0
+        ],
+        "s": [
+          -1.0,
+          3.0
+        ],
+        "scores": [
+          1.1774100225154747,
+          2.177410022515475
+        ],
+        "total_costs": [
+          0.0,
+          0.0
+        ]
+      },
+      "log_asym_cost_reliability_trace": [
+        {
+          "event": "init",
+          "state": {
+            "divs": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "max_cost_observed": "-Infinity",
+            "min_cost_observed": "Infinity",
+            "n_completed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_costs": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_submitted": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "obs_max": "-Infinity",
+            "obs_min": "-Infinity",
+            "posterior": [
+              0.3333333333333333,
+              0.3333333333333333,
+              0.3333333333333333
+            ],
+            "recent_delivered": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "recent_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "reliability": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "s": [
+              "-Infinity",
+              "-Infinity",
+              "-Infinity"
+            ],
+            "scores": null,
+            "total_costs": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "event": "update_submitted(0)",
+          "state": {
+            "divs": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "max_cost_observed": "-Infinity",
+            "min_cost_observed": "Infinity",
+            "n_completed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_costs": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_submitted": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "obs_max": "-Infinity",
+            "obs_min": "-Infinity",
+            "posterior": [
+              0.0,
+              0.5,
+              0.5
+            ],
+            "recent_delivered": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "recent_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "reliability": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "s": [
+              "-Infinity",
+              "-Infinity",
+              "-Infinity"
+            ],
+            "scores": null,
+            "total_costs": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "event": "update(0, 1.5, parent=1.0)+delivered+cost(0.01)",
+          "state": {
+            "divs": [
+              0.95,
+              0.0,
+              0.0
+            ],
+            "max_cost_observed": 0.01,
+            "min_cost_observed": 0.01,
+            "n_completed": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "n_costs": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "n_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_submitted": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "obs_max": -0.46467324956583334,
+            "obs_min": "-Infinity",
+            "posterior": [
+              0.0,
+              0.5,
+              0.5
+            ],
+            "recent_delivered": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "recent_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "reliability": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "s": [
+              -0.5159665439533839,
+              "-Infinity",
+              "-Infinity"
+            ],
+            "scores": null,
+            "total_costs": [
+              0.01,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "event": "update(1, 2.2, parent=1.2)+delivered+cost(0.10)",
+          "state": {
+            "divs": [
+              0.9025,
+              0.95,
+              0.0
+            ],
+            "max_cost_observed": 0.1,
+            "min_cost_observed": 0.01,
+            "n_completed": [
+              1.0,
+              1.0,
+              0.0
+            ],
+            "n_costs": [
+              1.0,
+              1.0,
+              0.0
+            ],
+            "n_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "n_submitted": [
+              1.0,
+              1.0,
+              0.0
+            ],
+            "obs_max": 0.4589027417339072,
+            "obs_min": "-Infinity",
+            "posterior": [
+              0.0,
+              0.0,
+              1.0
+            ],
+            "recent_delivered": [
+              1.0,
+              1.0,
+              0.0
+            ],
+            "recent_failed": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "reliability": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "s": [
+              -0.596669278119537,
+              0.4076094473463566,
+              "-Infinity"
+            ],
+            "scores": null,
+            "total_costs": [
+              0.01,
+              0.1,
+              0.0
+            ]
+          }
+        },
+        {
+          "event": "update_failed(2, 0.05) x2",
+          "state": {
+            "divs": [
+              0.9025,
+              0.95,
+              0.0
+            ],
+            "max_cost_observed": 0.1,
+            "min_cost_observed": 0.01,
+            "n_completed": [
+              1.0,
+              1.0,
+              0.0
+            ],
+            "n_costs": [
+              1.0,
+              1.0,
+              0.0
+            ],
+            "n_failed": [
+              0.0,
+              0.0,
+              2.0
+            ],
+            "n_submitted": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "obs_max": 0.4589027417339072,
+            "obs_min": "-Infinity",
+            "posterior": [
+              0.105500005799566,
+              0.844000046396528,
+              0.050499947803906084
+            ],
+            "recent_delivered": [
+              1.0,
+              1.0,
+              0.0
+            ],
+            "recent_failed": [
+              0.0,
+              0.0,
+              1.9
+            ],
+            "reliability": [
+              1.0,
+              1.0,
+              0.2988929889298893
+            ],
+            "s": [
+              -0.596669278119537,
+              0.4076094473463566,
+              "-Infinity"
+            ],
+            "scores": [
+              1.650918972932461,
+              1.8617281440118074,
+              1.1117281055256334
+            ],
+            "total_costs": [
+              0.01,
+              0.1,
+              0.1
+            ]
+          }
+        },
+        {
+          "event": "update(2, 0.8, parent=1.0)+delivered+cost(0.02)",
+          "state": {
+            "divs": [
+              0.8573749999999999,
+              0.9025,
+              0.95
+            ],
+            "max_cost_observed": 0.1,
+            "min_cost_observed": 0.01,
+            "n_completed": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "n_costs": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "n_failed": [
+              0.0,
+              0.0,
+              2.0
+            ],
+            "n_submitted": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "obs_max": 0.386432325788179,
+            "obs_min": "-Infinity",
+            "posterior": [
+              0.10393483382403135,
+              0.8314786705922508,
+              0.0645864955837179
+            ],
+            "recent_delivered": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "recent_failed": [
+              0.0,
+              0.0,
+              1.71
+            ],
+            "reliability": [
+              1.0,
+              1.0,
+              0.5027624309392266
+            ],
+            "s": [
+              -0.6751225105781489,
+              0.2838457370130779,
+              "-Infinity"
+            ],
+            "scores": [
+              1.66432375592026,
+              1.8617281440118074,
+              1.1117280899168962
+            ],
+            "total_costs": [
+              0.01,
+              0.1,
+              0.12000000000000001
+            ]
+          }
+        },
+        {
+          "event": "decay(0.5)",
+          "state": {
+            "divs": [
+              0.42868749999999994,
+              0.45125,
+              0.475
+            ],
+            "max_cost_observed": 0.1,
+            "min_cost_observed": 0.01,
+            "n_completed": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "n_costs": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "n_failed": [
+              0.0,
+              0.0,
+              2.0
+            ],
+            "n_submitted": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "obs_max": -0.12286052944604053,
+            "obs_min": "-Infinity",
+            "posterior": [
+              0.10393483382403135,
+              0.8314786705922508,
+              0.0645864955837179
+            ],
+            "recent_delivered": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "recent_failed": [
+              0.0,
+              0.0,
+              1.71
+            ],
+            "reliability": [
+              1.0,
+              1.0,
+              0.5027624309392266
+            ],
+            "s": [
+              -1.5950442612698346,
+              -0.9185942987810869,
+              "-Infinity"
+            ],
+            "scores": [
+              1.7631110380476067,
+              1.8617281440118074,
+              1.1117280899168962
+            ],
+            "total_costs": [
+              0.01,
+              0.1,
+              0.12000000000000001
+            ]
+          }
+        }
+      ]
+    },
+    "bandit_state_json": {
+      "format": "shinka-bandit-state",
+      "non_finite_fields": [
+        "s",
+        "obs_max",
+        "obs_min",
+        "min_cost_observed",
+        "max_cost_observed"
+      ],
+      "state": {
+        "arm_names": [
+          "alpha",
+          "NaN"
+        ],
+        "baseline": 0.0,
+        "divs": [
+          0.0,
+          0.0
+        ],
+        "max_cost_observed": "-Infinity",
+        "min_cost_observed": "Infinity",
+        "n_completed": [
+          0.0,
+          0.0
+        ],
+        "n_costs": [
+          0.0,
+          0.0
+        ],
+        "n_submitted": [
+          0.0,
+          0.0
+        ],
+        "obs_max": "-Infinity",
+        "obs_min": "-Infinity",
+        "s": [
+          "-Infinity",
+          "-Infinity"
+        ],
+        "total_costs": [
+          0.0,
+          0.0
+        ]
+      },
+      "version": 2
+    },
+    "power_law": [
+      {
+        "alpha": 0.0,
+        "n": 5,
+        "probs": [
+          0.2,
+          0.2,
+          0.2,
+          0.2,
+          0.2
+        ]
+      },
+      {
+        "alpha": 1.0,
+        "n": 5,
+        "probs": [
+          0.43795620437956206,
+          0.21897810218978103,
+          0.145985401459854,
+          0.10948905109489052,
+          0.08759124087591241
+        ]
+      },
+      {
+        "alpha": 2.0,
+        "n": 5,
+        "probs": [
+          0.6832416018219776,
+          0.1708104004554944,
+          0.07591573353577528,
+          0.0427026001138736,
+          0.027329664072879102
+        ]
+      },
+      {
+        "alpha": -1.0,
+        "n": 5,
+        "probs": [
+          0.06666666666666667,
+          0.13333333333333333,
+          0.2,
+          0.26666666666666666,
+          0.3333333333333333
+        ]
+      }
+    ],
+    "sigmoid_mad_weighted": [
+      {
+        "alpha_0": 2.5,
+        "items": [
+          {
+            "children": 0,
+            "id": "p0",
+            "score": 1.0
+          },
+          {
+            "children": 3,
+            "id": "p1",
+            "score": 2.0
+          },
+          {
+            "children": 1,
+            "id": "p2",
+            "score": 3.0
+          },
+          {
+            "children": 0,
+            "id": "p3",
+            "score": 10.0
+          }
+        ],
+        "lambda": 1.0,
+        "mad": 1.0,
+        "probs": [
+          0.11491461497900027,
+          0.05945568866764776,
+          0.19605171714095085,
+          0.6295779792124011
+        ],
+        "scale_factor": 1.0,
+        "weights": [
+          0.18242552380635632,
+          0.09438516719953637,
+          0.3112296656009273,
+          0.9994472213630764
+        ]
+      },
+      {
+        "alpha_0": 5.0,
+        "items": [
+          {
+            "children": 0,
+            "id": "t0",
+            "score": 5.0
+          },
+          {
+            "children": 1,
+            "id": "t1",
+            "score": 5.0
+          },
+          {
+            "children": 4,
+            "id": "t2",
+            "score": 5.0
+          }
+        ],
+        "lambda": 2.0,
+        "mad": 0.0,
+        "probs": [
+          0.5882352941176471,
+          0.29411764705882354,
+          0.11764705882352942
+        ],
+        "scale_factor": 1e-06,
+        "weights": [
+          0.5,
+          0.25,
+          0.1
+        ]
+      },
+      {
+        "extreme_sigmoid_checks": [
+          {
+            "value": 1.0,
+            "x": 1000.0
+          },
+          {
+            "value": 0.0,
+            "x": -1000.0
+          },
+          {
+            "value": 0.5,
+            "x": 0.0
+          }
+        ]
+      }
+    ],
+    "thompson_sampler": {
+      "auto_decay": 0.9,
+      "baseline": 0.0,
+      "prior_alpha": 1.0,
+      "prior_beta": 1.0,
+      "trace": [
+        {
+          "alpha": [
+            1.9,
+            1.0
+          ],
+          "arm": 0,
+          "beta": [
+            1.0,
+            1.0
+          ],
+          "contrib_log": -0.4327521295671885,
+          "divs": [
+            0.9,
+            0.0
+          ],
+          "obs_max": -0.49560685304091884,
+          "reward": 0.5,
+          "s": [
+            -0.6009673686987451,
+            "-Infinity"
+          ],
+          "u": 1.0
+        },
+        {
+          "alpha": [
+            1.81,
+            1.9
+          ],
+          "arm": 1,
+          "beta": [
+            1.0,
+            1.0
+          ],
+          "contrib_log": 0.841617582139566,
+          "divs": [
+            0.81,
+            0.9
+          ],
+          "obs_max": 0.6329692265914098,
+          "reward": 1.2,
+          "s": [
+            -0.7597056986343731,
+            0.5276087109335834
+          ],
+          "u": 1.0
+        },
+        {
+          "alpha": [
+            1.729,
+            1.81
+          ],
+          "arm": 0,
+          "beta": [
+            1.9,
+            1.0
+          ],
+          "contrib_log": "-Infinity",
+          "divs": [
+            1.629,
+            0.81
+          ],
+          "obs_max": 0.476403648639274,
+          "reward": 0.0,
+          "s": [
+            -0.9107853899075584,
+            0.2656826173236214
+          ],
+          "u": 0.0
+        },
+        {
+          "alpha": [
+            1.6561000000000001,
+            2.629
+          ],
+          "arm": 1,
+          "beta": [
+            1.81,
+            1.0
+          ],
+          "contrib_log": 0.841617582139566,
+          "divs": [
+            1.4661,
+            1.629
+          ],
+          "obs_max": 0.5276087109335834,
+          "reward": 1.2,
+          "s": [
+            -1.05557892403453,
+            0.8730587163806632
+          ],
+          "u": 1.0
+        }
+      ]
+    }
+  },
+  "upstream_commits": {
+    "algotune": "dff9914c10800c7a031c9e8c3d4d1c8cd1b38906",
+    "autoresearch": "228791fb499afffb54b46200aca536f79142f117",
+    "autoresearch-skill": "81ec53b0e82046c5a085b70ea7a25a808a4c928d",
+    "evolution-kernel": "af2d87af3206b343eb98c1aa061d0e9ef8b03f40",
+    "gepa": "3a4aa5ad61779953526975ed683bff239f4e61ef",
+    "llm4ad-next": "1cd83f521c0a76b912312e8641f71023dd6abd09",
+    "openevolve": "e01390d5de247f74ad12d83c147a063e5819f632",
+    "openevolve-mcp": "783bf605eef1f4d5c9253e41b2d50b44b6bc6d90",
+    "shinkaevolve": "c0eeef7d873c42d8bbbe558b01b0aa52fadeefa7",
+    "skydiscover": "3fa5da17dbc48d7b73af0c0014e2638c07bd67b0"
+  }
+}

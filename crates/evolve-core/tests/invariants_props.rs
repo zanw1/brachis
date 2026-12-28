@@ -1,0 +1,477 @@
+//! Property-based invariant hunter probing ~25 implicit invariants across `evolve-core`
+//! with adversarial inputs (`NaN`, `±inf`, `-0.0`, `i128::MAX/MIN`, empty sets, `../`, UTF-8).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+use chrono::Utc;
+use evolve_core::archive::{
+    EpsilonLexicaseSelector, EpsilonMode, FeatureScaler, FrontierType, LexicaseCase,
+    MapElitesArchive, MctsTree, MetricDirection, MetricValue, ParetoArchive,
+    compute_pareto_frequencies,
+};
+use evolve_core::code::blocks::{
+    enforce_evolve_blocks, has_evolve_blocks, immutable_regions_identical, parse_evolve_blocks,
+};
+use evolve_core::code::merge::{ModularCandidate, MergeTracker, merge_three_way_modules};
+use evolve_core::code::params::{parse_evolve_params, substitute_evolve_params};
+use evolve_core::config::{DatabaseConfig, EvolutionConfig, FeatureScaling};
+use evolve_core::eval::gates::{InfoClockEProcess, mann_whitney_u, welch_ttest};
+use evolve_core::eval::makefun::verify_compliance;
+use evolve_core::governor::{Governor, MAX_HANDOFF_BRIEF_BYTES};
+use evolve_core::model::{
+    ArmOutcome, CandidateId, InsightSnapshot, IslandId, Program, RunId, ScopePolicy,
+};
+use evolve_core::selection::adaevolve::{AdaEvolveController, AdaptiveIslandState};
+use evolve_core::selection::bandit::{
+    AsymmetricUcb, BanditStateCodec, DecayedMagnitudeUcb, FixedWeighted, ThompsonSampler,
+};
+use evolve_core::storage::ledger::JsonlLedger;
+use evolve_core::traits::{ArchiveIndex, ArmScheduler};
+use evolve_core::workspace::check_scope_violations;
+use proptest::prelude::*;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("evolve-inv-{prefix}-{}", Uuid::now_v7().simple()));
+        fs::create_dir_all(&p).expect("create temp dir");
+        Self(p)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn nasty_f64() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        -1e6f64..1e6,
+        -1e308f64..1e308,
+        Just(0.0),
+        Just(-0.0),
+        Just(f64::MIN_POSITIVE),
+        Just(f64::NAN),
+        Just(f64::INFINITY),
+        Just(f64::NEG_INFINITY),
+    ]
+}
+
+fn mk_prog(island: usize, code: &str, score: f64, c: f64, d: f64) -> Program {
+    Program {
+        id: CandidateId::new(),
+        run_id: RunId::from_slug("inv"),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(island),
+        generation: 1,
+        iteration_found: 1,
+        code: code.to_owned(),
+        language: "python".to_owned(),
+        code_hash: evolve_core::code::code_sha256(code),
+        git_oid: None,
+        metrics: BTreeMap::from([("combined_score".into(), score)]),
+        features: BTreeMap::from([("complexity".into(), c), ("diversity".into(), d)]),
+        eval_report: None,
+        variation_op: None,
+        migrant: false,
+        offspring_count: 0,
+        metadata: BTreeMap::new(),
+        created_at: Utc::now(),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    // 1. MAP-Elites scaler bin bounds in 0..bins even on NaN / ±inf / -0.0 / 1e308.
+    #[test]
+    fn inv_map_elites_bin_bounds_and_cell_monotonicity(
+        stream in prop::collection::vec(nasty_f64(), 1..25),
+        bins in 1usize..32,
+        method in prop_oneof![Just(FeatureScaling::MinMax), Just(FeatureScaling::ZScore), Just(FeatureScaling::Percentile)],
+    ) {
+        let mut s = FeatureScaler::default();
+        for &v in &stream {
+            s.observe(v);
+            let scaled = s.scale(v, method);
+            prop_assert!(scaled.is_finite() && (0.0..=1.0).contains(&scaled), "bad scale {scaled} for {v}");
+            let b = s.bin_index(v, bins, method);
+            prop_assert!(b < bins, "bin {b} out of 0..{bins}");
+        }
+        // Cell monotonicity: admitting higher score in identical fixed cell replaces weaker incumbent.
+        let cfg = DatabaseConfig { num_islands: 1, feature_bins: 4, archive_size: 16, population_size: 100, ..DatabaseConfig::default() };
+        let mut arch = MapElitesArchive::from_config(&cfg);
+        let p_low = mk_prog(0, "a", 1.0, 0.5, 0.5);
+        let p_mid = mk_prog(0, "b", 5.0, 0.5, 0.5);
+        let p_bad = mk_prog(0, "c", 2.0, 0.5, 0.5);
+        prop_assert!(arch.admit(p_low).unwrap().accepted);
+        prop_assert!(arch.admit(p_mid.clone()).unwrap().accepted);
+        prop_assert!(!arch.admit(p_bad).unwrap().accepted);
+        prop_assert_eq!(arch.best_program_id, Some(p_mid.id));
+    }
+
+    // 2. Pareto frontier non-empty, no dominated member on frontier, frequencies consistent, 3-way merge deterministic.
+    #[test]
+    fn inv_pareto_frontier_frequencies_and_merge_determinism(
+        scores in prop::collection::vec((-100.0f64..100.0, -100.0f64..100.0), 1..12),
+        seed in any::<u64>(),
+    ) {
+        let mut arch = ParetoArchive::new(FrontierType::Objective);
+        let mut ids = Vec::new();
+        for (i, (a, b)) in scores.iter().enumerate() {
+            let id = CandidateId::from_uuid(Uuid::from_u128((i + 1) as u128));
+            ids.push(id);
+            arch.update_candidate(id, a + b, &BTreeMap::new(), &BTreeMap::from([("a".into(), *a), ("b".into(), *b)]), None);
+        }
+        let dom = arch.dominators();
+        prop_assert!(!dom.is_empty());
+        let front = arch.frontier_mapping();
+        let agg: BTreeMap<CandidateId, f64> = ids.iter().enumerate().map(|(i, &id)| (id, scores[i].0 + scores[i].1)).collect();
+        let ref_freq = compute_pareto_frequencies(&front, &agg);
+        prop_assert_eq!(arch.frequencies(), ref_freq);
+        for (i, &id) in ids.iter().enumerate() {
+            let strictly_dom = scores.iter().any(|&(oa, ob)| oa >= scores[i].0 && ob >= scores[i].1 && (oa > scores[i].0 || ob > scores[i].1));
+            if strictly_dom {
+                prop_assert!(!dom.contains(&id), "dominated id {id} remained on objective frontier");
+            }
+        }
+        // Determinism of merge_three_way_modules.
+        let (anc, c1, c2) = (CandidateId::from_uuid(Uuid::from_u128(1)), CandidateId::from_uuid(Uuid::from_u128(2)), CandidateId::from_uuid(Uuid::from_u128(3)));
+        let cands = vec![
+            ModularCandidate { id: anc, modules: BTreeMap::from([("m1".into(), "0".into()), ("m2".into(), "0".into())]), parent_ids: vec![], score: 0.0 },
+            ModularCandidate { id: c1, modules: BTreeMap::from([("m1".into(), "1".into()), ("m2".into(), "x".into())]), parent_ids: vec![anc], score: 1.0 },
+            ModularCandidate { id: c2, modules: BTreeMap::from([("m1".into(), "0".into()), ("m2".into(), "y".into())]), parent_ids: vec![anc], score: 1.0 },
+        ];
+        let (mut t1, mut t2) = (MergeTracker::default(), MergeTracker::default());
+        let r1 = merge_three_way_modules(c1, c2, anc, &cands, &mut t1, seed);
+        let r2 = merge_three_way_modules(c1, c2, anc, &cands, &mut t2, seed);
+        prop_assert_eq!(r1, r2);
+    }
+
+    // 3. Bandits: arm in available, JSON v2 round-trip (incl. "NaN" arm name), virtual loss, cost monotonicity.
+    #[test]
+    fn inv_bandits_membership_serde_virtual_loss_and_cost(seed in any::<u64>(), low_c in 0.01f64..1.0, high_c in 2.0f64..50.0) {
+        let arms = vec!["alpha".to_owned(), "NaN".to_owned(), "beta".to_owned()];
+        let mut b = AsymmetricUcb::new(arms.clone(), arms.clone(), seed);
+        let chosen = b.select_arm(&arms[..2], &Default::default()).unwrap();
+        prop_assert!(arms[..2].contains(&chosen));
+        let j = b.export_state().unwrap();
+        let s = serde_json::to_string(&j).unwrap();
+        prop_assert!(!s.contains(":NaN") && !s.contains(":Infinity"));
+        let mut b2 = AsymmetricUcb::new(arms.clone(), arms.clone(), seed);
+        b2.import_state(&j).unwrap();
+        prop_assert_eq!(&b2.arm_names[1], "NaN");
+
+        // Virtual loss monotonicity.
+        let n0 = b.effective_n()[0];
+        let n1 = b.update_submitted_idx(0);
+        prop_assert!(n1 > n0);
+
+        // Higher cost never raises utility when cost_aware_coef > 0 and rewards are tied.
+        let mut bc = AsymmetricUcb::new(vec![0u8, 1u8], vec!["cheap".into(), "pricey".into()], seed);
+        bc.cost_aware_coef = 0.5;
+        bc.update(&0, &ArmOutcome { reward: 5.0, success: true, cost: low_c, latency_ms: 1, iteration: 1, metadata: BTreeMap::new() });
+        bc.update(&1, &ArmOutcome { reward: 5.0, success: true, cost: high_c, latency_ms: 1, iteration: 2, metadata: BTreeMap::new() });
+        if let (Some(scores), _) = bc.posterior_with_scores(&[0, 1]) {
+            prop_assert!(scores[0] >= scores[1], "costlier arm beat cheaper tied arm: {scores:?}");
+        }
+        // Check poisoned FixedWeighted / DecayedMagnitudeUcb import_state rejects/resets NaN cleanly.
+        let mut fw = FixedWeighted::new(vec![0u8, 1u8], vec!["a".into(), "b".into()], &[1.0, 1.0], seed).unwrap();
+        let bad_fw = BanditStateCodec::encode_document(vec![], &[("p", &vec![f64::NAN, 1.0]), ("n_pulls", &vec![0.0, 0.0]), ("total_costs", &vec![0.0, 0.0])], &[]);
+        fw.import_state(&bad_fw).unwrap();
+        let _ = fw.select_arm(&[0, 1], &Default::default()).unwrap();
+        let mut dm = DecayedMagnitudeUcb::new(vec![0u8, 1u8], 0.9, 1.4, 1, seed);
+        let bad_dm = BanditStateCodec::encode_document(vec![("raw_visits", serde_json::json!([1, 1]))], &[("decayed_rewards", &vec![f64::NAN, 1.0]), ("decayed_visits", &vec![1.0, 1.0]), ("best_per_arm", &vec![1.0, 1.0])], &[("global_best_score", 1.0)]);
+        dm.import_state(&bad_dm).unwrap();
+        let _ = dm.select_arm(&[0, 1], &Default::default()).unwrap();
+        let mut ts = ThompsonSampler::new(vec![0u8, 1u8], vec!["a".into(), "b".into()], seed);
+        let bad_ts = BanditStateCodec::encode_document(vec![], &[("alpha", &vec![-5.0, 0.0]), ("beta", &vec![1.0, 1.0])], &[]);
+        ts.import_state(&bad_ts).unwrap();
+        prop_assert!(ts.alpha.iter().all(|&a| a.is_finite() && a > 0.0));
+    }
+
+    // 4. AdaEvolve: I_t strictly in [I_min, I_max] and G_t >= 0 finite for ANY finite or non-finite reward stream.
+    #[test]
+    fn inv_adaevolve_intensity_and_signal_bounds(stream in prop::collection::vec(nasty_f64(), 1..30), imin in 0.01f64..0.3, imax in 0.4f64..0.95) {
+        let mut st = AdaptiveIslandState::new(0.9, imin, imax);
+        let mut ctrl = AdaEvolveController::new(2, 7);
+        for (i, &r) in stream.iter().enumerate() {
+            let imp_before = st.improvement_count;
+            let _ = st.record_evaluation(r);
+            if !r.is_finite() {
+                prop_assert_eq!(st.improvement_count, imp_before, "non-finite reward bumped improvement_count");
+            }
+            prop_assert!(!st.best_score.is_nan(), "best_score poisoned to NaN after r={}", r);
+            let intensity = st.search_intensity();
+            prop_assert!(st.accumulated_signal.is_finite() && st.accumulated_signal >= 0.0, "bad G_t={} after r={r}", st.accumulated_signal);
+            prop_assert!(intensity.is_finite() && intensity >= imin - 1e-12 && intensity <= imax + 1e-12, "I_t={intensity} outside [{imin},{imax}] after r={r}");
+            let _ = ctrl.record_evaluation(IslandId::new(i % 2), r);
+            for cs in &ctrl.states {
+                prop_assert!(!cs.best_score.is_nan(), "controller best_score poisoned to NaN after r={}", r);
+                prop_assert!(cs.accumulated_signal.is_finite() && cs.accumulated_signal >= 0.0);
+                let ci = cs.search_intensity();
+                prop_assert!(ci.is_finite() && (cs.intensity_min - 1e-12..=cs.intensity_max + 1e-12).contains(&ci));
+            }
+        }
+    }
+
+    // 5. MCTS: Max-Backup Q(parent) >= max_c Q(c), visits(parent) >= sum(visits(children)), depth <= max_depth.
+    #[test]
+    fn inv_mcts_max_backup_visits_and_depth(vals in prop::collection::vec(-50.0f64..50.0, 1..25), max_depth in 1usize..=5) {
+        let mut tree = MctsTree::new(0.5, 0.3, max_depth);
+        for (i, q) in vals.into_iter().enumerate() {
+            let pid = tree.select_node(1.0 - i as f64 / 30.0);
+            if tree.nodes[pid].depth < max_depth {
+                let cid = tree.add_child(pid, CandidateId::new(), "n", q);
+                tree.backpropagate(cid);
+            }
+        }
+        for node in &tree.nodes {
+            prop_assert!(node.depth <= max_depth);
+            if !node.children.is_empty() {
+                let max_cq = node.children.iter().map(|&c| tree.nodes[c].q).fold(f64::NEG_INFINITY, f64::max);
+                let sum_cv: usize = node.children.iter().map(|&c| tree.nodes[c].visits).sum();
+                prop_assert!(node.q + 1e-12 >= max_cq, "Q(parent)={} < max_c Q(c)={max_cq}", node.q);
+                prop_assert!(node.visits >= sum_cv, "visits(parent)={} < sum(visits(children))={sum_cv}", node.visits);
+            }
+        }
+    }
+
+    // 6. InfoClockEProcess: e_value >= 0 finite on extreme/non-finite deltas.
+    #[test]
+    fn inv_eprocess_nonnegative_finite(deltas in prop::collection::vec(nasty_f64(), 1..30), one_sided in any::<bool>()) {
+        let mut ep = InfoClockEProcess::new(4.0, 0.05, 1.0, one_sided);
+        for d in deltas {
+            let step = ep.observe(d);
+            prop_assert!(step.e_value.is_finite() && step.e_value >= 0.0, "bad e_value={} for d={d}", step.e_value);
+        }
+    }
+
+    // 7. Welch's t-test & Mann-Whitney U: p_value in [0, 1] finite or None, never panics.
+    #[test]
+    fn inv_welch_and_mw_safe_on_degenerate_and_extreme(
+        a in prop::collection::vec(nasty_f64(), 0..12),
+        b in prop::collection::vec(nasty_f64(), 0..12),
+        one_sided in any::<bool>(),
+        hib in any::<bool>(),
+    ) {
+        if let Some(w) = welch_ttest(&a, &b, 0.05, one_sided, hib) {
+            prop_assert!(w.p_value.is_finite() && (0.0..=1.0).contains(&w.p_value), "bad welch p={}", w.p_value);
+        }
+        if let Some(m) = mann_whitney_u(&a, &b, 0.05, one_sided, hib) {
+            prop_assert!(m.p_value.is_finite() && (0.0..=1.0).contains(&m.p_value), "bad mw p={}", m.p_value);
+        }
+    }
+
+    // 8. EVOLVE-BLOCK: bytes outside markers are byte-for-byte identical after any accepted transform.
+    #[test]
+    fn inv_evolve_block_immutable_bytes_preserved(
+        head in "[a-zA-Z0-9_ \u{4e2d}\u{6587}🦀]{0,20}",
+        tail in "[a-zA-Z0-9_ \u{4e2d}\u{6587}🚀]{0,20}",
+        new_body in "[a-z0-9 =+\n]{0,30}",
+    ) {
+        let orig = format!("{head}\r\n# EVOLVE-BLOCK-START\r\nx = 1\r\n# EVOLVE-BLOCK-END\r\n{tail}");
+        let cand = format!("EVIL\n# EVOLVE-BLOCK-START\n{new_body}\n# EVOLVE-BLOCK-END\nEVIL2");
+        if let Ok(enforced) = enforce_evolve_blocks(&orig, &cand) {
+            prop_assert!(immutable_regions_identical(&orig, &enforced));
+            prop_assert!(enforced.starts_with(&head) && enforced.ends_with(&tail));
+        }
+    }
+
+    // 9. EVOLVE-PARAM: parse -> substitute -> parse bijection preserves parameter names and bounds.
+    #[test]
+    fn inv_evolve_param_bijection(v in 0.01f64..0.99, k in 2i64..16, mode in prop_oneof!["fast", "中文", "exact"]) {
+        let src = "A = 0.5  # EVOLVE-PARAM(a, low=0.0, high=1.0, type=float)\n\
+             # EVOLVE-PARAM(k, low=2, high=16, type=int, step=2)\n\
+             K = 4\n\
+             M = \"fast\"  # EVOLVE-PARAM(m, type=cat, choices=[\"fast\", \"中文\", \"exact\"])\n";
+        let k_aligned = (k / 2) * 2;
+        let s1 = parse_evolve_params(src).expect("parse1");
+        let out = substitute_evolve_params(src, &BTreeMap::from([
+            ("a".into(), serde_json::json!(v)),
+            ("k".into(), serde_json::json!(k_aligned)),
+            ("m".into(), serde_json::json!(mode)),
+        ])).expect("sub");
+        let s2 = parse_evolve_params(&out).expect("parse2");
+        prop_assert_eq!(s1.space, s2.space);
+    }
+
+    // 10. ScopePolicy: NO path containing `..`, leading `/`, or denied prefix ever passes.
+    #[test]
+    fn inv_scope_policy_blocks_traversal_abs_and_forbidden(
+        seg in "[a-z]{1,6}",
+        strict_empty in any::<bool>(),
+    ) {
+        let policy = ScopePolicy { allowed_paths: Vec::new(), forbidden_paths: vec!["secret/".into()], ..ScopePolicy::default() };
+        let bad_paths = vec![
+            format!("../{seg}"),
+            format!("a/../{seg}"),
+            format!("/{seg}"),
+            format!("//{seg}"),
+            format!("secret/{seg}"),
+        ];
+        for p in bad_paths {
+            let v = check_scope_violations(std::slice::from_ref(&p), &policy, strict_empty);
+            prop_assert!(!v.is_empty(), "path {p:?} bypassed ScopePolicy (strict_empty={strict_empty})");
+        }
+    }
+
+    // 11. Lexicase exact i128: never panics even on i128::MAX / i128::MIN under MAD or FixedInt.
+    #[test]
+    fn inv_lexicase_extreme_i128_no_panic(
+        v1 in prop_oneof![Just(i128::MIN), Just(i128::MAX), Just(i128::MAX - 1), Just(i128::MIN + 1), -1000i128..1000],
+        v2 in prop_oneof![Just(i128::MIN), Just(i128::MAX), Just(i128::MAX - 1), Just(i128::MIN + 1), -1000i128..1000],
+        use_mad in any::<bool>(),
+    ) {
+        let (a, b) = (CandidateId::from_uuid(Uuid::from_u128(1)), CandidateId::from_uuid(Uuid::from_u128(2)));
+        let cands = BTreeMap::from([
+            (a, BTreeMap::from([("err".into(), MetricValue::Int(v1))])),
+            (b, BTreeMap::from([("err".into(), MetricValue::Int(v2))])),
+        ]);
+        let mode = if use_mad { EpsilonMode::Mad } else { EpsilonMode::FixedInt(0) };
+        let mut sel = EpsilonLexicaseSelector::new(vec![LexicaseCase { metric: "err".into(), direction: MetricDirection::Min }], mode, 1);
+        let picked = sel.select_exact(&cands).unwrap();
+        if !use_mad && v1 != v2 {
+            let expected = if v1 < v2 { a } else { b };
+            prop_assert_eq!(picked, expected, "exact FixedInt(0) failed to distinguish {} vs {}", v1, v2);
+        }
+    }
+}
+
+#[test]
+fn inv_eprocess_ville_false_rejection_bound() {
+    use rand::{RngExt, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    let (alpha, trials, horizon) = (0.05, 400usize, 25usize);
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE0C1);
+    let mut false_rejects = 0usize;
+    for _ in 0..trials {
+        let mut ep = InfoClockEProcess::new(4.0, alpha, 1.0, true);
+        let mut rejected = false;
+        for _ in 0..horizon {
+            // Standard normal approximated via Irwin-Hall sum of 12 uniforms - 6.0 (mean 0, var 1).
+            let z: f64 = (0..12).map(|_| rng.random::<f64>()).sum::<f64>() - 6.0;
+            if ep.observe(z - 0.1).rejected_null {
+                rejected = true;
+                break;
+            }
+        }
+        false_rejects += usize::from(rejected);
+    }
+    let fpr = false_rejects as f64 / trials as f64;
+    assert!(fpr <= alpha + 0.025, "empirical Ville FPR {fpr:.4} violated alpha={alpha}");
+}
+
+#[test]
+fn inv_ledger_flipping_every_byte_breaks_verify_chain() {
+    let tmp = TempDir::new("everybyte");
+    let ledger = JsonlLedger::new(&tmp.0);
+    let run_id = RunId::from_slug("byte-flip");
+    let e1 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(1), None, "run_created", None, None, serde_json::json!({"msg": "中文🦀", "score": 1.25})).unwrap();
+    let _e2 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(2), Some(&e1.hash), "run_updated", None, None, serde_json::json!({"iteration": 2, "score": 2.5})).unwrap();
+    assert!(ledger.verify_chain_sync(&run_id).unwrap());
+    let path = ledger.ledger_path(&run_id);
+    let orig = fs::read(&path).unwrap();
+    let mut unflagged = BTreeSet::new();
+    for pos in 0..orig.len() {
+        let mut buf = orig.clone();
+        buf[pos] ^= 0x01;
+        fs::write(&path, &buf).unwrap();
+        if ledger.verify_chain_sync(&run_id).unwrap_or(false) {
+            unflagged.insert((pos, orig[pos] as char));
+        }
+    }
+    fs::write(&path, &orig).unwrap();
+    assert!(unflagged.is_empty(), "1-byte flips escaped verify_chain: {unflagged:?}");
+}
+
+#[test]
+fn inv_handoff_brief_utf8_and_max_bytes_with_multibyte_chinese_emoji() {
+    let tmp = TempDir::new("brief");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let cfg = EvolutionConfig {
+            workspace_dir: tmp.0.clone(),
+            state_dir: tmp.0.join("state"),
+            ..EvolutionConfig::default()
+        };
+        let handle = evolve_core::EngineHandle::init_run(cfg).await.unwrap();
+        let huge = "优化内核🚀🦀".repeat(500);
+        handle.record_insight(InsightSnapshot {
+            iteration: 1,
+            summary: huge.clone(),
+            recommendations: vec![huge.clone(), huge.clone(), huge.clone()],
+            avoid_patterns: vec![huge.clone(), huge.clone(), huge],
+            promising_patterns: Vec::new(),
+            short_term_notes: Vec::new(),
+            long_term_notes: Vec::new(),
+            updated_at: Utc::now(),
+        }).await.unwrap();
+        let brief = handle.handoff_brief().await.unwrap();
+        assert!(std::str::from_utf8(brief.as_bytes()).is_ok());
+        assert!(brief.len() <= MAX_HANDOFF_BRIEF_BYTES, "brief len {} > {MAX_HANDOFF_BRIEF_BYTES}", brief.len());
+        let _ = Governor::open_run(tmp.0.join("state"), handle.run_id().clone()).await.unwrap();
+    });
+}
+
+#[test]
+fn verify_compliance_rejects_missing_and_regular_file() {
+    let tmp = TempDir::new("comp-paths");
+    let missing = tmp.0.join("does-not-exist");
+    let missing_rep = verify_compliance(&missing);
+    assert!(!missing_rep.ok, "missing path unexpectedly passed: {missing_rep:?}");
+    assert!(!missing_rep.violations.is_empty());
+
+    let regular = tmp.0.join("main.py");
+    fs::write(&regular, "def solve(x):\n    return x\n").unwrap();
+    let file_rep = verify_compliance(&regular);
+    assert!(!file_rep.ok, "regular file unexpectedly passed: {file_rep:?}");
+    assert!(!file_rep.violations.is_empty());
+}
+
+#[test]
+fn ledger_single_pass_replay_rejects_tamper_and_unknown_fields() {
+    let tmp = TempDir::new("ledger-replay");
+    let ledger = JsonlLedger::new(&tmp.0);
+    let run_id = RunId::from_slug("replay-sec");
+    let e1 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(1), None, "run_created", None, None, serde_json::json!({"iteration": 1})).unwrap();
+    let _e2 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(2), Some(&e1.hash), "run_updated", None, None, serde_json::json!({"iteration": 2})).unwrap();
+    let clean = ledger.replay(&run_id).expect("clean replay");
+    assert_eq!(clean.event_count, 2);
+    assert_eq!(clean.last_seq, Some(evolve_core::model::EventSeq(2)));
+    assert_eq!(clean.last_hash.as_deref().map(str::len), Some(64));
+
+    let path = ledger.ledger_path(&run_id);
+    let orig = fs::read_to_string(&path).unwrap();
+    let tampered_cases = [
+        ("unknown key", orig.replacen("\"candidate_id\"", "\"bandidate_id\"", 1)),
+        ("payload tamper", orig.replacen("\"iteration\":1", "\"iteration\":9", 1)),
+        ("hash tamper", orig.replacen(&e1.hash, &format!("{}0", &e1.hash[..63]), 1)),
+        ("oversized hash", orig.replacen(&e1.hash, &"a".repeat(512), 1)),
+    ];
+    for (label, bad) in tampered_cases {
+        assert_ne!(bad, orig, "tamper case {label} failed to mutate ledger");
+        fs::write(&path, bad).unwrap();
+        assert!(ledger.replay(&run_id).is_err(), "single-pass replay accepted {label}");
+    }
+    fs::write(&path, orig).unwrap();
+}
+
+#[test]
+fn evolve_block_marker_strict_vs_comment_substring() {
+    let prose_only = "# note: mention EVOLVE-BLOCK- syntax without markers\n// docs say EVOLVE-BLOCK-FOO here\nx = 1\n";
+    assert!(!has_evolve_blocks(prose_only));
+    assert!(parse_evolve_blocks(prose_only).is_empty());
+    assert!(immutable_regions_identical(prose_only, "x = 2\n"));
+
+    let real = "# header EVOLVE-BLOCK- note\n# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\n";
+    let blocks = parse_evolve_blocks(real);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].content, "x = 1");
+    assert!(has_evolve_blocks(real));
+    assert!(!immutable_regions_identical(real, "# changed\n# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\n"));
+}

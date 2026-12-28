@@ -1,0 +1,130 @@
+//! Tool registry (8 core Workspace-First tools + 11 `openevolve-mcp` compat primitives),
+//! JSON Schema 2020-12 definitions, annotations, S14 zero-secret guard, and dispatch.
+
+use std::sync::Arc;
+
+use rmcp::ErrorData as McpError;
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Tool, ToolAnnotations};
+use serde::Serialize;
+
+use crate::backend::{BackendError, McpBackend};
+use crate::tasks::EvalTaskCoordinator;
+use crate::types::*;
+
+fn build_tool<In: schemars::JsonSchema, Out: schemars::JsonSchema>(
+    name: &'static str, desc: &'static str, title: &str, ro: bool, destr: bool, idem: bool,
+) -> Tool {
+    Tool::new(name, desc, schema_for_object::<In>())
+        .with_raw_output_schema(schema_for_object::<Out>())
+        .with_annotations(ToolAnnotations::with_title(title).read_only(ro).destructive(destr).idempotent(idem).open_world(false))
+}
+
+/// Returns all 19 registered MCP tools (8 core + 11 compat; `evolve_status` serves both).
+pub fn list_tools() -> Vec<Tool> {
+    vec![
+        build_tool::<RunInitParams, RunInitOutput>("evolve_run_init", "Initialize a Workspace-First evolution run without modifying workspace files. Returns compact run metadata and summary resource_link.", "Initialize Evolution Run", false, false, false),
+        build_tool::<NextTaskParams, NextTaskOutput>("evolve_next_task", "Return metadata-only parent, <=2 inspirations, Top-3 profiler hotspots, <=5 recent failures, and optional TPE suggestion. Never dumps full source or modifies workspace files.", "Next Evolution Task", true, false, false),
+        build_tool::<EvaluateParams, EvaluateOutput>("evolve_evaluate", "Read workspace-relative candidate_paths edited natively by the client, SHA-256 hash, diff, run evaluator+profiler, commit to archive, and return compact deltas with error_excerpt (<=800 chars) and resource_links. Supports async_mode via SEP-2663 Tasks or fallback job_id.", "Evaluate Workspace Candidate", false, false, false),
+        build_tool::<EvalPollParams, EvalPollOutput>("evolve_eval_poll", "Poll status/result or cooperatively cancel an async evaluation job_id or SEP-2663 task_id.", "Poll Async Evaluation", false, false, true),
+        build_tool::<TpeSuggestParams, TpeSuggestOutput>("evolve_tpe_suggest", "Suggest next hyperparameter trial via TPE/Sobol/CMA-ES/NSGA-II without mutating workspace files.", "Suggest TPE Parameters", false, false, false),
+        build_tool::<StatusParams, StatusOutput>("evolve_status", "Return compact snapshot of an evolution run/session: total programs, per-island stats, best metadata, and summary resource_link. Accepts run_id or session_id.", "Run Status", true, false, true),
+        build_tool::<SearchArchiveParams, SearchArchiveOutput>("evolve_search_archive", "Paginated metadata search over archived candidates (default limit=5, max 20) with source resource_links.", "Search Archive", true, false, true),
+        build_tool::<HandoffBriefParams, HandoffBriefOutput>("evolve_handoff_brief", "Generate a stateless 1-2 KB Fork-and-Flush Markdown brief for continuing optimization in a fresh agent context.", "Fork-and-Flush Handoff Brief", true, false, true),
+        build_tool::<CompatInitParams, CompatInitOutput>("evolve_init", "Compatibility alias for openevolve-mcp: create a session seeded with initial_program_path and authoritative feature_dimensions. Rejects credential/secret keys in config.", "Init Compat Session", false, false, false),
+        build_tool::<CompatProposeParams, CompatProposeOutput>("evolve_propose", "Sample parent + inspirations from an island (openevolve-mcp compat). Oversized code is truncated with resource_link. Renders bounded preview prompt when include_rendered_prompt=true.", "Propose Parent (Compat)", true, false, false),
+        build_tool::<CompatCommitParams, CompatCommitOutput>("evolve_commit", "Submit a mutated child program with numeric metrics covering all feature_dimensions (rejects booleans, secrets, and artifacts >32 KB). Auto-checks island migration.", "Commit Program (Compat)", false, false, false),
+        build_tool::<CompatApplyDiffParams, CompatApplyDiffOutput>("evolve_apply_diff", "Pure helper applying OpenEvolve SEARCH/REPLACE diff blocks to a parent program without committing or modifying workspace files.", "Apply SEARCH/REPLACE Diff", true, false, true),
+        build_tool::<CompatMigrateParams, CompatMigrateOutput>("evolve_migrate", "Force snapshot-based island migration immediately (non-migrant elites only, exact-code dedup).", "Force Island Migration", false, false, false),
+        build_tool::<CompatCheckpointParams, CompatCheckpointOutput>("evolve_checkpoint", "Persist session database/manifest to its output_dir. Safe to call repeatedly.", "Checkpoint Session", false, false, true),
+        build_tool::<CompatResumeParams, CompatResumeOutput>("evolve_resume", "Rehydrate a session from a checkpoint directory and issue a fresh session_id.", "Resume Checkpoint", false, false, false),
+        build_tool::<CompatBestParams, CompatBestOutput>("evolve_best", "Return the best program in a session (optionally ranked by metric). Oversized code is truncated with a source resource_link.", "Best Program (Compat)", true, false, true),
+        build_tool::<CompatInspectProgramParams, CompatInspectProgramOutput>("evolve_inspect_program", "Inspect a historical program record by id (openevolve-mcp compat). Oversized code/artifacts link to evolve:// resources.", "Inspect Program (Compat)", true, false, true),
+        build_tool::<EmptyParams, ListSessionsOutput>("evolve_list_sessions", "List all active sessions/runs currently loaded in memory.", "List Active Sessions", true, false, true),
+        build_tool::<CompatCloseParams, CompatCloseOutput>("evolve_close", "Close an active session and remove it from memory (checkpointing first when checkpoint=true).", "Close Session", false, true, false),
+    ]
+}
+
+/// Looks up a single tool definition by exact name.
+pub fn get_tool(name: &str) -> Option<Tool> { list_tools().into_iter().find(|t| t.name == name) }
+
+fn structured_ok<T: Serialize>(value: &T, links: Vec<ContentBlock>) -> Result<CallToolResult, McpError> {
+    let json = serde_json::to_value(value).map_err(|e| McpError::internal_error(format!("serialize tool output: {e}"), None))?;
+    let mut content = vec![ContentBlock::text(json.to_string())];
+    content.extend(links);
+    let mut res = CallToolResult::structured(json);
+    res.content = content;
+    Ok(res)
+}
+
+fn tool_err(err: BackendError) -> CallToolResult { CallToolResult::structured_error(serde_json::json!({ "error": err.to_string() })) }
+
+fn parse_args<T: serde::de::DeserializeOwned>(params: &CallToolRequestParams) -> Result<T, McpError> {
+    let value = params.arguments.clone().map_or_else(|| serde_json::json!({}), serde_json::Value::Object);
+    serde_json::from_value(value).map_err(|e| McpError::invalid_params(format!("invalid arguments for {}: {e}", params.name), None))
+}
+
+fn eval_links(out: &EvaluateOutput) -> Vec<ContentBlock> {
+    vec![
+        make_resource_link(&out.diff_uri, "candidate-diff", "Unified diff", "text/x-diff"),
+        make_resource_link(&out.profile_uri, "candidate-profile", "Profiler hotspots", "application/json"),
+        make_resource_link(&out.log_uri, "candidate-log", "Evaluation log", "text/plain"),
+    ]
+}
+
+fn link_src(uri: &str, name: &str, desc: &str) -> Vec<ContentBlock> { vec![make_resource_link(uri, name, desc, "text/plain")] }
+
+fn finish<T: Serialize>(res: Result<T, BackendError>, links: impl FnOnce(&T) -> Vec<ContentBlock>) -> Result<CallToolResult, McpError> {
+    match res { Ok(out) => { let ls = links(&out); structured_ok(&out, ls) } Err(e) => Ok(tool_err(e)) }
+}
+
+/// Dispatches an incoming `tools/call` request to the backend or async task coordinator.
+pub async fn call_tool(
+    backend: &Arc<dyn McpBackend>, tasks: &EvalTaskCoordinator, request: CallToolRequestParams, client_supports_tasks: bool,
+) -> Result<CallToolResponse, McpError> {
+    let name = request.name.as_ref();
+    // S14 zero-secret guard enforced on ALL mutating MCP tools over raw JSON arguments.
+    if matches!(name, "evolve_run_init" | "evolve_evaluate" | "evolve_commit" | "evolve_init")
+        && let Some(ref map) = request.arguments
+        && let Err(msg) = reject_secret_keys(&serde_json::Value::Object(map.clone()))
+    {
+        return Ok(CallToolResponse::Complete(tool_err(BackendError::InvalidInput(msg))));
+    }
+    let res = match name {
+        "evolve_run_init" => finish(backend.run_init(parse_args(&request)?).await, |o| vec![make_resource_link(&o.summary_uri, "run-summary", "Run progress summary", "application/json")])?,
+        "evolve_next_task" => finish(backend.next_task(parse_args(&request)?).await, |o| {
+            o.parent.iter().map(|p| make_resource_link(&p.source_uri, "parent-source", "Parent source (use ?lines=start-end)", "text/plain"))
+                .chain(o.inspirations.iter().enumerate().map(|(i, p)| make_resource_link(&p.source_uri, format!("inspiration-{}", i + 1), "Inspiration source (use ?lines=start-end)", "text/plain"))).collect()
+        })?,
+        "evolve_evaluate" => {
+            let args: EvaluateParams = parse_args(&request)?;
+            if !args.async_mode { finish(backend.evaluate_files(args).await, eval_links)? } else {
+                let (run_id, b, label) = (args.run_id.clone(), Arc::clone(backend), format!("evaluating {} file(s) in {}", args.candidate_paths.len(), args.run_id));
+                if client_supports_tasks {
+                    return Ok(CallToolResponse::Task(tasks.spawn_mcp_task(label, async move {
+                        match b.evaluate_files(args).await { Ok(out) => { let ls = eval_links(&out); structured_ok(&out, ls).map_err(|e| e.message.into_owned()) } Err(e) => Ok(tool_err(e)) }
+                    })));
+                }
+                let job_id = tasks.spawn_fallback_job(label, async move { b.evaluate_files(args).await.map_err(|e| e.to_string()) });
+                structured_ok(&EvaluateQueuedOutput { run_id, job_id, status: "working".to_owned(), poll_tool: "evolve_eval_poll".to_owned() }, vec![])?
+            }
+        }
+        "evolve_eval_poll" => { let a: EvalPollParams = parse_args(&request)?; finish(tasks.poll_or_cancel(&a.job_id, a.cancel).map_err(BackendError::NotFound), |o| o.result.as_ref().map(eval_links).unwrap_or_default())? }
+        "evolve_tpe_suggest" => finish(backend.tpe_suggest(parse_args(&request)?).await, |_| vec![])?,
+        "evolve_status" => finish(backend.status(parse_args(&request)?).await, |o| vec![make_resource_link(&o.summary_uri, "run-summary", "Run summary JSON", "application/json")])?,
+        "evolve_search_archive" => finish(backend.search_archive(parse_args(&request)?).await, |o| o.items.iter().map(|i| make_resource_link(&i.source_uri, &i.id, "Candidate source", "text/plain")).collect())?,
+        "evolve_handoff_brief" => finish(backend.handoff_brief(parse_args(&request)?).await, |o| vec![make_resource_link(&o.summary_uri, "run-summary", "Run summary JSON", "application/json")])?,
+        "evolve_init" => finish(backend.compat_init(parse_args(&request)?).await, |_| vec![])?,
+        "evolve_propose" => finish(backend.compat_propose(parse_args(&request)?).await, |o| link_src(&o.parent.source_uri, "parent-source", "Full parent source (supports ?lines=start-end)"))?,
+        "evolve_commit" => finish(backend.compat_commit(parse_args(&request)?).await, |o| link_src(&o.source_uri, &o.child_id, "Committed program source"))?,
+        "evolve_apply_diff" => finish(backend.compat_apply_diff(parse_args(&request)?).await, |o| link_src(&o.parent_source_uri, "parent-source", "Parent source"))?,
+        "evolve_migrate" => finish(backend.compat_migrate(parse_args(&request)?).await, |_| vec![])?,
+        "evolve_checkpoint" => finish(backend.compat_checkpoint(parse_args(&request)?).await, |_| vec![])?,
+        "evolve_resume" => finish(backend.compat_resume(parse_args(&request)?).await, |_| vec![])?,
+        "evolve_best" => finish(backend.compat_best(parse_args(&request)?).await, |o| o.source_uri.as_deref().map(|u| link_src(u, "best-source", "Full best program source")).unwrap_or_default())?,
+        "evolve_inspect_program" => finish(backend.compat_inspect_program(parse_args(&request)?).await, |o| link_src(&o.program.source_uri, &o.program.id, "Full program source (supports ?lines=start-end)"))?,
+        "evolve_list_sessions" => { let _: EmptyParams = parse_args(&request)?; finish(backend.compat_list_sessions().await, |_| vec![])? }
+        "evolve_close" => finish(backend.compat_close(parse_args(&request)?).await, |_| vec![])?,
+        _ => return Err(McpError::method_not_found::<rmcp::model::CallToolRequestMethod>()),
+    };
+    Ok(CallToolResponse::Complete(res))
+}

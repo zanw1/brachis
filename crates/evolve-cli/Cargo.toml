@@ -1,0 +1,32 @@
+[package]
+name = "evolve-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "evolve"
+path = "src/main.rs"
+
+[features]
+default = []
+gp-ego = ["evolve-core/gp-ego"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+evolve-core.workspace = true
+evolve-llm.workspace = true
+evolve-mcp.workspace = true
+evolve-ui.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

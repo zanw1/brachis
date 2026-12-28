@@ -1,0 +1,2016 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>evolve-rs · Evolution Lab Console</title>
+<style>
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --radius: 6px;
+  --radius-sm: 4px;
+  --topbar-h: 48px;
+}
+
+html[data-theme="dark"] {
+  --bg: #0b0f14;
+  --bg-grid: rgba(148, 163, 184, 0.04);
+  --surface: #121820;
+  --surface-2: #18212c;
+  --surface-3: #1f2a38;
+  --border: #253142;
+  --border-strong: #334358;
+  --text: #e6edf3;
+  --text-muted: #92a4b8;
+  --text-dim: #6f8298;
+  --accent: #14b8a6;
+  --accent-bg: rgba(20, 184, 166, 0.14);
+  --accent-text: #2dd4bf;
+  --amber: #f59e0b;
+  --amber-bg: rgba(245, 158, 11, 0.14);
+  --amber-text: #fbbf24;
+  --sky: #38bdf8;
+  --sky-bg: rgba(56, 189, 248, 0.13);
+  --sky-text: #7dd3fc;
+  --red: #ef4444;
+  --red-bg: rgba(239, 68, 68, 0.14);
+  --red-text: #fca5a5;
+  --slate: #64748b;
+  --diff-add-bg: rgba(20, 184, 166, 0.14);
+  --diff-del-bg: rgba(239, 68, 68, 0.15);
+  --diff-add-ink: #5eead4;
+  --diff-del-ink: #fca5a5;
+  --heat-empty: #151d27;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+html[data-theme="light"] {
+  --bg: #f3f5f8;
+  --bg-grid: rgba(15, 23, 42, 0.035);
+  --surface: #ffffff;
+  --surface-2: #edf1f5;
+  --surface-3: #e2e8f0;
+  --border: #cfd8e3;
+  --border-strong: #9fb0c4;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+  --accent: #0f766e;
+  --accent-bg: rgba(15, 118, 110, 0.11);
+  --accent-text: #0f766e;
+  --amber: #b45309;
+  --amber-bg: rgba(180, 83, 9, 0.11);
+  --amber-text: #92400e;
+  --sky: #0369a1;
+  --sky-bg: rgba(3, 105, 161, 0.1);
+  --sky-text: #075985;
+  --red: #b91c1c;
+  --red-bg: rgba(185, 28, 28, 0.1);
+  --red-text: #991b1b;
+  --slate: #64748b;
+  --diff-add-bg: rgba(15, 118, 110, 0.12);
+  --diff-del-bg: rgba(185, 28, 28, 0.11);
+  --diff-add-ink: #115e59;
+  --diff-del-ink: #991b1b;
+  --heat-empty: #e8edf3;
+  --shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--bg);
+  background-image:
+    linear-gradient(var(--bg-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
+  background-size: 28px 28px;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-x: hidden;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Top bar */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  min-height: var(--topbar-h);
+  padding: 6px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.brand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-bg);
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.tag.ok { border-color: var(--accent); color: var(--accent-text); background: var(--accent-bg); }
+.tag.warn { border-color: var(--amber); color: var(--amber-text); background: var(--amber-bg); }
+.tag.err { border-color: var(--red); color: var(--red-text); background: var(--red-bg); }
+.tag.info { border-color: var(--sky); color: var(--sky-text); background: var(--sky-bg); }
+
+.sse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.topbar-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+select, button, input {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+  height: 28px;
+}
+
+select { max-width: 240px; }
+button {
+  cursor: pointer;
+  font-weight: 500;
+  white-space: nowrap;
+}
+button:hover, select:hover { border-color: var(--border-strong); background: var(--surface-3); }
+button:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 1px;
+}
+button.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent-text);
+}
+
+/* KPI Strip */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.kpi-cell {
+  background: var(--surface);
+  padding: 8px 12px;
+  min-width: 0;
+}
+
+.kpi-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-value {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Tabs */
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 6px 14px 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-btn {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.tab-btn:hover { color: var(--text); background: var(--surface-2); border-color: var(--border); }
+.tab-btn[aria-selected="true"] {
+  color: var(--text);
+  background: var(--bg);
+  border-color: var(--border);
+  border-top: 2px solid var(--accent);
+  position: relative;
+  top: 1px;
+}
+
+/* Main shell */
+main {
+  max-width: 1560px;
+  margin: 0 auto;
+  padding: 12px 14px 28px;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.grid-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
+  gap: 12px;
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.panel-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.panel-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text);
+}
+
+.panel-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.panel-body {
+  padding: 10px 12px;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: var(--font-mono);
+}
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+th, td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+th {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+  background: var(--surface-2);
+}
+
+tr.clickable { cursor: pointer; }
+tr.clickable:hover td { background: var(--surface-2); }
+tr.selected td { background: var(--accent-bg); }
+
+.empty-state {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.empty-state h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  color: var(--text);
+}
+
+.empty-code {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-text);
+}
+
+/* Bars & Meters */
+.bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 3px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+.bar-fill.amber { background: var(--amber); }
+.bar-fill.sky { background: var(--sky); }
+.bar-fill.red { background: var(--red); }
+
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  margin-bottom: 10px;
+}
+
+.meta-item {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  min-width: 0;
+}
+.meta-item .k { font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; }
+.meta-item .v { font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Diff viewer */
+.diff-box {
+  max-height: 440px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.diff-table td {
+  padding: 1px 6px;
+  border-bottom: none;
+  white-space: pre;
+  vertical-align: top;
+}
+
+.diff-ln {
+  width: 38px;
+  text-align: right;
+  color: var(--text-dim);
+  user-select: none;
+  border-right: 1px solid var(--border);
+}
+
+.diff-row.insert td { background: var(--diff-add-bg); color: var(--diff-add-ink); }
+.diff-row.delete td { background: var(--diff-del-bg); color: var(--diff-del-ink); }
+
+.code-pre {
+  margin: 0;
+  padding: 10px;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre;
+  color: var(--text);
+}
+
+/* Heatmap */
+.heatmap-wrap {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.heatmap-grid {
+  display: grid;
+  gap: 3px;
+  min-width: 300px;
+  max-width: 680px;
+  margin: 0 auto;
+}
+
+.hm-cell {
+  aspect-ratio: 1 / 0.85;
+  min-height: 26px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--heat-empty);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text);
+  cursor: pointer;
+  padding: 1px;
+}
+
+.hm-cell.empty { cursor: default; opacity: 0.72; }
+.hm-cell:not(.empty):hover { outline: 2px solid var(--amber); outline-offset: -1px; }
+
+.hm-axis {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-dim);
+}
+
+/* Insights list */
+.note-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+}
+.note-list li { margin-bottom: 3px; color: var(--text); }
+
+.legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.tooltip {
+  position: fixed;
+  z-index: 999;
+  pointer-events: none;
+  max-width: 320px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-line;
+  display: none;
+}
+
+.hidden { display: none !important; }
+
+/* Responsive */
+@media (max-width: 1100px) {
+  .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid-split { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 780px) {
+  .grid-2 { grid-template-columns: 1fr; }
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tabs { padding: 6px 8px 0; }
+  .tab-btn { padding: 0 8px; font-size: 11px; }
+  main { padding: 10px 8px 24px; }
+  .topbar { padding: 6px 8px; }
+  select { max-width: 128px; }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-dot" aria-hidden="true"></span>
+    <span>evolve-rs</span>
+    <span class="tag">LAB</span>
+    <span id="presetBadge" class="tag hidden"></span>
+    <span id="statusBadge" class="tag hidden"></span>
+  </div>
+  <div class="topbar-controls">
+    <label for="runSelect" class="tag" style="border:none;background:transparent;padding:0;">Run</label>
+    <select id="runSelect" aria-label="Select evolution run"></select>
+    <span id="sseBadge" class="tag warn" aria-live="polite">
+      <span class="sse-dot" aria-hidden="true"></span>
+      <span id="sseText">CONNECTING</span>
+    </span>
+    <button id="refreshBtn" type="button" title="Refresh active view">Refresh</button>
+    <button id="themeBtn" type="button" title="Toggle dark/light theme">Light</button>
+  </div>
+</header>
+
+<section id="kpiStrip" class="kpi-strip" aria-label="Key telemetry metrics"></section>
+
+<nav class="tabs" role="tablist" aria-label="Dashboard views">
+  <button class="tab-btn" role="tab" type="button" data-tab="overview" aria-selected="true">Overview &amp; Curves</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="map-elites" aria-selected="false">MAP-Elites</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="pareto" aria-selected="false">GEPA Pareto</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="lineage" aria-selected="false">Lineage &amp; Diff</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="islands" aria-selected="false">Islands &amp; Migrations</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="bandit" aria-selected="false">Bandit &amp; Insights</button>
+</nav>
+
+<main id="mainContent" role="tabpanel"></main>
+
+<div id="tooltip" class="tooltip" role="tooltip"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ISLAND_COLORS = ["#14b8a6", "#38bdf8", "#f59e0b", "#fb7185", "#a3e635", "#e879f9", "#f97316", "#94a3b8"];
+
+  const state = {
+    theme: "dark",
+    runs: [],
+    runId: null,
+    activeTab: "overview",
+    selectedPid: null,
+    diffMode: "unified",
+    detailTab: "diff",
+    mapIsland: "all",
+    mapX: null,
+    mapY: null,
+    paretoType: "",
+    paretoX: null,
+    paretoY: null,
+    cache: {
+      snapshot: null,
+      mapElites: null,
+      pareto: null,
+      tree: null,
+      bandit: null,
+      migrations: null,
+      insights: null,
+      program: null,
+      diff: null,
+    },
+    sse: null,
+    sseStatus: "connecting",
+    refreshTimer: null,
+  };
+
+  // Safe DOM builder — never touches innerHTML.
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "class") node.className = String(v);
+        else if (k === "style") node.setAttribute("style", String(v));
+        else if (k === "dataset") {
+          for (const [dk, dv] of Object.entries(v)) {
+            if (dv !== null && dv !== undefined) node.dataset[dk] = String(dv);
+          }
+        } else if (k.startsWith("on") && typeof v === "function") {
+          node.addEventListener(k.slice(2), v);
+        } else if (v === true) {
+          node.setAttribute(k, "");
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    for (const c of children) appendChildSafe(node, c);
+    return node;
+  }
+
+  function svgEl(tag, attrs, ...children) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined) continue;
+        if (k.startsWith("on") && typeof v === "function") {
+          node.addEventListener(k.slice(2), v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    for (const c of children) appendChildSafe(node, c);
+    return node;
+  }
+
+  function appendChildSafe(parent, child) {
+    if (child === null || child === undefined || child === false) return;
+    if (Array.isArray(child)) {
+      for (const item of child) appendChildSafe(parent, item);
+      return;
+    }
+    if (child instanceof Node) parent.appendChild(child);
+    else parent.appendChild(document.createTextNode(String(child)));
+  }
+
+  function fmtNum(v, digits = 4) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    const n = Number(v);
+    if (Math.abs(n) >= 10000 || (Math.abs(n) > 0 && Math.abs(n) < 0.001)) return n.toExponential(2);
+    return n.toFixed(digits).replace(/\.?0+$/, "");
+  }
+
+  function fmtCpu(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    const n = Number(v);
+    const abs = Math.abs(n);
+    if (abs >= 1e6) return (n / 1e6).toFixed(2) + " s";
+    if (abs >= 1e3) return (n / 1e3).toFixed(1) + " ms";
+    return n.toFixed(0) + " µs";
+  }
+
+  function fmtUsd(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    return "$" + Number(v).toFixed(Number(v) < 0.01 ? 5 : 4);
+  }
+
+  function shortId(id) {
+    if (!id) return "—";
+    return String(id).slice(0, 8);
+  }
+
+  function fmtPct(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    return (Number(v) * 100).toFixed(1) + "%";
+  }
+
+  function islandColor(id) {
+    return ISLAND_COLORS[Math.abs(Number(id) || 0) % ISLAND_COLORS.length];
+  }
+
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  const tooltip = document.getElementById("tooltip");
+  function showTip(ev, text) {
+    tooltip.textContent = text;
+    tooltip.style.display = "block";
+    const pad = 12;
+    let x = ev.clientX + pad;
+    let y = ev.clientY + pad;
+    const rect = tooltip.getBoundingClientRect();
+    if (x + rect.width > window.innerWidth - 8) x = Math.max(8, ev.clientX - rect.width - pad);
+    if (y + rect.height > window.innerHeight - 8) y = Math.max(8, ev.clientY - rect.height - pad);
+    tooltip.style.left = x + "px";
+    tooltip.style.top = y + "px";
+  }
+  function hideTip() { tooltip.style.display = "none"; }
+
+  function bindTip(node, text) {
+    node.addEventListener("mousemove", (ev) => showTip(ev, text));
+    node.addEventListener("mouseleave", hideTip);
+    node.addEventListener("blur", hideTip);
+  }
+
+  function setTheme(theme) {
+    state.theme = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", state.theme);
+    const btn = document.getElementById("themeBtn");
+    btn.textContent = state.theme === "dark" ? "Light" : "Dark";
+    try { localStorage.setItem("evolve-ui-theme", state.theme); } catch (_) {}
+    renderActiveTab();
+  }
+
+  function setSseBadge(kind, label) {
+    state.sseStatus = kind;
+    const badge = document.getElementById("sseBadge");
+    const txt = document.getElementById("sseText");
+    badge.className = "tag " + (kind === "ok" ? "ok" : kind === "info" ? "info" : kind === "err" ? "err" : "warn");
+    txt.textContent = label;
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path, { headers: { Accept: "application/json" } });
+    if (!res.ok) {
+      let msg = "HTTP " + res.status;
+      try {
+        const err = await res.json();
+        if (err && err.error) msg = err.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  async function loadRuns() {
+    try {
+      const runs = await apiGet("/api/runs");
+      state.runs = runs;
+      const select = document.getElementById("runSelect");
+      select.replaceChildren();
+      if (runs.length === 0) {
+        select.appendChild(el("option", { value: "" }, "No runs found"));
+        state.runId = null;
+        state.cache.snapshot = null;
+        renderHeaderBadges(null);
+        renderKpis(null);
+        renderActiveTab();
+        return;
+      }
+      for (const r of runs) {
+        const label = r.name ? r.name + " (" + shortId(r.id) + ")" : r.id;
+        select.appendChild(el("option", { value: r.id }, label));
+      }
+      if (!state.runId || !runs.some((r) => r.id === state.runId)) {
+        let preferred = null;
+        try {
+          const h = await apiGet("/api/health");
+          if (h && h.default_run_id && runs.some((r) => r.id === h.default_run_id)) {
+            preferred = h.default_run_id;
+          }
+        } catch (_) {}
+        state.runId = preferred || runs[0].id;
+      }
+      select.value = state.runId;
+      connectSse();
+      await refreshRunData(true);
+    } catch (err) {
+      renderError("Failed to load runs: " + err.message);
+    }
+  }
+
+  async function refreshRunData(forceAll = false) {
+    if (!state.runId) return;
+    const rid = encodeURIComponent(state.runId);
+    try {
+      const snap = await apiGet("/api/runs/" + rid + "/snapshot");
+      state.cache.snapshot = snap;
+      renderHeaderBadges(snap.run);
+      renderKpis(snap);
+
+      const tasks = [];
+      if (forceAll || state.activeTab === "map-elites") {
+        const q = state.mapIsland !== "all" ? "?island=" + encodeURIComponent(state.mapIsland) : "";
+        tasks.push(apiGet("/api/runs/" + rid + "/map-elites" + q).then((d) => { state.cache.mapElites = d; }));
+      }
+      if (forceAll || state.activeTab === "pareto") {
+        const q = state.paretoType ? "?frontier_type=" + encodeURIComponent(state.paretoType) : "";
+        tasks.push(apiGet("/api/runs/" + rid + "/pareto" + q).then((d) => { state.cache.pareto = d; }));
+      }
+      if (forceAll || state.activeTab === "lineage") {
+        tasks.push(apiGet("/api/runs/" + rid + "/tree").then((d) => { state.cache.tree = d; }));
+      }
+      if (forceAll || state.activeTab === "islands") {
+        tasks.push(apiGet("/api/runs/" + rid + "/migrations").then((d) => { state.cache.migrations = d; }));
+      }
+      if (forceAll || state.activeTab === "bandit") {
+        tasks.push(apiGet("/api/runs/" + rid + "/bandit").then((d) => { state.cache.bandit = d; }));
+        tasks.push(apiGet("/api/runs/" + rid + "/insights").then((d) => { state.cache.insights = d; }));
+      }
+      await Promise.all(tasks);
+
+      if (state.activeTab === "lineage" && !state.selectedPid && state.cache.tree && state.cache.tree.nodes.length > 0) {
+        const best = state.cache.tree.nodes.find((n) => n.is_best) || state.cache.tree.nodes[state.cache.tree.nodes.length - 1];
+        if (best) await selectProgram(best.id, false);
+      } else if (state.activeTab === "lineage" && state.selectedPid) {
+        await selectProgram(state.selectedPid, false);
+      }
+      renderActiveTab();
+    } catch (err) {
+      renderError("Failed to refresh run data: " + err.message);
+    }
+  }
+
+  async function selectProgram(pid, switchTab = true) {
+    if (!state.runId || !pid) return;
+    state.selectedPid = pid;
+    if (switchTab && state.activeTab !== "lineage") {
+      setActiveTab("lineage", false);
+    }
+    const rid = encodeURIComponent(state.runId);
+    const encPid = encodeURIComponent(pid);
+    try {
+      const [prog, diff, tree] = await Promise.all([
+        apiGet("/api/runs/" + rid + "/programs/" + encPid),
+        apiGet("/api/runs/" + rid + "/diff/" + encPid),
+        state.cache.tree ? Promise.resolve(state.cache.tree) : apiGet("/api/runs/" + rid + "/tree"),
+      ]);
+      state.cache.program = prog;
+      state.cache.diff = diff;
+      state.cache.tree = tree;
+      renderActiveTab();
+    } catch (err) {
+      renderError("Failed to load candidate " + shortId(pid) + ": " + err.message);
+    }
+  }
+
+  function setActiveTab(tab, shouldRefresh = true) {
+    state.activeTab = tab;
+    for (const btn of document.querySelectorAll(".tab-btn")) {
+      const active = btn.dataset.tab === tab;
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    if (shouldRefresh && state.runId) refreshRunData(false);
+    else renderActiveTab();
+  }
+
+  function connectSse() {
+    if (state.sse) {
+      state.sse.close();
+      state.sse = null;
+    }
+    const url = state.runId ? "/events?run_id=" + encodeURIComponent(state.runId) : "/events";
+    const es = new EventSource(url);
+    state.sse = es;
+    setSseBadge("warn", "CONNECTING");
+
+    es.addEventListener("connected", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        setSseBadge("ok", d.mode === "broadcast" ? "LIVE · SSE" : "LIVE · WAL");
+      } catch (_) {
+        setSseBadge("ok", "CONNECTED");
+      }
+    });
+
+    es.addEventListener("update", () => {
+      scheduleRefresh(false);
+    });
+
+    es.addEventListener("resync", () => {
+      setSseBadge("info", "RESYNC");
+      scheduleRefresh(true);
+      window.setTimeout(() => {
+        if (state.sse === es && es.readyState === EventSource.OPEN) {
+          setSseBadge("ok", "LIVE · SSE");
+        }
+      }, 900);
+    });
+
+    es.onerror = () => {
+      setSseBadge("err", "RECONNECTING");
+    };
+  }
+
+  function scheduleRefresh(forceAll) {
+    if (state.refreshTimer) window.clearTimeout(state.refreshTimer);
+    state.refreshTimer = window.setTimeout(() => {
+      state.refreshTimer = null;
+      refreshRunData(forceAll);
+    }, 120);
+  }
+
+  function renderHeaderBadges(run) {
+    const presetEl = document.getElementById("presetBadge");
+    const statusEl = document.getElementById("statusBadge");
+    if (!run) {
+      presetEl.classList.add("hidden");
+      statusEl.classList.add("hidden");
+      return;
+    }
+    presetEl.textContent = run.preset;
+    presetEl.classList.remove("hidden");
+    statusEl.textContent = run.status;
+    statusEl.className = "tag " + (
+      run.status === "running" ? "ok" :
+      run.status === "completed" ? "info" :
+      run.status === "failed" ? "err" : "warn"
+    );
+  }
+
+  function renderKpis(snap) {
+    const strip = document.getElementById("kpiStrip");
+    if (!snap) {
+      strip.replaceChildren(
+        kpi("Best Score", "—", "no active run"),
+        kpi("Net CPU", "—", "waiting for eval"),
+        kpi("Evaluations", "0", "acc 0 · rej 0"),
+        kpi("Iteration", "0 / 0", "stagnation 0"),
+        kpi("Cost (USD)", "$0.0000", "budget —"),
+        kpi("Archive Fill", "—", "islands 0")
+      );
+      return;
+    }
+    const r = snap.run;
+    const delta = (r.best_score !== null && r.baseline_score !== null)
+      ? (r.best_score - r.baseline_score)
+      : null;
+    const deltaTxt = delta === null
+      ? "baseline " + fmtNum(r.baseline_score)
+      : (delta >= 0 ? "+" : "") + fmtNum(delta) + " vs base";
+    const cpuSub = (snap.baseline_cpu_us && snap.best_cpu_us && snap.best_cpu_us > 0)
+      ? (snap.baseline_cpu_us / snap.best_cpu_us).toFixed(2) + "x vs base"
+      : "base " + fmtCpu(snap.baseline_cpu_us);
+    const budgetSub = snap.budget.max_cost_usd
+      ? "cap " + fmtUsd(snap.budget.max_cost_usd)
+      : "tokens " + snap.budget.total_tokens;
+    strip.replaceChildren(
+      kpi("Best Score", fmtNum(r.best_score, 5), deltaTxt),
+      kpi("Best Net CPU", fmtCpu(snap.best_cpu_us), cpuSub),
+      kpi("Evaluations", String(r.total_evaluations), "acc " + r.accepted_count + " · rej " + r.rejected_count),
+      kpi("Iteration", r.iteration + " / " + r.max_iterations, "stag " + r.stagnation_steps),
+      kpi("Total Cost", fmtUsd(r.total_cost_usd), budgetSub),
+      kpi("MAP-Elites Fill", fmtPct(snap.archive_fill_ratio), snap.map_elites_occupied + " / " + snap.map_elites_capacity + " · pareto " + snap.pareto_count)
+    );
+  }
+
+  function kpi(label, value, sub) {
+    return el("div", { class: "kpi-cell" },
+      el("div", { class: "kpi-label" }, label),
+      el("div", { class: "kpi-value" }, value),
+      el("div", { class: "kpi-sub" }, sub)
+    );
+  }
+
+  function renderError(msg) {
+    const main = document.getElementById("mainContent");
+    main.replaceChildren(
+      el("div", { class: "panel" },
+        el("div", { class: "panel-body empty-state" },
+          el("h2", null, "Telemetry Error"),
+          el("p", { class: "mono" }, msg)
+        )
+      )
+    );
+  }
+
+  function renderEmptyState(title, subtitle, hint) {
+    return el("div", { class: "panel" },
+      el("div", { class: "panel-body empty-state" },
+        el("h2", null, title),
+        el("p", null, subtitle),
+        hint ? el("div", { class: "empty-code" }, hint) : null
+      )
+    );
+  }
+
+  function renderActiveTab() {
+    hideTip();
+    const main = document.getElementById("mainContent");
+    if (!state.runId || !state.cache.snapshot) {
+      main.replaceChildren(
+        renderEmptyState(
+          "No evolution runs discovered",
+          "Start an evolution run or point --dir at a workspace containing evolve.db or runs/<id>/evolve.db.",
+          "evolve run --config evolve.toml --with-ui"
+        )
+      );
+      return;
+    }
+    switch (state.activeTab) {
+      case "overview": main.replaceChildren(renderOverview(state.cache.snapshot)); break;
+      case "map-elites": main.replaceChildren(renderMapElites(state.cache.mapElites)); break;
+      case "pareto": main.replaceChildren(renderPareto(state.cache.pareto)); break;
+      case "lineage": main.replaceChildren(renderLineage(state.cache.tree, state.cache.program, state.cache.diff)); break;
+      case "islands": main.replaceChildren(renderIslands(state.cache.migrations)); break;
+      case "bandit": main.replaceChildren(renderBanditAndInsights(state.cache.bandit, state.cache.insights)); break;
+      default: main.replaceChildren(renderOverview(state.cache.snapshot));
+    }
+  }
+
+  // ---------- View 1: Overview & Curves ----------
+  function renderOverview(snap) {
+    if (!snap.curve || snap.curve.length === 0) {
+      return renderEmptyState(
+        "Run initialized — awaiting first evaluation",
+        "Live SSE listener is active. Charts and tables populate automatically as candidates commit.",
+        "run=" + snap.run.id + " · preset=" + snap.run.preset
+      );
+    }
+    const fitChart = buildCurveChart(snap.curve, "score", "Fitness Progression (higher is better)", false);
+    const hasCpu = snap.curve.some((p) => p.cpu_us !== null);
+    const cpuChart = hasCpu
+      ? buildCurveChart(snap.curve, "cpu_us", "Net CPU (µs) Progression (lower is better)", true)
+      : el("div", { class: "empty-state" }, el("p", null, "No CPU/runtime telemetry recorded for this run yet."));
+
+    const topRows = (snap.top_candidates || []).map((c) =>
+      el("tr", {
+        class: "clickable" + (state.selectedPid === c.id ? " selected" : ""),
+        onclick: () => selectProgram(c.id, true),
+      },
+        el("td", { class: "mono" }, shortId(c.id)),
+        el("td", { class: "mono" }, String(c.iteration_found)),
+        el("td", { class: "mono" }, "I" + c.island_id),
+        el("td", { class: "mono" }, fmtNum(c.score, 5)),
+        el("td", { class: "mono" }, fmtCpu(c.cpu_us)),
+        el("td", null, el("span", { class: "tag " + (c.accepted ? "ok" : "err") }, c.accepted ? "accept" : c.status)),
+        el("td", { class: "mono" }, c.variation_op || "—"),
+        el("td", null, c.migrant ? el("span", { class: "tag warn" }, "migrant") : "")
+      )
+    );
+
+    return el("div", { class: "stack" },
+      el("div", { class: "grid-2" },
+        el("div", { class: "panel" },
+          el("div", { class: "panel-head" },
+            el("span", { class: "panel-title" }, "Fitness & Incumbent Ratchet"),
+            el("span", { class: "tag" }, snap.curve.length + " evals")
+          ),
+          el("div", { class: "panel-body" },
+            el("div", { class: "chart-wrap" }, fitChart),
+            el("div", { class: "legend-row" },
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--amber)" }), "Incumbent Ratchet"),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), "Accepted"),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--red)" }), "Rejected / Failed"),
+              el("span", { class: "mono", style: "margin-left:auto" }, "Click any point to inspect diff")
+            )
+          )
+        ),
+        el("div", { class: "panel" },
+          el("div", { class: "panel-head" },
+            el("span", { class: "panel-title" }, "Net CPU Time (µs)"),
+            el("span", { class: "tag info" }, "Best " + fmtCpu(snap.best_cpu_us))
+          ),
+          el("div", { class: "panel-body" },
+            el("div", { class: "chart-wrap" }, cpuChart),
+            el("div", { class: "legend-row" },
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--sky)" }), "Best CPU Ratchet"),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), "Accepted"),
+              el("span", null, el("span", { class: "legend-swatch", style: "background:var(--red)" }), "Rejected")
+            )
+          )
+        )
+      ),
+      el("div", { class: "panel" },
+        el("div", { class: "panel-head" },
+          el("span", { class: "panel-title" }, "Top Candidates"),
+          el("span", { class: "tag" }, "data_version " + snap.data_version)
+        ),
+        el("div", { class: "table-wrap" },
+          el("table", null,
+            el("thead", null, el("tr", null,
+              el("th", null, "ID"),
+              el("th", null, "Iter"),
+              el("th", null, "Island"),
+              el("th", null, "Score"),
+              el("th", null, "Net CPU"),
+              el("th", null, "Gate"),
+              el("th", null, "Op"),
+              el("th", null, "Flag")
+            )),
+            el("tbody", null, topRows)
+          )
+        )
+      )
+    );
+  }
+
+  function buildCurveChart(points, key, label, lowerIsBetter) {
+    const W = 620, H = 250, P = { l: 58, r: 16, t: 18, b: 28 };
+    const iw = W - P.l - P.r, ih = H - P.t - P.b;
+    const valid = points.filter((p) => p[key] !== null && Number.isFinite(p[key]));
+    if (valid.length === 0) {
+      return el("div", { class: "empty-state" }, el("p", null, "No finite values for " + key + "."));
+    }
+    const maxIter = Math.max(1, ...valid.map((p) => p.iteration));
+    const vals = valid.map((p) => p[key]);
+    let minY = Math.min(...vals);
+    let maxY = Math.max(...vals);
+    if (minY === maxY) { minY -= 1; maxY += 1; }
+    const padY = (maxY - minY) * 0.08;
+    minY = lowerIsBetter && minY >= 0 ? Math.max(0, minY - padY) : minY - padY;
+    maxY += padY;
+    const sx = (x) => P.l + (x / maxIter) * iw;
+    const sy = (y) => P.t + ih - ((y - minY) / (maxY - minY)) * ih;
+
+    const svg = svgEl("svg", { class: "chart-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": label });
+    const borderCol = cssVar("--border");
+    const dimCol = cssVar("--text-dim");
+    const ratchetCol = lowerIsBetter ? cssVar("--sky") : cssVar("--amber");
+    const okCol = cssVar("--accent");
+    const rejCol = cssVar("--red");
+
+    for (let i = 0; i <= 4; i++) {
+      const f = i / 4;
+      const yVal = minY + (maxY - minY) * f;
+      const y = sy(yVal);
+      svg.appendChild(svgEl("line", { x1: P.l, y1: y, x2: W - P.r, y2: y, stroke: borderCol, "stroke-dasharray": i === 0 ? null : "2,3", "stroke-width": 1 }));
+      svg.appendChild(svgEl("text", { x: P.l - 6, y: y + 3, "text-anchor": "end", fill: dimCol, "font-size": 10 }, lowerIsBetter ? fmtCpu(yVal) : fmtNum(yVal, 3)));
+    }
+    for (let i = 0; i <= 4; i++) {
+      const xVal = Math.round((maxIter * i) / 4);
+      const x = sx(xVal);
+      svg.appendChild(svgEl("text", { x, y: H - 8, "text-anchor": "middle", fill: dimCol, "font-size": 10 }, "it " + xVal));
+    }
+
+    // Incumbent step line
+    const incKey = lowerIsBetter ? "incumbent_cpu_us" : "incumbent_score";
+    let pathD = "";
+    let prevY = null;
+    for (const p of valid) {
+      const v = p[incKey];
+      if (v === null || !Number.isFinite(v)) continue;
+      const x = sx(p.iteration);
+      const y = sy(v);
+      if (pathD === "") pathD = "M" + x.toFixed(1) + "," + y.toFixed(1);
+      else pathD += " H" + x.toFixed(1) + " V" + y.toFixed(1);
+      prevY = y;
+    }
+    if (pathD && prevY !== null) {
+      svg.appendChild(svgEl("path", { d: pathD, fill: "none", stroke: ratchetCol, "stroke-width": 2.2 }));
+    }
+
+    // Evaluation scatter + gate markers
+    for (const p of valid) {
+      const x = sx(p.iteration);
+      const y = sy(p[key]);
+      const col = p.accepted ? okCol : rejCol;
+      const dot = p.accepted
+        ? svgEl("circle", { cx: x, cy: y, r: p.is_new_best ? 5 : 3.5, fill: col, stroke: p.migrant ? cssVar("--amber") : cssVar("--bg"), "stroke-width": p.migrant ? 1.8 : 1, style: "cursor:pointer", tabindex: 0 })
+        : svgEl("circle", { cx: x, cy: y, r: 3.3, fill: "none", stroke: rejCol, "stroke-width": 1.6, style: "cursor:pointer", tabindex: 0 });
+      const tip = [
+        "id: " + shortId(p.candidate_id) + " · iter " + p.iteration + " · I" + p.island_id,
+        "score: " + fmtNum(p.score, 5) + (p.is_new_best ? " ★ NEW BEST" : ""),
+        "cpu: " + fmtCpu(p.cpu_us),
+        "gate: " + p.gate_label + " · op: " + (p.variation_op || "—"),
+      ].join("\n");
+      bindTip(dot, tip);
+      dot.addEventListener("click", () => selectProgram(p.candidate_id, true));
+      dot.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectProgram(p.candidate_id, true); } });
+      svg.appendChild(dot);
+    }
+    return svg;
+  }
+
+  // ---------- View 2: MAP-Elites Heatmap ----------
+  function renderMapElites(data) {
+    if (!data) return renderEmptyState("Loading MAP-Elites archive", "Querying cell occupancy…");
+    const dims = data.available_dimensions && data.available_dimensions.length > 0
+      ? data.available_dimensions
+      : ["complexity", "diversity"];
+    if (!state.mapX || !dims.includes(state.mapX)) state.mapX = dims[0];
+    if (!state.mapY || !dims.includes(state.mapY)) state.mapY = dims[1] || dims[0];
+
+    const bins = Math.max(2, Math.min(20, data.feature_bins || 10));
+    const boundsMap = {};
+    for (const b of data.bounds || []) boundsMap[b.name] = b;
+
+    const xBound = boundsMap[state.mapX] || { min: 0, max: 1 };
+    const yBound = boundsMap[state.mapY] || { min: 0, max: 1 };
+
+    const grid = new Map();
+    let minScore = Infinity, maxScore = -Infinity;
+    for (const c of data.cells || []) {
+      const sc = c.score;
+      if (sc !== null && Number.isFinite(sc)) {
+        minScore = Math.min(minScore, sc);
+        maxScore = Math.max(maxScore, sc);
+      }
+      const key = resolveCellBin(c, state.mapX, state.mapY, xBound, yBound, bins);
+      const prev = grid.get(key);
+      if (!prev || ((sc ?? -Infinity) > (prev.score ?? -Infinity))) {
+        grid.set(key, c);
+      }
+    }
+
+    const controls = el("div", { class: "panel-controls" },
+      el("select", { "aria-label": "X feature", onchange: (e) => { state.mapX = e.target.value; renderActiveTab(); } },
+        dims.map((d) => el("option", { value: d, selected: d === state.mapX }, "X: " + d))
+      ),
+      el("select", { "aria-label": "Y feature", onchange: (e) => { state.mapY = e.target.value; renderActiveTab(); } },
+        dims.map((d) => el("option", { value: d, selected: d === state.mapY }, "Y: " + d))
+      ),
+      el("select", { "aria-label": "Island filter", onchange: (e) => { state.mapIsland = e.target.value; refreshRunData(false); } },
+        el("option", { value: "all", selected: state.mapIsland === "all" }, "All Islands"),
+        (data.islands || []).map((i) => el("option", { value: String(i), selected: state.mapIsland === String(i) }, "Island " + i))
+      )
+    );
+
+    const gridEl = el("div", { class: "heatmap-grid", style: "grid-template-columns: 36px repeat(" + bins + ", minmax(28px, 1fr));" });
+    for (let y = bins - 1; y >= 0; y--) {
+      gridEl.appendChild(el("div", { class: "hm-axis" }, "y" + y));
+      for (let x = 0; x < bins; x++) {
+        const cell = grid.get(x + ":" + y);
+        if (!cell) {
+          gridEl.appendChild(el("div", { class: "hm-cell empty", "aria-label": "empty bin " + x + "," + y }));
+          continue;
+        }
+        const t = (maxScore > minScore && cell.score !== null)
+          ? Math.max(0, Math.min(1, (cell.score - minScore) / (maxScore - minScore)))
+          : 0.7;
+        const bg = thermalColor(t);
+        const ink = contrastInk(bg);
+        const box = el("div", {
+          class: "hm-cell",
+          style: "background:" + bg + ";color:" + ink + ";border-color:" + (cell.migrant ? cssVar("--amber") : "transparent"),
+          tabindex: 0,
+          role: "button",
+          "aria-label": "cell " + x + "," + y + " score " + fmtNum(cell.score, 3),
+          onclick: () => selectProgram(cell.candidate_id, true),
+          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectProgram(cell.candidate_id, true); } },
+        }, fmtNum(cell.score, 2));
+        bindTip(box, [
+          "cell: " + cell.cell_key + " (bin " + x + "," + y + ")",
+          "candidate: " + shortId(cell.candidate_id) + " · I" + cell.island_id + " · g" + cell.generation,
+          "score: " + fmtNum(cell.score, 5),
+          "cpu: " + fmtCpu(cell.cpu_us) + " · op: " + (cell.variation_op || "—"),
+          state.mapX + "=" + fmtNum(cell.features[state.mapX], 3) + " · " + state.mapY + "=" + fmtNum(cell.features[state.mapY], 3),
+        ].join("\n"));
+        gridEl.appendChild(box);
+      }
+    }
+    gridEl.appendChild(el("div", { class: "hm-axis" }, ""));
+    for (let x = 0; x < bins; x++) gridEl.appendChild(el("div", { class: "hm-axis" }, "x" + x));
+
+    return el("div", { class: "stack" },
+      el("div", { class: "panel" },
+        el("div", { class: "panel-head" },
+          el("span", { class: "panel-title" }, "MAP-Elites Archive (" + data.scaling + ")"),
+          controls
+        ),
+        el("div", { class: "panel-body" },
+          el("div", { style: "display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap;" },
+            el("span", { class: "mono" }, "Fill: " + fmtPct(data.fill_rate) + " (" + data.occupied_cells + "/" + data.total_capacity + ")"),
+            el("div", { class: "bar-track", style: "max-width:260px;" },
+              el("div", { class: "bar-fill", style: "width:" + Math.round(data.fill_rate * 100) + "%" })
+            ),
+            el("span", { class: "mono", style: "color:var(--text-muted);" }, "Range: " + fmtNum(minScore, 4) + " → " + fmtNum(maxScore, 4))
+          ),
+          (data.cells && data.cells.length > 0)
+            ? el("div", { class: "heatmap-wrap" }, gridEl)
+            : el("div", { class: "empty-state" }, el("p", null, "No MAP-Elites cells persisted yet for this selection."))
+        )
+      )
+    );
+  }
+
+  function resolveCellBin(cell, xDim, yDim, xBound, yBound, bins) {
+    const xv = cell.features ? cell.features[xDim] : undefined;
+    const yv = cell.features ? cell.features[yDim] : undefined;
+    if (Number.isFinite(xv) && Number.isFinite(yv)) {
+      const xr = xBound.max > xBound.min ? (xv - xBound.min) / (xBound.max - xBound.min) : 0.5;
+      const yr = yBound.max > yBound.min ? (yv - yBound.min) / (yBound.max - yBound.min) : 0.5;
+      const bx = Math.max(0, Math.min(bins - 1, Math.floor(xr * bins)));
+      const by = Math.max(0, Math.min(bins - 1, Math.floor(yr * bins)));
+      return bx + ":" + by;
+    }
+    const parts = String(cell.cell_key || "0,0").split(/[^0-9]+/).filter(Boolean).map(Number);
+    const bx = Math.max(0, Math.min(bins - 1, parts[0] || 0));
+    const by = Math.max(0, Math.min(bins - 1, parts[1] || 0));
+    return bx + ":" + by;
+  }
+
+  function thermalColor(t) {
+    // Graphite-slate -> signal teal -> telemetry amber (high contrast, zero purple slop)
+    if (t < 0.5) {
+      const u = t * 2;
+      const r = Math.round(28 + u * (20 - 28));
+      const g = Math.round(52 + u * (184 - 52));
+      const b = Math.round(78 + u * (166 - 78));
+      return "rgb(" + r + "," + g + "," + b + ")";
+    }
+    const u = (t - 0.5) * 2;
+    const r = Math.round(20 + u * (245 - 20));
+    const g = Math.round(184 + u * (158 - 184));
+    const b = Math.round(166 + u * (11 - 166));
+    return "rgb(" + r + "," + g + "," + b + ")";
+  }
+
+  function contrastInk(rgbStr) {
+    const m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(rgbStr);
+    if (!m) return "#e6edf3";
+    const lin = (c) => {
+      const s = Number(c) / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const lum = 0.2126 * lin(m[1]) + 0.7152 * lin(m[2]) + 0.0722 * lin(m[3]);
+    return lum > 0.22 ? "#0b0f14" : "#f1f5f9";
+  }
+
+  // ---------- View 3: GEPA Pareto Frontier ----------
+  function renderPareto(data) {
+    if (!data) return renderEmptyState("Loading Pareto frontier", "Querying non-dominated entries…");
+    const dims = (data.dimensions && data.dimensions.length > 0) ? data.dimensions : [];
+    const fallbackDims = ["score", "cpu_us"].filter((d) => data.candidates.some((c) => c[d] !== null));
+    const allDims = Array.from(new Set([...dims, ...fallbackDims]));
+    if (!state.paretoX || !allDims.includes(state.paretoX)) state.paretoX = allDims[0] || "score";
+    if (!state.paretoY || !allDims.includes(state.paretoY)) state.paretoY = allDims[1] || allDims[0] || "cpu_us";
+
+    const controls = el("div", { class: "panel-controls" },
+      el("select", { "aria-label": "Frontier type", onchange: (e) => { state.paretoType = e.target.value; refreshRunData(false); } },
+        el("option", { value: "", selected: state.paretoType === "" }, "All (" + data.source + ")"),
+        (data.frontier_types || []).map((ft) => el("option", { value: ft, selected: state.paretoType === ft }, ft))
+      ),
+      allDims.length > 0 ? el("select", { "aria-label": "Pareto X axis", onchange: (e) => { state.paretoX = e.target.value; renderActiveTab(); } },
+        allDims.map((d) => el("option", { value: d, selected: d === state.paretoX }, "X: " + d))
+      ) : null,
+      allDims.length > 0 ? el("select", { "aria-label": "Pareto Y axis", onchange: (e) => { state.paretoY = e.target.value; renderActiveTab(); } },
+        allDims.map((d) => el("option", { value: d, selected: d === state.paretoY }, "Y: " + d))
+      ) : null
+    );
+
+    const scatter = buildParetoScatter(data.candidates || [], state.paretoX, state.paretoY);
+    const matrixCols = dims.slice(0, 8);
+    const sortedCands = [...(data.candidates || [])].sort((a, b) => Number(b.is_frontier) - Number(a.is_frontier) || (b.score ?? -Infinity) - (a.score ?? -Infinity)).slice(0, 40);
+
+    return el("div", { class: "stack" },
+      el("div", { class: "panel" },
+        el("div", { class: "panel-head" },
+          el("span", { class: "panel-title" }, "GEPA Pareto Frontier"),
+          controls
+        ),
+        el("div", { class: "panel-body" },
+          el("div", { class: "legend-row", style: "margin-top:0;margin-bottom:8px;" },
+            el("span", { class: "tag ok" }, data.frontier_count + " winners"),
+            el("span", { class: "tag" }, data.dominated_count + " dominated"),
+            el("span", { class: "tag info" }, "source: " + data.source)
+          ),
+          (data.candidates && data.candidates.length > 0)
+            ? el("div", { class: "chart-wrap" }, scatter)
+            : el("div", { class: "empty-state" }, el("p", null, "No candidates available for Pareto analysis."))
+        )
+      ),
+      el("div", { class: "panel" },
+        el("div", { class: "panel-head" },
+          el("span", { class: "panel-title" }, "Coverage Matrix (Non-Dominated vs Pruned)"),
+          el("span", { class: "tag" }, "showing " + matrixCols.length + " dims")
+        ),
+        el("div", { class: "table-wrap" },
+          el("table", null,
+            el("thead", null, el("tr", null,
+              el("th", null, "Candidate"),
+              el("th", null, "Status"),
+              el("th", null, "Score"),
+              el("th", null, "Frontier Keys"),
+              matrixCols.map((d) => el("th", null, d))
+            )),
+            el("tbody", null, sortedCands.map((c) =>
+              el("tr", { class: "clickable", onclick: () => selectProgram(c.candidate_id, true) },
+                el("td", { class: "mono" }, shortId(c.candidate_id)),
+                el("td", null, el("span", { class: "tag " + (c.is_frontier ? "ok" : "") }, c.is_frontier ? "winner" : "pruned")),
+                el("td", { class: "mono" }, fmtNum(c.score, 4)),
+                el("td", { class: "mono" }, (c.frontier_keys || []).slice(0, 3).join(", ") || "—"),
+                matrixCols.map((d) => el("td", { class: "mono" }, fmtNum(getCandDim(c, d), 3)))
+              )
+            ))
+          )
+        )
+      )
+    );
+  }
+
+  function getCandDim(c, dim) {
+    if (c.values && Number.isFinite(c.values[dim])) return c.values[dim];
+    if (dim === "score") return c.score;
+    if (dim === "cpu_us") return c.cpu_us;
+    return null;
+  }
+
+  function buildParetoScatter(cands, xDim, yDim) {
+    const W = 900, H = 290, P = { l: 64, r: 24, t: 20, b: 36 };
+    const iw = W - P.l - P.r, ih = H - P.t - P.b;
+    const pts = cands.map((c) => ({ c, x: getCandDim(c, xDim), y: getCandDim(c, yDim) }))
+      .filter((p) => p.x !== null && p.y !== null && Number.isFinite(p.x) && Number.isFinite(p.y));
+    if (pts.length === 0) return el("div", { class: "empty-state" }, el("p", null, "Select numeric axes with recorded values."));
+
+    let minX = Math.min(...pts.map((p) => p.x)), maxX = Math.max(...pts.map((p) => p.x));
+    let minY = Math.min(...pts.map((p) => p.y)), maxY = Math.max(...pts.map((p) => p.y));
+    if (minX === maxX) { minX -= 1; maxX += 1; }
+    if (minY === maxY) { minY -= 1; maxY += 1; }
+    const sx = (x) => P.l + ((x - minX) / (maxX - minX)) * iw;
+    const sy = (y) => P.t + ih - ((y - minY) / (maxY - minY)) * ih;
+
+    const svg = svgEl("svg", { class: "chart-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Pareto scatter " + xDim + " vs " + yDim });
+    const borderCol = cssVar("--border");
+    const dimCol = cssVar("--text-dim");
+    for (let i = 0; i <= 4; i++) {
+      const f = i / 4;
+      const y = P.t + ih - f * ih;
+      const x = P.l + f * iw;
+      svg.appendChild(svgEl("line", { x1: P.l, y1: y, x2: W - P.r, y2: y, stroke: borderCol, "stroke-dasharray": "2,3" }));
+      svg.appendChild(svgEl("text", { x: P.l - 8, y: y + 3, "text-anchor": "end", fill: dimCol, "font-size": 10 }, fmtNum(minY + f * (maxY - minY), 3)));
+      svg.appendChild(svgEl("text", { x, y: H - 16, "text-anchor": "middle", fill: dimCol, "font-size": 10 }, fmtNum(minX + f * (maxX - minX), 3)));
+    }
+    svg.appendChild(svgEl("text", { x: P.l + iw / 2, y: H - 3, "text-anchor": "middle", fill: cssVar("--text-muted"), "font-size": 10 }, xDim));
+    svg.appendChild(svgEl("text", { x: 12, y: P.t + ih / 2, "text-anchor": "middle", fill: cssVar("--text-muted"), "font-size": 10, transform: "rotate(-90 12 " + (P.t + ih / 2) + ")" }, yDim));
+
+    // Frontier staircase line
+    const winners = pts.filter((p) => p.c.is_frontier).sort((a, b) => a.x - b.x);
+    if (winners.length > 1) {
+      const d = winners.map((p, i) => (i === 0 ? "M" : "L") + sx(p.x).toFixed(1) + "," + sy(p.y).toFixed(1)).join(" ");
+      svg.appendChild(svgEl("path", { d, fill: "none", stroke: cssVar("--accent"), "stroke-width": 1.6, "stroke-dasharray": "4,3" }));
+    }
+
+    // Dominated first, winners on top
+    for (const p of pts.filter((z) => !z.c.is_frontier)) {
+      const dot = svgEl("circle", { cx: sx(p.x), cy: sy(p.y), r: 4, fill: "none", stroke: cssVar("--slate"), "stroke-width": 1.4, style: "cursor:pointer" });
+      bindTip(dot, "PRUNED " + shortId(p.c.candidate_id) + "\n" + xDim + "=" + fmtNum(p.x, 4) + "\n" + yDim + "=" + fmtNum(p.y, 4));
+      dot.addEventListener("click", () => selectProgram(p.c.candidate_id, true));
+      svg.appendChild(dot);
+    }
+    for (const p of winners) {
+      const dot = svgEl("circle", { cx: sx(p.x), cy: sy(p.y), r: 6, fill: cssVar("--accent"), stroke: cssVar("--amber"), "stroke-width": 1.6, style: "cursor:pointer" });
+      bindTip(dot, "WINNER " + shortId(p.c.candidate_id) + "\n" + xDim + "=" + fmtNum(p.x, 4) + "\n" + yDim + "=" + fmtNum(p.y, 4) + "\nkeys: " + (p.c.frontier_keys || []).join(", "));
+      dot.addEventListener("click", () => selectProgram(p.c.candidate_id, true));
+      svg.appendChild(dot);
+    }
+    return svg;
+  }
+
+  // ---------- View 4: Lineage Tree & Diff Inspector ----------
+  function renderLineage(tree, prog, diff) {
+    const dagPanel = el("div", { class: "panel" },
+      el("div", { class: "panel-head" },
+        el("span", { class: "panel-title" }, "Lineage DAG (parent & 3-way merge)"),
+        el("span", { class: "tag" }, tree ? (tree.nodes.length + " nodes · " + tree.edges.length + " edges") : "loading")
+      ),
+      el("div", { class: "panel-body" },
+        tree && tree.nodes.length > 0
+          ? el("div", { class: "chart-wrap" }, buildLineageSvg(tree))
+          : el("div", { class: "empty-state" }, el("p", null, "No lineage nodes recorded yet.")),
+        el("div", { class: "legend-row" },
+          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--border-strong)" }), "Primary Parent"),
+          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--amber)" }), "3-Way Merge / Best Halo"),
+          el("span", null, el("span", { class: "legend-swatch", style: "background:var(--accent)" }), "Accepted")
+        )
+      )
+    );
+
+    const inspector = renderInspector(prog, diff);
+    return el("div", { class: "grid-split" }, dagPanel, inspector);
+  }
+
+  function buildLineageSvg(tree) {
+    const byGen = new Map();
+    for (const n of tree.nodes) {
+      if (!byGen.has(n.generation)) byGen.set(n.generation, []);
+      byGen.get(n.generation).push(n);
+    }
+    const gens = Array.from(byGen.keys()).sort((a, b) => a - b);
+    const maxRow = Math.max(1, ...gens.map((g) => byGen.get(g).length));
+    const colW = 110, rowH = 52, padX = 56, padY = 34;
+    const W = Math.max(480, gens.length * colW + padX * 2);
+    const H = Math.max(240, maxRow * rowH + padY * 2);
+
+    const pos = new Map();
+    gens.forEach((g, gi) => {
+      const list = byGen.get(g);
+      const totalH = (list.length - 1) * rowH;
+      const startY = H / 2 - totalH / 2;
+      list.forEach((n, ri) => {
+        pos.set(n.id, { x: padX + gi * colW, y: startY + ri * rowH, n });
+      });
+    });
+
+    const svg = svgEl("svg", { class: "chart-svg", viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Evolution lineage DAG" });
+    gens.forEach((g, gi) => {
+      svg.appendChild(svgEl("text", { x: padX + gi * colW, y: 18, "text-anchor": "middle", fill: cssVar("--text-dim"), "font-size": 10 }, "gen " + g));
+    });
+
+    for (const e of tree.edges) {
+      const a = pos.get(e.from), b = pos.get(e.to);
+      if (!a || !b) continue;
+      const isMerge = e.kind === "merge";
+      const mx = (a.x + b.x) / 2;
+      svg.appendChild(svgEl("path", {
+        d: "M" + a.x + "," + a.y + " C" + mx + "," + a.y + " " + mx + "," + b.y + " " + b.x + "," + b.y,
+        fill: "none",
+        stroke: isMerge ? cssVar("--amber") : cssVar("--border-strong"),
+        "stroke-width": isMerge ? 1.8 : 1.3,
+        "stroke-dasharray": isMerge ? "4,3" : null,
+      }));
+    }
+
+    for (const [id, item] of pos.entries()) {
+      const n = item.n;
+      const selected = state.selectedPid === id;
+      const g = svgEl("g", { style: "cursor:pointer", tabindex: 0, role: "button", "aria-label": "node " + shortId(id) + " score " + fmtNum(n.score, 4) });
+      if (n.is_best || selected) {
+        g.appendChild(svgEl("circle", { cx: item.x, cy: item.y, r: selected ? 17 : 15, fill: "none", stroke: selected ? cssVar("--sky") : cssVar("--amber"), "stroke-width": 2 }));
+      }
+      g.appendChild(svgEl("circle", { cx: item.x, cy: item.y, r: 11, fill: n.accepted ? islandColor(n.island_id) : cssVar("--surface-3"), stroke: n.accepted ? cssVar("--bg") : cssVar("--red"), "stroke-width": 1.6 }));
+      g.appendChild(svgEl("text", { x: item.x, y: item.y + 3, "text-anchor": "middle", fill: n.accepted ? "#0b0f14" : cssVar("--text"), "font-size": 8, "font-weight": 700 }, "I" + n.island_id));
+      g.appendChild(svgEl("text", { x: item.x, y: item.y + 27, "text-anchor": "middle", fill: cssVar("--text-muted"), "font-size": 9 }, shortId(id).slice(0, 6) + " " + fmtNum(n.score, 2)));
+      bindTip(g, [
+        id,
+        "gen " + n.generation + " · iter " + n.iteration_found + " · I" + n.island_id,
+        "score: " + fmtNum(n.score, 5) + " · cpu: " + fmtCpu(n.cpu_us),
+        "op: " + (n.variation_op || "—") + " · status: " + n.status,
+      ].join("\n"));
+      g.addEventListener("click", () => selectProgram(id, false));
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectProgram(id, false); } });
+      svg.appendChild(g);
+    }
+    return svg;
+  }
+
+  function renderInspector(prog, diff) {
+    if (!prog) {
+      return el("div", { class: "panel" },
+        el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "Candidate Inspector")),
+        el("div", { class: "panel-body empty-state" }, el("p", null, "Click a node in the lineage tree or evaluation curve."))
+      );
+    }
+
+    const hotspots = (prog.hotspots || []).length > 0
+      ? el("div", { style: "margin-bottom:10px;" },
+          el("div", { class: "kpi-label", style: "margin-bottom:4px;" }, "Top-5 Profiler Hotspots"),
+          prog.hotspots.map((h) =>
+            el("div", { style: "margin-bottom:5px;" },
+              el("div", { style: "display:flex;justify-content:space-between;gap:8px;", class: "mono" },
+                el("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" }, h.function + (h.location ? " (" + h.location + ")" : "")),
+                el("span", null, h.pct_time !== null ? h.pct_time.toFixed(1) + "%" : (h.self_time_ms !== null ? h.self_time_ms.toFixed(1) + " ms" : "—"))
+              ),
+              el("div", { class: "bar-track" },
+                el("div", { class: "bar-fill amber", style: "width:" + Math.max(0, Math.min(100, h.pct_time || 0)) + "%" })
+              )
+            )
+          )
+        )
+      : null;
+
+    const tabBtns = el("div", { class: "panel-controls" },
+      el("button", { class: state.detailTab === "diff" ? "active" : "", type: "button", onclick: () => { state.detailTab = "diff"; renderActiveTab(); } }, "Diff"),
+      el("button", { class: state.detailTab === "code" ? "active" : "", type: "button", onclick: () => { state.detailTab = "code"; renderActiveTab(); } }, "Source"),
+      el("button", { class: state.detailTab === "logs" ? "active" : "", type: "button", onclick: () => { state.detailTab = "logs"; renderActiveTab(); } }, "Logs"),
+      state.detailTab === "diff" ? el("button", {
+        type: "button",
+        onclick: () => { state.diffMode = state.diffMode === "unified" ? "split" : "unified"; renderActiveTab(); },
+      }, state.diffMode === "unified" ? "Side-by-Side" : "Unified") : null
+    );
+
+    let subBody;
+    if (state.detailTab === "code") {
+      subBody = el("pre", { class: "code-pre" }, prog.code || "(empty)");
+    } else if (state.detailTab === "logs") {
+      subBody = el("div", { class: "stack" },
+        prog.error_message ? el("div", { class: "tag err" }, "ERROR: " + prog.error_message) : null,
+        el("div", null, el("div", { class: "kpi-label" }, "stdout"), el("pre", { class: "code-pre" }, prog.stdout_excerpt || "(empty)")),
+        el("div", null, el("div", { class: "kpi-label" }, "stderr"), el("pre", { class: "code-pre" }, prog.stderr_excerpt || "(empty)"))
+      );
+    } else {
+      subBody = renderDiffView(diff);
+    }
+
+    return el("div", { class: "panel" },
+      el("div", { class: "panel-head" },
+        el("span", { class: "panel-title mono" }, "Candidate " + shortId(prog.id)),
+        tabBtns
+      ),
+      el("div", { class: "panel-body" },
+        el("div", { class: "meta-grid" },
+          metaCell("Score", fmtNum(prog.score, 6)),
+          metaCell("Net CPU", fmtCpu(prog.cpu_us)),
+          metaCell("Gate", prog.gate_label + " (" + prog.status + ")"),
+          metaCell("Island / Gen", "I" + prog.island_id + " · g" + prog.generation + " · it" + prog.iteration_found),
+          metaCell("Parent", prog.parent_id ? shortId(prog.parent_id) : "SEED"),
+          metaCell("Op / Lang", (prog.variation_op || "—") + " · " + prog.language),
+          metaCell("SHA-256", shortId(prog.code_hash)),
+          metaCell("Git OID", prog.git_oid ? shortId(prog.git_oid) : "—")
+        ),
+        hotspots,
+        diff ? el("div", { class: "legend-row", style: "margin:0 0 6px;" },
+          el("span", { class: "tag ok" }, "+" + diff.added),
+          el("span", { class: "tag err" }, "-" + diff.removed),
+          diff.is_seed ? el("span", { class: "tag info" }, "seed program") : null,
+          diff.truncated ? el("span", { class: "tag warn" }, "truncated") : null
+        ) : null,
+        subBody
+      )
+    );
+  }
+
+  function metaCell(k, v) {
+    return el("div", { class: "meta-item" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v));
+  }
+
+  function renderDiffView(diff) {
+    if (!diff || !diff.lines || diff.lines.length === 0) {
+      return el("div", { class: "empty-state" }, el("p", null, "No textual changes versus parent."));
+    }
+    if (state.diffMode === "split") {
+      const rows = buildSplitRows(diff.lines);
+      return el("div", { class: "diff-box" },
+        el("table", { class: "diff-table" },
+          el("tbody", null, rows.map((r) =>
+            el("tr", null,
+              el("td", { class: "diff-ln" }, r.oldLn ?? ""),
+              el("td", { class: r.leftKind === "delete" ? "diff-row delete" : "", style: "width:50%;" + (r.leftKind === "delete" ? "background:var(--diff-del-bg);color:var(--diff-del-ink);" : "") }, r.leftText),
+              el("td", { class: "diff-ln" }, r.newLn ?? ""),
+              el("td", { style: "width:50%;" + (r.rightKind === "insert" ? "background:var(--diff-add-bg);color:var(--diff-add-ink);" : "") }, r.rightText)
+            )
+          ))
+        )
+      );
+    }
+    return el("div", { class: "diff-box" },
+      el("table", { class: "diff-table" },
+        el("tbody", null, diff.lines.map((ln) =>
+          el("tr", { class: "diff-row " + ln.kind },
+            el("td", { class: "diff-ln" }, ln.old_line ?? ""),
+            el("td", { class: "diff-ln" }, ln.new_line ?? ""),
+            el("td", null, (ln.kind === "insert" ? "+ " : ln.kind === "delete" ? "- " : "  ") + ln.text)
+          )
+        ))
+      )
+    );
+  }
+
+  function buildSplitRows(lines) {
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (cur.kind === "equal") {
+        out.push({ oldLn: cur.old_line, leftText: cur.text, leftKind: "equal", newLn: cur.new_line, rightText: cur.text, rightKind: "equal" });
+        i++;
+        continue;
+      }
+      const dels = [], ins = [];
+      while (i < lines.length && lines[i].kind === "delete") { dels.push(lines[i]); i++; }
+      while (i < lines.length && lines[i].kind === "insert") { ins.push(lines[i]); i++; }
+      const n = Math.max(dels.length, ins.length);
+      for (let k = 0; k < n; k++) {
+        const d = dels[k], a = ins[k];
+        out.push({
+          oldLn: d ? d.old_line : "",
+          leftText: d ? d.text : "",
+          leftKind: d ? "delete" : "empty",
+          newLn: a ? a.new_line : "",
+          rightText: a ? a.text : "",
+          rightKind: a ? "insert" : "empty",
+        });
+      }
+    }
+    return out;
+  }
+
+  // ---------- View 5: Islands & Migrations ----------
+  function renderIslands(data) {
+    if (!data) return renderEmptyState("Loading islands", "Querying AdaEvolve state & migrations…");
+    const islands = data.islands || [];
+    const maxG = Math.max(0.001, ...islands.map((i) => i.rmsprop_g || 0));
+
+    const islandCards = islands.length > 0
+      ? el("div", { class: "grid-2" }, islands.map((isl) =>
+          el("div", { class: "panel" },
+            el("div", { class: "panel-head" },
+              el("span", { class: "panel-title" }, "Island " + isl.island_id),
+              el("span", { class: "tag", style: "border-color:" + islandColor(isl.island_id) }, "size " + isl.size + " · gen " + isl.generation)
+            ),
+            el("div", { class: "panel-body" },
+              el("div", { class: "meta-grid" },
+                metaCell("Best / Mean", fmtNum(isl.best_score, 4) + " / " + fmtNum(isl.mean_score, 4)),
+                metaCell("Diversity / Stag", fmtNum(isl.diversity, 3) + " / " + isl.stagnation_steps)
+              ),
+              meterRow("AdaEvolve G_t (RMSProp signal)", isl.rmsprop_g / maxG, fmtNum(isl.rmsprop_g, 5), "sky"),
+              meterRow("Dynamic Exploration I_t", Math.max(0, Math.min(1, isl.local_exploration_i)), fmtNum(isl.local_exploration_i, 4), "amber"),
+              meterRow("Archive Fill Ratio", Math.max(0, Math.min(1, isl.archive_fill_ratio)), fmtPct(isl.archive_fill_ratio), "")
+            )
+          )
+        ))
+      : renderEmptyState("No islands persisted yet", "Island telemetry appears once the run writes to the islands table.");
+
+    const migRows = (data.migrations || []).map((m) =>
+      el("tr", null,
+        el("td", { class: "mono" }, m.seq ?? "—"),
+        el("td", null, el("span", { class: "tag warn" }, m.kind)),
+        el("td", { class: "mono" }, (m.from_island !== null && m.from_island !== undefined ? "I" + m.from_island : "—") + " → " + (m.to_island !== null && m.to_island !== undefined ? "I" + m.to_island : "—")),
+        el("td", { class: "mono" }, m.candidate_id ? el("button", { type: "button", onclick: () => selectProgram(m.candidate_id, true) }, shortId(m.candidate_id)) : "—"),
+        el("td", null, m.reason),
+        el("td", { class: "mono" }, String(m.timestamp || "").replace("T", " ").slice(0, 19))
+      )
+    );
+
+    return el("div", { class: "stack" },
+      islandCards,
+      el("div", { class: "panel" },
+        el("div", { class: "panel-head" },
+          el("span", { class: "panel-title" }, "Migration History"),
+          el("span", { class: "tag" }, migRows.length + " events")
+        ),
+        migRows.length > 0
+          ? el("div", { class: "table-wrap" },
+              el("table", null,
+                el("thead", null, el("tr", null,
+                  el("th", null, "Seq"),
+                  el("th", null, "Kind"),
+                  el("th", null, "Route"),
+                  el("th", null, "Candidate"),
+                  el("th", null, "Reason"),
+                  el("th", null, "Time")
+                )),
+                el("tbody", null, migRows)
+              )
+            )
+          : el("div", { class: "panel-body empty-state" }, el("p", null, "No cross-island migrations recorded yet."))
+      )
+    );
+  }
+
+  function meterRow(label, ratio, valueText, colorClass) {
+    const pct = Math.max(0, Math.min(100, (ratio || 0) * 100));
+    return el("div", { style: "margin-bottom:7px;" },
+      el("div", { style: "display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px;" },
+        el("span", { style: "color:var(--text-muted);" }, label),
+        el("span", { class: "mono" }, valueText)
+      ),
+      el("div", { class: "bar-track" },
+        el("div", { class: "bar-fill " + (colorClass || ""), style: "width:" + pct.toFixed(1) + "%" })
+      )
+    );
+  }
+
+  // ---------- View 6: Bandit, Cost & Insights ----------
+  function renderBanditAndInsights(bandit, insights) {
+    const b = bandit ? bandit.budget : null;
+    const costRatio = b && b.cost_ratio !== null ? b.cost_ratio : 0;
+    const tokRatio = b && b.token_ratio !== null ? b.token_ratio : 0;
+    const costCls = costRatio >= 0.95 ? "red" : costRatio >= 0.75 ? "amber" : "";
+    const tokCls = tokRatio >= 0.95 ? "red" : tokRatio >= 0.75 ? "amber" : "sky";
+
+    const budgetPanel = el("div", { class: "panel" },
+      el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "Budget Meter")),
+      el("div", { class: "panel-body" },
+        el("div", { class: "grid-2" },
+          meterRow(
+            "USD Spend",
+            b && b.max_cost_usd ? costRatio : (b && b.total_cost_usd > 0 ? 0.1 : 0),
+            b ? (fmtUsd(b.total_cost_usd) + (b.max_cost_usd ? " / " + fmtUsd(b.max_cost_usd) : " (uncapped)")) : "—",
+            costCls
+          ),
+          meterRow(
+            "Total Tokens",
+            b && b.max_total_tokens ? tokRatio : 0,
+            b ? (String(b.total_tokens) + (b.max_total_tokens ? " / " + b.max_total_tokens : " (uncapped)")) : "—",
+            tokCls
+          )
+        )
+      )
+    );
+
+    const schedPanels = (bandit && bandit.schedulers && bandit.schedulers.length > 0)
+      ? bandit.schedulers.map((s) =>
+          el("div", { class: "panel" },
+            el("div", { class: "panel-head" },
+              el("span", { class: "panel-title" }, "Bandit: " + s.name),
+              el("div", { class: "panel-controls" },
+                el("span", { class: "tag info" }, s.format),
+                s.non_finite_fields.length > 0 ? el("span", { class: "tag warn" }, "non-finite: " + s.non_finite_fields.length) : null
+              )
+            ),
+            s.arms.length > 0
+              ? el("div", { class: "table-wrap" },
+                  el("table", null,
+                    el("thead", null, el("tr", null,
+                      el("th", null, "Arm"),
+                      el("th", null, "Score"),
+                      el("th", null, "Sub / Comp / Eff"),
+                      el("th", null, "V-Loss"),
+                      el("th", null, "Failed"),
+                      el("th", null, "Failure EMA"),
+                      el("th", null, "Mean Cost"),
+                      el("th", null, "Total Cost")
+                    )),
+                    el("tbody", null, s.arms.map((a) =>
+                      el("tr", null,
+                        el("td", { class: "mono" }, a.name),
+                        el("td", { class: "mono" }, fmtNum(a.score, 4)),
+                        el("td", { class: "mono" }, a.n_submitted + " / " + a.n_completed + " / " + a.effective_n),
+                        el("td", { class: "mono" }, a.virtual_loss > 0 ? el("span", { class: "tag warn" }, String(a.virtual_loss)) : "0"),
+                        el("td", { class: "mono" }, String(a.n_failed)),
+                        el("td", { style: "min-width:110px;" }, meterRow("", a.failure_ema, fmtPct(a.failure_ema), a.failure_ema > 0.35 ? "red" : "amber")),
+                        el("td", { class: "mono" }, fmtUsd(a.mean_cost)),
+                        el("td", { class: "mono" }, fmtUsd(a.total_cost))
+                      )
+                    ))
+                  )
+                )
+              : el("div", { class: "panel-body" }, el("pre", { class: "code-pre" }, JSON.stringify(s.raw_state, null, 2)))
+          )
+        )
+      : [el("div", { class: "panel" }, el("div", { class: "panel-body empty-state" }, el("p", null, "No bandit scheduler state persisted yet.")))];
+
+    const latest = insights ? insights.latest : null;
+    const insightPanel = el("div", { class: "panel" },
+      el("div", { class: "panel-head" },
+        el("span", { class: "panel-title" }, "Meta-Scratchpad & ReEvo Insights"),
+        latest ? el("span", { class: "tag ok" }, "iter " + latest.iteration) : null
+      ),
+      latest
+        ? el("div", { class: "panel-body stack" },
+            el("div", null, el("div", { class: "kpi-label" }, "Distilled Summary"), el("p", { style: "margin:4px 0 0;" }, latest.summary)),
+            el("div", { class: "grid-2" },
+              noteBox("Recommendations", latest.recommendations),
+              noteBox("Promising Patterns", latest.promising_patterns),
+              noteBox("Avoid Patterns", latest.avoid_patterns),
+              noteBox("Short-Term / Long-Term Notes", [...latest.short_term_notes, ...latest.long_term_notes])
+            )
+          )
+        : el("div", { class: "panel-body empty-state" }, el("p", null, "No meta-reflection insights recorded yet."))
+    );
+
+    const tpeCount = insights && insights.tpe_trials ? insights.tpe_trials.length : 0;
+    const stratCount = insights && insights.strategies ? insights.strategies.length : 0;
+    const extraPanel = (tpeCount > 0 || stratCount > 0)
+      ? el("div", { class: "grid-2" },
+          el("div", { class: "panel" },
+            el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "Strategy Evolution"), el("span", { class: "tag" }, String(stratCount))),
+            el("div", { class: "table-wrap" },
+              el("table", null,
+                el("thead", null, el("tr", null, el("th", null, "Version"), el("th", null, "Name"), el("th", null, "Score"))),
+                el("tbody", null, (insights.strategies || []).map((st) =>
+                  el("tr", null,
+                    el("td", { class: "mono" }, "v" + st.policy.version),
+                    el("td", null, st.policy.name),
+                    el("td", { class: "mono" }, fmtNum(st.policy.score, 4))
+                  )
+                ))
+              )
+            )
+          ),
+          el("div", { class: "panel" },
+            el("div", { class: "panel-head" }, el("span", { class: "panel-title" }, "TPE Trials"), el("span", { class: "tag" }, String(tpeCount))),
+            el("div", { class: "table-wrap" },
+              el("table", null,
+                el("thead", null, el("tr", null, el("th", null, "Trial"), el("th", null, "State"), el("th", null, "Score"), el("th", null, "Params"))),
+                el("tbody", null, (insights.tpe_trials || []).slice(-20).reverse().map((tr) =>
+                  el("tr", null,
+                    el("td", { class: "mono" }, "#" + tr.trial_id),
+                    el("td", null, el("span", { class: "tag" }, tr.state)),
+                    el("td", { class: "mono" }, fmtNum(tr.score, 4)),
+                    el("td", { class: "mono" }, JSON.stringify(tr.params))
+                  )
+                ))
+              )
+            )
+          )
+        )
+      : null;
+
+    return el("div", { class: "stack" }, budgetPanel, ...schedPanels, insightPanel, extraPanel);
+  }
+
+  function noteBox(title, items) {
+    return el("div", { class: "meta-item" },
+      el("div", { class: "k" }, title),
+      (items && items.length > 0)
+        ? el("ul", { class: "note-list" }, items.map((s) => el("li", null, s)))
+        : el("div", { style: "color:var(--text-dim);margin-top:4px;font-size:11px;" }, "None")
+    );
+  }
+
+  // ---------- Wire controls ----------
+  function init() {
+    try {
+      const saved = localStorage.getItem("evolve-ui-theme");
+      if (saved === "light" || saved === "dark") state.theme = saved;
+    } catch (_) {}
+    document.documentElement.setAttribute("data-theme", state.theme);
+    document.getElementById("themeBtn").textContent = state.theme === "dark" ? "Light" : "Dark";
+
+    document.getElementById("themeBtn").addEventListener("click", () => {
+      setTheme(state.theme === "dark" ? "light" : "dark");
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", () => {
+      if (state.runId) refreshRunData(true);
+      else loadRuns();
+    });
+
+    document.getElementById("runSelect").addEventListener("change", (ev) => {
+      state.runId = ev.target.value || null;
+      state.selectedPid = null;
+      state.cache = { snapshot: null, mapElites: null, pareto: null, tree: null, bandit: null, migrations: null, insights: null, program: null, diff: null };
+      connectSse();
+      refreshRunData(true);
+    });
+
+    const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+    tabButtons.forEach((btn, idx) => {
+      btn.addEventListener("click", () => setActiveTab(btn.dataset.tab, true));
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          const next = tabButtons[(idx + 1) % tabButtons.length];
+          next.focus();
+          setActiveTab(next.dataset.tab, true);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          const prev = tabButtons[(idx - 1 + tabButtons.length) % tabButtons.length];
+          prev.focus();
+          setActiveTab(prev.dataset.tab, true);
+        }
+      });
+    });
+
+    renderKpis(null);
+    loadRuns();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

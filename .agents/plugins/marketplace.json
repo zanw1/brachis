@@ -1,0 +1,20 @@
+{
+  "name": "evolve-rs-local",
+  "interface": {
+    "displayName": "evolve-rs Local Plugins"
+  },
+  "plugins": [
+    {
+      "name": "evolve-rs",
+      "source": {
+        "source": "local",
+        "path": "."
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "NONE"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+//! Pure-Rust constant tuner facade: Sobol, Multivariate TPE, CMA-ES, NSGA-II, and optional GP-EGO.
+
+pub mod cmaes;
+pub mod nsga2;
+pub mod sobol;
+pub mod space;
+pub mod tpe;
+#[cfg(feature = "gp-ego")]
+pub mod gp_ego;
+
+use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use crate::code::params::{ParamSchema, parse_evolve_params, substitute_evolve_params};
+use crate::error::{EvolveError, Result};
+use crate::model::{EvalStatus, Program, TpeSpace, TpeTrial};
+
+pub use cmaes::CmaEs;
+pub use nsga2::{Nsga2, fast_non_dominated_sort, nsga2_crowding_distance};
+pub use sobol::Sobol;
+pub use space::SearchSpace;
+pub use tpe::{MultivariateTpe, TpeConfig};
+#[cfg(feature = "gp-ego")]
+pub use gp_ego::GpEgoTuner;
+
+/// Optimization backend selected for [`ConstantTuner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TunerAlgorithm {
+    Sobol,
+    #[default]
+    MultivariateTpe,
+    CmaEs,
+    Nsga2,
+    #[cfg(feature = "gp-ego")]
+    GpEgo,
+}
+
+/// Configuration for [`ConstantTuner`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunerConfig {
+    pub algorithm: TunerAlgorithm, pub seed: u64,
+    pub n_startup_trials: usize, pub n_ei_candidates: usize, pub gamma: Option<f64>,
+    pub n_objectives: usize, pub population_size: usize, pub sigma0: f64,
+}
+
+impl Default for TunerConfig {
+    fn default() -> Self {
+        Self { algorithm: TunerAlgorithm::MultivariateTpe, seed: 42, n_startup_trials: 10, n_ei_candidates: 32, gamma: None, n_objectives: 1, population_size: 16, sigma0: 0.25 }
+    }
+}
+
+enum TunerBackend {
+    Sobol(Sobol), Tpe(Box<MultivariateTpe>), CmaEs(CmaEs), Nsga2(Nsga2),
+    #[cfg(feature = "gp-ego")] GpEgo(GpEgoTuner),
+}
+
+/// Unified ask/tell constant tuner with seamless `EVOLVE-PARAM` source round-trip.
+pub struct ConstantTuner {
+    pub space: SearchSpace, pub config: TunerConfig, backend: TunerBackend, next_trial_id: u64,
+    pub history: Vec<TpeTrial>, pub objective_history: Vec<(TpeTrial, Vec<f64>)>, bound_template: Option<String>,
+}
+
+impl ConstantTuner {
+    /// Creates a tuner directly from a [`TpeSpace`] and [`TunerConfig`].
+    pub fn new(space: TpeSpace, config: TunerConfig) -> Result<Self> {
+        Self::from_search_space(SearchSpace::from_tpe_space(space, Vec::new())?, config, None)
+    }
+
+    /// Creates a tuner bound to `EVOLVE-PARAM(...)` annotations inside `source_code`.
+    pub fn from_source(source_code: &str, config: TunerConfig) -> Result<Self> {
+        let schema: ParamSchema = parse_evolve_params(source_code)?;
+        Self::from_search_space(SearchSpace::from_tpe_space(schema.space, schema.conditions)?, config, Some(source_code.to_owned()))
+    }
+
+    fn from_search_space(space: SearchSpace, config: TunerConfig, bound_template: Option<String>) -> Result<Self> {
+        let backend = match config.algorithm {
+            TunerAlgorithm::Sobol => TunerBackend::Sobol(Sobol::new(space.dim().max(1), config.seed)?),
+            TunerAlgorithm::MultivariateTpe => TunerBackend::Tpe(Box::new(MultivariateTpe::new(space.clone(), TpeConfig { n_startup_trials: config.n_startup_trials, n_ei_candidates: config.n_ei_candidates, gamma: config.gamma, seed: config.seed, ..TpeConfig::default() }))),
+            TunerAlgorithm::CmaEs => TunerBackend::CmaEs(CmaEs::new(space.clone(), config.sigma0, config.seed)?),
+            TunerAlgorithm::Nsga2 => TunerBackend::Nsga2(Nsga2::new(space.clone(), config.population_size, config.n_objectives.max(2), config.seed)),
+            #[cfg(feature = "gp-ego")]
+            TunerAlgorithm::GpEgo => TunerBackend::GpEgo(GpEgoTuner::new(space.clone(), config.n_startup_trials, config.seed)?),
+        };
+        Ok(Self { space, config, backend, next_trial_id: 0, history: Vec::new(), objective_history: Vec::new(), bound_template })
+    }
+
+    /// Warm-starts the tuner from persisted [`TpeTrial`] history.
+    pub fn warm_start(&mut self, trials: &[TpeTrial]) {
+        for trial in trials { self.next_trial_id = self.next_trial_id.max(trial.trial_id + 1); self.tell(trial.clone()); }
+    }
+
+    /// Warm-starts from evaluated [`Program`] records carrying `tpe_params` or `EVOLVE-PARAM`.
+    pub fn warm_start_from_programs(&mut self, programs: &[Program]) {
+        for prog in programs {
+            let Some(score) = prog.eval_report.as_ref().and_then(|r| r.primary_score).or_else(|| prog.metrics.get("combined_score").copied()).filter(|s| s.is_finite()) else { continue; };
+            let params = if let Some(val) = prog.metadata.get("tpe_params") && let Ok(map) = serde_json::from_value::<BTreeMap<String, Value>>(val.clone()) { map }
+                else if let Ok(extracted) = crate::code::params::extract_current_param_values(&prog.code) && !extracted.is_empty() { extracted }
+                else { continue; };
+            let trial = TpeTrial { trial_id: self.next_trial_id, params, score: Some(score), state: EvalStatus::Passed };
+            self.next_trial_id += 1; self.tell(trial);
+        }
+    }
+
+    /// Proposes the next hyperparameter assignment (pending trial).
+    pub fn ask(&mut self) -> Result<TpeTrial> {
+        let params = match &mut self.backend {
+            TunerBackend::Sobol(sobol) => { let u = sobol.next_point(); self.space.decode(&u) }
+            TunerBackend::Tpe(tpe) => tpe.ask()?,
+            TunerBackend::CmaEs(cma) => cma.ask()?,
+            TunerBackend::Nsga2(nsga) => nsga.ask()?,
+            #[cfg(feature = "gp-ego")] TunerBackend::GpEgo(gp) => gp.ask()?,
+        };
+        let trial = TpeTrial { trial_id: self.next_trial_id, params, score: None, state: EvalStatus::Pending };
+        self.next_trial_id += 1; Ok(trial)
+    }
+
+    /// Reports a scalar maximization evaluation outcome for `trial`.
+    pub fn tell(&mut self, trial: TpeTrial) {
+        match &mut self.backend {
+            TunerBackend::Sobol(_) => {}
+            TunerBackend::Tpe(tpe) => tpe.tell(&trial),
+            TunerBackend::CmaEs(cma) => cma.tell(&trial),
+            TunerBackend::Nsga2(nsga) => { if let Some(s) = trial.score { nsga.tell(&trial, &[s]); } }
+            #[cfg(feature = "gp-ego")] TunerBackend::GpEgo(gp) => gp.tell(&trial),
+        }
+        self.history.push(trial);
+    }
+
+    /// Reports a multi-objective maximization outcome for `trial`.
+    pub fn tell_multi(&mut self, mut trial: TpeTrial, objectives: Vec<f64>) {
+        if let Some(&first) = objectives.first() { trial.score = Some(first); }
+        match &mut self.backend {
+            TunerBackend::Nsga2(nsga) => nsga.tell(&trial, &objectives),
+            TunerBackend::Tpe(tpe) => tpe.tell(&trial),
+            TunerBackend::CmaEs(cma) => cma.tell(&trial),
+            TunerBackend::Sobol(_) => {}
+            #[cfg(feature = "gp-ego")] TunerBackend::GpEgo(gp) => gp.tell(&trial),
+        }
+        self.objective_history.push((trial.clone(), objectives)); self.history.push(trial);
+    }
+
+    /// Proposes the next trial and substitutes it into the bound source template.
+    pub fn suggest_code(&mut self) -> Result<(TpeTrial, String)> {
+        let template = self.bound_template.as_deref().ok_or_else(|| EvolveError::InvalidState("ConstantTuner was not initialized with from_source()".into()))?.to_owned();
+        let trial = self.ask()?;
+        let code = substitute_evolve_params(&template, &trial.params)?;
+        Ok((trial, code))
+    }
+
+    /// Returns the highest-scoring completed trial seen so far.
+    pub fn best_trial(&self) -> Option<&TpeTrial> {
+        self.history.iter().filter(|t| t.state == EvalStatus::Passed && t.score.is_some_and(f64::is_finite)).max_by(|a, b| a.score.unwrap().total_cmp(&b.score.unwrap()))
+    }
+
+    /// Returns the non-dominated Pareto trials (when using `tell_multi` / NSGA-II).
+    pub fn pareto_trials(&self) -> Vec<&TpeTrial> {
+        if self.objective_history.is_empty() { return self.best_trial().into_iter().collect(); }
+        let objs: Vec<Vec<f64>> = self.objective_history.iter().map(|(_, o)| o.clone()).collect();
+        fast_non_dominated_sort(&objs).first().map(|f| f.iter().map(|&i| &self.objective_history[i].0).collect()).unwrap_or_default()
+    }
+}

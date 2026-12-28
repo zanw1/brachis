@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "evolve": {
+      "command": "evolve",
+      "args": ["mcp", "--transport", "stdio"],
+      "env": {
+        "EVOLVE_LOG": "warn"
+      }
+    }
+  }
+}

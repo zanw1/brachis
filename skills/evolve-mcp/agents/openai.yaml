@@ -1,0 +1,6 @@
+display_name: evolve-mcp
+short_description: Drive evolve-mcp for Workspace-First evolutionary code optimization with bounded context and statistical gates.
+brand_color: "#0F766E"
+default_prompt: "Use $evolve-mcp to initialize or resume a run, inspect evolve_next_task, apply targeted native workspace edits, evaluate with evolve_evaluate, and hand off via evolve_handoff_brief on stagnation."
+policy:
+  allow_implicit_invocation: true
