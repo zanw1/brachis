@@ -42,7 +42,7 @@ impl BackendError {
     }
 }
 
-/// Async service contract backing all 24 MCP tools and 7 `evolve://` resource templates.
+/// Async service contract backing all 29 MCP tools and 7 `evolve://` resource templates.
 #[async_trait]
 pub trait McpBackend: Send + Sync + 'static {
     async fn list_run_ids(&self) -> Vec<String>;
@@ -75,6 +75,26 @@ pub trait McpBackend: Send + Sync + 'static {
         &self,
         params: PromotePolicyParams,
     ) -> Result<PromotePolicyOutput, BackendError>;
+    async fn portfolio_dispatch(
+        &self,
+        params: PortfolioDispatchParams,
+    ) -> Result<PortfolioDispatchOutput, BackendError>;
+    async fn adversarial_cegis(
+        &self,
+        params: AdversarialCegisParams,
+    ) -> Result<AdversarialCegisOutput, BackendError>;
+    async fn extract_primitives(
+        &self,
+        params: ExtractPrimitivesParams,
+    ) -> Result<ExtractPrimitivesOutput, BackendError>;
+    async fn eqsat_optimize(
+        &self,
+        params: EqSatOptimizeParams,
+    ) -> Result<EqSatOptimizeOutput, BackendError>;
+    async fn export_champion(
+        &self,
+        params: ExportChampionParams,
+    ) -> Result<ExportChampionOutput, BackendError>;
     async fn status(&self, params: StatusParams) -> Result<StatusOutput, BackendError>;
     async fn search_archive(
         &self,

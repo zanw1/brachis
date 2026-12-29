@@ -102,7 +102,9 @@ impl EngineHandle {
 
     /// Installs or replaces the live [`EvalPipeline`] on the underlying [`Governor`].
     pub async fn set_evaluator(&self, evaluator: Arc<dyn EvalPipeline>) {
-        self.inner.lock().await.evaluator = Some(evaluator);
+        let mut gov = self.inner.lock().await;
+        gov.evaluator = Some(evaluator);
+        gov.uses_default_evaluator = false;
     }
 
     /// Returns `true` when the underlying run circuit-breaker is currently halted.

@@ -12,6 +12,7 @@ mod pregate;
 mod presets;
 mod recovery;
 mod schedule;
+mod synthesis;
 mod types;
 
 use std::collections::BTreeMap;
@@ -21,6 +22,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::archive::CompositeArchiveIndex;
+use crate::cegis::CounterexampleArchive;
 use crate::code::{MergeTracker, NoveltyIndex};
 use crate::config::EvolutionConfig;
 use crate::dream::DreamEngine;
@@ -30,6 +32,8 @@ use crate::model::{
     CandidateId, GitOid, GlobalProgress, InsightSnapshot, IslandId, ParadigmAttempt, Program,
     RunId, StrategyPolicy, WindowMetrics,
 };
+use crate::portfolio::HydraPortfolio;
+use crate::reformulate::{EvaluatorContractDigest, VerifiedPrimitiveBank};
 use crate::selection::{
     AdaEvolveController, ParadigmScheduler, RhaiPolicySandbox, UnifiedParentSelector, WindowMonitor,
 };
@@ -43,6 +47,10 @@ use self::types::WindowAccum;
 pub use self::eval_plan::build_default_evaluator;
 pub use self::handle::EngineHandle;
 pub use self::presets::{BanditKind, PresetProfile, preset_profile};
+pub use self::synthesis::{
+    ExportChampionOutput, ExportChampionRequest, ExportedFileEntry, ExtractPrimitivesBundle,
+    collect_instance_costs, extract_instance_features,
+};
 pub use self::types::{
     BranchCheckoutRequest, BranchCheckoutResult, CommitResult, FailedAttemptSummary,
     HARD_STOP_FILENAME, HardStopState, IssuedTicket, MAX_HANDOFF_BRIEF_BYTES, TaskTicket,
@@ -67,6 +75,11 @@ pub struct Governor {
     paradigm_scheduler: ParadigmScheduler,
     merge_tracker: MergeTracker,
     dream_engine: DreamEngine,
+    portfolio: HydraPortfolio,
+    counterexamples: CounterexampleArchive,
+    primitive_bank: VerifiedPrimitiveBank,
+    evaluator_digest: Option<EvaluatorContractDigest>,
+    uses_default_evaluator: bool,
     trace_history: Vec<Program>,
     dead_ends: Vec<ParadigmAttempt>,
     recent_failures: Vec<FailedAttemptSummary>,

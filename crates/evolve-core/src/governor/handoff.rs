@@ -240,6 +240,63 @@ impl EngineHandle {
                 pair.secondary_wins.join(", "),
             ));
         }
+        let sibling_tabu = gov.compute_sibling_tabu(p.best_candidate_id);
+        let top_cluster = gov.compute_top_residual_cluster();
+        let rec_morphism = gov
+            .rank_reformulation_blueprints(
+                &bottlenecks,
+                compile_tax_pct,
+                top_cluster.as_ref(),
+                &sibling_tabu,
+                &[],
+            )
+            .into_iter()
+            .next();
+        let slowest = gov.compute_slowest_instances(top_cluster.as_ref());
+        if gov.evaluator_digest.is_some()
+            || top_cluster.is_some()
+            || rec_morphism.is_some()
+            || !sibling_tabu.is_empty()
+            || !slowest.is_empty()
+        {
+            out.push_str("\n## Synthesis Context\n");
+            if let Some(ref digest) = gov.evaluator_digest {
+                out.push_str(&format!("- Eval contract: {}\n", digest.summary));
+            }
+            if let Some(ref cluster) = top_cluster {
+                out.push_str(&format!(
+                    "- Top residual cluster: `{}` ({:.1}% share, mean={:.2}ms)\n",
+                    cluster.predicate, cluster.residual_time_share_pct, cluster.mean_cost_ms
+                ));
+            }
+            if let Some(ref rm) = rec_morphism {
+                out.push_str(&format!(
+                    "- Next morphism: `{}` (score={:.2})\n",
+                    rm.blueprint.kind.as_str(),
+                    rm.score
+                ));
+            }
+            if !sibling_tabu.is_empty() {
+                out.push_str(&format!(
+                    "- Sibling tabu: {}\n",
+                    sibling_tabu
+                        .iter()
+                        .take(6)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !slowest.is_empty() {
+                let s = slowest
+                    .iter()
+                    .take(3)
+                    .map(|(k, ms)| format!("{k}:{ms:.1}ms"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!("- Slowest instances: {s}\n"));
+            }
+        }
         let dream_recs = gov.dream_engine.catalog().recommend_candidates();
         let (dir_branches, dir_unique, dir_dup_rate) = gov.dream_engine.direction_diversity();
         let live_rounds = gov.dream_engine.live_env().execution_rounds().len();

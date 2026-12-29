@@ -32,6 +32,10 @@ use super::Governor;
 use super::branches::build_workspace_if_git;
 use super::eval_plan::default_evaluator_from_config;
 use super::presets::{build_scheduler, parse_parent_strategy, preset_profile};
+use super::synthesis::{
+    DEFAULT_COUNTEREXAMPLE_CAPACITY, inspect_evaluator_file, restore_counterexamples,
+    restore_portfolio, restore_primitive_bank,
+};
 use super::types::{
     ADAEVOLVE_STATE_KEY, DREAM_ENGINE_KEY, EPROCESS_STATE_KEY, FAST_PROXY_YARDSTICK,
     FailedAttemptSummary, GovernorAssembly, HardStopState, LEXICASE_STATE_KEY, MAX_RECENT_FAILURES,
@@ -55,6 +59,9 @@ impl Governor {
             progress_override,
             created_at,
             git_accepted_oid,
+            portfolio,
+            counterexamples,
+            primitive_bank,
         } = input;
 
         let profile = preset_profile(config.preset, &config);
@@ -337,6 +344,8 @@ impl Governor {
             .enable_null_ablation_gate
             .then(|| CompositeGate::new().push(NullModelAblationGate::default()));
         let evaluator = default_evaluator_from_config(&config);
+        let uses_default_evaluator = evaluator.is_some();
+        let evaluator_digest = inspect_evaluator_file(config.evaluator_file.as_deref());
         let progress = progress_override.unwrap_or_else(|| GlobalProgress {
             run_id: run_id.clone(),
             iteration: 0,
@@ -370,6 +379,11 @@ impl Governor {
             paradigm_scheduler,
             merge_tracker,
             dream_engine,
+            portfolio,
+            counterexamples,
+            primitive_bank,
+            evaluator_digest,
+            uses_default_evaluator,
             trace_history,
             dead_ends,
             recent_failures,
@@ -418,6 +432,13 @@ impl Governor {
             progress_override: None,
             created_at: Utc::now(),
             git_accepted_oid,
+            portfolio: crate::portfolio::HydraPortfolio::with_config(
+                crate::portfolio::HydraConfig::default(),
+            ),
+            counterexamples: crate::cegis::CounterexampleArchive::new(
+                DEFAULT_COUNTEREXAMPLE_CAPACITY,
+            ),
+            primitive_bank: crate::reformulate::VerifiedPrimitiveBank::default(),
         })?;
         gov.persistence
             .upsert_run(gov.to_run_record("running"))
@@ -476,6 +497,21 @@ impl Governor {
             .await?
             .pop()
             .map(|r| r.policy);
+        let portfolio_rows = persistence
+            .load_portfolio_specialists(run_id.clone())
+            .await
+            .unwrap_or_default();
+        let counterexample_rows = persistence
+            .load_counterexamples(run_id.clone())
+            .await
+            .unwrap_or_default();
+        let primitive_rows = persistence
+            .load_verified_primitives(run_id.clone())
+            .await
+            .unwrap_or_default();
+        let portfolio = restore_portfolio(&portfolio_rows);
+        let counterexamples = restore_counterexamples(&counterexample_rows);
+        let primitive_bank = restore_primitive_bank(&primitive_rows);
         let run_dir = state_dir
             .join("runs")
             .join(sanitize_segment(run_id.as_str()));
@@ -508,6 +544,9 @@ impl Governor {
             progress_override: Some(progress),
             created_at: record.created_at,
             git_accepted_oid: record.git_accepted_oid,
+            portfolio,
+            counterexamples,
+            primitive_bank,
         })?;
         gov.progress.islands = gov.archive.populations();
         Ok(gov)

@@ -246,6 +246,7 @@ impl Governor {
         let map_elites_stone = preview.is_some_and(|d| d.map_elites_accepted)
             && !latency_regression_only
             && (score >= parent_floor || score >= quality_floor);
+        let hydra_niche_win = self.check_hydra_vbs_gain(program, report).is_some();
         let fast_candidate_exceeds_best =
             !is_champion_eligible_tier(report.tier) && prev_best.is_none_or(|b| score > b);
 
@@ -255,6 +256,8 @@ impl Governor {
             )
         } else if branch_incubating {
             Some("stepping stone admitted during branch incubation window")
+        } else if hydra_niche_win {
+            Some("stepping stone improved Hydra portfolio VBS (marginal niche specialist)")
         } else if parent_improved {
             Some("stepping stone improved over direct parent")
         } else if pareto_win {

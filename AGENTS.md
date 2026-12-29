@@ -41,8 +41,14 @@ It enforces formatting (`cargo fmt --all -- --check`), `cargo check --workspace`
   - `BranchGrid W × R` physical branch worktrees under `.evolve/runs/<run_id>/branches/b<idx>/`, 9-state `DirectionCatalog`, 4 `BranchOrigin`s (`New`, `Underexplored`, `Combination`, `Repair`), and `OutcomeClass` (`ConceptualFailure` vs recoverable `ImplementationFailure`).
   - Offline 5-point $\beta \in \{0.0, 0.25, 0.5, 0.75, 1.0\}$ replay evaluator promotes a candidate policy strictly when its replay reward beats the incumbent (`reward_delta > 0.0`).
   - Wired into both `evolve-llm` (`AutonomousRunner::run_engine`) and `evolve-mcp` (`evolve_checkout_branch`, `evolve_dream_replay`, `evolve_promote_policy`).
+- **Four Pure-Rust Breakthrough Synthesis Engines (`evolve-core::{portfolio,cegis,reformulate,eqsat}`)**:
+  - `portfolio`: `HydraPortfolio` (submodular log-speedup, exact Shapley, VBS niche stepping-stone admission), `ResidualCartAnalyzer` (depth `<= 2` weighted clusters), and exact depth `<= 3` cost-sensitive `DispatcherSynthesizer` with stratified CV.
+  - `cegis`: `DualOracleVerifier` (anytime timeout enforcement + complexity regret) and `CounterexampleShrinker` (`ddmin` + numeric bisection) backed by SHA-256 deduplicated `CounterexampleArchive`.
+  - `reformulate`: `EvaluatorInspector` (`<240`-char contract digest), `ReformulationCatalog` (8 morphisms avoiding dead ends & sibling tabu), and `VerifiedPrimitiveBank` (MDL anti-unification extraction).
+  - `eqsat`: bounded equality saturation (`egg`) with interval + `Cvec` analysis, 4,096-valuation custom rule falsification, and `NativeWord64` / `CPythonBigInt` DAG extraction.
+  - Wired atomically into `Governor` / `EngineHandle`, SQLite tables (`portfolio_specialists`, `counterexample_archive`, `verified_primitives`), and 5 MCP tools (`evolve_portfolio_dispatch`, `evolve_adversarial_cegis`, `evolve_extract_primitives`, `evolve_eqsat_optimize`, `evolve_export_champion`; **29 MCP tools total**).
 - **Atomic Persistence & Restart Recovery**:
-  - `Governor::commit_evaluated` persists candidate, measurement, MAP-Elites cell, parent `offspring_count`, run state, islands, all scheduler/controller/dream states, Pareto frontier, TPE trial completion, and migrated clones atomically in one SQLite transaction, and `Governor::open_run` restores them faithfully.
+  - `Governor::commit_evaluated` persists candidate, measurement, MAP-Elites cell, parent `offspring_count`, run state, islands, all scheduler/controller/dream states, Pareto frontier, TPE trial completion, migrated clones, and synthesis state (`portfolio_specialists`, `counterexample_archive`, `verified_primitives`) atomically in one SQLite transaction, and `Governor::open_run` restores them faithfully.
 - **Hard Crate Boundaries (Enforced by `arch_lints`)**:
   - `evolve-mcp` MUST NOT depend on `evolve-llm`; stdio mode writes JSON-RPC strictly to `stdout` and all logs strictly to `stderr`.
   - `evolve-ui` MUST NOT depend on `evolve-llm` or `evolve-mcp`, and `assets/*` (including `assets/index.html`, `styles.css`, and `*.js`) must never use `.innerHTML`, `eval(`, `document.write(`, or external asset URLs.

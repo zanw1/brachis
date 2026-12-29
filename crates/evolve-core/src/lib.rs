@@ -19,6 +19,10 @@ pub mod traits;
 pub mod tuner;
 pub mod workspace;
 
+pub use cegis::{
+    CegisReport, CegisVerdict, CommandTarget, CounterexampleArchive, CounterexampleEntry,
+    CounterexampleShrinker, DualOracleVerifier, OracleConfig, ShrinkerConfig,
+};
 pub use config::{
     BaselineMode, DatabaseConfig, DreamConfig, EvaluatorConfig, EvolutionConfig, FeatureBinsSpec,
     FeatureScaling, LlmSectionConfig, ModelEndpointConfig, Preset, PromptConfig, SandboxMode,
@@ -28,6 +32,9 @@ pub use dream::{
     DreamEngine, DreamReplayComparison, DreamReplayConfig, DreamReplayReport, GridPlan,
     MechanismProposal, OutcomeClass, SearchEnv, TraceEnv, TraceEnvMode, TracePool, TraceWorld,
 };
+pub use eqsat::{
+    CandidateRewriteRule, CostTarget, EqSatConfig, EqSatOptimizer, EqSatReport, RuleFalsification,
+};
 pub use error::{EvolveError, Result};
 pub use eval::{
     BUILTIN_LLM_SCORE_BOUNDS, LlmFeedbackEvaluator, LlmFeedbackJudge, LlmJudgeOutput,
@@ -35,7 +42,8 @@ pub use eval::{
     parse_judge_json_response, strip_python_comments,
 };
 pub use governor::{
-    BranchCheckoutRequest, BranchCheckoutResult, CommitResult, EngineHandle, FailedAttemptSummary,
+    BranchCheckoutRequest, BranchCheckoutResult, CommitResult, EngineHandle, ExportChampionOutput,
+    ExportChampionRequest, ExportedFileEntry, ExtractPrimitivesBundle, FailedAttemptSummary,
     Governor, HardStopState, IssuedTicket, PresetProfile, TaskTicket, preset_profile,
 };
 pub use model::{
@@ -47,6 +55,18 @@ pub use model::{
     ParadigmStatus, PopulationDescriptor, PreGateVerdict, Program, Proposal, RunId, SampleStats,
     SandboxHandle, ScopePolicy, SearchMode, SelectionPlan, StrategyPolicy, TpeParamSpec, TpeSpace,
     TpeTrial, VariationOpKind, WindowMetrics,
+};
+pub use portfolio::{
+    AdmissionOutcome, DispatchTargetLang, DispatchTreeNode, DispatcherConfig,
+    DispatcherSynthesizer, HydraConfig, HydraPortfolio, InstanceObservation, PortfolioEvaluation,
+    PortfolioMember, ResidualCartAnalyzer, ResidualCluster, SynthesizedDispatcher,
+    costs_from_task_scores,
+};
+pub use reformulate::{
+    AlgorithmicSkeleton, CandidateSource, EvaluatorContractDigest, EvaluatorInspector,
+    ExtractedPrimitive, MorphismQuery, PrimitiveBankConfig, RankedBlueprint,
+    ReformulationBlueprint, ReformulationCatalog, ReformulationMorphismKind, ResidualClusterStat,
+    SourceLang, VerifiedPrimitiveBank,
 };
 pub use selection::{
     BottleneckItem, ParadigmScheduler, SearchModeDirective, SpecialistPair,

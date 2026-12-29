@@ -11,6 +11,7 @@ pub mod skills_install;
 pub mod tasks;
 pub mod tools;
 pub mod types;
+pub mod types_synthesis;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +19,9 @@ use std::sync::Arc;
 pub use backend::McpBackend;
 pub use backend::engine::EngineMcpBackend;
 pub use evolve_core;
-pub use server::{EvolveMcpServer, HttpConfig, router, run_http, run_stdio};
+pub use server::{
+    EvolveMcpServer, HttpConfig, check_binary_staleness, router, run_http, run_stdio,
+};
 
 /// Initializes tracing directed strictly to `std::io::stderr` for MCP stdio safety.
 pub fn init_stderr_tracing(default_filter: &str) {

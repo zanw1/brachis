@@ -217,7 +217,7 @@ fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
         );
         if parsed.get("id") == Some(&json!(2)) {
             let tools_arr = parsed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools_arr.len(), 24);
+            assert_eq!(tools_arr.len(), 29);
             saw_list_tools = true;
         }
         if parsed.get("id") == Some(&json!(3)) {

@@ -180,9 +180,11 @@ async fn record_eval_paradigm_outcome(ctx: EvalParadigmContext<'_>) {
         _ => false,
     };
     let pre_gate_rejected = matches!(ctx.res.pre_gate, PreGateVerdict::Reject { .. });
-    let p_status = if pre_gate_rejected {
-        ParadigmStatus::Refuted
-    } else if ctx.res.acceptance.champion_promoted || (accepted && improved) {
+    if pre_gate_rejected {
+        // Never pollute the Dead-End Ledger with pre-gate syntax/size/anti-version rejections.
+        return;
+    }
+    let p_status = if ctx.res.acceptance.champion_promoted || (accepted && improved) {
         ParadigmStatus::Won
     } else if ctx.branch_incubating || ctx.res.acceptance.stepping_stone_admitted {
         // Protect incubating branches / valid stepping stones from premature refutation.
@@ -286,10 +288,33 @@ impl EngineMcpBackend {
         let source_root = active_branch_slot
             .as_ref()
             .and_then(|slot| slot.worktree_path.as_ref())
-            .filter(|dir| sanitized.iter().all(|rel| dir.join(rel).is_file()))
+            .filter(|dir| {
+                sanitized.iter().all(|rel| dir.join(rel).is_file())
+                    || !sanitized
+                        .iter()
+                        .all(|rel| run.workspace_dir.join(rel).is_file())
+            })
             .cloned()
             .unwrap_or_else(|| run.workspace_dir.clone());
 
+        // Dynamic multi-file staging: read every requested file strictly within source_root
+        // (supporting newly added module files inside an active branch worktree or workspace).
+        let canonical_root =
+            std::fs::canonicalize(&source_root).unwrap_or_else(|_| source_root.clone());
+        for rel in &sanitized {
+            let full = source_root.join(rel);
+            if full.is_file() {
+                let canon_file = std::fs::canonicalize(&full).map_err(|e| {
+                    BackendError::InvalidInput(format!("failed resolving {}: {e}", full.display()))
+                })?;
+                if !canon_file.starts_with(&canonical_root) {
+                    return Err(BackendError::InvalidInput(format!(
+                        "candidate path {rel:?} escapes active root {}",
+                        source_root.display()
+                    )));
+                }
+            }
+        }
         let candidate_files = read_workspace_files(&source_root, &sanitized)?;
         let entrypoint = sanitized[0].clone();
         let entry_code = candidate_files

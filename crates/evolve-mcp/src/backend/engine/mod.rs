@@ -7,6 +7,7 @@ mod evaluate;
 mod init_status;
 mod next_task;
 mod probe_tpe;
+mod synthesis;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -454,6 +455,41 @@ impl McpBackend for EngineMcpBackend {
         params: PromotePolicyParams,
     ) -> Result<PromotePolicyOutput, BackendError> {
         self.promote_policy_impl(params).await
+    }
+
+    async fn portfolio_dispatch(
+        &self,
+        params: PortfolioDispatchParams,
+    ) -> Result<PortfolioDispatchOutput, BackendError> {
+        self.portfolio_dispatch_impl(params).await
+    }
+
+    async fn adversarial_cegis(
+        &self,
+        params: AdversarialCegisParams,
+    ) -> Result<AdversarialCegisOutput, BackendError> {
+        self.adversarial_cegis_impl(params).await
+    }
+
+    async fn extract_primitives(
+        &self,
+        params: ExtractPrimitivesParams,
+    ) -> Result<ExtractPrimitivesOutput, BackendError> {
+        self.extract_primitives_impl(params).await
+    }
+
+    async fn eqsat_optimize(
+        &self,
+        params: EqSatOptimizeParams,
+    ) -> Result<EqSatOptimizeOutput, BackendError> {
+        self.eqsat_optimize_impl(params).await
+    }
+
+    async fn export_champion(
+        &self,
+        params: ExportChampionParams,
+    ) -> Result<ExportChampionOutput, BackendError> {
+        self.export_champion_impl(params).await
     }
 
     async fn status(&self, params: StatusParams) -> Result<StatusOutput, BackendError> {

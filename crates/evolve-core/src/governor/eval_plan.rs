@@ -21,8 +21,24 @@ use crate::model::{
 use crate::traits::{ArchiveIndex, EvalPipeline, GitOidRef, WorkspaceStore};
 use crate::workspace::GitWorktreeStore;
 
+use uuid::Uuid;
+
 use super::Governor;
+use super::branches::write_program_files_to_dir;
 use super::types::FAST_PROXY_YARDSTICK;
+
+pub(super) struct PairedBaselineGuard(PathBuf);
+impl Drop for PairedBaselineGuard {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            tracing::debug!(
+                path = %self.0.display(),
+                error = %err,
+                "failed cleaning paired baseline staging directory"
+            );
+        }
+    }
+}
 
 pub(super) struct RunEvalPlan {
     pub(super) evaluator: Arc<dyn EvalPipeline>,
@@ -31,6 +47,7 @@ pub(super) struct RunEvalPlan {
     pub(super) base_oid: GitOidRef,
     pub(super) scope: ScopePolicy,
     pub(super) tier: EvalTier,
+    pub(super) paired_baseline_guard: Option<PairedBaselineGuard>,
 }
 
 pub(super) enum EvalPlan {
@@ -56,11 +73,39 @@ impl Governor {
         tier: EvalTier,
         evaluator_override: Option<Arc<dyn EvalPipeline>>,
     ) -> Result<EvalPlan> {
-        let Some(eval) = evaluator_override.or_else(|| self.evaluator.clone()) else {
+        let used_override = evaluator_override.is_some();
+        let Some(mut eval) = evaluator_override.or_else(|| self.evaluator.clone()) else {
             return Err(EvolveError::Config(
                 "no evaluator configured and no pre-evaluated report supplied".to_owned(),
             ));
         };
+        let mut paired_baseline_guard = None;
+        if self.config.evaluator.paired_interleaved_eval
+            && !used_override
+            && self.uses_default_evaluator
+            && let Some(champ_id) = self.progress.best_candidate_id
+            && champ_id != proposal.id
+            && let Some(champ) = self.archive.get(champ_id)
+            && let Some(eval_file) = self.config.evaluator_file.as_ref()
+            && eval_file.extension().and_then(|e| e.to_str()) == Some("py")
+            && self.config.evaluator.sandbox_mode != SandboxMode::Docker
+        {
+            let stage_dir =
+                std::env::temp_dir().join(format!("evolve-paired-{}", Uuid::now_v7().simple()));
+            if fs::create_dir_all(&stage_dir).is_ok()
+                && write_program_files_to_dir(
+                    &stage_dir,
+                    champ,
+                    self.config.initial_program.as_deref(),
+                )
+                .is_ok()
+                && let Some(paired_eval) =
+                    build_python_bridge_from_config(&self.config, Some(stage_dir.clone()))
+            {
+                eval = paired_eval;
+                paired_baseline_guard = Some(PairedBaselineGuard(stage_dir));
+            }
+        }
         let branch_slot = proposal
             .branch_index
             .and_then(|idx| self.dream_engine.branch_grid().get(idx));
@@ -83,6 +128,7 @@ impl Governor {
             base_oid,
             scope: self.config.scope.clone(),
             tier,
+            paired_baseline_guard,
         })))
     }
 
@@ -160,6 +206,7 @@ pub(super) async fn execute_eval_plan(
         base_oid,
         scope,
         tier,
+        paired_baseline_guard: _paired_guard,
     } = *run;
     let sandbox = match &workspace {
         Some(ws) => match ws.create_sandbox(proposal.id, &base_oid).await {
@@ -239,6 +286,64 @@ pub(super) fn reject_report(
 #[must_use]
 pub fn build_default_evaluator(config: &EvolutionConfig) -> Option<Arc<dyn EvalPipeline>> {
     default_evaluator_from_config(config)
+}
+
+fn build_python_bridge_from_config(
+    config: &EvolutionConfig,
+    paired_baseline_dir: Option<PathBuf>,
+) -> Option<Arc<dyn EvalPipeline>> {
+    let eval_file = config.evaluator_file.as_ref()?;
+    if eval_file.extension().and_then(|e| e.to_str()) != Some("py") {
+        return None;
+    }
+    let is_trusted = config.evaluator.sandbox_mode == SandboxMode::TrustedHost;
+    let mut writable_dirs = vec![config.workspace_dir.clone()];
+    writable_dirs.extend(config.evaluator.sandbox_writable_dirs.iter().cloned());
+    let local_sandbox = SandboxProfile::restricted(writable_dirs)
+        .with_unix_sockets(config.evaluator.allow_unix_sockets.iter().cloned());
+    let mut bridge = PythonBridgeEvaluator::new(
+        eval_file,
+        Duration::from_secs(config.evaluator.timeout_secs),
+    )
+    .with_cascade(
+        config.evaluator.cascade_evaluation,
+        config.evaluator.cascade_thresholds.clone(),
+    )
+    .with_feature_dimensions(config.database.feature_dimensions.clone())
+    .with_parallel_evaluations(config.evaluator.parallel_evaluations)
+    .with_memory_limit_mb(config.evaluator.memory_limit_mb)
+    .with_max_processes(config.evaluator.max_processes)
+    .with_evaluator_args(config.evaluator.evaluator_args.clone())
+    .with_max_retries(config.evaluator.max_retries)
+    .with_enable_artifacts(config.evaluator.enable_artifacts)
+    .with_sandbox_mode_label(config.evaluator.sandbox_mode.as_str())
+    .with_paired_baseline_dir(paired_baseline_dir)
+    .with_python_isolated_flags(if is_trusted {
+        config.evaluator.python_isolated_flags.or(Some(false))
+    } else {
+        config.evaluator.python_isolated_flags
+    });
+    if !is_trusted {
+        bridge = bridge.with_sandbox(local_sandbox);
+    }
+    if let Some(ref py) = config.evaluator.python_bin {
+        bridge = bridge.with_python_bin(py.clone());
+    }
+    if let Some(ext) = config.file_suffix.as_deref() {
+        bridge = bridge.with_suffix(if ext.starts_with('.') {
+            ext.to_owned()
+        } else {
+            format!(".{ext}")
+        });
+    } else if let Some(ext) = config
+        .initial_program
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+    {
+        bridge = bridge.with_suffix(format!(".{ext}"));
+    }
+    Some(Arc::new(bridge))
 }
 
 pub(super) fn default_evaluator_from_config(
@@ -358,51 +463,8 @@ pub(super) fn default_evaluator_from_config(
         }
         SandboxMode::Local | SandboxMode::TrustedHost => {
             let is_trusted = config.evaluator.sandbox_mode == SandboxMode::TrustedHost;
-            if let Some(eval_file) = config.evaluator_file.as_ref()
-                && eval_file.extension().and_then(|e| e.to_str()) == Some("py")
-            {
-                let mut bridge = PythonBridgeEvaluator::new(
-                    eval_file,
-                    Duration::from_secs(config.evaluator.timeout_secs),
-                )
-                .with_cascade(
-                    config.evaluator.cascade_evaluation,
-                    config.evaluator.cascade_thresholds.clone(),
-                )
-                .with_feature_dimensions(config.database.feature_dimensions.clone())
-                .with_parallel_evaluations(config.evaluator.parallel_evaluations)
-                .with_memory_limit_mb(config.evaluator.memory_limit_mb)
-                .with_max_processes(config.evaluator.max_processes)
-                .with_evaluator_args(config.evaluator.evaluator_args.clone())
-                .with_max_retries(config.evaluator.max_retries)
-                .with_enable_artifacts(config.evaluator.enable_artifacts)
-                .with_sandbox_mode_label(config.evaluator.sandbox_mode.as_str())
-                .with_python_isolated_flags(if is_trusted {
-                    config.evaluator.python_isolated_flags.or(Some(false))
-                } else {
-                    config.evaluator.python_isolated_flags
-                });
-                if !is_trusted {
-                    bridge = bridge.with_sandbox(local_sandbox.clone());
-                }
-                if let Some(ref py) = config.evaluator.python_bin {
-                    bridge = bridge.with_python_bin(py.clone());
-                }
-                if let Some(ext) = config.file_suffix.as_deref() {
-                    bridge = bridge.with_suffix(if ext.starts_with('.') {
-                        ext.to_owned()
-                    } else {
-                        format!(".{ext}")
-                    });
-                } else if let Some(ext) = config
-                    .initial_program
-                    .as_ref()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str())
-                {
-                    bridge = bridge.with_suffix(format!(".{ext}"));
-                }
-                return Some(Arc::new(bridge));
+            if let Some(bridge) = build_python_bridge_from_config(config, None) {
+                return Some(bridge);
             }
             if let Some(ref cmd_str) = config.evaluator.command {
                 let mut parts = cmd_str.split_whitespace();

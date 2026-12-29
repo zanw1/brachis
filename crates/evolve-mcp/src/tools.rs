@@ -1,4 +1,4 @@
-//! Tool registry (13 core Workspace-First tools + 11 `openevolve-mcp` compat primitives = 24),
+//! Tool registry (18 core Workspace-First tools + 11 `openevolve-mcp` compat primitives = 29),
 //! JSON Schema 2020-12 definitions, annotations, S14 zero-secret guard, and dispatch.
 
 use std::sync::Arc;
@@ -32,7 +32,7 @@ fn build_tool<In: schemars::JsonSchema, Out: schemars::JsonSchema>(
         )
 }
 
-/// Returns all 24 registered MCP tools (13 core + 11 compat; `evolve_status` serves both).
+/// Returns all 29 registered MCP tools (18 core incl. synthesis/export + 11 compat; `evolve_status` serves both).
 #[must_use]
 pub fn list_tools() -> Vec<Tool> {
     vec![
@@ -115,6 +115,46 @@ pub fn list_tools() -> Vec<Tool> {
             false,
             false,
             false,
+        ),
+        build_tool::<PortfolioDispatchParams, PortfolioDispatchOutput>(
+            "evolve_portfolio_dispatch",
+            "Run Hydra submodular specialist portfolio evaluation, residual CART bottleneck clustering, and exact depth<=3 cost-sensitive decision-tree dispatcher synthesis with stratified CV and zero-dependency Python/Rust code emission. Optionally writes dispatcher code to a branch worktree and persists portfolio state atomically.",
+            "Hydra Portfolio & Dispatcher Synthesis",
+            false,
+            false,
+            false,
+        ),
+        build_tool::<AdversarialCegisParams, AdversarialCegisOutput>(
+            "evolve_adversarial_cegis",
+            "Run dual-oracle differential verification and anytime timeout enforcement against a candidate/branch using caller inputs, files, or a generator script. Shrinks failing/crashing/timeout counterexamples via ddmin + numeric bisection and persists deduplicated entries into counterexample_archive.",
+            "Adversarial CEGIS Verification",
+            false,
+            false,
+            false,
+        ),
+        build_tool::<ExtractPrimitivesParams, ExtractPrimitivesOutput>(
+            "evolve_extract_primitives",
+            "Run top-down MDL anti-unification primitive extraction across archive elites and return the static evaluator contract digest plus ranked untried reformulation blueprints avoiding dead ends and sibling tabu. Persists extracted primitives atomically.",
+            "Extract Primitives & Morphisms",
+            false,
+            false,
+            false,
+        ),
+        build_tool::<EqSatOptimizeParams, EqSatOptimizeOutput>(
+            "evolve_eqsat_optimize",
+            "Run bounded pure-Rust equality saturation (NativeWord64 or CPythonBigInt cost model) with 4,096-valuation falsification of any custom rewrite rules. Returns optimal S-expression, rendered Python/Rust kernels, cost delta, and counterexamples for unsound rules.",
+            "EqSat Kernel Optimizer",
+            true,
+            false,
+            true,
+        ),
+        build_tool::<ExportChampionParams, ExportChampionOutput>(
+            "evolve_export_champion",
+            "Verify the global promoted Champion (EvalTier::Full, Passed, guard_metrics), atomically write all champion files to target_dir (defaulting to workspace_dir), optionally delete stale unlisted module files, and verify SHA-256 checksums for every exported file plus a manifest digest.",
+            "Export Verified Champion",
+            false,
+            true,
+            true,
         ),
         build_tool::<StatusParams, StatusOutput>(
             "evolve_status",
@@ -331,6 +371,11 @@ pub async fn call_tool(
             | "evolve_checkout_branch"
             | "evolve_dream_replay"
             | "evolve_promote_policy"
+            | "evolve_portfolio_dispatch"
+            | "evolve_adversarial_cegis"
+            | "evolve_extract_primitives"
+            | "evolve_eqsat_optimize"
+            | "evolve_export_champion"
             | "evolve_commit"
             | "evolve_init"
     ) && let Some(ref map) = request.arguments
@@ -448,6 +493,26 @@ pub async fn call_tool(
         )?,
         "evolve_promote_policy" => finish(
             backend.promote_policy(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_portfolio_dispatch" => finish(
+            backend.portfolio_dispatch(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_adversarial_cegis" => finish(
+            backend.adversarial_cegis(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_extract_primitives" => finish(
+            backend.extract_primitives(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_eqsat_optimize" => finish(
+            backend.eqsat_optimize(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_export_champion" => finish(
+            backend.export_champion(parse_args(&request)?).await,
             |_| vec![],
         )?,
         "evolve_status" => finish(backend.status(parse_args(&request)?).await, |o| {

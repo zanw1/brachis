@@ -114,6 +114,7 @@ pub fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> Seeded
                     artifacts: BTreeMap::new(),
                     phase_breakdown_ms: BTreeMap::new(),
                     compile_tax_ms: None,
+                    ..MeasurementTensor::default()
                 },
                 evidence: EvalEvidence {
                     stdout: "ok output".to_owned(),

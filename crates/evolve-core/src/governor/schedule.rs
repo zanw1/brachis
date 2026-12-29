@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::error::{EvolveError, Result};
 use crate::model::{
-    AdaptiveSignal, ArmOutcome, EvalStatus, IslandId, IslandScope, Program, Proposal,
+    AdaptiveSignal, ArmOutcome, EvalStatus, IslandId, IslandScope, Program, Proposal, SearchMode,
     VariationOpKind,
 };
 use crate::selection::{SpecialistPair, compute_amdahl_attribution, find_disjoint_specialist_pair};
@@ -162,6 +162,37 @@ impl Governor {
             specialist_pair.clone(),
             None,
         );
+        // Prevent variation_op from collapsing solely to Diff during stagnation or pivots.
+        if (search_mode_directive.mode == SearchMode::ArchitecturalPivot
+            || self.progress.stagnation_steps >= 3)
+            && matches!(
+                selection.variation_op,
+                VariationOpKind::Diff | VariationOpKind::Manual
+            )
+        {
+            const PIVOT_OPS: [VariationOpKind; 3] = [
+                VariationOpKind::E1Explore,
+                VariationOpKind::FullRewrite,
+                VariationOpKind::M1Modify,
+            ];
+            let slot = (self.progress.iteration + self.progress.stagnation_steps) as usize
+                % PIVOT_OPS.len();
+            selection.variation_op = PIVOT_OPS[slot];
+        }
+        let sibling_tabu = self.compute_sibling_tabu(selection.parent_id);
+        let top_residual_cluster = self.compute_top_residual_cluster();
+        let recommended_morphism = self
+            .rank_reformulation_blueprints(
+                &bottleneck_attribution,
+                compile_tax_pct,
+                top_residual_cluster.as_ref(),
+                &sibling_tabu,
+                &[],
+            )
+            .into_iter()
+            .next();
+        let slowest_instances = self.compute_slowest_instances(top_residual_cluster.as_ref());
+        let evaluator_contract_digest = self.evaluator_digest.clone();
         let evox_needs_strategy_evolution = self.needs_strategy_evolution();
         let ada_needs_meta_guidance = self.needs_ada_meta_guidance();
         let ada_exploration_intensity = self
@@ -224,6 +255,11 @@ impl Governor {
             recent_failures,
             specialist_pair,
             dream_candidates,
+            evaluator_contract_digest,
+            top_residual_cluster,
+            recommended_morphism,
+            sibling_tabu,
+            slowest_instances,
             evox_needs_strategy_evolution,
             ada_needs_meta_guidance,
             ada_exploration_intensity,

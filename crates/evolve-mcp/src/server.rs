@@ -2,7 +2,9 @@
 //! and composable Streamable HTTP `axum::Router` mounted at `/mcp` with DNS-rebinding guards.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use axum::Router;
 use rmcp::handler::server::ServerHandler;
@@ -16,6 +18,74 @@ use rmcp::{ErrorData as McpError, ServiceExt};
 use crate::backend::McpBackend;
 use crate::tasks::EvalTaskCoordinator;
 use crate::{prompts, resources, tools};
+
+#[derive(Debug, Clone)]
+struct BinaryFingerprint {
+    canonical_path: PathBuf,
+    dev: u64,
+    ino: u64,
+    mtime_unix_secs: u64,
+    version: &'static str,
+}
+
+static STARTUP_BINARY_FINGERPRINT: OnceLock<Option<BinaryFingerprint>> = OnceLock::new();
+
+fn capture_current_binary_fingerprint() -> Option<BinaryFingerprint> {
+    let exe = std::env::current_exe().ok()?;
+    let canonical_path = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let meta = std::fs::metadata(&canonical_path).ok()?;
+    let mtime_unix_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, meta.len());
+    Some(BinaryFingerprint {
+        canonical_path,
+        dev,
+        ino,
+        mtime_unix_secs,
+        version: env!("CARGO_PKG_VERSION"),
+    })
+}
+
+fn startup_fingerprint() -> Option<&'static BinaryFingerprint> {
+    STARTUP_BINARY_FINGERPRINT
+        .get_or_init(capture_current_binary_fingerprint)
+        .as_ref()
+}
+
+/// Checks whether the running executable has been replaced or rebuilt on disk since startup.
+#[must_use]
+pub fn check_binary_staleness() -> Option<String> {
+    let start = startup_fingerprint()?;
+    let Some(now) = capture_current_binary_fingerprint() else {
+        return Some(format!(
+            "running binary {} (v{}) is no longer readable on disk; restart the MCP server",
+            start.canonical_path.display(),
+            start.version
+        ));
+    };
+    if now.dev != start.dev || now.ino != start.ino || now.mtime_unix_secs != start.mtime_unix_secs
+    {
+        return Some(format!(
+            "MCP server binary {} (v{}) changed on disk since startup (ino {}->{}, mtime {}->{}); restart the MCP server to load the latest build",
+            start.canonical_path.display(),
+            start.version,
+            start.ino,
+            now.ino,
+            start.mtime_unix_secs,
+            now.mtime_unix_secs,
+        ));
+    }
+    None
+}
 
 /// Configuration for the Streamable HTTP MCP transport (`/mcp`).
 #[derive(Debug, Clone)]
@@ -58,6 +128,7 @@ impl EvolveMcpServer {
     /// Creates an MCP server backed by `backend` with a fresh [`EvalTaskCoordinator`].
     #[must_use]
     pub fn new(backend: Arc<dyn McpBackend>) -> Self {
+        let _fp = startup_fingerprint();
         Self {
             backend,
             tasks: EvalTaskCoordinator::new(),
@@ -66,6 +137,7 @@ impl EvolveMcpServer {
     /// Creates an MCP server sharing an existing [`EvalTaskCoordinator`].
     #[must_use]
     pub fn with_tasks(backend: Arc<dyn McpBackend>, tasks: EvalTaskCoordinator) -> Self {
+        let _fp = startup_fingerprint();
         Self { backend, tasks }
     }
     /// Returns a reference to the underlying [`McpBackend`].
@@ -83,9 +155,16 @@ impl ServerHandler for EvolveMcpServer {
             .enable_prompts()
             .enable_tasks()
             .build();
+        let mut instructions = String::from(
+            "Workspace-First evolutionary optimization server exposing 29 tools and 7 evolve:// resources (including evolve://docs/evaluator-contract). Supports sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\", W×R physical branch worktrees, Dream-RSI offline policy replay, Hydra portfolio dispatcher synthesis (evolve_portfolio_dispatch), dual-oracle adversarial CEGIS (evolve_adversarial_cegis), MDL primitive/morphism extraction (evolve_extract_primitives), bounded egg equality-saturation kernel optimization (evolve_eqsat_optimize), and verified champion export (evolve_export_champion). Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Follow Diagnose -> Multi-Branch Architectural Search -> Specialist Synthesis / CEGIS / EqSat / Dream Replay -> Late-Stage Tune -> Verified Export; never overwrite client files outside explicit export or return API keys.",
+        );
+        if let Some(warning) = check_binary_staleness() {
+            instructions.push_str(" WARNING: ");
+            instructions.push_str(&warning);
+        }
         ServerConfig::new(caps)
             .with_server_info(Implementation::new("evolve-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Workspace-First evolutionary optimization server exposing 24 tools and 7 evolve:// resources (including evolve://docs/evaluator-contract). Supports sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\", W×R physical branch worktrees, and Dream-RSI offline policy replay. Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Follow Diagnose -> Multi-Branch Architectural Search -> Specialist Merge / Dream Replay -> Late-Stage Tune; never overwrite client files or return API keys.")
+            .with_instructions(instructions)
     }
     async fn list_tools(
         &self,

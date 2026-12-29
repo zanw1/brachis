@@ -753,6 +753,13 @@ impl Governor {
             })
         });
 
+        let portfolio_specialists = if acceptance.valid_measurement {
+            self.record_portfolio_member_if_gained(&program, &report, champion_promoted)
+        } else {
+            Vec::new()
+        };
+        let verified_primitives = self.maybe_extract_primitives_on_commit(accepted);
+
         let _seq = self
             .persistence
             .commit_bundle(CandidateCommitBundle {
@@ -768,9 +775,9 @@ impl Governor {
                 tpe_trial_update,
                 migrated_programs,
                 promoted_payload,
-                portfolio_specialists: Vec::new(),
+                portfolio_specialists,
                 counterexamples: Vec::new(),
-                verified_primitives: Vec::new(),
+                verified_primitives,
             })
             .await?;
 

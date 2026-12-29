@@ -249,6 +249,7 @@ impl EvalPipeline for ShellEvaluator {
                 runtime_ms,
                 cost_usd,
                 artifacts: artifacts.clone(),
+                ..MeasurementTensor::default()
             },
             evidence: EvalEvidence {
                 stdout,

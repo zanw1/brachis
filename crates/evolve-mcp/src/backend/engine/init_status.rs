@@ -250,6 +250,7 @@ impl EngineMcpBackend {
             seed_id,
             seed_evaluated,
             workspace_modified: false,
+            binary_stale_warning: crate::server::check_binary_staleness(),
         })
     }
 
@@ -373,6 +374,7 @@ impl EngineMcpBackend {
             stagnation_steps: p.stagnation_steps,
             best_score: p.best_score,
             best,
+            binary_stale_warning: crate::server::check_binary_staleness(),
         })
     }
 

@@ -152,6 +152,47 @@ impl EngineMcpBackend {
                 secondary_wins: sp.secondary_wins.clone(),
             })
             .collect();
+        let evaluator_contract_digest =
+            ticket
+                .evaluator_contract_digest
+                .as_ref()
+                .map(|d| EvaluatorDigestSummary {
+                    detected_kind: d.detected_kind.as_str().to_owned(),
+                    cascade_stages: d.cascade_stages.clone(),
+                    banned_patterns: d.banned_patterns.iter().take(6).cloned().collect(),
+                    summary: d.summary.clone(),
+                });
+        let top_residual_cluster =
+            ticket
+                .top_residual_cluster
+                .as_ref()
+                .map(|c| ResidualClusterSummary {
+                    predicate: c.predicate.clone(),
+                    residual_time_share_pct: round_dp(c.residual_time_share_pct, 1),
+                    mean_cost_ms: round_dp(c.mean_cost_ms, 2),
+                    instance_count: c.instance_count,
+                });
+        let recommended_morphism =
+            ticket
+                .recommended_morphism
+                .as_ref()
+                .map(|rb| MorphismRecommendationSummary {
+                    kind: rb.blueprint.kind.as_str().to_owned(),
+                    direction_id: rb.blueprint.direction_id.clone(),
+                    title: rb.blueprint.title.clone(),
+                    score: round_dp(rb.score, 2),
+                    matched_triggers: rb.matched_triggers.iter().take(4).cloned().collect(),
+                });
+        let sibling_tabu = ticket.sibling_tabu;
+        let slowest_instances: Vec<SlowInstanceSummary> = ticket
+            .slowest_instances
+            .iter()
+            .take(3)
+            .map(|(id, ms)| SlowInstanceSummary {
+                instance_id: id.clone(),
+                cost_ms: round_dp(*ms, 2),
+            })
+            .collect();
         let mut tpe_suggestion = params
             .include_tpe
             .then_some(ticket.selection.tpe_trial)
@@ -222,6 +263,11 @@ impl EngineMcpBackend {
             dead_ends,
             dream_candidates,
             specialist_pairs,
+            evaluator_contract_digest,
+            top_residual_cluster,
+            recommended_morphism,
+            sibling_tabu,
+            slowest_instances,
             contrast_pair,
             mcts_node_id,
             evox_needs_strategy_evolution: ticket.evox_needs_strategy_evolution,

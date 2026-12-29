@@ -87,11 +87,15 @@ impl EvalPipeline for TestEvaluator {
 }
 
 #[test]
-fn tool_catalog_has_all_24_tools_schemas_and_annotations() {
+fn tool_catalog_has_all_29_tools_schemas_and_annotations() {
     let catalog = tools::list_tools();
-    assert_eq!(catalog.len(), 24, "expected 13 core + 11 compat tools");
+    assert_eq!(
+        catalog.len(),
+        29,
+        "expected 18 core (incl. synthesis/export) + 11 compat tools"
+    );
     let expected = [
-        // 13 Core (including Dream-RSI & physical branch tools)
+        // 18 Core (including Dream-RSI, physical branch, synthesis & export tools)
         "evolve_run_init",
         "evolve_next_task",
         "evolve_evaluate",
@@ -102,6 +106,11 @@ fn tool_catalog_has_all_24_tools_schemas_and_annotations() {
         "evolve_checkout_branch",
         "evolve_dream_replay",
         "evolve_promote_policy",
+        "evolve_portfolio_dispatch",
+        "evolve_adversarial_cegis",
+        "evolve_extract_primitives",
+        "evolve_eqsat_optimize",
+        "evolve_export_champion",
         "evolve_status",
         "evolve_search_archive",
         "evolve_handoff_brief",
@@ -1062,13 +1071,10 @@ async fn tier_island_pivot_failures_tpe_loop_and_enriched_resources() {
     assert_eq!(fails[0]["paradigm"], "branch_prune");
     assert!(fails[0]["score_delta"].as_f64().unwrap() < 0.0);
     assert!(fails.iter().any(|f| f["paradigm"] == "constant_bump"));
-    assert!(
-        next_val["dead_ends"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["paradigm"] == "constant_bump")
-    );
+    // PreGate rejections must NOT pollute the Dead-End Ledger; real evaluated regressions do.
+    let dead_ends = next_val["dead_ends"].as_array().unwrap();
+    assert!(!dead_ends.iter().any(|d| d["paradigm"] == "constant_bump"));
+    assert!(dead_ends.iter().any(|d| d["paradigm"] == "branch_prune"));
 
     // Verify evolve://docs/evaluator-contract, /artifacts, and enriched /log.
     let (doc_mime, doc_md) = backend

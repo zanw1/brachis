@@ -11,6 +11,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+pub use crate::types_synthesis::*;
+
 /// Maximum serialized size in bytes accepted for `evolve_commit` artifacts.
 pub const ARTIFACT_SIZE_CAP_BYTES: usize = 32 * 1024;
 /// Maximum character length for inline error excerpts returned by tools.
@@ -576,6 +578,7 @@ dto! {
         pub run_id: String, pub preset: String, pub sandbox_mode: String, pub num_islands: usize,
         pub feature_dimensions: Vec<String>, pub seed_id: Option<String>,
         pub seed_evaluated: bool, pub summary_uri: String, pub workspace_modified: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub binary_stale_warning: Option<String>,
     }
     /// Input parameters for `evolve_next_task`.
     pub struct NextTaskParams {
@@ -599,6 +602,11 @@ dto! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub dead_ends: Vec<DeadEndSummary>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub dream_candidates: Vec<DreamCandidateSummary>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub specialist_pairs: Vec<SpecialistPairSummary>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub evaluator_contract_digest: Option<EvaluatorDigestSummary>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub top_residual_cluster: Option<ResidualClusterSummary>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub recommended_morphism: Option<MorphismRecommendationSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub sibling_tabu: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub slowest_instances: Vec<SlowInstanceSummary>,
         #[serde(skip_serializing_if = "Option::is_none")] pub contrast_pair: Option<ContrastPairSummary>,
         #[serde(skip_serializing_if = "Option::is_none")] pub mcts_node_id: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub evox_needs_strategy_evolution: bool,
@@ -695,7 +703,16 @@ dto! {
         pub mode: ProbeModeArg,
         #[serde(default)] pub target_path: Option<String>,
         #[serde(default)] pub compare_path: Option<String>,
+        #[serde(default)] pub target_branch_index: Option<usize>,
+        #[serde(default)] pub compare_branch_index: Option<usize>,
+        #[serde(default)] pub target_candidate_id: Option<String>,
+        #[serde(default)] pub compare_candidate_id: Option<String>,
         #[serde(default)] pub input_path: Option<String>,
+        #[serde(default)] pub input_dir: Option<String>,
+        #[serde(default)] pub io_protocol: Option<ProbeIoProtocolArg>,
+        #[serde(default)] pub env: BTreeMap<String, String>,
+        #[serde(default)] pub docker_image: Option<String>,
+        #[serde(default)] pub platforms: Vec<String>,
         #[serde(default)] pub warmup: Option<usize>,
         #[serde(default)] pub repeats: Option<usize>,
         #[serde(default)] pub null_repeats: Option<usize>,
@@ -737,6 +754,7 @@ dto! {
         pub repeats: usize,
         pub target_samples_ms: Vec<f64>,
         pub compare_samples_ms: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub output_parity_ok: Option<bool>,
     }
     /// Output returned by `evolve_probe` without mutating the candidate archive.
     pub struct ProbeOutput {
@@ -746,6 +764,7 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] pub decompose: Option<DecomposeReportDto>,
         #[serde(skip_serializing_if = "Option::is_none")] pub breakdown_persisted: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")] pub ab_bench: Option<AbBenchStats>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub platform_results: Vec<PlatformAbResult>,
         #[serde(skip_serializing_if = "Option::is_none")] pub paradigm_attempt_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub notes: Vec<String>,
     }
@@ -779,6 +798,7 @@ dto! {
         pub stagnation_steps: u64, pub best_score: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")] pub best: Option<ProgramMeta>,
         pub summary_uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub binary_stale_warning: Option<String>,
     }
     /// Paginated search filter input for `evolve_search_archive`.
     pub struct SearchArchiveParams {

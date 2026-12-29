@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::cegis::CounterexampleArchive;
 use crate::config::{BaselineMode, EvolutionConfig};
 use crate::dream::{BranchOrigin, BranchStatus, DirectionCandidate};
 use crate::error::{EvolveError, Result};
@@ -17,6 +18,8 @@ use crate::model::{
     ParadigmAttempt, PreGateVerdict, Program, RunId, SearchMode, SelectionPlan, StrategyPolicy,
     TpeTrial, VariationOpKind,
 };
+use crate::portfolio::{HydraPortfolio, ResidualCluster};
+use crate::reformulate::{EvaluatorContractDigest, RankedBlueprint, VerifiedPrimitiveBank};
 use crate::selection::{BottleneckItem, SearchModeDirective, SpecialistPair};
 use crate::storage::actor::PersistenceHandle;
 
@@ -291,6 +294,16 @@ pub struct TaskTicket {
     pub recent_failures: Vec<FailedAttemptSummary>,
     pub specialist_pair: Option<SpecialistPair>,
     pub dream_candidates: Vec<DirectionCandidate>,
+    #[serde(default)]
+    pub evaluator_contract_digest: Option<EvaluatorContractDigest>,
+    #[serde(default)]
+    pub top_residual_cluster: Option<ResidualCluster>,
+    #[serde(default)]
+    pub recommended_morphism: Option<RankedBlueprint>,
+    #[serde(default)]
+    pub sibling_tabu: Vec<String>,
+    #[serde(default)]
+    pub slowest_instances: Vec<(String, f64)>,
     pub evox_needs_strategy_evolution: bool,
     pub ada_needs_meta_guidance: bool,
     pub ada_exploration_intensity: f64,
@@ -335,6 +348,9 @@ pub(super) struct GovernorAssembly {
     pub(super) progress_override: Option<GlobalProgress>,
     pub(super) created_at: DateTime<Utc>,
     pub(super) git_accepted_oid: Option<GitOid>,
+    pub(super) portfolio: HydraPortfolio,
+    pub(super) counterexamples: CounterexampleArchive,
+    pub(super) primitive_bank: VerifiedPrimitiveBank,
 }
 
 pub(super) struct ProposalCommitMeta {
