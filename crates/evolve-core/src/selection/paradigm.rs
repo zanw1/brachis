@@ -495,9 +495,26 @@ pub fn compute_amdahl_attribution(
         phase_breakdown_ms
     };
 
+    let has_inproc_split =
+        source.contains_key("inproc_p1_ms") && source.contains_key("inproc_p2_ms");
+    let has_dev_split = source.contains_key("dev_p1_ms") || source.contains_key("dev_p2_ms");
     let mut entries: Vec<(String, f64)> = source
         .iter()
-        .filter(|(_, ms)| ms.is_finite() && **ms >= 0.0)
+        .filter(|(k, ms)| {
+            if !ms.is_finite() || **ms < 0.0 {
+                return false;
+            }
+            if k.as_str() == "synth_total_ms" {
+                return false;
+            }
+            if has_inproc_split && k.as_str() == "inproc_p12_ms" {
+                return false;
+            }
+            if has_dev_split && k.as_str() == "dev_arm64_ms" {
+                return false;
+            }
+            true
+        })
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     let total: f64 = entries.iter().map(|(_, ms)| *ms).sum();

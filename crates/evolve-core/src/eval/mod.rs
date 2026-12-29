@@ -3,6 +3,7 @@ pub mod docker;
 pub mod gates;
 pub mod llm_judge;
 pub mod makefun;
+pub mod paired_gates;
 pub mod profiler;
 pub mod protocol;
 pub mod python_bridge;
@@ -25,6 +26,9 @@ pub use makefun::{
     ComplianceReport, DEFAULT_FORBIDDEN_TOKENS, MakefunBenchReport, MakefunConfig, MakefunRunner,
     check_compliance, compute_sample_stats, harmonic_mean, harmonic_mean_clamped,
     verify_compliance,
+};
+pub use paired_gates::{
+    PairedTestResult, WilcoxonResult, check_guard_metrics, paired_ttest, wilcoxon_signed_rank,
 };
 pub use profiler::{
     HotspotEntry, ProfileSummary, parse_staged_json_hotspots, profile_python_script,

@@ -8,8 +8,8 @@ use crate::archive::AdmissionPreview;
 use crate::archive::pareto::is_minimize_objective;
 use crate::dream::BranchSlot;
 use crate::eval::{
-    MeasurementValidity, evaluate_measurement_validity, is_champion_eligible_tier,
-    is_failed_evaluation_map,
+    MeasurementValidity, check_guard_metrics, evaluate_measurement_validity,
+    is_champion_eligible_tier, is_failed_evaluation_map,
 };
 use crate::model::{
     AcceptanceLayers, AcceptanceState, EvalReport, EvalStatus, EvalTier, GateDecision, Program,
@@ -68,15 +68,49 @@ impl Governor {
             MeasurementValidity::Valid { score } => score,
         };
 
+        // Mark missing null-model ablation explicitly instead of treating it as verified.
+        report.integrity.ablation_unverified = report.integrity.null_model_delta.is_none();
+
         // Layer 3: ChampionPromote — strictly requires Full/Holdout/Final tier + statistical check.
         let mut eproc_deferred_decision = None;
         if is_champion_eligible_tier(report.tier) {
-            let incumbent_stats = self
+            let incumbent_prog = self
                 .progress
                 .best_candidate_id
-                .and_then(|id| self.archive.get(id))
+                .and_then(|id| self.archive.get(id));
+            let incumbent_stats = incumbent_prog
                 .and_then(|p| p.eval_report.as_ref())
                 .map(|r| &r.measurements.sample_stats);
+            let incumbent_scalars = incumbent_prog
+                .and_then(|p| p.eval_report.as_ref())
+                .map(|r| &r.measurements.scalar_scores);
+            if !self.config.evaluator.guard_metrics.is_empty()
+                && let Some(inc_sc) = incumbent_scalars
+                && let Err(guard_err) = check_guard_metrics(
+                    &report.measurements.scalar_scores,
+                    inc_sc,
+                    &self.config.evaluator.guard_metrics,
+                )
+            {
+                program.acceptance = AcceptanceState::Rejected;
+                if report.error_message.is_none() {
+                    report.error_message = Some(guard_err.clone());
+                }
+                return (
+                    GateDecision::Reject {
+                        reason: guard_err,
+                        hard_stop: false,
+                    },
+                    AcceptanceLayers {
+                        valid_measurement: true,
+                        stepping_stone_admitted: false,
+                        champion_promoted: false,
+                        stepping_stone_reason: None,
+                        promotion_reason: None,
+                    },
+                    false,
+                );
+            }
             let mut progress_for_champ = self.progress.clone();
             if prev_best.is_none() {
                 progress_for_champ.baseline_score = None;
@@ -180,21 +214,38 @@ impl Governor {
 
         // Layer 2: SteppingStoneAdmit — orthogonal stepping-stone survival without lowering global best.
         let parent_improved = parent_score.is_some_and(|ps| score > ps);
+        let pareto_win = preview.is_some_and(|d| d.pareto_entered);
+        let pareto_instance_win = preview.is_some_and(|d| d.pareto_instance_entered);
+        let island_best_win = preview.is_some_and(|d| d.is_island_best);
+        let ratio = self
+            .config
+            .dream
+            .stepping_stone_min_score_ratio
+            .clamp(0.0, 1.0);
+        let scaled_floor = |base: f64, r: f64| {
+            if base > 0.0 {
+                base * r
+            } else {
+                base - base.abs().max(1.0) * (1.0 - r)
+            }
+        };
+        let quality_floor = match prev_best.or(self.progress.baseline_score) {
+            Some(base) => scaled_floor(base, ratio),
+            None => f64::NEG_INFINITY,
+        };
         let branch_incubating = program
             .branch_index
             .and_then(|idx| self.dream_engine.branch_grid().get(idx))
-            .is_some_and(BranchSlot::is_incubating);
-        let pareto_win = preview.is_some_and(|d| d.pareto_entered);
-        let island_best_win = preview.is_some_and(|d| d.is_island_best);
-        let relaxed_best = |best: f64| best - best.abs().max(1.0) * 0.5;
-        let quality_floor = match (self.progress.baseline_score, prev_best) {
-            (Some(base), Some(best)) => base.min(relaxed_best(best)),
-            (Some(base), None) => base,
-            (None, Some(best)) => relaxed_best(best),
-            (None, None) => f64::NEG_INFINITY,
+            .is_some_and(BranchSlot::is_incubating)
+            && (score >= quality_floor || pareto_instance_win);
+        let parent_floor = match parent_score.or(self.progress.baseline_score).or(prev_best) {
+            Some(base) => scaled_floor(base, 0.98),
+            None => f64::NEG_INFINITY,
         };
-        let map_elites_stone =
-            preview.is_some_and(|d| d.map_elites_accepted) && score >= quality_floor;
+        let latency_regression_only = preview.is_some_and(|d| d.latency_regression_bin);
+        let map_elites_stone = preview.is_some_and(|d| d.map_elites_accepted)
+            && !latency_regression_only
+            && (score >= parent_floor || score >= quality_floor);
         let fast_candidate_exceeds_best =
             !is_champion_eligible_tier(report.tier) && prev_best.is_none_or(|b| score > b);
 
@@ -335,10 +386,11 @@ impl Governor {
                 ));
             }
             if let Some(val) = stopping_val {
-                if self
-                    .hard_stops
-                    .plateau_best
-                    .is_none_or(|b| val - b > self.config.convergence_threshold)
+                if champion_promoted
+                    && self
+                        .hard_stops
+                        .plateau_best
+                        .is_none_or(|b| val - b > self.config.convergence_threshold)
                 {
                     self.hard_stops.plateau_best = Some(val);
                     self.hard_stops.stagnation_steps = 0;

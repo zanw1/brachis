@@ -128,6 +128,32 @@ impl Drop for StageDirGuard {
     }
 }
 
+struct ContainerReaperGuard {
+    name: String,
+    armed: bool,
+}
+
+impl ContainerReaperGuard {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ContainerReaperGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            force_remove_container(&self.name);
+        }
+    }
+}
+
 fn force_remove_container(name: &str) {
     if let Err(err) = Command::new("docker").args(["rm", "-f", name]).output() {
         tracing::debug!(container = %name, error = %err, "failed to invoke docker rm -f during cleanup");
@@ -185,6 +211,7 @@ impl DockerEvaluator {
         let mut args = vec![
             "run".into(),
             "--rm".into(),
+            "--init".into(),
             "-i".into(),
             "--name".into(),
             container_name.to_owned(),
@@ -316,6 +343,10 @@ impl EvalPipeline for DockerEvaluator {
                 Some(&cmd),
             );
             let fast_tier = matches!(tier, EvalTier::Smoke | EvalTier::Fast);
+            let max_stages = match tier {
+                EvalTier::Smoke | EvalTier::Fast => 1,
+                EvalTier::Full | EvalTier::Holdout | EvalTier::Final => 99,
+            };
             let req = BridgeRequest {
                 evaluator_file: &container_eval_path,
                 code: &proposal.proposed_code,
@@ -323,7 +354,10 @@ impl EvalPipeline for DockerEvaluator {
                 cascade: self.config.cascade
                     && matches!(tier, EvalTier::Smoke | EvalTier::Fast | EvalTier::Full),
                 fast_tier,
+                max_stages,
                 cascade_thresholds: &self.config.cascade_thresholds,
+                baseline_score: None,
+                paired_baseline_dir: None,
                 feature_dimensions: &self.config.feature_dimensions,
                 worktree_path: Some(&self.config.workdir_in_container),
                 workspace_dir: Some(&self.config.workdir_in_container),
@@ -338,6 +372,7 @@ impl EvalPipeline for DockerEvaluator {
             spec.stdin_bytes = Some(serde_json::to_vec(&req)?);
             spec.timeout = self.config.timeout;
             spec.cancel_flag = self.config.cancel_flag.clone();
+            let mut reaper = ContainerReaperGuard::new(&container_name);
             let timed = self.runner.run(spec).await?;
             let (stdout_s, stderr_s) = (
                 String::from_utf8_lossy(&timed.stdout).into_owned(),
@@ -350,6 +385,9 @@ impl EvalPipeline for DockerEvaluator {
                 {
                     tracing::warn!(error = %err, "docker container cleanup task panicked or was cancelled");
                 }
+                reaper.disarm();
+            } else {
+                reaper.disarm();
             }
             if timed.cancelled {
                 return Ok(cancelled_report(
@@ -430,6 +468,7 @@ impl EvalPipeline for DockerEvaluator {
         spec.stdin_bytes = Some(serde_json::to_vec(&req)?);
         spec.timeout = self.config.timeout;
         spec.cancel_flag = self.config.cancel_flag.clone();
+        let mut reaper = ContainerReaperGuard::new(&container_name);
         let timed = self.runner.run(spec).await?;
         let (stdout_s, stderr_s) = (
             String::from_utf8_lossy(&timed.stdout).into_owned(),
@@ -442,6 +481,9 @@ impl EvalPipeline for DockerEvaluator {
             {
                 tracing::warn!(error = %err, "docker container cleanup task panicked or was cancelled");
             }
+            reaper.disarm();
+        } else {
+            reaper.disarm();
         }
         if timed.cancelled {
             return Ok(cancelled_report(
@@ -499,6 +541,7 @@ mod tests {
         );
         for flag in [
             "--rm",
+            "--init",
             "--name",
             "evolve-eval-test-123",
             "--network=none",

@@ -277,15 +277,14 @@ impl Governor {
         }
 
         if !req.reset_to_base
-            && let Some(mut slot) = existing.clone()
+            && req.baseline_mode.is_none()
+            && let Some(slot) = existing.clone()
+            && slot.is_incubating()
+            && (req.parent_candidate_id.is_none()
+                || req.parent_candidate_id == slot.root_candidate_id)
+            && (req.direction_id.is_none() || req.direction_id == slot.direction_id)
             && let Some(wt_path) = slot.worktree_path.clone().filter(|p| p.is_dir())
         {
-            if let Some(ref dir_id) = req.direction_id {
-                slot.direction_id = Some(dir_id.clone());
-                self.dream_engine
-                    .catalog_mut()
-                    .register_direction(dir_id, dir_id, "", "");
-            }
             let result = BranchCheckoutResult {
                 branch_index: slot.branch_index,
                 island_id: slot.island_id,
@@ -301,6 +300,8 @@ impl Governor {
             self.dream_engine.branch_grid_mut().open_branch(slot);
             return Ok(result);
         }
+
+        let should_reset_worktree = req.reset_to_base || existing.is_some();
 
         let baseline_mode = req.baseline_mode.unwrap_or(self.config.dream.baseline_mode);
         let base_candidate_id = req.parent_candidate_id.or_else(|| match baseline_mode {
@@ -328,7 +329,7 @@ impl Governor {
                 &self.run_id,
                 req.branch_index,
                 &base_ref,
-                req.reset_to_base,
+                should_reset_worktree,
             )?;
             if let Some(ref prog) = base_prog {
                 let target_rel = prog
@@ -349,7 +350,7 @@ impl Governor {
                 .run_dir()
                 .join("branches")
                 .join(format!("b{}", req.branch_index));
-            if req.reset_to_base && branch_dir.exists() {
+            if should_reset_worktree && branch_dir.exists() {
                 fs::remove_dir_all(&branch_dir)
                     .map_err(|e| EvolveError::io_path(&branch_dir, e))?;
             }

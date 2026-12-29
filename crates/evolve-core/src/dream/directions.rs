@@ -73,7 +73,8 @@ impl BranchOrigin {
     }
 }
 
-/// Outcome taxonomy separating conceptual dead-ends from recoverable implementation bugs.
+/// Outcome taxonomy separating conceptual dead-ends, static pre-gate rejections,
+/// and recoverable implementation bugs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeClass {
@@ -82,6 +83,7 @@ pub enum OutcomeClass {
     ImplementationFailure,
     CompileFailure,
     RuntimeFailure,
+    PreGateRejected,
     #[default]
     Unknown,
 }
@@ -349,7 +351,13 @@ impl DirectionCatalog {
     }
 
     /// Records an attempt outcome and updates the owning direction's 9-state classification.
+    ///
+    /// Static [`OutcomeClass::PreGateRejected`] entries never executed an evaluation and are
+    /// ignored so they cannot pollute attempt counts, conceptual failures, or stall streaks.
     pub fn record_attempt(&mut self, attempt: &DirectionAttempt) {
+        if attempt.outcome_class == OutcomeClass::PreGateRejected {
+            return;
+        }
         let dir_id = normalize_direction_id(&attempt.direction_id);
         let opened_new_branch = self
             .branch_assignments

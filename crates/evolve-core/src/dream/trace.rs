@@ -113,12 +113,8 @@ impl TraceWorld {
         let mut id_to_node: BTreeMap<CandidateId, (usize, String)> = BTreeMap::new();
         let mut branch_step_counts: BTreeMap<usize, usize> = BTreeMap::new();
         let mut nodes = Vec::with_capacity(sorted.len());
-        let mut best_score = if baseline_score.is_finite() {
-            baseline_score
-        } else {
-            f64::NEG_INFINITY
-        };
-        let mut saw_valid = false;
+        let mut valid_best: Option<f64> = None;
+        let mut champion_best: Option<f64> = None;
 
         for (seq, prog) in sorted.into_iter().enumerate() {
             let branch = prog.branch_index.unwrap_or_else(|| prog.island_id.index());
@@ -155,10 +151,10 @@ impl TraceWorld {
             });
             let evaluated = report.is_some();
             if passed {
-                if !saw_valid || raw_score > best_score {
-                    best_score = raw_score;
+                valid_best = Some(valid_best.map_or(raw_score, |b| b.max(raw_score)));
+                if prog.acceptance.is_champion() {
+                    champion_best = Some(champion_best.map_or(raw_score, |b| b.max(raw_score)));
                 }
-                saw_valid = true;
             }
             let outcome_class = OutcomeClass::classify(
                 passed,
@@ -195,6 +191,13 @@ impl TraceWorld {
             });
         }
 
+        let best_score = champion_best
+            .or(valid_best)
+            .unwrap_or(if baseline_score.is_finite() {
+                baseline_score
+            } else {
+                0.0
+            });
         Self {
             schema_version: TRACE_WORLD_SCHEMA_VERSION,
             run_id: run_id.into(),

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dream::trace::{GridPlan, SearchEnv, TraceEnv, TraceWorld, resolve_replay_grid_plan};
 use crate::error::Result;
-use crate::model::{AdaptiveSignal, StrategyPolicy, WindowMetrics};
+use crate::model::{AdaptiveSignal, StrategyPolicy, VariationOpKind, WindowMetrics};
 use crate::selection::evox::RhaiPolicySandbox;
 
 /// Canonical 5-point exploration/pruning trade-off grid matching Dream-RSI `DRSI_REPLAY_BETA_GRID`.
@@ -136,6 +136,61 @@ impl StrategyDreamPolicy {
             .unwrap_or(default)
     }
 
+    /// Derives an adaptive prune ratio from `exploration_coeff` and structural vs. local-tune
+    /// `operator_weights` share when `prune_ratio` is omitted from policy parameters.
+    fn derived_prune_ratio(&self) -> f64 {
+        let mut struct_w = 0.0;
+        let mut total_w = 0.0;
+        for (op, &w) in &self.policy.operator_weights {
+            if !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            total_w += w;
+            if matches!(
+                op,
+                VariationOpKind::FullRewrite
+                    | VariationOpKind::E1Explore
+                    | VariationOpKind::Crossover
+                    | VariationOpKind::Merge3Way
+                    | VariationOpKind::GepaMerge
+                    | VariationOpKind::MctsExpand
+                    | VariationOpKind::Reflection
+                    | VariationOpKind::ReEvoLong
+            ) {
+                struct_w += w;
+            }
+        }
+        let structural_share = if total_w > 0.0 {
+            struct_w / total_w
+        } else {
+            0.5
+        };
+        let base = 0.65 / self.policy.exploration_coeff.clamp(0.25, 2.5);
+        (base + (0.5 - structural_share) * 0.30).clamp(0.15, 0.80)
+    }
+
+    /// Computes tag-to-operator weight affinity so unprobed nodes matching higher-weighted
+    /// variation operators are prioritized first.
+    fn node_operator_affinity(&self, tags: &[String]) -> f64 {
+        if tags.is_empty() || self.policy.operator_weights.is_empty() {
+            return 0.0;
+        }
+        let mut best = 0.0f64;
+        for (op, &w) in &self.policy.operator_weights {
+            if !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            let op_name = format!("{op:?}").to_ascii_lowercase();
+            if tags.iter().any(|t| {
+                let tl = t.to_ascii_lowercase();
+                tl == op_name || tl.contains(&op_name) || op_name.contains(&tl)
+            }) {
+                best = best.max(w);
+            }
+        }
+        best
+    }
+
     fn rhai_wave_controls(
         &self,
         env: &TraceEnv,
@@ -202,17 +257,35 @@ impl DreamPolicy for StrategyDreamPolicy {
     fn solve(&self, env: &mut TraceEnv, beta: f64) -> Result<ReplayRunResult> {
         env.reset();
         let beta = beta.clamp(0.0, 1.0);
-        let base_prune = self.param("prune_ratio", 0.0).clamp(0.0, 0.95);
+        let has_explicit_prune = self.policy.parameters.contains_key("prune_ratio");
+        let base_prune = if has_explicit_prune {
+            self.param("prune_ratio", 0.0).clamp(0.0, 0.95)
+        } else {
+            self.derived_prune_ratio()
+        };
         let min_keep_frac = self.param("min_keep_fraction", 0.25).clamp(0.05, 1.0);
         let root_batch_frac = self.param("root_batch_fraction", 1.0).clamp(0.25, 1.0);
         let stop_gain_margin = self.param("early_stop_margin", 0.0).max(0.0);
         let max_stall_waves = self.param("max_stall_waves", 10.0).max(1.0).round() as usize;
 
-        // Wave 0: open root branches in parallel.
-        let roots = env.legal_roots();
+        // Wave 0: open root branches in parallel, prioritizing roots matching higher operator weights.
+        let mut roots = env.legal_roots();
         if roots.is_empty() {
             return Ok(summarize_env(env, env.target_score()));
         }
+        roots.sort_by(|a, b| {
+            let af_a = env
+                .meta(a)
+                .map_or(0.0, |m| self.node_operator_affinity(&m.tags));
+            let af_b = env
+                .meta(b)
+                .map_or(0.0, |m| self.node_operator_affinity(&m.tags));
+            af_b.total_cmp(&af_a).then_with(|| {
+                env.meta(a)
+                    .map_or(usize::MAX, |m| m.branch)
+                    .cmp(&env.meta(b).map_or(usize::MAX, |m| m.branch))
+            })
+        });
         let (expl_scale, _) = self.rhai_wave_controls(env, beta, 0, 0, roots.len())?;
         let width_frac =
             (root_batch_frac * (0.5 + 0.5 * beta) * expl_scale.sqrt()).clamp(0.25, 1.0);
@@ -269,8 +342,8 @@ impl DreamPolicy for StrategyDreamPolicy {
                 })
                 .clamp(0.0, 0.95);
 
-            // Rank branches by latest valid score on that branch.
-            let mut ranked: Vec<(usize, f64, bool, String)> = next_per_branch
+            // Rank branches by latest valid score on that branch, breaking ties via operator_weights affinity.
+            let mut ranked: Vec<(usize, f64, f64, bool, String)> = next_per_branch
                 .into_iter()
                 .map(|(branch, (_att, cid))| {
                     let branch_obs: Vec<_> = env
@@ -293,26 +366,31 @@ impl DreamPolicy for StrategyDreamPolicy {
                     } else {
                         f64::NEG_INFINITY
                     };
-                    (branch, rank_score, !branch_obs.is_empty(), cid)
+                    let affinity = env
+                        .meta(&cid)
+                        .map_or(0.0, |m| self.node_operator_affinity(&m.tags));
+                    (branch, rank_score, affinity, !branch_obs.is_empty(), cid)
                 })
                 .collect();
-            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
 
             let effective_prune = wave_base_prune * (1.0 - beta);
             let keep_frac = (1.0 - effective_prune).clamp(min_keep_frac, 1.0);
             let keep_n = ((ranked.len() as f64) * keep_frac).ceil() as usize;
             let keep_n = keep_n.max(1).min(ranked.len());
             if effective_prune > 0.0 && beta < 0.99 {
-                for (branch, _, opened, _) in ranked.iter().skip(keep_n) {
-                    if *opened {
-                        pruned_branches.insert(*branch);
-                    }
+                for (branch, _, _, _opened, _) in ranked.iter().skip(keep_n) {
+                    pruned_branches.insert(*branch);
                 }
             }
             let wave_cells: Vec<String> = ranked
                 .into_iter()
                 .take(keep_n)
-                .filter(|(branch, score, opened, _)| {
+                .filter(|(branch, score, _, opened, _)| {
                     if !*opened || beta >= 0.99 || effective_prune <= 0.0 {
                         return true;
                     }
@@ -323,7 +401,7 @@ impl DreamPolicy for StrategyDreamPolicy {
                     }
                     keep
                 })
-                .map(|(_, _, _, cid)| cid)
+                .map(|(_, _, _, _, cid)| cid)
                 .collect();
 
             if wave_cells.is_empty() {

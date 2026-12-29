@@ -701,7 +701,8 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
     );
     let c1 = gov.evaluate_and_commit(p1.clone(), Some(r1)).await.unwrap();
     let stored = gov.archive().get(c1.candidate_id).unwrap();
-    assert_eq!(stored.features.get("complexity"), Some(&18.0));
+    // D3 decouples structural `complexity` (2 * 1 def = 2.0) from raw byte length (`main_kb`/`code_bytes`).
+    assert_eq!(stored.features.get("complexity"), Some(&2.0));
     assert_eq!(stored.features.get("custom_dim"), Some(&3.5));
 
     // target_score halts immediately once accepted score >= target_score.

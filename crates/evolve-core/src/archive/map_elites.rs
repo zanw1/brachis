@@ -436,6 +436,10 @@ impl MapElitesArchive {
     pub const fn best_program_id(&self) -> Option<CandidateId> {
         self.best_program_id
     }
+    /// Synchronizes `best_program_id` with an authoritative champion ID.
+    pub fn set_best_program_id(&mut self, id: Option<CandidateId>) {
+        self.best_program_id = id;
+    }
     /// Increments `offspring_count` for `parent_id` if present in this archive.
     pub fn increment_offspring_count(&mut self, parent_id: CandidateId) -> bool {
         if let Some(parent) = self.store.get_mut(&parent_id) {
@@ -591,6 +595,53 @@ impl MapElitesArchive {
                 tracing::warn!(island = idx, error = %err, "failed re-binning MAP-Elites island");
             }
         }
+    }
+
+    /// Checks whether `program` would enter a cell solely because one or more minimize-objective
+    /// feature dimensions (e.g. latency/runtime/cost) regressed relative to `reference` without
+    /// improving primary fitness.
+    #[must_use]
+    pub fn is_solely_slower_minimize_bin(&self, program: &Program, reference: &Program) -> bool {
+        let mut saw_minimize_regression = false;
+        let mut saw_other_bin_change = false;
+        let cand_score = program_fitness(program, &self.feature_dimensions);
+        let ref_score = program_fitness(reference, &self.feature_dimensions);
+        if cand_score > ref_score + 1e-9 {
+            return false;
+        }
+        for (i, dim) in self.feature_dimensions.iter().enumerate() {
+            let (Ok(cv), Ok(rv)) = (
+                raw_feature_value(
+                    &self.store,
+                    &self.diversity_refs,
+                    &self.feature_dimensions,
+                    program,
+                    dim,
+                ),
+                raw_feature_value(
+                    &self.store,
+                    &self.diversity_refs,
+                    &self.feature_dimensions,
+                    reference,
+                    dim,
+                ),
+            ) else {
+                continue;
+            };
+            let mut scaler = self.dim_scalers[i].clone();
+            scaler.observe(rv);
+            scaler.observe(cv);
+            let cb = scaler.bin_index(cv, self.dim_bins[i], self.scaling);
+            let rb = scaler.bin_index(rv, self.dim_bins[i], self.scaling);
+            if cb != rb {
+                if crate::archive::pareto::is_minimize_objective(dim) && cv > rv + 1e-9 {
+                    saw_minimize_regression = true;
+                } else {
+                    saw_other_bin_change = true;
+                }
+            }
+        }
+        saw_minimize_regression && !saw_other_bin_change
     }
 
     /// Checks whether `program` would occupy an empty cell or beat its cell incumbent without mutating state.
@@ -802,6 +853,110 @@ fn compute_layout(
     (db, ds, total)
 }
 
+/// Computes AST-like structural control-flow and modular complexity ignoring comments,
+/// whitespace, and literal lengths: branching keywords + `2 * function_defs` + distinct operators.
+#[must_use]
+pub fn structural_complexity_score(code: &str) -> f64 {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut branches = 0usize;
+    let mut fn_defs = 0usize;
+    let mut operators = BTreeSet::<&str>::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Skip line comments (`#` or `//`) and block comments (`/* ... */`).
+        if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Skip string/char literals.
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &code[start..i];
+            match word {
+                "if" | "elif" | "else" | "for" | "while" | "match" | "loop" | "try" | "except" => {
+                    branches += 1;
+                }
+                "def" | "fn" | "func" | "function" => {
+                    fn_defs += 1;
+                }
+                "and" | "or" | "not" | "in" | "is" => {
+                    operators.insert(word);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(op) = match code.get(i..i.saturating_add(2).min(len)) {
+            Some(
+                s @ ("==" | "!=" | "<=" | ">=" | "&&" | "||" | "<<" | ">>" | "+=" | "-=" | "*="
+                | "/=" | "//" | "**" | "->" | "=>"),
+            ) => {
+                i += 2;
+                Some(s)
+            }
+            _ => match code.get(i..i + 1) {
+                Some(
+                    s @ ("+" | "-" | "*" | "/" | "%" | "<" | ">" | "&" | "|" | "^" | "=" | "?"),
+                ) => {
+                    i += 1;
+                    Some(s)
+                }
+                _ => {
+                    i += code[i..].chars().next().map_or(1, char::len_utf8);
+                    None
+                }
+            },
+        } {
+            operators.insert(op);
+        }
+    }
+    (branches + 2 * fn_defs + operators.len()) as f64
+}
+
 /// Computes built-in candidate size metrics `(code_bytes, code_kb, main_kb, file_count)`.
 pub fn compute_code_size_metrics(
     code: &str,
@@ -846,7 +1001,7 @@ fn raw_feature_value(
         return Ok(v);
     }
     match dim {
-        "complexity" => Ok(p.code.len() as f64),
+        "complexity" => Ok(structural_complexity_score(&p.code)),
         "code_bytes" => Ok(compute_code_size_metrics(
             &p.code,
             &p.candidate_files,
@@ -958,7 +1113,23 @@ impl ArchiveIndex for MapElitesArchive {
                 self.archive_ranked.insert(rank);
             }
         }
-        let is_global_best = self.slot_beats(slot, self.best_program_id);
+        let inc_is_champ = self
+            .best_program_id
+            .and_then(|bid| self.store.get(&bid))
+            .is_some_and(|p| p.acceptance.is_champion());
+        let incoming_acceptance = self.store.get(&id).map(|p| p.acceptance);
+        let is_global_best = if inc_is_champ
+            && matches!(
+                incoming_acceptance,
+                Some(
+                    crate::model::AcceptanceState::SteppingStone
+                        | crate::model::AcceptanceState::Rejected
+                )
+            ) {
+            false
+        } else {
+            self.slot_beats(slot, self.best_program_id)
+        };
         if is_global_best {
             self.best_program_id = Some(id);
         }

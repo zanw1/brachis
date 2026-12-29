@@ -598,6 +598,9 @@ impl StatisticalPromoteGate {
         if let Some((key, cand, base, hib)) =
             extract_paired_samples_with_champion(report, champion_stats, self.higher_is_better)
         {
+            if let Some(dec) = self.try_paired_decision(&key, &cand, &base, hib, report, progress) {
+                return dec;
+            }
             let n_total = cand.len() + base.len();
             let welch =
                 FixedSampleWelch::new(key.clone(), base.clone(), self.alpha, self.one_sided, hib);
@@ -630,6 +633,74 @@ impl StatisticalPromoteGate {
             }
         }
         self.fallback.decide(program, report, progress)
+    }
+
+    fn try_paired_decision(
+        &self,
+        key: &str,
+        cand: &[f64],
+        base: &[f64],
+        hib: bool,
+        report: &EvalReport,
+        progress: &GlobalProgress,
+    ) -> Option<GateDecision> {
+        let has_explicit_paired = report.measurements.paired_baseline_samples.len() >= 2
+            || report
+                .measurements
+                .sample_stats
+                .contains_key("combined_score_baseline")
+            || report
+                .measurements
+                .sample_stats
+                .contains_key("primary_score_baseline")
+            || report
+                .measurements
+                .sample_stats
+                .contains_key("score_baseline")
+            || report.measurements.sample_stats.contains_key("baseline")
+            || report
+                .measurements
+                .sample_stats
+                .contains_key("baseline_net_cpu_us")
+            || report
+                .measurements
+                .sample_stats
+                .contains_key("net_cpu_us_baseline");
+        if !has_explicit_paired || cand.len() != base.len() || cand.len() < 2 {
+            return None;
+        }
+        let pt =
+            crate::eval::paired_gates::paired_ttest(cand, base, self.alpha, self.one_sided, hib)?;
+        let wx = crate::eval::paired_gates::wilcoxon_signed_rank(
+            cand,
+            base,
+            self.alpha,
+            self.one_sided,
+            hib,
+        )?;
+        let (score, score_hib) = report
+            .primary_score
+            .filter(|s| s.is_finite())
+            .map_or((pt.mean_diff, hib), |s| (s, self.fallback.higher_is_better));
+        let sig = if cand.len() >= 8 {
+            pt.significant && wx.significant
+        } else {
+            pt.significant
+        };
+        Some(stat_decision(
+            sig,
+            score,
+            progress,
+            score_hib,
+            format!(
+                "paired stat promote ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}",
+                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value
+            ),
+            format!(
+                "paired stat reject ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4} (alpha={:.4})",
+                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, self.alpha
+            ),
+        ))
     }
 }
 
@@ -687,6 +758,23 @@ fn extract_paired_samples(
             return Some((ck.into(), c, b, dir));
         }
     }
+    let explicit_paired = &report.measurements.paired_baseline_samples;
+    if explicit_paired.len() >= 2 && explicit_paired.iter().all(|v| v.is_finite()) {
+        for (ck, dir) in [
+            ("combined_score", hib),
+            ("primary_score", hib),
+            ("score", hib),
+            ("net_cpu_us", false),
+            ("samples", hib),
+        ] {
+            if let Some(c) = finite_samples(ss.get(ck)) {
+                return Some((ck.into(), c, explicit_paired.clone(), dir));
+            }
+        }
+        if let Some(c) = json_samples(report.evidence.raw_json.as_ref(), "samples") {
+            return Some(("samples".into(), c, explicit_paired.clone(), hib));
+        }
+    }
     let base = finite_samples(ss.get("baseline_samples"))
         .or_else(|| json_samples(report.evidence.raw_json.as_ref(), "baseline_samples"))?;
     for (ck, dir) in [
@@ -721,6 +809,9 @@ impl AcceptanceGate for StatisticalPromoteGate {
         else {
             return self.fallback.decide(program, report, progress);
         };
+        if let Some(dec) = self.try_paired_decision(&key, &cand, &base, hib, report, progress) {
+            return dec;
+        }
         let n_total = cand.len() + base.len();
         let (welch, mw) = (
             FixedSampleWelch::new(key.clone(), base.clone(), self.alpha, self.one_sided, hib),
@@ -925,8 +1016,15 @@ impl AcceptanceGate for NullModelAblationGate {
                 ),
                 hard_stop: self.hard_stop_on_violation,
             },
-            _ => GateDecision::Accept {
+            Some(_) => GateDecision::Accept {
                 reason: "null-model ablation passed".into(),
+                score: report.primary_score.unwrap_or(0.0),
+                is_new_best: report
+                    .primary_score
+                    .is_some_and(|s| is_new_best(progress, s, true)),
+            },
+            None => GateDecision::Accept {
+                reason: "ablation_unverified (missing null_model_delta)".into(),
                 score: report.primary_score.unwrap_or(0.0),
                 is_new_best: report
                     .primary_score

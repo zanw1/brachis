@@ -342,6 +342,16 @@ pub struct MeasurementTensor {
     pub phase_breakdown_ms: BTreeMap<String, f64>,
     #[serde(default)]
     pub compile_tax_ms: Option<f64>,
+    #[serde(default)]
+    pub per_instance_cost_ms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub instance_features: BTreeMap<String, Vec<f64>>,
+    #[serde(default)]
+    pub instance_feature_names: Vec<String>,
+    #[serde(default)]
+    pub paired_baseline_samples: Vec<f64>,
+    #[serde(default)]
+    pub proxy_stage_score: Option<f64>,
 }
 
 /// Raw diagnostic evidence collected alongside candidate metrics.
@@ -367,6 +377,8 @@ pub struct IntegrityChecks {
     pub deterministic_check: Option<bool>,
     pub null_model_delta: Option<f64>,
     #[serde(default)]
+    pub ablation_unverified: bool,
+    #[serde(default)]
     pub notes: Vec<String>,
 }
 
@@ -379,6 +391,7 @@ impl Default for IntegrityChecks {
             no_forbidden_edits: true,
             deterministic_check: None,
             null_model_delta: None,
+            ablation_unverified: false,
             notes: Vec::new(),
         }
     }
