@@ -264,6 +264,7 @@ pub(crate) fn build_protocol_report(
             artifacts: resp.artifacts.clone(),
             phase_breakdown_ms: resp.phase_breakdown_ms,
             compile_tax_ms: resp.compile_tax_ms,
+            ..MeasurementTensor::default()
         },
         evidence: EvalEvidence {
             stdout,

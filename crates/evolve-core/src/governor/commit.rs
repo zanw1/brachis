@@ -7,8 +7,9 @@ use chrono::Utc;
 
 use crate::archive::compute_code_size_metrics;
 use crate::code::code_sha256;
+use crate::code::diff_novelty::changed_hunk_signature;
 use crate::code::novelty::canonical_candidate_text;
-use crate::dream::{DirectionAttempt, OutcomeClass, TraceNode};
+use crate::dream::{DirectionAttempt, OutcomeClass, TraceNode, normalize_direction_id};
 use crate::error::{EvolveError, Result};
 use crate::eval::{MeasurementValidity, evaluate_measurement_validity, is_champion_eligible_tier};
 use crate::model::{
@@ -253,18 +254,39 @@ impl Governor {
             self.attach_profiler_hotspots(&mut report, sandbox.as_ref());
         }
 
-        let parent_score = proposal
-            .parent_id
-            .and_then(|id| self.archive.get(id))
-            .and_then(program_primary_score);
+        let is_pregate_rejected = matches!(pre_gate, PreGateVerdict::Reject { .. });
+        let active_branch_dir = proposal
+            .branch_index
+            .and_then(|bidx| self.dream_engine.branch_grid().get(bidx))
+            .and_then(|s| s.direction_id.clone());
+        if proposal.paradigm.is_none()
+            && let Some(ref dir) = active_branch_dir
+        {
+            proposal.paradigm = Some(dir.clone());
+        }
+        let parent_prog_ref = proposal.parent_id.and_then(|id| self.archive.get(id));
+        let parent_score = parent_prog_ref.and_then(program_primary_score);
+        let parent_novelty_text = parent_prog_ref.map(|p| {
+            canonical_candidate_text(&p.code, &p.candidate_files, p.entrypoint_path.as_deref())
+        });
+        let ref_prog_cloned = parent_prog_ref.or_else(|| self.best_program()).cloned();
         let prev_best = self.progress.best_score;
         let (mut program, meta) = self.build_program_from_proposal(proposal, &report, next_iter);
+
+        // Keep Pareto relative margin aligned with live configuration before preview/admission.
+        if let Some(p) = self.archive.pareto_mut() {
+            p.set_rel_margin(self.config.dream.pareto_rel_margin);
+        }
 
         // Non-mutating Layer 1/2/3 decision BEFORE mutating live archive views so rejected
         // or failed candidates never pollute MAP-Elites, Pareto frontiers, or island pools.
         let validity = evaluate_measurement_validity(&report, true, self.null_ablation_max_delta);
         let preview = if matches!(validity, MeasurementValidity::Valid { .. }) {
-            Some(self.archive.preview_admission(&program)?)
+            Some(self.archive.preview_admission_with_options(
+                &program,
+                ref_prog_cloned.as_ref(),
+                Some(self.config.dream.pareto_rel_margin),
+            )?)
         } else {
             None
         };
@@ -279,8 +301,13 @@ impl Governor {
         if self.profile.enable_yardstick
             && acceptance.valid_measurement
             && is_champion_eligible_tier(report.tier)
-            && let (Some(&proxy), Some(truth)) = (
-                report.measurements.scalar_scores.get("proxy_score"),
+            && let (Some(proxy), Some(truth)) = (
+                report
+                    .measurements
+                    .scalar_scores
+                    .get("proxy_score")
+                    .copied()
+                    .or(report.measurements.proxy_stage_score),
                 report.primary_score,
             )
             && proxy.is_finite()
@@ -324,7 +351,12 @@ impl Governor {
                 &program.candidate_files,
                 program.entrypoint_path.as_deref(),
             );
-            self.novelty_index.insert(program.id, &novelty_text);
+            let hunk_sig = parent_novelty_text
+                .as_deref()
+                .map(|pt| changed_hunk_signature(pt, &novelty_text, &program.language))
+                .unwrap_or_default();
+            self.novelty_index
+                .insert_with_hunk(program.id, &novelty_text, hunk_sig);
             self.selector.set_seed_candidate_id(program.id);
             Some(self.archive.admit_detailed(program.clone())?)
         } else {
@@ -353,10 +385,9 @@ impl Governor {
                 next_iter,
             },
         );
-        if champion_promoted {
-            self.archive
-                .set_best_program_id(self.progress.best_candidate_id);
-        }
+        // Keep archive best_program_id authoritative with champion progress after admit_detailed.
+        self.archive
+            .set_best_program_id(self.progress.best_candidate_id);
 
         // Update failure buffer for TaskTicket::recent_failures.
         if !accepted {
@@ -406,7 +437,15 @@ impl Governor {
             && acceptance.valid_measurement
             && let Some(score) = report.primary_score.filter(|s| s.is_finite())
         {
-            self.adaevolve.record_evaluation(program.island_id, score);
+            // Keep AdaEvolve's global best baseline locked to promoted champion scores.
+            let ada_score = if champion_promoted {
+                Some(score)
+            } else {
+                self.progress.best_score.map(|champ| score.min(champ))
+            };
+            if let Some(s) = ada_score {
+                self.adaevolve.record_evaluation(program.island_id, s);
+            }
             if self.adaevolve.should_spawn_island()
                 && self.archive.num_islands() < self.archive.islands().max_islands()
             {
@@ -461,7 +500,7 @@ impl Governor {
             self.active_phase_breakdown_ms = report.measurements.phase_breakdown_ms.clone();
             self.active_compile_tax_ms = report.measurements.compile_tax_ms;
         }
-        if let Some(bidx) = program.branch_index {
+        if !is_pregate_rejected && let Some(bidx) = program.branch_index {
             self.dream_engine.branch_grid_mut().record_branch_eval(
                 bidx,
                 program.id,
@@ -471,18 +510,35 @@ impl Governor {
                 git_oid.clone(),
             );
         }
+        let mut target_directions = Vec::<String>::new();
         if let Some(ref dir_name) = program.paradigm {
-            let valid_score = acceptance
-                .valid_measurement
-                .then_some(report.primary_score)
-                .flatten()
-                .filter(|s| s.is_finite());
-            let improved_parent = parent_score.zip(valid_score).is_some_and(|(ps, s)| s > ps);
-            let outcome_class = OutcomeClass::classify(
+            target_directions.push(dir_name.clone());
+        }
+        if let Some(ref branch_dir) = active_branch_dir {
+            let norm_branch = normalize_direction_id(branch_dir);
+            if !target_directions
+                .iter()
+                .any(|d| normalize_direction_id(d) == norm_branch)
+            {
+                target_directions.push(branch_dir.clone());
+            }
+        }
+        let valid_score = acceptance
+            .valid_measurement
+            .then_some(report.primary_score)
+            .flatten()
+            .filter(|s| s.is_finite());
+        let improved_parent = parent_score.zip(valid_score).is_some_and(|(ps, s)| s > ps);
+        let outcome_class = if is_pregate_rejected {
+            OutcomeClass::PreGateRejected
+        } else {
+            OutcomeClass::classify(
                 acceptance.valid_measurement,
                 report.error_message.as_deref(),
                 champion_promoted || improved_parent,
-            );
+            )
+        };
+        if !is_pregate_rejected && !target_directions.is_empty() {
             let branch_idx = program
                 .branch_index
                 .unwrap_or_else(|| program.island_id.index());
@@ -491,20 +547,22 @@ impl Governor {
                 .branch_grid()
                 .get(branch_idx)
                 .map_or(next_iter as usize, |s| s.refine_step);
-            self.dream_engine
-                .catalog_mut()
-                .record_attempt(&DirectionAttempt {
-                    attempt_id: program.id.to_string(),
-                    direction_id: dir_name.clone(),
-                    mechanism: meta.rationale.clone().unwrap_or_else(|| dir_name.clone()),
-                    branch: branch_idx,
-                    step,
-                    outcome_class,
-                    score: valid_score,
-                    improved_over_parent: improved_parent,
-                    improved_over_best: champion_promoted,
-                    evidence: report.error_message.clone().unwrap_or_default(),
-                });
+            for dir_name in target_directions {
+                self.dream_engine
+                    .catalog_mut()
+                    .record_attempt(&DirectionAttempt {
+                        attempt_id: program.id.to_string(),
+                        direction_id: dir_name.clone(),
+                        mechanism: meta.rationale.clone().unwrap_or(dir_name),
+                        branch: branch_idx,
+                        step,
+                        outcome_class,
+                        score: valid_score,
+                        improved_over_parent: improved_parent,
+                        improved_over_best: champion_promoted,
+                        evidence: report.error_message.clone().unwrap_or_default(),
+                    });
+            }
         }
         let live_branch = program
             .branch_index
@@ -528,15 +586,7 @@ impl Governor {
         } else {
             0.0
         };
-        let live_outcome = OutcomeClass::classify(
-            live_passed,
-            report.error_message.as_deref(),
-            live_passed
-                && (champion_promoted
-                    || parent_score
-                        .zip(report.primary_score)
-                        .is_some_and(|(ps, s)| s > ps)),
-        );
+        let live_outcome = outcome_class;
         self.dream_engine.record_live_evaluation(TraceNode {
             id: format!("b{live_branch}_a{live_attempt}"),
             branch: live_branch,
@@ -611,12 +661,14 @@ impl Governor {
         let migrated_programs: Vec<PersistedMigrant> = if !migrations.is_empty() {
             let now = Utc::now();
             let created = self.archive.apply_migrations_returning(&migrations)?;
-            if self.profile.enable_adaevolve {
+            if self.profile.enable_adaevolve
+                && let Some(champ) = self.progress.best_score
+            {
                 for (m_prog, _, _) in &created {
                     if let Some(m_score) = program_primary_score(m_prog) {
                         let _delta = self
                             .adaevolve
-                            .receive_external_improvement(m_prog.island_id, m_score);
+                            .receive_external_improvement(m_prog.island_id, m_score.min(champ));
                     }
                 }
             }
@@ -716,6 +768,9 @@ impl Governor {
                 tpe_trial_update,
                 migrated_programs,
                 promoted_payload,
+                portfolio_specialists: Vec::new(),
+                counterexamples: Vec::new(),
+                verified_primitives: Vec::new(),
             })
             .await?;
 

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use similar::TextDiff;
 
+use crate::code::diff_novelty::{LARGE_CANDIDATE_BYTES, changed_region_structural_ratio};
 use crate::code::novelty::{
     canonical_candidate_text, detect_new_versioned_symbols, is_literal_only_diff,
     weighted_structural_change_ratio,
@@ -38,8 +39,10 @@ impl Governor {
             ));
         }
 
+        let is_tpe_trial = proposal.effective_tpe_trial_id().is_some();
         let reference_parent = parent.or_else(|| self.best_program());
-        if proposal.effective_require_structural_change()
+        if !is_tpe_trial
+            && proposal.effective_require_structural_change()
             && let Some(p) = reference_parent
         {
             if proposal_is_literal_only(p, proposal) {
@@ -48,13 +51,26 @@ impl Governor {
                         .to_owned(),
                 );
             } else {
-                let ratio = weighted_structural_change_ratio(
+                let global_ratio = weighted_structural_change_ratio(
                     &p.candidate_files,
                     &p.code,
                     &proposal.candidate_files,
                     &proposal.proposed_code,
                     &p.language,
                 );
+                let ratio =
+                    if total_bytes > LARGE_CANDIDATE_BYTES || proposal.candidate_files.len() > 1 {
+                        let region_ratio = changed_region_structural_ratio(
+                            &p.candidate_files,
+                            &p.code,
+                            &proposal.candidate_files,
+                            &proposal.proposed_code,
+                            &p.language,
+                        );
+                        global_ratio.max(region_ratio)
+                    } else {
+                        global_ratio
+                    };
                 let min_ratio = self.config.dream.min_structural_change_ratio;
                 if min_ratio > 0.0 && ratio < min_ratio {
                     reasons.push(format!(
@@ -177,15 +193,25 @@ impl Governor {
                 reasons.push(format!("scope violation: {}", violations.join(", ")));
             }
         }
-        if self.profile.use_local_novelty && parent.is_some() {
+        if self.profile.use_local_novelty && !is_tpe_trial && parent.is_some() {
             let novelty_text = canonical_candidate_text(
                 &proposal.proposed_code,
                 &proposal.candidate_files,
                 proposal.entrypoint_path.as_deref(),
             );
-            let report = self
-                .novelty_index
-                .check(&novelty_text, proposal.variation_op);
+            let parent_text = parent.map(|p| {
+                canonical_candidate_text(&p.code, &p.candidate_files, p.entrypoint_path.as_deref())
+            });
+            let lang = parent
+                .map(|p| p.language.as_str())
+                .or(self.config.language.as_deref())
+                .unwrap_or("python");
+            let report = self.novelty_index.check_with_hunk(
+                &novelty_text,
+                parent_text.as_deref(),
+                proposal.variation_op,
+                lang,
+            );
             if !report.is_novel {
                 reasons.push(format!("novelty gate rejected: {}", report.reason));
             }

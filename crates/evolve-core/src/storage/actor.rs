@@ -96,6 +96,12 @@ pub struct CandidateCommitBundle {
     pub tpe_trial_update: Option<(TpeTrial, Option<CandidateId>)>,
     pub migrated_programs: Vec<PersistedMigrant>,
     pub promoted_payload: Option<serde_json::Value>,
+    /// Optional portfolio specialist items `(item_id, json_payload)` committed atomically.
+    pub portfolio_specialists: Vec<(String, serde_json::Value)>,
+    /// Optional CEGIS counterexample items `(item_id, json_payload)` committed atomically.
+    pub counterexamples: Vec<(String, serde_json::Value)>,
+    /// Optional verified primitive items `(item_id, json_payload)` committed atomically.
+    pub verified_primitives: Vec<(String, serde_json::Value)>,
 }
 
 impl CandidateCommitBundle {
@@ -121,6 +127,9 @@ impl CandidateCommitBundle {
             tpe_trial_update: None,
             migrated_programs: Vec::new(),
             promoted_payload: None,
+            portfolio_specialists: Vec::new(),
+            counterexamples: Vec::new(),
+            verified_primitives: Vec::new(),
         }
     }
 }
@@ -137,6 +146,9 @@ enum WriteOp {
     TpeTrial(RunId, TpeTrial, Option<CandidateId>),
     Strategy(RunId, StrategyPolicy, Option<WindowMetrics>),
     ParadigmAttempt(RunId, Box<ParadigmAttempt>),
+    PortfolioSpecialist(RunId, String, serde_json::Value),
+    Counterexample(RunId, String, serde_json::Value),
+    VerifiedPrimitive(RunId, String, serde_json::Value),
 }
 
 enum PersistCommand {
@@ -371,6 +383,40 @@ impl PersistenceHandle {
         self.send_write(WriteOp::ParadigmAttempt(run_id, Box::new(attempt)))
             .await
     }
+    /// Persists a portfolio specialist JSON payload keyed by `(run_id, item_id)`.
+    pub async fn save_portfolio_specialist(
+        &self,
+        run_id: RunId,
+        item_id: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> Result<LedgerEvent> {
+        self.send_write(WriteOp::PortfolioSpecialist(
+            run_id,
+            item_id.into(),
+            payload,
+        ))
+        .await
+    }
+    /// Persists a CEGIS counterexample JSON payload keyed by `(run_id, item_id)`.
+    pub async fn save_counterexample(
+        &self,
+        run_id: RunId,
+        item_id: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> Result<LedgerEvent> {
+        self.send_write(WriteOp::Counterexample(run_id, item_id.into(), payload))
+            .await
+    }
+    /// Persists a verified primitive JSON payload keyed by `(run_id, item_id)`.
+    pub async fn save_verified_primitive(
+        &self,
+        run_id: RunId,
+        item_id: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> Result<LedgerEvent> {
+        self.send_write(WriteOp::VerifiedPrimitive(run_id, item_id.into(), payload))
+            .await
+    }
     /// Flushes SQLite WAL and fsyncs the JSONL ledger for `run_id`.
     pub async fn checkpoint(&self, run_id: RunId) -> Result<()> {
         self.send(|r| PersistCommand::Checkpoint(run_id, r)).await
@@ -427,6 +473,12 @@ impl PersistenceHandle {
         list_paradigm_attempts(run_id: RunId, limit: usize) -> Vec<ParadigmAttempt> => |s, _sd| s.list_paradigm_attempts(&run_id, limit);
         /// Lists refuted or abandoned paradigm attempts (Dead-End Ledger) newest first.
         list_dead_ends(run_id: RunId, limit: usize) -> Vec<ParadigmAttempt> => |s, _sd| s.list_dead_ends(&run_id, limit);
+        /// Loads persisted portfolio specialist items for `run_id`.
+        load_portfolio_specialists(run_id: RunId) -> Vec<crate::storage::sqlite_synthesis::SynthesisItemRow> => |s, _sd| s.load_portfolio_specialists(&run_id);
+        /// Loads persisted CEGIS counterexample items for `run_id`.
+        load_counterexamples(run_id: RunId) -> Vec<crate::storage::sqlite_synthesis::SynthesisItemRow> => |s, _sd| s.load_counterexamples(&run_id);
+        /// Loads persisted verified primitive items for `run_id`.
+        load_verified_primitives(run_id: RunId) -> Vec<crate::storage::sqlite_synthesis::SynthesisItemRow> => |s, _sd| s.load_verified_primitives(&run_id);
     }
 
     async fn read_only<T: Send + 'static>(
@@ -635,7 +687,10 @@ impl ActorWriterCtx {
             | WriteOp::Insight(r, _)
             | WriteOp::TpeTrial(r, _, _)
             | WriteOp::Strategy(r, _, _)
-            | WriteOp::ParadigmAttempt(r, _) => r,
+            | WriteOp::ParadigmAttempt(r, _)
+            | WriteOp::PortfolioSpecialist(r, _, _)
+            | WriteOp::Counterexample(r, _, _)
+            | WriteOp::VerifiedPrimitive(r, _, _) => r,
             WriteOp::Island(i) => &i.run_id,
             WriteOp::MapElite(c) => &c.run_id,
         }
@@ -764,6 +819,43 @@ impl ActorWriterCtx {
                         wrap_json("attempt", &a)?,
                     )
                 }
+                WriteOp::PortfolioSpecialist(r, item_id, payload) => {
+                    self.store
+                        .save_portfolio_specialist(&r, &item_id, &payload)?;
+                    (
+                        "portfolio_specialist_saved",
+                        None,
+                        None,
+                        serde_json::to_string(&serde_json::json!({
+                            "item_id": item_id,
+                            "payload": payload,
+                        }))?,
+                    )
+                }
+                WriteOp::Counterexample(r, item_id, payload) => {
+                    self.store.save_counterexample(&r, &item_id, &payload)?;
+                    (
+                        "counterexample_saved",
+                        None,
+                        None,
+                        serde_json::to_string(&serde_json::json!({
+                            "item_id": item_id,
+                            "payload": payload,
+                        }))?,
+                    )
+                }
+                WriteOp::VerifiedPrimitive(r, item_id, payload) => {
+                    self.store.save_verified_primitive(&r, &item_id, &payload)?;
+                    (
+                        "verified_primitive_saved",
+                        None,
+                        None,
+                        serde_json::to_string(&serde_json::json!({
+                            "item_id": item_id,
+                            "payload": payload,
+                        }))?,
+                    )
+                }
             })
         })();
         let fsync = self.cfg.fsync_ledger;
@@ -829,6 +921,18 @@ impl ActorWriterCtx {
             }
             for (name, state) in &b.bandit_states {
                 self.store.upsert_bandit_state(&b.run_id, name, state)?;
+            }
+            for (item_id, payload) in &b.portfolio_specialists {
+                self.store
+                    .save_portfolio_specialist(&b.run_id, item_id, payload)?;
+            }
+            for (item_id, payload) in &b.counterexamples {
+                self.store
+                    .save_counterexample(&b.run_id, item_id, payload)?;
+            }
+            for (item_id, payload) in &b.verified_primitives {
+                self.store
+                    .save_verified_primitive(&b.run_id, item_id, payload)?;
             }
             if let Some(ref run) = b.run_update {
                 self.store.upsert_run(run)?;

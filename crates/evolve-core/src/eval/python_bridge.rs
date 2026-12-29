@@ -27,7 +27,7 @@ _TELEMETRY_KEYS = (
     "per_task_scores", "case_scores", "bucket_scores", "timing_ms", "phase_breakdown_ms",
     "compile_load_ms", "compile_tax_ms", "null_entry_ms", "imports_only_ms", "full_solve_ms",
     "hotspots", "samples", "null_model_delta", "slowest_synth", "dev_per_file", "syn_per_file",
-    "dev_passes",
+    "dev_passes", "proxy_score", "paired_baseline_samples", "baseline_samples",
 )
 def _install_openevolve_shim():
     if "openevolve.evaluation_result" in sys.modules: return
@@ -137,12 +137,15 @@ def _merge_stage_metrics(prior_m, prior_rm, sm, r0, fdims):
             else: m.pop("combined_score", None); rm["combined_score"] = float("-inf")
         return m, rm, True
     return m, rm, False
-def _passes_threshold(m, rm, thr, fdims):
+def _passes_threshold(m, rm, thr, fdims, baseline_score=None):
     if _is_failed_evaluation(rm): return False
+    eff_thr = float(thr)
+    if _is_finite_num(baseline_score) and float(baseline_score) > 1.5 and 0.0 < eff_thr < 1.0:
+        eff_thr = float(baseline_score) * eff_thr
     for key in ("combined_score", "score"):
-        if key in rm: return _is_finite_num(rm[key]) and float(rm[key]) >= thr
+        if key in rm: return _is_finite_num(rm[key]) and float(rm[key]) >= eff_thr
     ex = set(fdims or ()) | {"error"}; nums = [v for k, v in m.items() if k not in ex and _is_finite_num(v)]
-    return bool(nums) and (sum(nums) / len(nums)) >= thr
+    return bool(nums) and (sum(nums) / len(nums)) >= eff_thr
 def _validate_rel_path(rel):
     if not isinstance(rel, str) or not rel or "\x00" in rel: raise ValueError(f"invalid candidate file path: {rel!r}")
     norm = rel.replace("\\", "/")
@@ -172,11 +175,16 @@ def _main():
     ep_req = req.get("entrypoint_path")
     cascade, thrs, fdims = bool(req.get("cascade", True)), req.get("cascade_thresholds", []), req.get("feature_dimensions", [])
     fast_tier = bool(req.get("fast_tier", False))
+    req_max_stages = req.get("max_stages")
+    baseline_score = req.get("baseline_score")
+    paired_baseline_dir = req.get("paired_baseline_dir")
     eargs = req.get("evaluator_args") or {}
     enable_artifacts = bool(req.get("enable_artifacts", os.environ.get("ENABLE_ARTIFACTS", "true").lower() == "true"))
     so, se, m, rm, art = io.StringIO(), io.StringIO(), {}, {}, {}
     err = tb = tmp = stage_dir = None; stg = 0; failed = False; exc_raised = False
-    saved_env = {k: os.environ.get(k) for k in ("EVOLVE_CANDIDATE_DIR", "EVOLVE_CANDIDATE_FILES", "EVOLVE_WORKSPACE_DIR")}
+    saved_env = {k: os.environ.get(k) for k in ("EVOLVE_CANDIDATE_DIR", "EVOLVE_CANDIDATE_FILES", "EVOLVE_WORKSPACE_DIR", "EVOLVE_BASELINE_DIR")}
+    if paired_baseline_dir:
+        os.environ["EVOLVE_BASELINE_DIR"] = str(paired_baseline_dir)
     t0 = time.perf_counter(); ru0, rss0 = _child_rusage()
     try:
         if cdir_in and os.path.isdir(cdir_in):
@@ -224,7 +232,8 @@ def _main():
             spec.loader.exec_module(mod)
             if cascade and callable(getattr(mod, "evaluate_stage1", None)):
                 stages = [n for n in ("evaluate_stage1", "evaluate_stage2", "evaluate_stage3") if callable(getattr(mod, n, None))]
-                max_stages = 1 if fast_tier else len(stages)
+                max_stages = int(req_max_stages) if _is_finite_num(req_max_stages) and int(req_max_stages) > 0 else (1 if fast_tier else len(stages))
+                max_stages = min(max_stages, len(stages))
                 for i, name in enumerate(stages[:max_stages]):
                     stg = i + 1
                     fn = getattr(mod, name)
@@ -240,12 +249,16 @@ def _main():
                     sm, sa, r0 = _unpack_result(res)
                     if i == 0:
                         m.update(sm); rm.update(r0); stg_failed = _is_failed_evaluation(r0)
+                        s1_score = r0.get("combined_score", sm.get("combined_score", r0.get("score")))
+                        if _is_finite_num(s1_score):
+                            rm.setdefault("proxy_score", float(s1_score))
+                            m.setdefault("proxy_score", float(s1_score))
                     else:
                         m, rm, stg_failed = _merge_stage_metrics(m, rm, sm, r0, fdims)
                     if stg_failed: failed = True
                     art.update(sa)
                     if i < len(stages) - 1:
-                        if i + 1 >= max_stages or stg_failed or i >= len(thrs) or not _passes_threshold(m, rm, float(thrs[i]), fdims):
+                        if i + 1 >= max_stages or stg_failed or i >= len(thrs) or not _passes_threshold(m, rm, float(thrs[i]), fdims, baseline_score):
                             art["cascade_stopped_at"] = name; break
                     elif stg_failed:
                         art["cascade_stopped_at"] = name; break
@@ -299,7 +312,10 @@ pub(crate) struct BridgeRequest<'a> {
     pub suffix: &'a str,
     pub cascade: bool,
     pub fast_tier: bool,
+    pub max_stages: usize,
     pub cascade_thresholds: &'a [f64],
+    pub baseline_score: Option<f64>,
+    pub paired_baseline_dir: Option<&'a str>,
     pub feature_dimensions: &'a [String],
     pub worktree_path: Option<&'a str>,
     pub workspace_dir: Option<&'a str>,
@@ -503,7 +519,18 @@ fn synthesize_hotspots(
         && let Some(arr) = val.as_array()
         && !arr.is_empty()
     {
-        return Some(arr.clone());
+        return Some(
+            arr.iter()
+                .map(|item| {
+                    let mut cloned = item.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.entry("kind".to_owned())
+                            .or_insert_with(|| serde_json::json!("code_function"));
+                    }
+                    cloned
+                })
+                .collect(),
+        );
     }
     let ranked_from_map =
         |map: &BTreeMap<String, f64>, location: &str| -> Option<Vec<serde_json::Value>> {
@@ -525,6 +552,7 @@ fn synthesize_hotspots(
                         serde_json::json!({
                             "function": func,
                             "location": location,
+                            "kind": "benchmark_bucket",
                             "pct_time": 100.0 * ms / denom,
                         })
                     })
@@ -572,6 +600,7 @@ fn synthesize_hotspots(
                             serde_json::json!({
                                 "function": func,
                                 "location": "slowest_synth",
+                                "kind": "benchmark_bucket",
                                 "pct_time": 100.0 * ms / denom,
                             })
                         })
@@ -775,6 +804,18 @@ pub(crate) fn build_bridge_report(
         timed.wall_time_us / 1000
     };
 
+    let proxy_stage_score = extra
+        .get("proxy_score")
+        .and_then(|x| x.as_f64())
+        .or_else(|| resp.metrics.get("proxy_score").copied())
+        .filter(|x| x.is_finite());
+
+    let paired_baseline_samples =
+        lookup_telemetry_value(extra, &artifacts, "paired_baseline_samples")
+            .or_else(|| lookup_telemetry_value(extra, &artifacts, "baseline_samples"))
+            .and_then(|v| value_as_f64_vec(&v))
+            .unwrap_or_default();
+
     EvalReport {
         candidate_id,
         status,
@@ -789,6 +830,9 @@ pub(crate) fn build_bridge_report(
             artifacts: artifacts.clone(),
             phase_breakdown_ms,
             compile_tax_ms,
+            proxy_stage_score,
+            paired_baseline_samples,
+            ..MeasurementTensor::default()
         },
         evidence: EvalEvidence {
             stdout: resp.captured_stdout,
@@ -853,6 +897,8 @@ pub struct PythonBridgeEvaluator {
     pub sandbox: Option<SandboxProfile>,
     pub python_isolated_flags: Option<bool>,
     pub sandbox_mode_label: String,
+    pub baseline_score: Option<f64>,
+    pub paired_baseline_dir: Option<PathBuf>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     runner: BoundedTimingRunner,
 }
@@ -877,6 +923,8 @@ impl PythonBridgeEvaluator {
             sandbox: None,
             python_isolated_flags: None,
             sandbox_mode_label: "trusted_host".into(),
+            baseline_score: None,
+            paired_baseline_dir: None,
             cancel_flag: None,
             runner: BoundedTimingRunner::new(2),
         }
@@ -959,6 +1007,18 @@ impl PythonBridgeEvaluator {
         self.cancel_flag = Some(flag);
         self
     }
+    /// Sets an optional baseline score enabling relative cascade threshold scaling when `baseline_score > 1.5`.
+    #[must_use]
+    pub fn with_baseline_score(mut self, baseline_score: Option<f64>) -> Self {
+        self.baseline_score = baseline_score.filter(|s| s.is_finite());
+        self
+    }
+    /// Exposes an optional paired baseline directory via `EVOLVE_BASELINE_DIR`.
+    #[must_use]
+    pub fn with_paired_baseline_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.paired_baseline_dir = dir;
+        self
+    }
 
     fn python_args(&self) -> Vec<String> {
         let use_isolated = match self.python_isolated_flags {
@@ -1013,6 +1073,14 @@ impl PythonBridgeEvaluator {
             worktree_path.map(|p| p.to_string_lossy().into_owned()),
         );
         let fast_tier = matches!(tier, EvalTier::Smoke | EvalTier::Fast);
+        let max_stages = match tier {
+            EvalTier::Smoke | EvalTier::Fast => 1,
+            EvalTier::Full | EvalTier::Holdout | EvalTier::Final => 99,
+        };
+        let baseline_dir_str = self
+            .paired_baseline_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
         let req = BridgeRequest {
             evaluator_file: &eval_str,
             code,
@@ -1020,7 +1088,10 @@ impl PythonBridgeEvaluator {
             cascade: self.cascade
                 && matches!(tier, EvalTier::Smoke | EvalTier::Fast | EvalTier::Full),
             fast_tier,
+            max_stages,
             cascade_thresholds: &self.cascade_thresholds,
+            baseline_score: self.baseline_score,
+            paired_baseline_dir: baseline_dir_str.as_deref(),
             feature_dimensions: &self.feature_dimensions,
             worktree_path: wt_str.as_deref(),
             workspace_dir: wt_str.as_deref(),

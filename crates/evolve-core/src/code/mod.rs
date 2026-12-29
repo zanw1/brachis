@@ -2,6 +2,7 @@
 
 pub mod blocks;
 pub mod diff;
+pub mod diff_novelty;
 pub mod merge;
 pub mod novelty;
 pub mod params;
@@ -14,6 +15,10 @@ pub use diff::{
     DiffBlock, apply_diff, apply_diff_blocks, code_sha256, diff_stats, extract_code_language,
     extract_diffs, extract_diffs_with_pattern, format_diff_summary, parse_full_rewrite,
     split_diffs_by_target, unified_diff,
+};
+pub use diff_novelty::{
+    LARGE_CANDIDATE_BYTES, MIN_HUNK_DISTINCT_RATIO, changed_hunk_signature,
+    changed_region_structural_ratio, hunk_structural_distance, is_large_or_multifile_text,
 };
 pub use merge::{
     FileMergeMember, MergeResult, MergeTracker, MergeTriplet, ModularCandidate, SourceMergeMember,

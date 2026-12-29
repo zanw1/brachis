@@ -101,8 +101,24 @@ pub fn compute_pareto_frequencies(
     freq
 }
 
+const DEFAULT_PARETO_REL_MARGIN: f64 = 0.005;
+
+const fn default_pareto_rel_margin() -> f64 {
+    DEFAULT_PARETO_REL_MARGIN
+}
+
+#[inline]
+fn rel_eps_for(prev: f64, rel_margin: f64) -> f64 {
+    if !prev.is_finite() {
+        1e-9
+    } else {
+        (rel_margin.max(0.0) * prev.abs()).max(1e-9)
+    }
+}
+
 /// Returns `true` when `objective_name` is a lower-is-better metric (runtime, latency,
-/// compile/load tax, cost, code size) and must be negated when orienting for maximization.
+/// compile/load tax, cost, faults, misses, allocs, retries, errors, penalties, code size)
+/// and must be negated when orienting for maximization.
 #[must_use]
 pub fn is_minimize_objective(objective_name: &str) -> bool {
     let low = objective_name.trim().to_ascii_lowercase();
@@ -124,12 +140,42 @@ pub fn is_minimize_objective(objective_name: &str) -> bool {
             | "runtime_ms"
             | "cost_usd"
             | "latency_ms"
+            | "minflt"
+            | "d_minflt"
     ) || low.ends_with("_ms")
         || low.ends_with("_us")
         || low.ends_with("_bytes")
         || low.ends_with("_kb")
         || low.ends_with("_cost")
         || low.ends_with("_usd")
+        || low.ends_with("_minflt")
+        || low.ends_with("_majflt")
+        || low.ends_with("_faults")
+        || low.ends_with("_misses")
+        || low.ends_with("_allocs")
+        || low.ends_with("_retries")
+        || low.ends_with("_errors")
+        || low.ends_with("_penalty")
+}
+
+/// Returns `true` for diagnostic, metadata, size, or stage-flag metrics excluded from Pareto fronts.
+#[must_use]
+pub fn is_excluded_pareto_objective(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "code_bytes"
+            | "code_kb"
+            | "main_kb"
+            | "file_count"
+            | "null_entry_ms"
+            | "null_model_delta"
+            | "e_value"
+            | "stage1_passed"
+            | "stage2_passed"
+            | "stage3_passed"
+            | "ablation_unverified"
+    ) || low.ends_with("_passed")
 }
 
 /// Orients an objective score so larger values are always better (negating minimize-objectives).
@@ -165,9 +211,11 @@ struct Scratch {
 }
 
 /// Arena-backed GEPA Pareto archive maintaining cached pruned frequencies incrementally.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParetoArchive {
     frontier_type: FrontierType,
+    #[serde(default = "default_pareto_rel_margin")]
+    rel_margin: f64,
     candidates: Vec<CandidateId>,
     cand_scores: Vec<f64>,
     bucket_keys: Vec<FrontierKey>,
@@ -189,6 +237,28 @@ pub struct ParetoArchive {
     scratch: Scratch,
 }
 
+impl Default for ParetoArchive {
+    fn default() -> Self {
+        Self {
+            frontier_type: FrontierType::default(),
+            rel_margin: DEFAULT_PARETO_REL_MARGIN,
+            candidates: Vec::new(),
+            cand_scores: Vec::new(),
+            bucket_keys: Vec::new(),
+            bucket_best: Vec::new(),
+            bucket_front: Vec::new(),
+            tied_bucket_count: 0,
+            cached_freqs: BTreeMap::new(),
+            cand_index: FastMap::default(),
+            inst_index: FastMap::default(),
+            obj_index: FastMap::default(),
+            cart_index: FastMap::default(),
+            cand_freqs: Vec::new(),
+            scratch: Scratch::default(),
+        }
+    }
+}
+
 impl ParetoArchive {
     /// Creates an empty Pareto archive configured with `frontier_type`.
     #[must_use]
@@ -196,6 +266,26 @@ impl ParetoArchive {
         Self {
             frontier_type,
             ..Self::default()
+        }
+    }
+
+    /// Configures the relative improvement margin required to displace an existing bucket best.
+    #[must_use]
+    pub fn with_rel_margin(mut self, margin: f64) -> Self {
+        self.set_rel_margin(margin);
+        self
+    }
+
+    /// Returns the configured relative improvement margin.
+    #[must_use]
+    pub const fn rel_margin(&self) -> f64 {
+        self.rel_margin
+    }
+
+    /// Updates the relative improvement margin (clamped to `[0.0, 1.0)` when finite).
+    pub fn set_rel_margin(&mut self, margin: f64) {
+        if margin.is_finite() {
+            self.rel_margin = margin.clamp(0.0, 0.999_999);
         }
     }
 
@@ -326,7 +416,7 @@ impl ParetoArchive {
             return false;
         }
         let (prev, front) = (self.bucket_best[bi], &mut self.bucket_front[bi]);
-        if score > prev {
+        if front.is_empty() || !prev.is_finite() || score > prev {
             self.bucket_best[bi] = score;
             match front.len() {
                 0 => {
@@ -448,15 +538,25 @@ impl ParetoArchive {
     }
 
     /// Non-mutating check returning `true` when `instance_scores` or `objective_scores`
-    /// would open a new Pareto bucket or strictly beat (`> prev + eps`) an existing bucket best
-    /// (orienting minimize-objectives such as latency/runtime/cost/size automatically).
+    /// would open a new Pareto bucket or beat an existing bucket best by at least `rel_margin`
+    /// (orienting minimize-objectives and excluding metadata/size/flag metrics automatically).
     #[must_use]
     pub fn would_enter(
         &self,
         instance_scores: &BTreeMap<String, f64>,
         objective_scores: &BTreeMap<String, f64>,
     ) -> bool {
-        const STRICT_EPS: f64 = 1e-12;
+        self.would_enter_with_margin(instance_scores, objective_scores, self.rel_margin)
+    }
+
+    /// Non-mutating Pareto entry check using an explicit relative improvement margin.
+    #[must_use]
+    pub fn would_enter_with_margin(
+        &self,
+        instance_scores: &BTreeMap<String, f64>,
+        objective_scores: &BTreeMap<String, f64>,
+        rel_margin: f64,
+    ) -> bool {
         let bucket_best_for = |target: &FrontierKey| -> Option<f64> {
             self.bucket_keys
                 .iter()
@@ -472,7 +572,8 @@ impl ParetoArchive {
                     continue;
                 }
                 let key = FrontierKey::Instance(k.clone());
-                if bucket_best_for(&key).is_none_or(|prev| s > prev + STRICT_EPS) {
+                if bucket_best_for(&key).is_none_or(|prev| s > prev + rel_eps_for(prev, rel_margin))
+                {
                     return true;
                 }
             }
@@ -482,12 +583,14 @@ impl ParetoArchive {
             FrontierType::Objective | FrontierType::Hybrid
         ) {
             for (k, &s) in objective_scores {
-                if !s.is_finite() {
+                if !s.is_finite() || is_excluded_pareto_objective(k) {
                     continue;
                 }
                 let oriented = orient_objective_score(k, s);
                 let key = FrontierKey::Objective(k.clone());
-                if bucket_best_for(&key).is_none_or(|prev| oriented > prev + STRICT_EPS) {
+                if bucket_best_for(&key)
+                    .is_none_or(|prev| oriented > prev + rel_eps_for(prev, rel_margin))
+                {
                     return true;
                 }
             }
@@ -498,15 +601,45 @@ impl ParetoArchive {
                     continue;
                 }
                 for (o, &os) in objective_scores {
-                    if !os.is_finite() {
+                    if !os.is_finite() || is_excluded_pareto_objective(o) {
                         continue;
                     }
                     let combined = 0.5 * (is + orient_objective_score(o, os));
                     let key = FrontierKey::Cartesian(i.clone(), o.clone());
-                    if bucket_best_for(&key).is_none_or(|prev| combined > prev + STRICT_EPS) {
+                    if bucket_best_for(&key)
+                        .is_none_or(|prev| combined > prev + rel_eps_for(prev, rel_margin))
+                    {
                         return true;
                     }
                 }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `instance_scores` opens a new instance bucket or improves an existing
+    /// instance bucket by at least `rel_margin`.
+    #[must_use]
+    pub fn would_enter_instance(
+        &self,
+        instance_scores: &BTreeMap<String, f64>,
+        rel_margin: f64,
+    ) -> bool {
+        if instance_scores.is_empty() {
+            return false;
+        }
+        for (k, &s) in instance_scores {
+            if !s.is_finite() {
+                continue;
+            }
+            let key = FrontierKey::Instance(k.clone());
+            let prev = self
+                .bucket_keys
+                .iter()
+                .position(|bk| bk == &key)
+                .map(|bi| self.bucket_best[bi]);
+            if prev.is_none_or(|p| s > p + rel_eps_for(p, rel_margin)) {
+                return true;
             }
         }
         false
@@ -541,7 +674,7 @@ impl ParetoArchive {
             FrontierType::Objective | FrontierType::Hybrid
         ) {
             for (k, &s) in objective_scores {
-                if !s.is_finite() {
+                if !s.is_finite() || is_excluded_pareto_objective(k) {
                     continue;
                 }
                 let b = self.bucket_for(true, k);
@@ -552,7 +685,7 @@ impl ParetoArchive {
         if self.frontier_type == FrontierType::Cartesian {
             if let Some(cart) = cartesian_scores {
                 for ((i, o), &s) in cart {
-                    if !s.is_finite() {
+                    if !s.is_finite() || is_excluded_pareto_objective(o) {
                         continue;
                     }
                     let b = self.bucket_cart(i, o);
@@ -565,7 +698,7 @@ impl ParetoArchive {
                         continue;
                     }
                     for (o, &os) in objective_scores {
-                        if !os.is_finite() {
+                        if !os.is_finite() || is_excluded_pareto_objective(o) {
                             continue;
                         }
                         let b = self.bucket_cart(i, o);

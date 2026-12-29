@@ -23,7 +23,9 @@ use crate::traits::ArchiveIndex;
 pub struct AdmissionPreview {
     pub map_elites_accepted: bool,
     pub pareto_entered: bool,
+    pub pareto_instance_entered: bool,
     pub is_island_best: bool,
+    pub latency_regression_bin: bool,
 }
 
 /// Detailed outcome of admitting a program into all active views of [`CompositeArchiveIndex`].
@@ -169,6 +171,9 @@ impl CompositeArchiveIndex {
     /// Synchronizes `best_program_id` with an authoritative champion ID (e.g. on run reopen).
     pub fn set_best_program_id(&mut self, id: Option<CandidateId>) {
         self.best_program_id = id;
+        if let Some(me) = &mut self.map_elites {
+            me.set_best_program_id(id);
+        }
     }
     /// Returns per-island best candidate IDs.
     #[must_use]
@@ -328,11 +333,26 @@ impl CompositeArchiveIndex {
     /// Non-mutating preview checking whether `program` would win a MAP-Elites cell, enter the
     /// Pareto frontier, or establish a new island best without mutating any archive view.
     pub fn preview_admission(&self, program: &Program) -> Result<AdmissionPreview> {
+        self.preview_admission_with_options(program, None, None)
+    }
+
+    /// Non-mutating admission preview checking instance Pareto gains against `pareto_rel_margin`
+    /// and blocking MAP-Elites bins created solely by slower minimize-objective features.
+    pub fn preview_admission_with_options(
+        &self,
+        program: &Program,
+        reference: Option<&Program>,
+        pareto_rel_margin: Option<f64>,
+    ) -> Result<AdmissionPreview> {
         let idx = program.island_id.index() % self.islands.num_islands().max(1);
         let rank = program_rank_key(program, &self.feature_dimensions);
         let map_elites_accepted = match &self.map_elites {
             Some(me) => me.would_accept(program)?,
             None => false,
+        };
+        let latency_regression_bin = match (&self.map_elites, reference) {
+            (Some(me), Some(ref_prog)) => me.is_solely_slower_minimize_bin(program, ref_prog),
+            _ => false,
         };
         let per_task = program
             .eval_report
@@ -344,10 +364,16 @@ impl CompositeArchiveIndex {
             .as_ref()
             .map(|r| r.measurements.scalar_scores.clone())
             .unwrap_or_else(|| program.metrics.clone());
-        let pareto_entered = self
-            .pareto
-            .as_ref()
-            .is_some_and(|p| p.would_enter(&per_task, &objs));
+        let (pareto_entered, pareto_instance_entered) = match &self.pareto {
+            Some(p) => {
+                let margin = pareto_rel_margin.unwrap_or_else(|| p.rel_margin());
+                (
+                    p.would_enter_with_margin(&per_task, &objs, margin),
+                    p.would_enter_instance(&per_task, margin),
+                )
+            }
+            None => (false, false),
+        };
         let is_island_best = self
             .island_best
             .get(idx)
@@ -360,7 +386,9 @@ impl CompositeArchiveIndex {
         Ok(AdmissionPreview {
             map_elites_accepted,
             pareto_entered,
+            pareto_instance_entered,
             is_island_best,
+            latency_regression_bin,
         })
     }
 

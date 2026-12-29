@@ -628,6 +628,7 @@ pub struct NoveltyIndex {
     minhash_weight: f64,
     exact: HashMap<[u8; 32], u32>,
     entries: Vec<(CandidateId, MinHashSignature, String)>,
+    hunk_sigs: Vec<Vec<String>>,
     bands: HashMap<(u8, u64), Vec<u32>>,
 }
 impl Default for NoveltyIndex {
@@ -642,6 +643,7 @@ impl Default for NoveltyIndex {
             minhash_weight: 0.5,
             exact: HashMap::new(),
             entries: Vec::new(),
+            hunk_sigs: Vec::new(),
             bands: HashMap::new(),
         }
     }
@@ -678,6 +680,11 @@ impl NoveltyIndex {
 
     /// Inserts a candidate into the SHA-256 dedup table and 16-band LSH index.
     pub fn insert(&mut self, id: CandidateId, code: &str) {
+        self.insert_with_hunk(id, code, Vec::new());
+    }
+
+    /// Inserts a candidate along with its normalized changed-hunk signature for localized novelty checks.
+    pub fn insert_with_hunk(&mut self, id: CandidateId, code: &str, hunk_sig: Vec<String>) {
         let sha: [u8; 32] = Sha256::digest(code.as_bytes()).into();
         if self.exact.contains_key(&sha) {
             return;
@@ -694,6 +701,64 @@ impl NoveltyIndex {
         }
         self.exact.insert(sha, idx);
         self.entries.push((id, sig, code.to_owned()));
+        self.hunk_sigs.push(hunk_sig);
+    }
+
+    /// Checks `code` against the index using exact SHA-256 lookup, LSH bands, and optional
+    /// changed-hunk structural override for large (`> 8_192` bytes) or multi-file candidates
+    /// with global similarity in `[0.90, 0.985]`.
+    pub fn check_with_hunk(
+        &self,
+        code: &str,
+        parent_code: Option<&str>,
+        op: VariationOpKind,
+        language: &str,
+    ) -> LocalNoveltyReport {
+        let mut rep = self.check(code, op);
+        if rep.is_novel
+            || !crate::code::diff_novelty::is_large_or_multifile_text(code)
+            || !(0.90..=0.985).contains(&rep.max_similarity)
+        {
+            return rep;
+        }
+        let base_text = parent_code.or_else(|| {
+            rep.closest_id
+                .and_then(|cid| self.entries.iter().find(|(id, _, _)| *id == cid))
+                .map(|(_, _, text)| text.as_str())
+        });
+        let Some(base) = base_text else {
+            return rep;
+        };
+        let cand_sig = crate::code::diff_novelty::changed_hunk_signature(base, code, language);
+        if cand_sig.is_empty() {
+            return rep;
+        }
+        let distinct_from_all = self.hunk_sigs.iter().enumerate().all(|(idx, prev_sig)| {
+            if !prev_sig.is_empty() {
+                crate::code::diff_novelty::hunk_structural_distance(&cand_sig, prev_sig)
+                    >= crate::code::diff_novelty::MIN_HUNK_DISTINCT_RATIO
+            } else if Some(self.entries[idx].0) == rep.closest_id {
+                let region_ratio = crate::code::diff_novelty::changed_region_structural_ratio(
+                    &BTreeMap::new(),
+                    &self.entries[idx].2,
+                    &BTreeMap::new(),
+                    code,
+                    language,
+                );
+                region_ratio >= crate::code::diff_novelty::MIN_HUNK_DISTINCT_RATIO
+            } else {
+                true
+            }
+        });
+        if distinct_from_all {
+            rep.is_novel = true;
+            rep.reason = format!(
+                "novel via changed-hunk override (global_sim={:.3} in [0.90, 0.985], hunk_distinct>={:.0}%)",
+                rep.max_similarity,
+                crate::code::diff_novelty::MIN_HUNK_DISTINCT_RATIO * 100.0
+            );
+        }
+        rep
     }
 
     /// Checks `code` against the index using only exact SHA-256 lookup and LSH band collisions.
@@ -854,7 +919,7 @@ pub fn detect_new_versioned_symbols(parent: &str, child: &str, language: &str) -
     extract(child).difference(&old_syms).cloned().collect()
 }
 
-fn normalize_structural_tokens(code: &str, language: &str) -> Vec<String> {
+pub(crate) fn normalize_structural_tokens(code: &str, language: &str) -> Vec<String> {
     let lang = language.trim().to_ascii_lowercase();
     let hash_comments = matches!(
         lang.as_str(),

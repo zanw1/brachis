@@ -344,6 +344,7 @@ impl SqliteStore {
         self.conn.set_prepared_statement_cache_capacity(64);
         self.conn.execute_batch(WRITE_PRAGMAS)?;
         self.conn.execute_batch(SCHEMA_SQL)?;
+        crate::storage::sqlite_synthesis::ensure_synthesis_schema(&self.conn)?;
         let (has_accepted, has_payload_json, has_payload_blob) =
             inspect_candidate_col_flags(&self.conn)?;
         if !has_accepted {
@@ -982,6 +983,90 @@ impl SqliteStore {
              FROM paradigm_ledger WHERE run_id = ?1 AND status IN ('refuted','abandoned') ORDER BY created_at DESC, rowid DESC LIMIT ?2",
             params![run_id.as_str(), limit as i64],
             parse_paradigm_row,
+        )
+    }
+
+    /// Saves a JSON-serialized portfolio specialist item keyed by `(run_id, item_id)`.
+    pub fn save_portfolio_specialist(
+        &self,
+        run_id: &RunId,
+        item_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        crate::storage::sqlite_synthesis::save_synthesis_item(
+            &self.conn,
+            "portfolio_specialists",
+            run_id,
+            item_id,
+            payload,
+        )
+    }
+
+    /// Loads all persisted portfolio specialist rows for `run_id`.
+    pub fn load_portfolio_specialists(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Vec<crate::storage::sqlite_synthesis::SynthesisItemRow>> {
+        crate::storage::sqlite_synthesis::load_synthesis_items(
+            &self.conn,
+            "portfolio_specialists",
+            run_id,
+        )
+    }
+
+    /// Saves a JSON-serialized CEGIS counterexample archive item keyed by `(run_id, item_id)`.
+    pub fn save_counterexample(
+        &self,
+        run_id: &RunId,
+        item_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        crate::storage::sqlite_synthesis::save_synthesis_item(
+            &self.conn,
+            "counterexample_archive",
+            run_id,
+            item_id,
+            payload,
+        )
+    }
+
+    /// Loads all persisted CEGIS counterexample rows for `run_id`.
+    pub fn load_counterexamples(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Vec<crate::storage::sqlite_synthesis::SynthesisItemRow>> {
+        crate::storage::sqlite_synthesis::load_synthesis_items(
+            &self.conn,
+            "counterexample_archive",
+            run_id,
+        )
+    }
+
+    /// Saves a JSON-serialized verified primitive item keyed by `(run_id, item_id)`.
+    pub fn save_verified_primitive(
+        &self,
+        run_id: &RunId,
+        item_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        crate::storage::sqlite_synthesis::save_synthesis_item(
+            &self.conn,
+            "verified_primitives",
+            run_id,
+            item_id,
+            payload,
+        )
+    }
+
+    /// Loads all persisted verified primitive rows for `run_id`.
+    pub fn load_verified_primitives(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Vec<crate::storage::sqlite_synthesis::SynthesisItemRow>> {
+        crate::storage::sqlite_synthesis::load_synthesis_items(
+            &self.conn,
+            "verified_primitives",
+            run_id,
         )
     }
 

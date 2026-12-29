@@ -324,6 +324,13 @@ pub struct EvaluatorConfig {
     pub enable_profiler: bool,
     pub memory_limit_mb: Option<u64>,
     pub max_processes: Option<u32>,
+    /// Run paired interleaved baseline/candidate timing within the same evaluator invocation.
+    #[serde(default = "default_true")]
+    pub paired_interleaved_eval: bool,
+    /// Secondary regression guard metrics mapping metric name to maximum allowed relative
+    /// regression tolerance (oriented automatically for minimize vs. maximize metrics).
+    #[serde(default)]
+    pub guard_metrics: BTreeMap<String, f64>,
 }
 
 const fn default_docker_pids_limit() -> Option<u32> {
@@ -332,6 +339,14 @@ const fn default_docker_pids_limit() -> Option<u32> {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_stepping_stone_min_score_ratio() -> f64 {
+    0.85
+}
+
+const fn default_pareto_rel_margin() -> f64 {
+    0.005
 }
 
 impl Default for EvaluatorConfig {
@@ -367,6 +382,8 @@ impl Default for EvaluatorConfig {
             enable_profiler: false,
             memory_limit_mb: None,
             max_processes: None,
+            paired_interleaved_eval: true,
+            guard_metrics: BTreeMap::new(),
         }
     }
 }
@@ -445,6 +462,13 @@ pub struct DreamConfig {
     pub replay_max_workers: usize,
     /// Sequential-round penalty weight `lambda` in replay reward `mean_auc - lambda * parallel_penalty`.
     pub replay_parallelism_penalty: f64,
+    /// Minimum score ratio relative to champion/baseline required for stepping-stone admission
+    /// during branch incubation (unless entering an instance Pareto bucket).
+    #[serde(default = "default_stepping_stone_min_score_ratio")]
+    pub stepping_stone_min_score_ratio: f64,
+    /// Minimum relative improvement margin required to enter or displace a Pareto frontier bucket.
+    #[serde(default = "default_pareto_rel_margin")]
+    pub pareto_rel_margin: f64,
 }
 
 impl Default for DreamConfig {
@@ -459,6 +483,8 @@ impl Default for DreamConfig {
             shared_trace_pool_dir: None,
             replay_max_workers: 4,
             replay_parallelism_penalty: 0.05,
+            stepping_stone_min_score_ratio: default_stepping_stone_min_score_ratio(),
+            pareto_rel_margin: default_pareto_rel_margin(),
         }
     }
 }
@@ -708,6 +734,27 @@ impl EvolutionConfig {
             return Err(EvolveError::Validation(
                 "dream.replay_parallelism_penalty must be finite and non-negative".to_owned(),
             ));
+        }
+        if !self.dream.stepping_stone_min_score_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.dream.stepping_stone_min_score_ratio)
+        {
+            return Err(EvolveError::Validation(
+                "dream.stepping_stone_min_score_ratio must be within [0.0, 1.0]".to_owned(),
+            ));
+        }
+        if !self.dream.pareto_rel_margin.is_finite()
+            || !(0.0..1.0).contains(&self.dream.pareto_rel_margin)
+        {
+            return Err(EvolveError::Validation(
+                "dream.pareto_rel_margin must be within [0.0, 1.0)".to_owned(),
+            ));
+        }
+        for (metric, &tol) in &self.evaluator.guard_metrics {
+            if !tol.is_finite() || tol < 0.0 {
+                return Err(EvolveError::Validation(format!(
+                    "evaluator.guard_metrics[{metric}] must be finite and non-negative"
+                )));
+            }
         }
         if let Some(thr) = self.database.similarity_threshold
             && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))

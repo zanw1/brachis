@@ -131,9 +131,12 @@ impl GitWorktreeStore {
         let branch_name = format!("evo/{}/b{branch_index}", sanitize_segment(run_id.as_str()));
         if wt_path.join(".git").exists() {
             if reset_to_base {
-                self.git(&wt_path, &["checkout", "--detach", base.as_str()])?;
-                self.git(&wt_path, &["reset", "--hard", base.as_str()])?;
+                self.git(&wt_path, &["reset", "--hard"])?;
                 self.git(&wt_path, &["clean", "-fd"])?;
+                self.git(
+                    &wt_path,
+                    &["checkout", "--force", "--detach", base.as_str()],
+                )?;
             }
         } else {
             if wt_path.exists()
