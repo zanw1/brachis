@@ -2,6 +2,7 @@
 //! storage, sandboxing, evaluation pipelines, and deterministic governor for `evolve-rs`.
 
 pub mod archive;
+pub mod cegis;
 pub mod code;
 pub mod config;
 pub mod dream;
@@ -9,6 +10,7 @@ pub mod error;
 pub mod eval;
 pub mod governor;
 pub mod model;
+pub mod portfolio;
 pub mod selection;
 pub mod storage;
 pub mod traits;
