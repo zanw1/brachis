@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use rand::SeedableRng;
 use rand::distr::Distribution;
 use rand::rngs::StdRng;
-use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use statrs::distribution::Normal;
 
@@ -27,9 +27,7 @@ use evolve_core::eval::profiler::{parse_staged_json_hotspots, profile_python_scr
 use evolve_core::eval::protocol::JsonProtocolEvaluator;
 use evolve_core::eval::python_bridge::PythonBridgeEvaluator;
 use evolve_core::eval::sandbox::{SandboxProfile, query_process_memory_bytes, seatbelt_available};
-use evolve_core::eval::timing::{
-    ProcessSpec, normalize_max_rss_bytes, run_timed_process_blocking,
-};
+use evolve_core::eval::timing::{ProcessSpec, normalize_max_rss_bytes, run_timed_process_blocking};
 use evolve_core::eval::yardstick::{YardstickRegistry, kendall_tau_b, spearman_rho};
 use evolve_core::model::{
     CandidateId, CommitMeta, EvalEvidence, EvalReport, EvalStatus, EvalTier, GateDecision,
@@ -120,6 +118,13 @@ fn sample_program(run_id: &RunId, idx: u64, score: f64, code: String) -> Program
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        branch_index: None,
+        acceptance: evolve_core::AcceptanceState::Pending,
+        tokens_used: None,
+        changes_description: None,
+        tpe_params: None,
+        migrated_from_island: None,
+        migration_reason: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -175,7 +180,10 @@ async fn concurrent_1000_write_wal_and_jsonl_replay_consistency() {
     let handle = PersistenceHandle::spawn(PersistenceConfig::from_state_dir(&tmp.0))
         .expect("spawn persistence actor");
 
-    handle.upsert_run(sample_run(&run_id)).await.expect("seed run");
+    handle
+        .upsert_run(sample_run(&run_id))
+        .await
+        .expect("seed run");
 
     let shared = Arc::new(handle.clone());
     let mut tasks = Vec::new();
@@ -205,13 +213,13 @@ async fn concurrent_1000_write_wal_and_jsonl_replay_consistency() {
                     features: BTreeMap::new(),
                     updated_at: Utc::now(),
                 };
-                h.commit_bundle(CandidateCommitBundle {
-                    run_id: rid.clone(),
-                    program: prog,
-                    measurement: Some(report),
-                    map_elite_cell: Some(cell),
-                    run_update: None,
-                })
+                h.commit_bundle(CandidateCommitBundle::minimal(
+                    rid.clone(),
+                    prog,
+                    Some(report),
+                    Some(cell),
+                    None,
+                ))
                 .await
                 .expect("commit bundle");
             }
@@ -224,9 +232,15 @@ async fn concurrent_1000_write_wal_and_jsonl_replay_consistency() {
     handle.checkpoint(run_id.clone()).await.expect("checkpoint");
 
     // Verify SQLite read-only view, JSONL hash chain, and lossless replay match identically.
-    let db_cands = handle.list_candidates(run_id.clone()).await.expect("list cands");
+    let db_cands = handle
+        .list_candidates(run_id.clone())
+        .await
+        .expect("list cands");
     assert_eq!(db_cands.len(), 1000);
-    let db_meas = handle.count_measurements(run_id.clone()).await.expect("count meas");
+    let db_meas = handle
+        .count_measurements(run_id.clone())
+        .await
+        .expect("count meas");
     assert_eq!(db_meas, 1000);
 
     // Confirm externalized large blobs hydrate cleanly.
@@ -251,7 +265,11 @@ async fn concurrent_1000_write_wal_and_jsonl_replay_consistency() {
 
     let replay = handle.replay(run_id.clone()).await;
     let chain_ok = handle.verify_chain(&run_id).await.expect("verify chain");
-    assert!(chain_ok, "JSONL ledger hash chain must be intact; replay={:?}", replay.as_ref().err());
+    assert!(
+        chain_ok,
+        "JSONL ledger hash chain must be intact; replay={:?}",
+        replay.as_ref().err()
+    );
     let replay = replay.expect("replay");
     assert_eq!(replay.candidates.len(), db_cands.len());
     assert_eq!(replay.measurements.len(), 1000);
@@ -348,7 +366,9 @@ fn git_worktree_dag_scope_and_ratchet() {
         message: "candidate 1".to_owned(),
         tags: Vec::new(),
     };
-    let cand_oid = store.commit_candidate(&wt, &meta).expect("commit candidate");
+    let cand_oid = store
+        .commit_candidate(&wt, &meta)
+        .expect("commit candidate");
     assert_ne!(cand_oid, base);
     let refs = store.list_candidate_refs().expect("list refs");
     assert_eq!(refs.len(), 1);
@@ -358,7 +378,10 @@ fn git_worktree_dag_scope_and_ratchet() {
     store
         .promote_accepted(&cand_oid, Some(&base))
         .expect("promote");
-    assert_eq!(store.accepted_oid().expect("accepted"), Some(cand_oid.clone()));
+    assert_eq!(
+        store.accepted_oid().expect("accepted"),
+        Some(cand_oid.clone())
+    );
     assert!(store.promote_accepted(&base, Some(&base)).is_err());
 
     store.discard_worktree(&wt).expect("discard worktree");
@@ -377,9 +400,21 @@ fn wait4_cpu_timing_and_maxrss_normalization() {
     );
     spec.timeout = Duration::from_secs(10);
     let out = run_timed_process_blocking(&spec).expect("run python cpu");
-    assert!(out.succeeded(), "stderr={}", String::from_utf8_lossy(&out.stderr));
-    assert!(out.total_cpu_us > 1_000, "expected measurable CPU us, got {}", out.total_cpu_us);
-    assert!(out.max_rss_bytes > 1024 * 1024, "expected >1MB RSS, got {}", out.max_rss_bytes);
+    assert!(
+        out.succeeded(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.total_cpu_us > 1_000,
+        "expected measurable CPU us, got {}",
+        out.total_cpu_us
+    );
+    assert!(
+        out.max_rss_bytes > 1024 * 1024,
+        "expected >1MB RSS, got {}",
+        out.max_rss_bytes
+    );
 
     #[cfg(target_os = "macos")]
     assert_eq!(normalize_max_rss_bytes(4096), 4096);
@@ -415,7 +450,10 @@ time.sleep(60)
     // Wait briefly for kernel process teardown after SIGKILL.
     std::thread::sleep(Duration::from_millis(100));
     let alive = unsafe { libc::kill(gc_pid, 0) } == 0;
-    assert!(!alive, "grandchild pid {gc_pid} survived process-group kill!");
+    assert!(
+        !alive,
+        "grandchild pid {gc_pid} survived process-group kill!"
+    );
 }
 
 #[test]
@@ -557,9 +595,18 @@ print(json.dumps({"primary_score": score, "metrics": {"len": score}, "artifacts"
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
         metadata: BTreeMap::new(),
     };
-    let report = proto.evaluate(&proposal, &handle, EvalTier::Fast).await.expect("proto eval");
+    let report = proto
+        .evaluate(&proposal, &handle, EvalTier::Fast)
+        .await
+        .expect("proto eval");
     assert_eq!(report.status, EvalStatus::Passed);
     assert_eq!(report.primary_score, Some(6.0));
 
@@ -580,24 +627,43 @@ def evaluate_stage2(path):
 "#,
     )
     .expect("write oe_eval");
-    let bridge = PythonBridgeEvaluator::new(&oe_eval, Duration::from_secs(10))
-        .with_cascade(true, vec![0.5]);
+    let bridge =
+        PythonBridgeEvaluator::new(&oe_eval, Duration::from_secs(10)).with_cascade(true, vec![0.5]);
 
     let low = bridge
-        .evaluate_code(CandidateId::new(), "def run(): return 0.2\n", Some(&tmp.0), EvalTier::Fast)
+        .evaluate_code(
+            CandidateId::new(),
+            "def run(): return 0.2\n",
+            Some(&tmp.0),
+            EvalTier::Fast,
+        )
         .await
         .expect("low eval");
     assert_eq!(low.status, EvalStatus::Passed);
     assert_eq!(low.primary_score, Some(0.2));
     assert!(!low.measurements.scalar_scores.contains_key("flag")); // bool excluded
-    assert_eq!(low.evidence.artifacts.get("cascade_stopped_at").map(String::as_str), Some("evaluate_stage1"));
+    assert_eq!(
+        low.evidence
+            .artifacts
+            .get("cascade_stopped_at")
+            .map(String::as_str),
+        Some("evaluate_stage1")
+    );
 
     let high = bridge
-        .evaluate_code(CandidateId::new(), "def run(): return 0.9\n", Some(&tmp.0), EvalTier::Full)
+        .evaluate_code(
+            CandidateId::new(),
+            "def run(): return 0.9\n",
+            Some(&tmp.0),
+            EvalTier::Full,
+        )
         .await
         .expect("high eval");
     assert_eq!(high.primary_score, Some(2.5));
-    assert_eq!(high.evidence.artifacts.get("stage").map(String::as_str), Some("2"));
+    assert_eq!(
+        high.evidence.artifacts.get("stage").map(String::as_str),
+        Some("2")
+    );
 
     // 3. Also smoke-test the real upstream OpenEvolve function_minimization evaluator if present.
     let oe_example = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -612,7 +678,13 @@ def evaluate_stage2(path):
             .evaluate_code(CandidateId::new(), &code, None, EvalTier::Full)
             .await
             .expect("real openevolve bridge eval");
-        assert_eq!(rep.status, EvalStatus::Passed, "err={:?} stderr={}", rep.error_message, rep.evidence.stderr);
+        assert_eq!(
+            rep.status,
+            EvalStatus::Passed,
+            "err={:?} stderr={}",
+            rep.error_message,
+            rep.evidence.stderr
+        );
         assert!(rep.primary_score.unwrap_or(0.0) > 0.5);
     }
 }
@@ -665,13 +737,20 @@ print(work(n))
     assert!((hm - 8.0 / 3.0).abs() < 1e-9);
 
     // Profiler: staged JSON + cProfile
-    let staged = parse_staged_json_hotspots(r#"{"stages":{"parse":10.0,"solve":80.0,"emit":10.0}}"#)
-        .expect("staged json");
+    let staged =
+        parse_staged_json_hotspots(r#"{"stages":{"parse":10.0,"solve":80.0,"emit":10.0}}"#)
+            .expect("staged json");
     assert_eq!(staged.hotspots[0].function, "solve");
     assert!((staged.hotspots[0].pct_time - 80.0).abs() < 1e-6);
 
-    let prof = profile_python_script("python3", &wt.join("main.py"), Some(&wt), Duration::from_secs(10), false)
-        .expect("cProfile");
+    let prof = profile_python_script(
+        "python3",
+        &wt.join("main.py"),
+        Some(&wt),
+        Duration::from_secs(10),
+        false,
+    )
+    .expect("cProfile");
     assert!(!prof.hotspots.is_empty());
     assert!(prof.hotspots.len() <= 5);
 }
@@ -696,7 +775,10 @@ fn statistical_gates_monte_carlo_null_calibration() {
         if welch_ttest(&a, &b, alpha, true, true).unwrap().significant {
             welch_fp += 1;
         }
-        if mann_whitney_u(&a, &b, alpha, true, true).unwrap().significant {
+        if mann_whitney_u(&a, &b, alpha, true, true)
+            .unwrap()
+            .significant
+        {
             mw_fp += 1;
         }
         let mut ep = InfoClockEProcess::new(4.0, alpha, 1.0, true);
@@ -739,8 +821,16 @@ fn statistical_gates_monte_carlo_null_calibration() {
     // Real positive effect detected by all three gates.
     let treated: Vec<f64> = (0..25).map(|i| 3.0 + (i % 3) as f64 * 0.1).collect();
     let control: Vec<f64> = (0..25).map(|i| (i % 3) as f64 * 0.1).collect();
-    assert!(welch_ttest(&treated, &control, alpha, true, true).unwrap().significant);
-    assert!(mann_whitney_u(&treated, &control, alpha, true, true).unwrap().significant);
+    assert!(
+        welch_ttest(&treated, &control, alpha, true, true)
+            .unwrap()
+            .significant
+    );
+    assert!(
+        mann_whitney_u(&treated, &control, alpha, true, true)
+            .unwrap()
+            .significant
+    );
     let mut ep = InfoClockEProcess::new(4.0, alpha, 1.0, true);
     let diffs: Vec<f64> = treated.iter().zip(&control).map(|(x, y)| x - y).collect();
     assert!(ep.test_sequence(&diffs).rejected_null);
@@ -831,6 +921,12 @@ async fn governor_all_12_presets_and_lifecycle() {
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
         metadata: BTreeMap::new(),
     };
     let rep1 = EvalReport {
@@ -849,7 +945,13 @@ async fn governor_all_12_presets_and_lifecycle() {
         .evaluate_and_commit(prop1.clone(), Some(rep1))
         .await
         .expect("commit 1");
-    assert!(matches!(res1.decision, GateDecision::Accept { is_new_best: true, .. }));
+    assert!(matches!(
+        res1.decision,
+        GateDecision::Accept {
+            is_new_best: true,
+            ..
+        }
+    ));
     assert_eq!(res1.progress.best_score, Some(1.0));
 
     // Improved candidate accepted.
@@ -871,6 +973,12 @@ async fn governor_all_12_presets_and_lifecycle() {
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
         metadata: BTreeMap::new(),
     };
     let rep2 = EvalReport {
@@ -889,15 +997,28 @@ async fn governor_all_12_presets_and_lifecycle() {
         .evaluate_and_commit(prop2.clone(), Some(rep2))
         .await
         .expect("commit 2");
-    assert!(matches!(res2.decision, GateDecision::Accept { is_new_best: true, .. }));
+    assert!(matches!(
+        res2.decision,
+        GateDecision::Accept {
+            is_new_best: true,
+            ..
+        }
+    ));
 
     // Diff + TPE suggest + brief + checkpoint + replay + reopen.
-    let diff = handle.get_diff(prop2.id, Some(prop1.id)).await.expect("diff");
+    let diff = handle
+        .get_diff(prop2.id, Some(prop1.id))
+        .await
+        .expect("diff");
     assert!(diff.blocks_intact);
     assert!(diff.added_lines >= 1);
 
     let (trial, code_opt) = handle
-        .tpe_suggest(Some(&prop2.proposed_code), None, TunerAlgorithm::MultivariateTpe)
+        .tpe_suggest(
+            Some(&prop2.proposed_code),
+            None,
+            TunerAlgorithm::MultivariateTpe,
+        )
         .await
         .expect("tpe_suggest");
     assert!(trial.params.contains_key("x"));
@@ -937,6 +1058,12 @@ async fn governor_all_12_presets_and_lifecycle() {
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
         metadata: BTreeMap::new(),
     };
     let cheat_rep = EvalReport {
@@ -958,7 +1085,13 @@ async fn governor_all_12_presets_and_lifecycle() {
         .evaluate_and_commit(cheat.clone(), Some(cheat_rep))
         .await
         .expect("cheat commit");
-    assert!(matches!(cheat_res.decision, GateDecision::Reject { hard_stop: true, .. }));
+    assert!(matches!(
+        cheat_res.decision,
+        GateDecision::Reject {
+            hard_stop: true,
+            ..
+        }
+    ));
     assert!(cheat_res.admit.is_none());
 }
 
@@ -986,35 +1119,58 @@ def evaluate_stage2(path):
     )
     .expect("write parity_eval.py");
 
-    let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10))
-        .with_cascade(true, vec![0.5]);
+    let bridge =
+        PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10)).with_cascade(true, vec![0.5]);
 
     let nan_rep = bridge
-        .evaluate_code(CandidateId::new(), "# NAN_CS\n", Some(&tmp.0), EvalTier::Fast)
+        .evaluate_code(
+            CandidateId::new(),
+            "# NAN_CS\n",
+            Some(&tmp.0),
+            EvalTier::Fast,
+        )
         .await
         .expect("nan eval");
     assert_eq!(nan_rep.status, EvalStatus::Failed);
     assert_eq!(nan_rep.primary_score, None);
 
     let flag_rep = bridge
-        .evaluate_code(CandidateId::new(), "# STAGE1_FLAG_FAIL\n", Some(&tmp.0), EvalTier::Fast)
+        .evaluate_code(
+            CandidateId::new(),
+            "# STAGE1_FLAG_FAIL\n",
+            Some(&tmp.0),
+            EvalTier::Fast,
+        )
         .await
         .expect("flag fail eval");
     assert_eq!(flag_rep.status, EvalStatus::Failed);
     assert_eq!(
-        flag_rep.evidence.artifacts.get("cascade_stopped_at").map(String::as_str),
+        flag_rep
+            .evidence
+            .artifacts
+            .get("cascade_stopped_at")
+            .map(String::as_str),
         Some("evaluate_stage1")
     );
 
     let boom_rep = bridge
-        .evaluate_code(CandidateId::new(), "# STAGE2_BOOM\n", Some(&tmp.0), EvalTier::Full)
+        .evaluate_code(
+            CandidateId::new(),
+            "# STAGE2_BOOM\n",
+            Some(&tmp.0),
+            EvalTier::Full,
+        )
         .await
         .expect("stage2 boom eval");
     assert_eq!(boom_rep.status, EvalStatus::Failed);
     // Must not retain stale stage-1 combined_score=0.8.
     assert_eq!(boom_rep.primary_score, Some(0.0));
     assert_eq!(
-        boom_rep.evidence.artifacts.get("cascade_failed_stage").map(String::as_str),
+        boom_rep
+            .evidence
+            .artifacts
+            .get("cascade_failed_stage")
+            .map(String::as_str),
         Some("evaluate_stage2")
     );
 }
@@ -1140,11 +1296,7 @@ def evaluate(_path):
     let run_mode = |mode: SandboxMode, allow_sockets: Vec<PathBuf>| {
         let eval_py = eval_py.clone();
         let ws = base_dir.clone();
-        let st = base_dir.join(format!(
-            "state-{}-{}",
-            mode.as_str(),
-            allow_sockets.len()
-        ));
+        let st = base_dir.join(format!("state-{}-{}", mode.as_str(), allow_sockets.len()));
         async move {
             let mut cfg = EvolutionConfig {
                 workspace_dir: ws.clone(),
@@ -1156,7 +1308,7 @@ def evaluate(_path):
             cfg.evaluator.allow_unix_sockets = allow_sockets;
             cfg.evaluator.cascade_evaluation = false;
             let gov = Governor::init_run(cfg).await.expect("init_run");
-            let eval = gov.evaluator.clone().expect("default evaluator wired");
+            let eval = gov.evaluator().cloned().expect("default evaluator wired");
             let sb = evolve_core::model::SandboxHandle {
                 id: "sb".to_owned(),
                 worktree_path: ws,
@@ -1182,27 +1334,54 @@ def evaluate(_path):
                 entrypoint_path: None,
                 paradigm: None,
                 search_mode: None,
+                ticket_id: None,
+                branch_index: None,
+                mcts_node_id: None,
+                tpe_trial_id: None,
+                tokens_used: None,
+                require_structural_change: false,
                 metadata: BTreeMap::new(),
             };
-            eval.evaluate(&prop, &sb, EvalTier::Full).await.expect("eval")
+            eval.evaluate(&prop, &sb, EvalTier::Full)
+                .await
+                .expect("eval")
         }
     };
 
     // 1. Local without allowlist blocks Unix socket.
     let rep_blocked = run_mode(SandboxMode::Local, Vec::new()).await;
-    assert_eq!(rep_blocked.primary_score, Some(0.0), "Local should block Unix socket: {rep_blocked:?}");
+    assert_eq!(
+        rep_blocked.primary_score,
+        Some(0.0),
+        "Local should block Unix socket: {rep_blocked:?}"
+    );
 
     // 2. Local with allow_unix_sockets permits Unix socket while blocking TCP.
     let rep_allow = run_mode(SandboxMode::Local, vec![sock_path.clone()]).await;
-    let probe_allow: serde_json::Value =
-        serde_json::from_str(rep_allow.evidence.artifacts.get("probe").expect("probe artifact"))
-            .expect("probe json");
-    assert_eq!(probe_allow["unix"], "pong", "allowlisted socket failed: {probe_allow}");
-    assert_eq!(probe_allow["tcp_blocked"], true, "TCP must remain blocked: {probe_allow}");
+    let probe_allow: serde_json::Value = serde_json::from_str(
+        rep_allow
+            .evidence
+            .artifacts
+            .get("probe")
+            .expect("probe artifact"),
+    )
+    .expect("probe json");
+    assert_eq!(
+        probe_allow["unix"], "pong",
+        "allowlisted socket failed: {probe_allow}"
+    );
+    assert_eq!(
+        probe_allow["tcp_blocked"], true,
+        "TCP must remain blocked: {probe_allow}"
+    );
 
     // 3. TrustedHost permits Unix socket directly without sandbox allowlist.
     let rep_trusted = run_mode(SandboxMode::TrustedHost, Vec::new()).await;
-    assert_eq!(rep_trusted.primary_score, Some(1.0), "TrustedHost should allow socket: {rep_trusted:?}");
+    assert_eq!(
+        rep_trusted.primary_score,
+        Some(1.0),
+        "TrustedHost should allow socket: {rep_trusted:?}"
+    );
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = srv.join();
@@ -1247,12 +1426,26 @@ def evaluate(entry_path):
         ("helper.py".to_owned(), helper_src.clone()),
     ]);
 
-    let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10)).with_cascade(false, Vec::new());
+    let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10))
+        .with_cascade(false, Vec::new());
     let rep = bridge
-        .evaluate_files(CandidateId::new(), "", &files, Some("main.py"), Some(&tmp.0), EvalTier::Full)
+        .evaluate_files(
+            CandidateId::new(),
+            "",
+            &files,
+            Some("main.py"),
+            Some(&tmp.0),
+            EvalTier::Full,
+        )
         .await
         .expect("evaluate_files");
-    assert_eq!(rep.status, EvalStatus::Passed, "err={:?} stderr={}", rep.error_message, rep.evidence.stderr);
+    assert_eq!(
+        rep.status,
+        EvalStatus::Passed,
+        "err={:?} stderr={}",
+        rep.error_message,
+        rep.evidence.stderr
+    );
     let expected = (pad.len() * 2 + 7) as f64;
     assert_eq!(rep.primary_score, Some(expected));
     assert!(rep.measurements.scalar_scores["staged_bytes"] >= 32_768.0);
@@ -1293,11 +1486,17 @@ async fn python_bridge_rich_telemetry_and_error_propagation() {
     )
     .expect("write rich_eval.py");
 
-    let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10)).with_cascade(false, Vec::new());
+    let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10))
+        .with_cascade(false, Vec::new());
 
     // 1. Verbatim rm["error"] propagation.
     let err_rep = bridge
-        .evaluate_code(CandidateId::new(), "# FAIL_MSG\n", Some(&tmp.0), EvalTier::Full)
+        .evaluate_code(
+            CandidateId::new(),
+            "# FAIL_MSG\n",
+            Some(&tmp.0),
+            EvalTier::Full,
+        )
         .await
         .expect("err eval");
     assert_eq!(err_rep.status, EvalStatus::Failed);
@@ -1319,7 +1518,10 @@ async fn python_bridge_rich_telemetry_and_error_propagation() {
         .expect("eval B");
     assert_eq!(rep_a.status, EvalStatus::Passed);
     assert_eq!(rep_a.measurements.per_task_scores.get("t1"), Some(&9.0));
-    assert_eq!(rep_a.measurements.phase_breakdown_ms.get("solve_ms"), Some(&80.0));
+    assert_eq!(
+        rep_a.measurements.phase_breakdown_ms.get("solve_ms"),
+        Some(&80.0)
+    );
     assert_eq!(rep_a.measurements.compile_tax_ms, Some(20.0));
     assert_eq!(rep_a.integrity.null_model_delta, Some(0.01));
     assert_eq!(rep_b.integrity.null_model_delta, Some(0.35));
@@ -1327,16 +1529,38 @@ async fn python_bridge_rich_telemetry_and_error_propagation() {
     let samples_a = &rep_a.measurements.sample_stats["samples"].samples;
     let samples_b = &rep_b.measurements.sample_stats["samples"].samples;
     assert_eq!(samples_a.len(), 4);
-    assert!(welch_ttest(samples_a, samples_b, 0.05, true, true).unwrap().significant);
+    assert!(
+        welch_ttest(samples_a, samples_b, 0.05, true, true)
+            .unwrap()
+            .significant
+    );
 
     let mut pareto = ParetoArchive::new(FrontierType::Instance);
-    pareto.update_candidate(id_a, 10.0, &rep_a.measurements.per_task_scores, &BTreeMap::new(), None);
-    pareto.update_candidate(id_b, 9.5, &rep_b.measurements.per_task_scores, &BTreeMap::new(), None);
+    pareto.update_candidate(
+        id_a,
+        10.0,
+        &rep_a.measurements.per_task_scores,
+        &BTreeMap::new(),
+        None,
+    );
+    pareto.update_candidate(
+        id_b,
+        9.5,
+        &rep_b.measurements.per_task_scores,
+        &BTreeMap::new(),
+        None,
+    );
     let dom = pareto.dominators();
-    assert!(dom.contains(&id_a) && dom.contains(&id_b), "both specialists must sit on Instance Pareto frontier");
+    assert!(
+        dom.contains(&id_a) && dom.contains(&id_b),
+        "both specialists must sit on Instance Pareto frontier"
+    );
 
     let mut lex = EpsilonLexicaseSelector::new(
-        vec![LexicaseCase { metric: "t2".to_owned(), direction: MetricDirection::Max }],
+        vec![LexicaseCase {
+            metric: "t2".to_owned(),
+            direction: MetricDirection::Max,
+        }],
         EpsilonMode::Fixed(0.0),
         7,
     );

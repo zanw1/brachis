@@ -69,7 +69,11 @@ fn mk_prog(island: usize, code: &str, score: f64, generation: u64) -> Program {
         git_oid: None,
         metrics: BTreeMap::from([("combined_score".to_owned(), score)]),
         features: BTreeMap::new(),
-        eval_report: Some(mk_report(CandidateId::new(), EvalStatus::Passed, Some(score))),
+        eval_report: Some(mk_report(
+            CandidateId::new(),
+            EvalStatus::Passed,
+            Some(score),
+        )),
         variation_op: Some(VariationOpKind::Diff),
         migrant: false,
         offspring_count: 0,
@@ -77,6 +81,13 @@ fn mk_prog(island: usize, code: &str, score: f64, generation: u64) -> Program {
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        branch_index: None,
+        acceptance: evolve_core::AcceptanceState::Pending,
+        tokens_used: None,
+        changes_description: None,
+        tpe_params: None,
+        migrated_from_island: None,
+        migration_reason: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -116,6 +127,12 @@ fn mk_proposal(island: usize, code: &str) -> Proposal {
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
         metadata: BTreeMap::new(),
     }
 }
@@ -135,13 +152,22 @@ fn init_git_repo(dir: &Path, files: &[(&str, &str)]) {
         &["add", "-A"],
         &["commit", "-m", "init"],
     ] {
-        let ok = Command::new("git").args(args).current_dir(dir).status().expect("git").success();
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git")
+            .success();
         assert!(ok, "git {args:?} failed");
     }
 }
 
 fn run_async<F: std::future::Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt").block_on(f)
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt")
+        .block_on(f)
 }
 
 // (1) timing.rs: grandchild ignoring SIGTERM while holding stdout open cannot hang past timeout + grace.
@@ -244,8 +270,8 @@ proptest! {
             let res = gov.evaluate_and_commit(prop.clone(), Some(rep)).await.expect("eval");
             assert!(matches!(res.decision, GateDecision::Reject { hard_stop: true, .. }));
             assert!(res.admit.is_none());
-            assert!(gov.archive.get(prop.id).is_none());
-            assert!(gov.archive.map_elites.as_ref().unwrap().get(prop.id).is_none());
+            assert!(gov.archive().get(prop.id).is_none());
+            assert!(gov.archive().map_elites().unwrap().get(prop.id).is_none());
         });
     }
 }
@@ -269,19 +295,19 @@ proptest! {
             let p0 = mk_proposal(0, "def seed_a(): return 1\n");
             let r0 = mk_report(p0.id, EvalStatus::Passed, Some(10.0));
             let _ = gov.evaluate_and_commit(p0, Some(r0)).await.expect("seed");
-            let before = gov.scheduler.export_state().expect("export before");
+            let before = gov.scheduler().export_state().expect("export before");
             let before_visits = before["state"]["raw_visits"][0].as_u64().unwrap();
             // Force spawn condition by lowering G_t threshold above current signals.
-            for st in &mut gov.adaevolve.states { st.accumulated_signal = 0.0; }
-            gov.adaevolve.tau_spawn = 1.0;
+            for st in gov.adaevolve_mut().states_mut() { st.accumulated_signal = 0.0; }
+            gov.adaevolve_mut().set_tau_spawn(1.0);
             let p1 = mk_proposal(1 % n_islands, "def seed_b(): return 2\n");
             let r1 = mk_report(p1.id, EvalStatus::Passed, Some(5.0));
             let _ = gov.evaluate_and_commit(p1, Some(r1)).await.expect("spawn");
-            let after = gov.scheduler.export_state().expect("export after");
-            let new_len = gov.archive.islands.islands.len();
+            let after = gov.scheduler().export_state().expect("export after");
+            let new_len = gov.archive().num_islands();
             assert_eq!(new_len, n_islands + 1);
-            assert_eq!(gov.adaevolve.states.len(), new_len);
-            assert_eq!(gov.archive.island_best.len(), new_len);
+            assert_eq!(gov.adaevolve().island_count(), new_len);
+            assert_eq!(gov.archive().island_best().len(), new_len);
             assert_eq!(after["state"]["raw_visits"].as_array().unwrap().len(), new_len);
             assert_eq!(after["state"]["raw_visits"][0].as_u64().unwrap(), before_visits);
         });
@@ -380,11 +406,11 @@ proptest! {
     #[test]
     fn bug09_bandit_zero_cost_billed_nan_unbilled(seed in any::<u64>(), bad in prop_oneof![Just(f64::NAN), Just(f64::INFINITY), Just(f64::NEG_INFINITY), -10.0f64..-1e-9]) {
         let mut b = AsymmetricUcb::new(vec![0u8, 1u8], vec!["free".into(), "bad".into()], seed);
-        b.update(&0, &ArmOutcome { reward: 1.0, success: true, cost: 0.0, latency_ms: 1, iteration: 1, metadata: BTreeMap::new() });
-        prop_assert_eq!(b.n_costs[0], 1.0);
-        prop_assert_eq!(b.min_cost_observed, 0.0);
-        b.update(&1, &ArmOutcome { reward: 1.0, success: true, cost: bad, latency_ms: 1, iteration: 2, metadata: BTreeMap::new() });
-        prop_assert_eq!(b.n_costs[1], 0.0);
+        b.update(&0, &ArmOutcome { reward: 1.0, success: true, parent_baseline: None, cost: 0.0, latency_ms: 1, iteration: 1, metadata: BTreeMap::new() });
+        prop_assert_eq!(b.n_costs()[0], 1.0);
+        prop_assert_eq!(b.min_cost_observed(), 0.0);
+        b.update(&1, &ArmOutcome { reward: 1.0, success: true, parent_baseline: None, cost: bad, latency_ms: 1, iteration: 2, metadata: BTreeMap::new() });
+        prop_assert_eq!(b.n_costs()[1], 0.0);
     }
 }
 
@@ -395,12 +421,12 @@ proptest! {
     fn bug10_bandit_thompson_decay_and_import_guards(factor in 0.5f64..0.99, r1 in 0.1f64..5.0, r2 in 6.0f64..20.0) {
         let mut ts = ThompsonSampler::new(vec![0u8, 1u8], vec!["a".into(), "b".into()], 7);
         ts.set_asymmetric_scaling(false);
-        ts.core.auto_decay = None;
+        ts.core_mut().set_auto_decay(None);
         ts.update_reward_idx(0, Some(r1), None);
         ts.update_reward_idx(1, Some(r2), None);
-        let (max_before, min_before) = (ts.obs_max, ts.obs_min);
+        let (max_before, min_before) = (ts.obs_max(), ts.obs_min());
         ts.decay(factor);
-        prop_assert!(ts.obs_max <= max_before + 1e-12 && ts.obs_min >= min_before - 1e-12);
+        prop_assert!(ts.obs_max() <= max_before + 1e-12 && ts.obs_min() >= min_before - 1e-12);
         // Inject non-finite s & invalid failure memory via JSON v2 envelope.
         let poisoned = BanditStateCodec::encode_document(
             vec![("arm_names", serde_json::json!(["a", "b"])), ("baseline", serde_json::json!(0.0))],
@@ -414,10 +440,10 @@ proptest! {
             &[("obs_max", f64::NAN), ("obs_min", f64::NEG_INFINITY)],
         );
         ts.import_state(&poisoned).expect("import poisoned");
-        prop_assert!(ts.alpha.iter().all(|v| v.is_finite() && *v >= 1.0));
-        prop_assert!(ts.reliability.recent_delivered.iter().all(|v| v.is_finite() && *v >= 0.0));
-        prop_assert!(ts.reliability.recent_failed.iter().all(|v| v.is_finite() && *v >= 0.0));
-        prop_assert!(ts.reliability.n_failed.iter().all(|v| v.is_finite() && *v >= 0.0));
+        prop_assert!(ts.alpha().iter().all(|v| v.is_finite() && *v >= 1.0));
+        prop_assert!(ts.reliability().recent_delivered().iter().all(|v| v.is_finite() && *v >= 0.0));
+        prop_assert!(ts.reliability().recent_failed().iter().all(|v| v.is_finite() && *v >= 0.0));
+        prop_assert!(ts.reliability().n_failed().iter().all(|v| v.is_finite() && *v >= 0.0));
     }
 }
 
@@ -445,11 +471,13 @@ proptest! {
     fn bug12_mcts_progressive_widening_and_virtual_roundtrip(alpha in 0.1f64..1.2, extra_visits in 0usize..20, score in -10.0f64..10.0) {
         let mut tree = MctsTree::new(alpha, 0.5, 6);
         let n1 = tree.add_child(0, CandidateId::new(), "c1", 1.0);
-        tree.nodes[n1].visits += extra_visits;
+        for _ in 0..extra_visits {
+            tree.add_virtual_visit(n1);
+        }
         while tree.progressive_widening_allows(n1) {
-            let max_allowed = (tree.nodes[n1].effective_visits() as f64).powf(alpha).floor().max(1.0) as usize;
+            let max_allowed = (tree.nodes()[n1].effective_visits() as f64).powf(alpha).floor().max(1.0) as usize;
             let _ = tree.add_child(n1, CandidateId::new(), "ch", 0.5);
-            prop_assert!(tree.nodes[n1].children.len() <= max_allowed);
+            prop_assert!(tree.nodes()[n1].children.len() <= max_allowed);
         }
         // Round-trip via UnifiedParentSelector::select -> observe.
         let mut comp = CompositeArchiveIndex::new(&DatabaseConfig { num_islands: 1, ..DatabaseConfig::default() }, ArchiveViewConfig::default());
@@ -460,12 +488,12 @@ proptest! {
         );
         let plan = sel.select(&comp, IslandId::new(0), &Default::default()).expect("select");
         let nid = plan.prompt_context["mcts_node_id"].as_u64().unwrap() as usize;
-        prop_assert_eq!(sel.mcts.as_ref().unwrap().nodes[nid].virtual_visits, 1);
+        prop_assert_eq!(sel.mcts().unwrap().nodes()[nid].virtual_visits, 1);
         let cid = CandidateId::new();
-        let before_count = sel.mcts.as_ref().unwrap().node_count();
+        let before_count = sel.mcts().unwrap().node_count();
         sel.observe(&plan, &mk_report(cid, EvalStatus::Passed, Some(score)));
-        let t = sel.mcts.as_ref().unwrap();
-        prop_assert_eq!(t.nodes[nid].virtual_visits, 0);
+        let t = sel.mcts().unwrap();
+        prop_assert_eq!(t.nodes()[nid].virtual_visits, 0);
         prop_assert_eq!(t.node_count(), before_count + 1);
         prop_assert_eq!(t.node_id_for_candidate(cid).is_some(), true);
     }
@@ -519,7 +547,7 @@ proptest! {
             prop_assert!(x.is_finite() && (-1.0..=1.0).contains(&x));
             cma.tell(&TpeTrial { trial_id: id, params: p, score: Some(-x * x), state: EvalStatus::Passed });
         }
-        prop_assert!(cma.generation >= 1);
+        prop_assert!(cma.generation() >= 1);
 
         let src = "MODE = \"fast\"  # EVOLVE-PARAM(mode, type=cat, choices=[\"fast\", \"exact\"])\n\
                    ALPHA = 0.2  # EVOLVE-PARAM(alpha, low=0.0, high=1.0, type=float, when=mode==\"exact\")\n";
@@ -553,8 +581,28 @@ proptest! {
         let tmp = TempDir::new("ledger");
         let ledger = JsonlLedger::new(tmp.path());
         let run_id = RunId::from_slug("prop-run");
-        let ev1 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(1), None, "run_created", None, None, serde_json::json!({"score": val, "iteration": 1})).expect("ev1");
-        let _ev2 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(2), Some(&ev1.hash), "run_updated", None, None, serde_json::json!({"score": val + f64::EPSILON, "iteration": 2})).expect("ev2");
+        let ev1 = ledger
+            .append_sync(evolve_core::storage::ledger::LedgerAppendRequest {
+                run_id: &run_id,
+                next_seq: evolve_core::model::EventSeq(1),
+                prev_hash: None,
+                kind: "run_created",
+                candidate_id: None,
+                island_id: None,
+                payload: serde_json::json!({"score": val, "iteration": 1}),
+            })
+            .expect("ev1");
+        let _ev2 = ledger
+            .append_sync(evolve_core::storage::ledger::LedgerAppendRequest {
+                run_id: &run_id,
+                next_seq: evolve_core::model::EventSeq(2),
+                prev_hash: Some(&ev1.hash),
+                kind: "run_updated",
+                candidate_id: None,
+                island_id: None,
+                payload: serde_json::json!({"score": val + f64::EPSILON, "iteration": 2}),
+            })
+            .expect("ev2");
         prop_assert!(ledger.verify_chain_sync(&run_id).expect("verify"));
         prop_assert_eq!(ledger.replay(&run_id).expect("replay").event_count, 2);
         let p = ledger.ledger_path(&run_id);
@@ -599,7 +647,7 @@ proptest! {
             };
             cfg.database.num_islands = 2;
             let mut gov = Governor::init_run(cfg.clone()).await.expect("init");
-            let run_id = gov.run_id.clone();
+            let run_id = gov.run_id().clone();
             let p1 = mk_proposal(0, "def base_fn(): return 1\n");
             let mut r1 = mk_report(p1.id, EvalStatus::Passed, Some(truth));
             r1.measurements.scalar_scores.insert("proxy_score".into(), proxy);
@@ -608,17 +656,17 @@ proptest! {
             let mut r2 = mk_report(p2.id, EvalStatus::Passed, Some(truth + 0.1));
             r2.measurements.scalar_scores.insert("proxy_score".into(), proxy + 0.1);
             let _ = gov.evaluate_and_commit(p2, Some(r2)).await.expect("c2");
-            gov.hard_stops.total_tokens += tokens;
-            gov.hard_stops.save(&gov.run_dir()).expect("save hs");
-            let ep_before = gov.eprocess.as_ref().unwrap().state();
-            let hs_before: HardStopState = gov.hard_stops.clone();
+            gov.hard_stops_mut().total_tokens += tokens;
+            gov.hard_stops().save(&gov.run_dir()).expect("save hs");
+            let ep_before = gov.eprocess().as_ref().unwrap().state();
+            let hs_before: HardStopState = gov.hard_stops().clone();
             drop(gov);
 
             let reopened = Governor::open_run(&cfg.state_dir, run_id).await.expect("open");
-            assert!(reopened.yardstick.fidelity("fast-proxy").is_some(), "missing fast-proxy after open_run");
-            assert!(!reopened.yardstick.is_active("fast-proxy"), "fast-proxy with 2 < 3 samples must not be active");
-            assert_eq!(reopened.eprocess.as_ref().unwrap().state(), ep_before);
-            assert_eq!(reopened.hard_stops, hs_before);
+            assert!(reopened.yardstick().fidelity("fast-proxy").is_some(), "missing fast-proxy after open_run");
+            assert!(!reopened.yardstick().is_active("fast-proxy"), "fast-proxy with 2 < 3 samples must not be active");
+            assert_eq!(reopened.eprocess().as_ref().unwrap().state(), ep_before);
+            assert_eq!(reopened.hard_stops(), &hs_before);
         });
     }
 }

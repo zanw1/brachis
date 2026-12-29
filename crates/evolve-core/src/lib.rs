@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod code;
 pub mod config;
+pub mod dream;
 pub mod error;
 pub mod eval;
 pub mod governor;
@@ -15,8 +16,13 @@ pub mod tuner;
 pub mod workspace;
 
 pub use config::{
-    DatabaseConfig, EvaluatorConfig, EvolutionConfig, FeatureBinsSpec, FeatureScaling,
-    LlmSectionConfig, ModelEndpointConfig, Preset, PromptConfig, SandboxMode,
+    BaselineMode, DatabaseConfig, DreamConfig, EvaluatorConfig, EvolutionConfig, FeatureBinsSpec,
+    FeatureScaling, LlmSectionConfig, ModelEndpointConfig, Preset, PromptConfig, SandboxMode,
+};
+pub use dream::{
+    BranchGridState, BranchOrigin, BranchSlot, BranchStatus, DirectionCatalog, DirectionStatus,
+    DreamEngine, DreamReplayComparison, DreamReplayConfig, DreamReplayReport, GridPlan,
+    MechanismProposal, OutcomeClass, SearchEnv, TraceEnv, TraceEnvMode, TracePool, TraceWorld,
 };
 pub use error::{EvolveError, Result};
 pub use eval::{
@@ -25,10 +31,12 @@ pub use eval::{
     parse_judge_json_response, strip_python_comments,
 };
 pub use governor::{
-    CommitResult, EngineHandle, Governor, HardStopState, PresetProfile, TaskTicket, preset_profile,
+    BranchCheckoutRequest, BranchCheckoutResult, CommitResult, EngineHandle, FailedAttemptSummary,
+    Governor, HardStopState, IssuedTicket, PresetProfile, TaskTicket, preset_profile,
 };
 pub use model::{
-    AdaptiveSignal, AdmitOutcome, ArmOutcome, CandidateId, CommitMeta, DiffReport,
+    AcceptanceLayers, AcceptanceState, AdaptiveSignal, AdmitOutcome, ArmOutcome, CandidateId,
+    CommitMeta, DiffReport, EVENT_DREAM_POLICY_PROMOTED, EVENT_MIGRATION_APPLIED,
     EVENT_PARADIGM_RECORDED, EvalEvidence, EvalReport, EvalStatus, EvalTier, EventSeq,
     FidelityReport, GateDecision, GitOid, GlobalProgress, InsightSnapshot, IntegrityChecks,
     IslandId, IslandScope, LedgerEvent, MeasurementTensor, MigrationMove, ParadigmAttempt,
@@ -42,5 +50,5 @@ pub use selection::{
 };
 pub use traits::{
     AcceptanceGate, ArchiveIndex, ArmScheduler, EvalPipeline, ForensicLedger, GitOidRef,
-    MetaReflector, ParentSelector, PreEvalGate, StrategyEvolver, VariationOperator, WorkspaceStore,
+    MetaReflector, ParentSelector, StrategyEvolver, VariationOperator, WorkspaceStore,
 };

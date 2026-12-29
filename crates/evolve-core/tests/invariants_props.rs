@@ -14,7 +14,7 @@ use evolve_core::archive::{
 use evolve_core::code::blocks::{
     enforce_evolve_blocks, has_evolve_blocks, immutable_regions_identical, parse_evolve_blocks,
 };
-use evolve_core::code::merge::{ModularCandidate, MergeTracker, merge_three_way_modules};
+use evolve_core::code::merge::{MergeTracker, ModularCandidate, merge_three_way_modules};
 use evolve_core::code::params::{parse_evolve_params, substitute_evolve_params};
 use evolve_core::config::{DatabaseConfig, EvolutionConfig, FeatureScaling};
 use evolve_core::eval::gates::{InfoClockEProcess, mann_whitney_u, welch_ttest};
@@ -36,7 +36,8 @@ use uuid::Uuid;
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("evolve-inv-{prefix}-{}", Uuid::now_v7().simple()));
+        let p =
+            std::env::temp_dir().join(format!("evolve-inv-{prefix}-{}", Uuid::now_v7().simple()));
         fs::create_dir_all(&p).expect("create temp dir");
         Self(p)
     }
@@ -83,6 +84,13 @@ fn mk_prog(island: usize, code: &str, score: f64, c: f64, d: f64) -> Program {
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        branch_index: None,
+        acceptance: evolve_core::AcceptanceState::Pending,
+        tokens_used: None,
+        changes_description: None,
+        tpe_params: None,
+        migrated_from_island: None,
+        migration_reason: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -115,7 +123,7 @@ proptest! {
         prop_assert!(arch.admit(p_low).unwrap().accepted);
         prop_assert!(arch.admit(p_mid.clone()).unwrap().accepted);
         prop_assert!(!arch.admit(p_bad).unwrap().accepted);
-        prop_assert_eq!(arch.best_program_id, Some(p_mid.id));
+        prop_assert_eq!(arch.best_program_id(), Some(p_mid.id));
     }
 
     // 2. Pareto frontier non-empty, no dominated member on frontier, frequencies consistent, 3-way merge deterministic.
@@ -168,7 +176,7 @@ proptest! {
         prop_assert!(!s.contains(":NaN") && !s.contains(":Infinity"));
         let mut b2 = AsymmetricUcb::new(arms.clone(), arms.clone(), seed);
         b2.import_state(&j).unwrap();
-        prop_assert_eq!(&b2.arm_names[1], "NaN");
+        prop_assert_eq!(&b2.arm_names()[1], "NaN");
 
         // Virtual loss monotonicity.
         let n0 = b.effective_n()[0];
@@ -177,9 +185,9 @@ proptest! {
 
         // Higher cost never raises utility when cost_aware_coef > 0 and rewards are tied.
         let mut bc = AsymmetricUcb::new(vec![0u8, 1u8], vec!["cheap".into(), "pricey".into()], seed);
-        bc.cost_aware_coef = 0.5;
-        bc.update(&0, &ArmOutcome { reward: 5.0, success: true, cost: low_c, latency_ms: 1, iteration: 1, metadata: BTreeMap::new() });
-        bc.update(&1, &ArmOutcome { reward: 5.0, success: true, cost: high_c, latency_ms: 1, iteration: 2, metadata: BTreeMap::new() });
+        bc.set_cost_aware_coef(0.5);
+        bc.update(&0, &ArmOutcome { reward: 5.0, success: true, parent_baseline: None, cost: low_c, latency_ms: 1, iteration: 1, metadata: BTreeMap::new() });
+        bc.update(&1, &ArmOutcome { reward: 5.0, success: true, parent_baseline: None, cost: high_c, latency_ms: 1, iteration: 2, metadata: BTreeMap::new() });
         if let (Some(scores), _) = bc.posterior_with_scores(&[0, 1]) {
             prop_assert!(scores[0] >= scores[1], "costlier arm beat cheaper tied arm: {scores:?}");
         }
@@ -195,7 +203,7 @@ proptest! {
         let mut ts = ThompsonSampler::new(vec![0u8, 1u8], vec!["a".into(), "b".into()], seed);
         let bad_ts = BanditStateCodec::encode_document(vec![], &[("alpha", &vec![-5.0, 0.0]), ("beta", &vec![1.0, 1.0])], &[]);
         ts.import_state(&bad_ts).unwrap();
-        prop_assert!(ts.alpha.iter().all(|&a| a.is_finite() && a > 0.0));
+        prop_assert!(ts.alpha().iter().all(|&a| a.is_finite() && a > 0.0));
     }
 
     // 4. AdaEvolve: I_t strictly in [I_min, I_max] and G_t >= 0 finite for ANY finite or non-finite reward stream.
@@ -214,7 +222,7 @@ proptest! {
             prop_assert!(st.accumulated_signal.is_finite() && st.accumulated_signal >= 0.0, "bad G_t={} after r={r}", st.accumulated_signal);
             prop_assert!(intensity.is_finite() && intensity >= imin - 1e-12 && intensity <= imax + 1e-12, "I_t={intensity} outside [{imin},{imax}] after r={r}");
             let _ = ctrl.record_evaluation(IslandId::new(i % 2), r);
-            for cs in &ctrl.states {
+            for cs in ctrl.states() {
                 prop_assert!(!cs.best_score.is_nan(), "controller best_score poisoned to NaN after r={}", r);
                 prop_assert!(cs.accumulated_signal.is_finite() && cs.accumulated_signal >= 0.0);
                 let ci = cs.search_intensity();
@@ -229,16 +237,16 @@ proptest! {
         let mut tree = MctsTree::new(0.5, 0.3, max_depth);
         for (i, q) in vals.into_iter().enumerate() {
             let pid = tree.select_node(1.0 - i as f64 / 30.0);
-            if tree.nodes[pid].depth < max_depth {
+            if tree.nodes()[pid].depth < max_depth {
                 let cid = tree.add_child(pid, CandidateId::new(), "n", q);
                 tree.backpropagate(cid);
             }
         }
-        for node in &tree.nodes {
+        for node in tree.nodes() {
             prop_assert!(node.depth <= max_depth);
             if !node.children.is_empty() {
-                let max_cq = node.children.iter().map(|&c| tree.nodes[c].q).fold(f64::NEG_INFINITY, f64::max);
-                let sum_cv: usize = node.children.iter().map(|&c| tree.nodes[c].visits).sum();
+                let max_cq = node.children.iter().map(|&c| tree.nodes()[c].q).fold(f64::NEG_INFINITY, f64::max);
+                let sum_cv: usize = node.children.iter().map(|&c| tree.nodes()[c].visits).sum();
                 prop_assert!(node.q + 1e-12 >= max_cq, "Q(parent)={} < max_c Q(c)={max_cq}", node.q);
                 prop_assert!(node.visits >= sum_cv, "visits(parent)={} < sum(visits(children))={sum_cv}", node.visits);
             }
@@ -367,7 +375,10 @@ fn inv_eprocess_ville_false_rejection_bound() {
         false_rejects += usize::from(rejected);
     }
     let fpr = false_rejects as f64 / trials as f64;
-    assert!(fpr <= alpha + 0.025, "empirical Ville FPR {fpr:.4} violated alpha={alpha}");
+    assert!(
+        fpr <= alpha + 0.025,
+        "empirical Ville FPR {fpr:.4} violated alpha={alpha}"
+    );
 }
 
 #[test]
@@ -375,8 +386,28 @@ fn inv_ledger_flipping_every_byte_breaks_verify_chain() {
     let tmp = TempDir::new("everybyte");
     let ledger = JsonlLedger::new(&tmp.0);
     let run_id = RunId::from_slug("byte-flip");
-    let e1 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(1), None, "run_created", None, None, serde_json::json!({"msg": "中文🦀", "score": 1.25})).unwrap();
-    let _e2 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(2), Some(&e1.hash), "run_updated", None, None, serde_json::json!({"iteration": 2, "score": 2.5})).unwrap();
+    let e1 = ledger
+        .append_sync(evolve_core::storage::ledger::LedgerAppendRequest {
+            run_id: &run_id,
+            next_seq: evolve_core::model::EventSeq(1),
+            prev_hash: None,
+            kind: "run_created",
+            candidate_id: None,
+            island_id: None,
+            payload: serde_json::json!({"msg": "中文🦀", "score": 1.25}),
+        })
+        .unwrap();
+    let _e2 = ledger
+        .append_sync(evolve_core::storage::ledger::LedgerAppendRequest {
+            run_id: &run_id,
+            next_seq: evolve_core::model::EventSeq(2),
+            prev_hash: Some(&e1.hash),
+            kind: "run_updated",
+            candidate_id: None,
+            island_id: None,
+            payload: serde_json::json!({"iteration": 2, "score": 2.5}),
+        })
+        .unwrap();
     assert!(ledger.verify_chain_sync(&run_id).unwrap());
     let path = ledger.ledger_path(&run_id);
     let orig = fs::read(&path).unwrap();
@@ -390,13 +421,19 @@ fn inv_ledger_flipping_every_byte_breaks_verify_chain() {
         }
     }
     fs::write(&path, &orig).unwrap();
-    assert!(unflagged.is_empty(), "1-byte flips escaped verify_chain: {unflagged:?}");
+    assert!(
+        unflagged.is_empty(),
+        "1-byte flips escaped verify_chain: {unflagged:?}"
+    );
 }
 
 #[test]
 fn inv_handoff_brief_utf8_and_max_bytes_with_multibyte_chinese_emoji() {
     let tmp = TempDir::new("brief");
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let cfg = EvolutionConfig {
             workspace_dir: tmp.0.clone(),
@@ -405,20 +442,29 @@ fn inv_handoff_brief_utf8_and_max_bytes_with_multibyte_chinese_emoji() {
         };
         let handle = evolve_core::EngineHandle::init_run(cfg).await.unwrap();
         let huge = "优化内核🚀🦀".repeat(500);
-        handle.record_insight(InsightSnapshot {
-            iteration: 1,
-            summary: huge.clone(),
-            recommendations: vec![huge.clone(), huge.clone(), huge.clone()],
-            avoid_patterns: vec![huge.clone(), huge.clone(), huge],
-            promising_patterns: Vec::new(),
-            short_term_notes: Vec::new(),
-            long_term_notes: Vec::new(),
-            updated_at: Utc::now(),
-        }).await.unwrap();
+        handle
+            .record_insight(InsightSnapshot {
+                iteration: 1,
+                summary: huge.clone(),
+                recommendations: vec![huge.clone(), huge.clone(), huge.clone()],
+                avoid_patterns: vec![huge.clone(), huge.clone(), huge],
+                promising_patterns: Vec::new(),
+                short_term_notes: Vec::new(),
+                long_term_notes: Vec::new(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
         let brief = handle.handoff_brief().await.unwrap();
         assert!(std::str::from_utf8(brief.as_bytes()).is_ok());
-        assert!(brief.len() <= MAX_HANDOFF_BRIEF_BYTES, "brief len {} > {MAX_HANDOFF_BRIEF_BYTES}", brief.len());
-        let _ = Governor::open_run(tmp.0.join("state"), handle.run_id().clone()).await.unwrap();
+        assert!(
+            brief.len() <= MAX_HANDOFF_BRIEF_BYTES,
+            "brief len {} > {MAX_HANDOFF_BRIEF_BYTES}",
+            brief.len()
+        );
+        let _ = Governor::open_run(tmp.0.join("state"), handle.run_id().clone())
+            .await
+            .unwrap();
     });
 }
 
@@ -427,13 +473,19 @@ fn verify_compliance_rejects_missing_and_regular_file() {
     let tmp = TempDir::new("comp-paths");
     let missing = tmp.0.join("does-not-exist");
     let missing_rep = verify_compliance(&missing);
-    assert!(!missing_rep.ok, "missing path unexpectedly passed: {missing_rep:?}");
+    assert!(
+        !missing_rep.ok,
+        "missing path unexpectedly passed: {missing_rep:?}"
+    );
     assert!(!missing_rep.violations.is_empty());
 
     let regular = tmp.0.join("main.py");
     fs::write(&regular, "def solve(x):\n    return x\n").unwrap();
     let file_rep = verify_compliance(&regular);
-    assert!(!file_rep.ok, "regular file unexpectedly passed: {file_rep:?}");
+    assert!(
+        !file_rep.ok,
+        "regular file unexpectedly passed: {file_rep:?}"
+    );
     assert!(!file_rep.violations.is_empty());
 }
 
@@ -442,8 +494,28 @@ fn ledger_single_pass_replay_rejects_tamper_and_unknown_fields() {
     let tmp = TempDir::new("ledger-replay");
     let ledger = JsonlLedger::new(&tmp.0);
     let run_id = RunId::from_slug("replay-sec");
-    let e1 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(1), None, "run_created", None, None, serde_json::json!({"iteration": 1})).unwrap();
-    let _e2 = ledger.append_sync(&run_id, evolve_core::model::EventSeq(2), Some(&e1.hash), "run_updated", None, None, serde_json::json!({"iteration": 2})).unwrap();
+    let e1 = ledger
+        .append_sync(evolve_core::storage::ledger::LedgerAppendRequest {
+            run_id: &run_id,
+            next_seq: evolve_core::model::EventSeq(1),
+            prev_hash: None,
+            kind: "run_created",
+            candidate_id: None,
+            island_id: None,
+            payload: serde_json::json!({"iteration": 1}),
+        })
+        .unwrap();
+    let _e2 = ledger
+        .append_sync(evolve_core::storage::ledger::LedgerAppendRequest {
+            run_id: &run_id,
+            next_seq: evolve_core::model::EventSeq(2),
+            prev_hash: Some(&e1.hash),
+            kind: "run_updated",
+            candidate_id: None,
+            island_id: None,
+            payload: serde_json::json!({"iteration": 2}),
+        })
+        .unwrap();
     let clean = ledger.replay(&run_id).expect("clean replay");
     assert_eq!(clean.event_count, 2);
     assert_eq!(clean.last_seq, Some(evolve_core::model::EventSeq(2)));
@@ -451,16 +523,32 @@ fn ledger_single_pass_replay_rejects_tamper_and_unknown_fields() {
 
     let path = ledger.ledger_path(&run_id);
     let orig = fs::read_to_string(&path).unwrap();
+    let flipped_last = if e1.hash.ends_with('0') { '1' } else { '0' };
     let tampered_cases = [
-        ("unknown key", orig.replacen("\"candidate_id\"", "\"bandidate_id\"", 1)),
-        ("payload tamper", orig.replacen("\"iteration\":1", "\"iteration\":9", 1)),
-        ("hash tamper", orig.replacen(&e1.hash, &format!("{}0", &e1.hash[..63]), 1)),
-        ("oversized hash", orig.replacen(&e1.hash, &"a".repeat(512), 1)),
+        (
+            "unknown key",
+            orig.replacen("\"candidate_id\"", "\"bandidate_id\"", 1),
+        ),
+        (
+            "payload tamper",
+            orig.replacen("\"iteration\":1", "\"iteration\":9", 1),
+        ),
+        (
+            "hash tamper",
+            orig.replacen(&e1.hash, &format!("{}{flipped_last}", &e1.hash[..63]), 1),
+        ),
+        (
+            "oversized hash",
+            orig.replacen(&e1.hash, &"a".repeat(512), 1),
+        ),
     ];
     for (label, bad) in tampered_cases {
         assert_ne!(bad, orig, "tamper case {label} failed to mutate ledger");
         fs::write(&path, bad).unwrap();
-        assert!(ledger.replay(&run_id).is_err(), "single-pass replay accepted {label}");
+        assert!(
+            ledger.replay(&run_id).is_err(),
+            "single-pass replay accepted {label}"
+        );
     }
     fs::write(&path, orig).unwrap();
 }
@@ -477,7 +565,10 @@ fn evolve_block_marker_strict_vs_comment_substring() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].content, "x = 1");
     assert!(has_evolve_blocks(real));
-    assert!(!immutable_regions_identical(real, "# changed\n# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\n"));
+    assert!(!immutable_regions_identical(
+        real,
+        "# changed\n# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\n"
+    ));
 }
 
 proptest! {
@@ -496,8 +587,8 @@ proptest! {
         use evolve_core::storage::ledger::event_kinds;
 
         let mut sched = ParadigmScheduler::new();
-        sched.pivot_cadence = 6;
-        sched.stagnation_window = 6;
+        sched.set_pivot_cadence(6);
+        sched.set_stagnation_window(6);
         let phases = BTreeMap::from([("compile_load_ms".to_owned(), 25.0), ("solve_ms".to_owned(), 75.0)]);
         sched.observe_eval(Some(SearchMode::Diagnose), None, Some(1.0), true, true);
         let mut cur = 1.0;
@@ -507,8 +598,8 @@ proptest! {
             cur = next;
         }
         // Micro-tweaks never reset evals_since_pivot or evals_since_meaningful_gain.
-        prop_assert!(sched.evals_since_pivot >= 6);
-        prop_assert_eq!(sched.evals_since_meaningful_gain, tweak_count as u64);
+        prop_assert!(sched.evals_since_pivot() >= 6);
+        prop_assert_eq!(sched.evals_since_meaningful_gain(), tweak_count as u64);
         prop_assert_eq!(
             sched.select_mode(Some(cur), true, &phases, None, None).mode,
             SearchMode::ArchitecturalPivot
@@ -572,6 +663,12 @@ proptest! {
                 entrypoint_path: None,
                 paradigm: Some("baseline".to_owned()),
                 search_mode: Some(SearchMode::Diagnose),
+                ticket_id: None,
+                branch_index: None,
+                mcts_node_id: None,
+                tpe_trial_id: None,
+                tokens_used: None,
+                require_structural_change: false,
                 metadata: BTreeMap::new(),
             };
             let parent_rep = EvalReport {
@@ -609,6 +706,12 @@ proptest! {
                 entrypoint_path: None,
                 paradigm: Some("literal_tweak".to_owned()),
                 search_mode: Some(SearchMode::ArchitecturalPivot),
+                ticket_id: None,
+                branch_index: None,
+                mcts_node_id: None,
+                tpe_trial_id: None,
+                tokens_used: None,
+                require_structural_change: false,
                 metadata: BTreeMap::new(),
             };
             let rejected = handle.evaluate_and_commit(lit_only.clone(), None).await.unwrap();

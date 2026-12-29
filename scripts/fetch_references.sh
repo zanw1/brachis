@@ -19,6 +19,7 @@ REPOS=(
   "openevolve-mcp|https://github.com/debe/openevolve-mcp.git"
   "autoresearch|https://github.com/karpathy/autoresearch.git"
   "autoresearch-skill|https://github.com/uditgoenka/autoresearch.git"
+  "dream-rsi|https://github.com/google-research/dream-rsi.git"
 )
 
 TMP_STATUS_DIR="$(mktemp -d)"

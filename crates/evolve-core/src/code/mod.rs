@@ -8,7 +8,7 @@ pub mod params;
 
 pub use blocks::{
     EvolveBlock, MarkerKind, enforce_evolve_blocks, evolve_marker, has_evolve_blocks,
-    parse_evolve_blocks,
+    immutable_regions_identical, parse_evolve_blocks,
 };
 pub use diff::{
     DiffBlock, apply_diff, apply_diff_blocks, code_sha256, diff_stats, extract_code_language,
@@ -16,13 +16,15 @@ pub use diff::{
     split_diffs_by_target, unified_diff,
 };
 pub use merge::{
-    MergeResult, MergeTracker, MergeTriplet, ModularCandidate, find_common_ancestors,
-    has_desirable_predictors, merge_evolve_blocks, merge_three_way_modules,
+    FileMergeMember, MergeResult, MergeTracker, MergeTriplet, ModularCandidate, SourceMergeMember,
+    find_common_ancestors, has_desirable_predictors, merge_candidate_files, merge_evolve_blocks,
+    merge_source_sections, merge_three_way_modules, split_top_level_sections,
 };
 pub use novelty::{
     LocalNoveltyChecker, LocalNoveltyReport, MinHashSignature, NoveltyIndex, NoveltyPolicy,
-    cosine_similarity, exact_shingle_jaccard, levenshtein_distance, normalized_edit_similarity,
-    policy_for_operator,
+    canonical_candidate_text, cosine_similarity, detect_new_versioned_symbols,
+    exact_shingle_jaccard, is_literal_only_diff, levenshtein_distance, normalized_edit_similarity,
+    policy_for_operator, structural_change_ratio, weighted_structural_change_ratio,
 };
 pub use params::{
     ParamBinding, ParamCondition, ParamSchema, extract_current_param_values, parse_evolve_params,

@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+gp-ego = ["evolve-core/gp-ego"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

@@ -3,31 +3,55 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use evolve_core::config::{Preset, SandboxMode};
+use evolve_core::config::{BaselineMode, Preset, SandboxMode};
+use evolve_core::dream::BranchOrigin;
 use evolve_core::model::{EvalTier, ParadigmStatus, SearchMode};
 use rmcp::model::{ContentBlock, JsonObject, Resource};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+/// Maximum serialized size in bytes accepted for `evolve_commit` artifacts.
 pub const ARTIFACT_SIZE_CAP_BYTES: usize = 32 * 1024;
-pub const MAX_ERROR_EXCERPT_CHARS: usize = 800;
+/// Maximum character length for inline error excerpts returned by tools.
+pub const MAX_ERROR_EXCERPT_CHARS: usize = 700;
+/// Maximum UTF-8 byte length for Fork-and-Flush handoff briefs.
 pub const MAX_HANDOFF_BRIEF_BYTES: usize = evolve_core::governor::MAX_HANDOFF_BRIEF_BYTES;
+/// Maximum inline source/artifact byte length returned by compatibility tools before truncation.
 pub const COMPAT_INLINE_CODE_CAP_BYTES: usize = 4096;
+/// Default maximum staged candidate size (256 KiB) for `evolve_run_init`.
 pub const DEFAULT_MCP_MAX_CODE_LENGTH: usize = 262_144;
+/// Maximum number of recent failure summaries included in `evolve_next_task`.
 pub const MAX_RECENT_FAILURES: usize = 5;
+/// Maximum number of inspiration metadata entries included in `evolve_next_task`.
 pub const MAX_INSPIRATIONS: usize = 2;
+/// Maximum number of profiler hotspot summaries surfaced inline.
 pub const MAX_HOTSPOTS: usize = 3;
+/// Maximum number of Amdahl phase bottlenecks surfaced inline.
 pub const MAX_BOTTLENECKS: usize = 3;
+/// Maximum number of refuted/abandoned paradigm entries surfaced inline.
 pub const MAX_DEAD_ENDS: usize = 5;
+/// Maximum number of scalar metrics echoed inline in `EvaluateOutput`.
 pub const MAX_EVAL_SCALARS: usize = 8;
 
 const FORBIDDEN_SECRET_KEYS: &[&str] = &[
-    "api_key", "apikey", "access_token", "auth_token", "authorization", "bearer",
-    "client_secret", "credential", "credentials", "password", "private_key", "secret", "secret_key",
+    "api_key",
+    "apikey",
+    "access_token",
+    "auth_token",
+    "authorization",
+    "bearer",
+    "client_secret",
+    "credential",
+    "credentials",
+    "password",
+    "private_key",
+    "secret",
+    "secret_key",
 ];
 
 /// Generates an `Arc<JsonObject>` JSON Schema 2020-12 object via `schemars 1.2`.
+#[must_use]
 pub fn schema_for_object<T: JsonSchema>() -> Arc<JsonObject> {
     match serde_json::to_value(schemars::schema_for!(T)) {
         Ok(Value::Object(map)) => Arc::new(map),
@@ -36,52 +60,132 @@ pub fn schema_for_object<T: JsonSchema>() -> Arc<JsonObject> {
 }
 
 /// Builds a typed MCP `resource_link` content block referencing an `evolve://` URI.
-pub fn make_resource_link(uri: impl Into<String>, name: impl Into<String>, description: impl Into<String>, mime_type: impl Into<String>) -> ContentBlock {
-    ContentBlock::resource_link(Resource::new(uri, name).with_description(description).with_mime_type(mime_type))
+#[must_use]
+pub fn make_resource_link(
+    uri: impl Into<String>,
+    name: impl Into<String>,
+    description: impl Into<String>,
+    mime_type: impl Into<String>,
+) -> ContentBlock {
+    ContentBlock::resource_link(
+        Resource::new(uri, name)
+            .with_description(description)
+            .with_mime_type(mime_type),
+    )
 }
 
 /// Truncates `text` to at most `max_chars` Unicode scalar values with a concise suffix.
+#[must_use]
 pub fn compact_excerpt(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars { return text.to_owned(); }
-    let end = text.char_indices().nth(max_chars.saturating_sub(14)).map_or(text.len(), |(i, _)| i);
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let end = text
+        .char_indices()
+        .nth(max_chars.saturating_sub(14))
+        .map_or(text.len(), |(i, _)| i);
     format!("{}...[truncated]", &text[..end])
 }
 
 /// Truncates `text` to at most `max_bytes` UTF-8 bytes on a char boundary.
+#[must_use]
 pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes { return (text.to_owned(), false); }
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
     let marker = "\n...[truncated]";
     let mut cut = max_bytes.saturating_sub(marker.len()).min(text.len());
-    while cut > 0 && !text.is_char_boundary(cut) { cut -= 1; }
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
     (format!("{}{marker}", &text[..cut]), true)
 }
 
 /// Conservative token estimate (`ceil(bytes / 4)`) used for budget verification.
-pub fn estimate_tokens(text: &str) -> usize { text.len().div_ceil(4) }
+#[must_use]
+pub fn estimate_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
 
 /// Rejects JSON objects containing credential or API key field names (zero-secret policy).
+/// Scans string values for well-known leaked API key / bearer token prefixes.
+fn contains_secret_token_literal(text: &str) -> bool {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("github_pat_", 24),
+        ("AKIA", 20),
+        ("AIza", 24),
+        ("xoxb-", 20),
+    ];
+    for &(prefix, min_len) in PREFIXES {
+        let mut rest = text;
+        while let Some(pos) = rest.find(prefix) {
+            let candidate = &rest[pos..];
+            let token_len = candidate
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .count();
+            if token_len >= min_len {
+                return true;
+            }
+            rest = &candidate[prefix.len()..];
+        }
+    }
+    false
+}
+
+/// Recursively rejects forbidden secret/credential keys and embedded API token literals (S14).
 pub fn reject_secret_keys(value: &Value) -> Result<(), String> {
     match value {
         Value::Object(map) => map.iter().try_for_each(|(k, v)| {
             let norm = k.to_ascii_lowercase().replace('-', "_");
-            if FORBIDDEN_SECRET_KEYS.iter().any(|bad| norm == *bad || norm.ends_with(&format!("_{bad}"))) {
-                return Err(format!("Refusing credential/secret field {k:?} in MCP parameters (zero-secret policy)"));
+            if FORBIDDEN_SECRET_KEYS
+                .iter()
+                .any(|bad| norm == *bad || norm.ends_with(&format!("_{bad}")))
+            {
+                return Err(format!(
+                    "Refusing credential/secret field {k:?} in MCP parameters (zero-secret policy)"
+                ));
             }
             reject_secret_keys(v)
         }),
         Value::Array(items) => items.iter().try_for_each(reject_secret_keys),
+        Value::String(s) if contains_secret_token_literal(s) => Err(
+            "Refusing embedded API key/token literal in MCP parameters (zero-secret policy)"
+                .to_owned(),
+        ),
         _ => Ok(()),
     }
 }
 
-/// Rejects path traversal segments (`..`) and absolute paths, returning a normalized relative path.
+/// Rejects path traversal segments (`..`), NUL bytes, empty/`.` paths, and absolute paths,
+/// returning a normalized workspace-relative path.
 pub fn sanitize_relative_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().replace('\\', "/");
-    if trimmed.is_empty() { return Err("path must not be empty".to_owned()); }
+    if trimmed.is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    if trimmed.contains('\0') {
+        return Err(format!("NUL byte rejected in path {raw:?}"));
+    }
     let mut s = trimmed.as_str();
-    while let Some(rest) = s.strip_prefix("./") { s = rest; }
-    if s.starts_with('/') { return Err(format!("absolute path {raw:?} is not allowed; pass workspace-relative path")); }
-    if s.split('/').any(|seg| seg == "..") { return Err(format!("path traversal '..' rejected in {raw:?}")); }
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let s = s.trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        return Err(format!("path {raw:?} must reference a workspace file"));
+    }
+    if s.starts_with('/') {
+        return Err(format!(
+            "absolute path {raw:?} is not allowed; pass workspace-relative path"
+        ));
+    }
+    if s.split('/').any(|seg| seg == "..") {
+        return Err(format!("path traversal '..' rejected in {raw:?}"));
+    }
     Ok(s.to_owned())
 }
 
@@ -94,7 +198,9 @@ where
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
         Some(Value::Number(n)) => Ok(Some(n.to_string())),
-        Some(other) => Err(serde::de::Error::custom(format!("expected string or integer id, got {other}"))),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string or integer id, got {other}"
+        ))),
     }
 }
 
@@ -114,15 +220,27 @@ where
             .parse::<u64>()
             .map(Some)
             .map_err(|_| serde::de::Error::custom(format!("invalid integer string {s:?}"))),
-        Some(other) => Err(serde::de::Error::custom(format!("expected integer trial id, got {other}"))),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected integer trial id, got {other}"
+        ))),
     }
 }
 
-const fn default_page_limit() -> usize { 5 }
-const fn default_five() -> usize { 5 }
-const fn default_three() -> usize { 3 }
-const fn default_true() -> bool { true }
-fn default_python() -> String { "python".to_owned() }
+const fn default_page_limit() -> usize {
+    5
+}
+const fn default_five() -> usize {
+    5
+}
+const fn default_three() -> usize {
+    3
+}
+const fn default_true() -> bool {
+    true
+}
+fn default_python() -> String {
+    "python".to_owned()
+}
 
 /// Strong schema enum covering all 12 built-in evolutionary presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -154,6 +272,7 @@ pub enum PresetArg {
 
 impl PresetArg {
     /// Converts this schema enum into `evolve_core::config::Preset`.
+    #[must_use]
     pub const fn into_preset(self) -> Preset {
         match self {
             Self::Hybrid => Preset::Hybrid,
@@ -184,6 +303,7 @@ pub enum SandboxModeArg {
 
 impl SandboxModeArg {
     /// Converts this schema enum into `evolve_core::config::SandboxMode`.
+    #[must_use]
     pub const fn into_core(self) -> SandboxMode {
         match self {
             Self::Local => SandboxMode::Local,
@@ -206,6 +326,7 @@ pub enum TierArg {
 
 impl TierArg {
     /// Maps the MCP tier onto `evolve_core::model::EvalTier` (`medium` executes full stages).
+    #[must_use]
     pub const fn into_eval_tier(self) -> EvalTier {
         match self {
             Self::Fast => EvalTier::Fast,
@@ -227,6 +348,7 @@ pub enum SearchModeArg {
 
 impl SearchModeArg {
     /// Converts this schema enum into `evolve_core::model::SearchMode`.
+    #[must_use]
     pub const fn into_core(self) -> SearchMode {
         match self {
             Self::Diagnose => SearchMode::Diagnose,
@@ -238,6 +360,7 @@ impl SearchModeArg {
     }
 
     /// Converts from `evolve_core::model::SearchMode`.
+    #[must_use]
     pub const fn from_core(mode: SearchMode) -> Self {
         match mode {
             SearchMode::Diagnose => Self::Diagnose,
@@ -270,12 +393,76 @@ pub enum ParadigmStatusArg {
 
 impl ParadigmStatusArg {
     /// Converts this schema enum into `evolve_core::model::ParadigmStatus`.
+    #[must_use]
     pub const fn into_core(self) -> ParadigmStatus {
         match self {
             Self::Proposed => ParadigmStatus::Proposed,
             Self::Won => ParadigmStatus::Won,
             Self::Refuted => ParadigmStatus::Refuted,
             Self::Abandoned => ParadigmStatus::Abandoned,
+        }
+    }
+}
+
+/// Strong schema enum selecting a Dream-RSI branch origin (`new`, `underexplored`, `combination`, `repair`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchOriginArg {
+    #[default]
+    New,
+    Underexplored,
+    Combination,
+    Repair,
+}
+
+impl BranchOriginArg {
+    /// Converts this schema enum into `evolve_core::dream::BranchOrigin`.
+    #[must_use]
+    pub const fn into_core(self) -> BranchOrigin {
+        match self {
+            Self::New => BranchOrigin::New,
+            Self::Underexplored => BranchOrigin::Underexplored,
+            Self::Combination => BranchOrigin::Combination,
+            Self::Repair => BranchOrigin::Repair,
+        }
+    }
+
+    /// Converts from `evolve_core::dream::BranchOrigin`.
+    #[must_use]
+    pub const fn from_core(origin: BranchOrigin) -> Self {
+        match origin {
+            BranchOrigin::New => Self::New,
+            BranchOrigin::Underexplored => Self::Underexplored,
+            BranchOrigin::Combination => Self::Combination,
+            BranchOrigin::Repair => Self::Repair,
+        }
+    }
+}
+
+/// Strong schema enum selecting branch baseline mode (`clean_with_champion_history` vs `ratchet_champion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineModeArg {
+    CleanWithChampionHistory,
+    RatchetChampion,
+}
+
+impl BaselineModeArg {
+    /// Converts this schema enum into `evolve_core::config::BaselineMode`.
+    #[must_use]
+    pub const fn into_core(self) -> BaselineMode {
+        match self {
+            Self::CleanWithChampionHistory => BaselineMode::CleanWithChampionHistory,
+            Self::RatchetChampion => BaselineMode::RatchetChampion,
+        }
+    }
+
+    /// Converts from `evolve_core::config::BaselineMode`.
+    #[must_use]
+    pub const fn from_core(mode: BaselineMode) -> Self {
+        match mode {
+            BaselineMode::CleanWithChampionHistory => Self::CleanWithChampionHistory,
+            BaselineMode::RatchetChampion => Self::RatchetChampion,
         }
     }
 }
@@ -291,6 +478,7 @@ macro_rules! dto {
 }
 
 dto! {
+    /// Compact metadata summary for one archived candidate program with `evolve://` source URI.
     pub struct ProgramMeta {
         pub id: String, pub parent_id: Option<String>, pub island_id: usize, pub generation: u64,
         pub score: Option<f64>, pub status: String,
@@ -298,24 +486,37 @@ dto! {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub metrics: BTreeMap<String, f64>,
         pub source_uri: String,
     }
+    /// Profiler hotspot entry summarizing CPU time concentrated in a function.
     pub struct HotspotSummary { pub function: String, pub location: String, pub pct_time: f64 }
+    /// Amdahl phase bottleneck summary highlighting time share and compile-tax status.
     pub struct BottleneckSummary {
         pub name: String,
         pub ms: f64,
         pub pct: f64,
         pub is_compile_tax: bool,
     }
+    /// Refuted or abandoned paradigm summary injected to prevent repeating dead ends.
     pub struct DeadEndSummary {
         pub paradigm: String,
         pub status: String,
         pub reason: String,
     }
+    /// Dream-RSI direction recommendation returned inside `evolve_next_task`.
+    pub struct DreamCandidateSummary {
+        pub id: String,
+        pub origin: BranchOriginArg,
+        pub priority: f64,
+        pub instruction: String,
+        pub reason: String,
+    }
+    /// Disjoint per-task specialist pair eligible for `MergeSpecialists` recombination.
     pub struct SpecialistPairSummary {
         pub primary_id: String,
         pub secondary_id: String,
         pub primary_wins: Vec<String>,
         pub secondary_wins: Vec<String>,
     }
+    /// ReEvo better-vs-worse contrast pair referencing full sources via `evolve://` URIs.
     pub struct ContrastPairSummary {
         pub better_id: String,
         pub worse_id: String,
@@ -323,6 +524,7 @@ dto! {
         pub better_source_uri: String,
         pub worse_source_uri: String,
     }
+    /// Compact summary of a recent failed or rejected candidate evaluation.
     pub struct FailureSummary {
         pub id: String,
         pub status: String,
@@ -332,8 +534,10 @@ dto! {
         pub error_excerpt: String,
         pub log_uri: String,
     }
+    /// Constant-tuner hyperparameter trial suggestion bundled with a task ticket.
     pub struct TpeSuggestion { pub trial_id: u64, pub params: BTreeMap<String, Value>, pub algorithm: String }
 
+    /// Input parameters for `evolve_run_init`.
     pub struct RunInitParams {
         pub workspace_dir: String,
         #[serde(default)] pub run_name: Option<String>,
@@ -361,19 +565,30 @@ dto! {
         #[serde(default)] pub parent_strategy: Option<String>,
         #[serde(default)] pub lexicase_cases: Vec<String>,
         #[serde(default)] pub pivot_cadence: Option<u64>,
+        #[serde(default)] pub branch_width: Option<usize>,
+        #[serde(default)] pub refine_steps: Option<usize>,
+        #[serde(default)] pub baseline_mode: Option<BaselineModeArg>,
+        #[serde(default)] pub use_shared_trace_pool: Option<bool>,
+        #[serde(default)] pub shared_trace_pool_dir: Option<String>,
     }
+    /// Output returned by `evolve_run_init` summarizing the initialized run and optional seed.
     pub struct RunInitOutput {
         pub run_id: String, pub preset: String, pub sandbox_mode: String, pub num_islands: usize,
         pub feature_dimensions: Vec<String>, pub seed_id: Option<String>,
         pub seed_evaluated: bool, pub summary_uri: String, pub workspace_modified: bool,
     }
+    /// Input parameters for `evolve_next_task`.
     pub struct NextTaskParams {
         #[serde(alias = "session_id")] pub run_id: String,
         #[serde(default)] pub island_id: Option<usize>,
         #[serde(default)] pub include_tpe: bool,
     }
+    /// Compact Reference-over-Value task ticket returned by `evolve_next_task`.
     pub struct NextTaskOutput {
-        pub run_id: String, pub iteration: u64, pub island_id: usize, pub variation_op: String,
+        pub ticket_id: String,
+        pub run_id: String, pub iteration: u64, pub island_id: usize,
+        #[serde(skip_serializing_if = "Option::is_none")] pub branch_index: Option<usize>,
+        pub variation_op: String,
         pub recommended_tier: String,
         pub search_mode: SearchModeArg,
         pub mode_directive: String,
@@ -382,6 +597,7 @@ dto! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub bottleneck_attribution: Vec<BottleneckSummary>,
         #[serde(skip_serializing_if = "Option::is_none")] pub compile_tax_pct: Option<f64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub dead_ends: Vec<DeadEndSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub dream_candidates: Vec<DreamCandidateSummary>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub specialist_pairs: Vec<SpecialistPairSummary>,
         #[serde(skip_serializing_if = "Option::is_none")] pub contrast_pair: Option<ContrastPairSummary>,
         #[serde(skip_serializing_if = "Option::is_none")] pub mcts_node_id: Option<String>,
@@ -393,10 +609,14 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] pub insight_excerpt: Option<String>,
         pub workspace_modified: bool,
     }
+    /// Input parameters for `evolve_evaluate`.
     pub struct EvaluateParams {
         #[serde(alias = "session_id")] pub run_id: String,
         pub candidate_paths: Vec<String>,
         #[serde(default)] pub parent_id: Option<String>,
+        #[serde(default)] pub secondary_parent_ids: Vec<String>,
+        #[serde(default)] pub ticket_id: Option<String>,
+        #[serde(default)] pub branch_index: Option<usize>,
         pub hypothesis: String,
         #[serde(default)] pub tier: Option<TierArg>,
         #[serde(default)] pub island_id: Option<usize>,
@@ -408,8 +628,13 @@ dto! {
         #[serde(default)] pub thought: Option<String>,
         #[serde(default, deserialize_with = "deserialize_opt_u64")] pub tpe_trial_id: Option<u64>,
     }
+    /// Structured 3-layer acceptance, score, and resource-URI summary returned by `evolve_evaluate`.
     pub struct EvaluateOutput {
         pub run_id: String, pub candidate_id: String, pub status: String, pub accepted: bool, pub is_new_best: bool,
+        pub acceptance_state: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub valid_measurement: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub stepping_stone: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub champion_promoted: bool,
         #[serde(skip_serializing_if = "Option::is_none")] pub score: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")] pub delta_vs_parent: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")] pub delta_vs_best: Option<f64>,
@@ -424,14 +649,18 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] pub error_excerpt: Option<String>,
         pub diff_uri: String, pub profile_uri: String, pub log_uri: String, pub artifacts_uri: String,
     }
+    /// Immediate receipt returned when `evolve_evaluate` is invoked with `async_mode = true`.
     pub struct EvaluateQueuedOutput { pub run_id: String, pub job_id: String, pub status: String, pub poll_tool: String }
+    /// Input parameters for `evolve_eval_poll`.
     pub struct EvalPollParams { pub job_id: String, #[serde(default)] pub cancel: bool }
+    /// Status and optional completed result returned by `evolve_eval_poll`.
     pub struct EvalPollOutput {
         pub job_id: String, pub status: String,
         #[serde(skip_serializing_if = "Option::is_none")] pub message: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")] pub result: Option<EvaluateOutput>,
         #[serde(skip_serializing_if = "Option::is_none")] pub error_excerpt: Option<String>,
     }
+    /// Input parameters for `evolve_record_insight`.
     pub struct RecordInsightParams {
         #[serde(alias = "session_id")] pub run_id: String,
         #[serde(default)] pub summary: Option<String>,
@@ -451,6 +680,7 @@ dto! {
         #[serde(default)] pub failure_reason: Option<String>,
         #[serde(default)] pub evidence_summary: Option<String>,
     }
+    /// Output returned by `evolve_record_insight` confirming insight and dead-end persistence.
     pub struct RecordInsightOutput {
         pub run_id: String,
         pub insight_recorded: bool,
@@ -459,6 +689,7 @@ dto! {
         pub dead_end_count: usize,
         pub summary_uri: String,
     }
+    /// Input parameters for `evolve_probe` (4-phase decompose, A/B timing, or evidence recording).
     pub struct ProbeParams {
         #[serde(alias = "session_id")] pub run_id: String,
         pub mode: ProbeModeArg,
@@ -479,14 +710,20 @@ dto! {
         #[serde(default)] pub baseline_score: Option<f64>,
         #[serde(default)] pub achieved_score: Option<f64>,
     }
+    /// Serialized 4-phase Python compile/load-tax decomposition report.
     pub struct DecomposeReportDto {
         pub null_entry_ms: f64,
         pub imports_only_ms: f64,
         pub compile_load_ms: f64,
         pub full_solve_ms: f64,
+        pub imports_delta_ms: f64,
+        pub compile_delta_ms: f64,
+        pub solve_net_ms: f64,
         pub compile_tax_pct: f64,
+        pub valid: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub notes: Vec<String>,
     }
+    /// Paired A/B CPU timing comparison and Welch/Mann-Whitney significance statistics.
     pub struct AbBenchStats {
         pub target_mean_ms: f64,
         pub compare_mean_ms: f64,
@@ -501,6 +738,7 @@ dto! {
         pub target_samples_ms: Vec<f64>,
         pub compare_samples_ms: Vec<f64>,
     }
+    /// Output returned by `evolve_probe` without mutating the candidate archive.
     pub struct ProbeOutput {
         pub run_id: String,
         pub mode: ProbeModeArg,
@@ -511,12 +749,14 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] pub paradigm_attempt_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub notes: Vec<String>,
     }
+    /// Input parameters for `evolve_tpe_suggest`.
     pub struct TpeSuggestParams {
         #[serde(alias = "session_id")] pub run_id: String,
         #[serde(default)] pub source_path: Option<String>,
         #[serde(default)] pub algorithm: Option<String>,
         #[serde(default)] pub params: Option<Vec<TpeParamInput>>,
     }
+    /// Inline hyperparameter dimension specification passed to `evolve_tpe_suggest`.
     pub struct TpeParamInput {
         pub name: String, pub kind: String,
         #[serde(default)] pub low: Option<f64>,
@@ -524,11 +764,14 @@ dto! {
         #[serde(default)] pub log_scale: bool,
         #[serde(default)] pub choices: Vec<String>,
     }
+    /// Next hyperparameter trial suggestion returned by `evolve_tpe_suggest`.
     pub struct TpeSuggestOutput {
         pub run_id: String, pub trial_id: u64, pub algorithm: String,
         pub params: BTreeMap<String, Value>, pub note: String,
     }
+    /// Input parameters for `evolve_status` and `evolve_handoff_brief`.
     pub struct StatusParams { #[serde(alias = "session_id")] pub run_id: String }
+    /// Compact progress and island-population status returned by `evolve_status`.
     pub struct StatusOutput {
         pub session_id: String, pub run_id: String, pub name: String, pub iteration: u64, pub num_programs: usize,
         pub current_island: usize, pub island_generations: Vec<u64>, pub island_sizes: Vec<usize>,
@@ -537,23 +780,103 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] pub best: Option<ProgramMeta>,
         pub summary_uri: String,
     }
+    /// Paginated search filter input for `evolve_search_archive`.
     pub struct SearchArchiveParams {
         #[serde(alias = "session_id")] pub run_id: String,
         #[serde(default)] pub island_id: Option<usize>,
         #[serde(default)] pub status: Option<String>,
+        #[serde(default)] pub accepted_only: Option<bool>,
         #[serde(default)] pub min_score: Option<f64>,
         #[serde(default)] pub text_contains: Option<String>,
         #[serde(default = "default_page_limit")] pub limit: usize,
         #[serde(default)] pub offset: usize,
     }
+    /// Paginated archive search results returned by `evolve_search_archive`.
     pub struct SearchArchiveOutput {
         pub run_id: String, pub total: usize, pub offset: usize, pub limit: usize,
         pub items: Vec<ProgramMeta>,
         #[serde(skip_serializing_if = "Option::is_none")] pub next_offset: Option<usize>,
     }
+    /// Compact markdown resume brief (<=2.5 KB) returned by `evolve_handoff_brief`.
     pub struct HandoffBriefOutput { pub run_id: String, pub byte_len: usize, pub brief: String, pub summary_uri: String }
 
+    // --- Dream-RSI & Multi-Branch Worktree DTOs ---
+    /// Input parameters for `evolve_checkout_branch`.
+    pub struct CheckoutBranchParams {
+        #[serde(alias = "session_id")] pub run_id: String,
+        pub branch_index: usize,
+        #[serde(default)] pub island_id: Option<usize>,
+        #[serde(default)] pub origin: BranchOriginArg,
+        #[serde(default)] pub direction_id: Option<String>,
+        #[serde(default)] pub baseline_mode: Option<BaselineModeArg>,
+        #[serde(default)] pub parent_candidate_id: Option<String>,
+        #[serde(default)] pub reset_to_base: bool,
+    }
+    /// Materialized branch worktree path and incubation state returned by `evolve_checkout_branch`.
+    pub struct CheckoutBranchOutput {
+        pub run_id: String,
+        pub branch_index: usize,
+        pub island_id: usize,
+        pub origin: BranchOriginArg,
+        #[serde(skip_serializing_if = "Option::is_none")] pub direction_id: Option<String>,
+        pub baseline_mode: BaselineModeArg,
+        #[serde(skip_serializing_if = "Option::is_none")] pub base_candidate_id: Option<String>,
+        pub worktree_path: String,
+        pub refine_step: usize,
+        pub max_refine_steps: usize,
+        pub status: String,
+    }
+    /// Candidate strategy policy payload accepted by Dream-RSI replay and promotion tools.
+    pub struct DreamPolicyInput {
+        pub id: String,
+        #[serde(default)] pub name: Option<String>,
+        #[serde(default)] pub exploration_coeff: Option<f64>,
+        #[serde(default)] pub rhai_script: Option<String>,
+        #[serde(default)] pub operator_weights: BTreeMap<String, f64>,
+        #[serde(default)] pub parameters: BTreeMap<String, f64>,
+    }
+    /// Input parameters for `evolve_dream_replay`.
+    pub struct DreamReplayParams {
+        #[serde(alias = "session_id")] pub run_id: String,
+        pub policy: DreamPolicyInput,
+        #[serde(default)] pub include_shared_pool: bool,
+        #[serde(default)] pub archive_current_trace: bool,
+    }
+    /// Offline 5-point beta-sweep comparison output returned by `evolve_dream_replay`.
+    pub struct DreamReplayOutput {
+        pub run_id: String,
+        pub candidate_policy_id: String,
+        pub incumbent_policy_id: String,
+        pub candidate_reward: f64,
+        pub incumbent_reward: f64,
+        pub reward_delta: f64,
+        pub candidate_mean_auc: f64,
+        pub candidate_parallel_penalty: f64,
+        pub n_traces_scored: usize,
+        pub should_promote: bool,
+        pub reason: String,
+    }
+    /// Input parameters for `evolve_promote_policy`.
+    pub struct PromotePolicyParams {
+        #[serde(alias = "session_id")] pub run_id: String,
+        pub policy: DreamPolicyInput,
+        #[serde(default)] pub include_shared_pool: bool,
+        #[serde(default)] pub force: bool,
+    }
+    /// Promotion decision and replay delta returned by `evolve_promote_policy`.
+    pub struct PromotePolicyOutput {
+        pub run_id: String,
+        pub policy_id: String,
+        pub promoted: bool,
+        pub candidate_reward: f64,
+        pub incumbent_reward: f64,
+        pub reward_delta: f64,
+        pub n_traces_scored: usize,
+        pub reason: String,
+    }
+
     // --- OpenEvolve-MCP compatibility DTOs ---
+    /// Compatibility input parameters for `evolve_init`.
     pub struct CompatInitParams {
         pub initial_program_path: String, pub feature_dimensions: Vec<String>,
         #[serde(default)] pub output_dir: Option<String>,
@@ -563,10 +886,12 @@ dto! {
         #[serde(default = "default_python")] pub language: String,
         #[serde(default)] pub seed_metrics: Option<BTreeMap<String, f64>>,
     }
+    /// Compatibility output returned by `evolve_init`.
     pub struct CompatInitOutput {
         pub session_id: String, pub name: String, pub iteration: u64,
         pub num_islands: usize, pub feature_dimensions: Vec<String>, pub output_dir: String,
     }
+    /// Compatibility input parameters for `evolve_propose`.
     pub struct CompatProposeParams {
         pub session_id: String,
         #[serde(default)] pub island_idx: Option<usize>,
@@ -574,6 +899,7 @@ dto! {
         #[serde(default = "default_three")] pub num_top_programs: usize,
         #[serde(default)] pub include_rendered_prompt: bool,
     }
+    /// Compatibility program view with truncated inline code and full `evolve://` source URI.
     pub struct CompatProgramView {
         pub id: String,
         #[serde(skip_serializing_if = "Option::is_none")] pub code: Option<String>,
@@ -581,11 +907,13 @@ dto! {
         pub parent_id: Option<String>, pub iteration_found: u64, pub changes_description: String,
         pub language: String, pub source_uri: String,
     }
+    /// Compatibility proposal bundle returned by `evolve_propose`.
     pub struct CompatProposeOutput {
         pub session_id: String, pub iteration: u64, pub island_idx: usize, pub current_island_generation: u64,
         pub parent: CompatProgramView, pub inspirations: Vec<CompatProgramView>, pub top_programs: Vec<ProgramMeta>,
         pub current_best: Option<ProgramMeta>, pub feature_dimensions: Vec<String>, pub rendered_prompt: Option<String>,
     }
+    /// Compatibility input parameters for `evolve_commit`.
     pub struct CompatCommitParams {
         pub session_id: String, pub parent_id: String, pub child_code: String,
         pub metrics: BTreeMap<String, Value>,
@@ -593,28 +921,38 @@ dto! {
         #[serde(default)] pub change_description: String,
         #[serde(default)] pub target_island: Option<usize>,
     }
+    /// Compatibility commit result returned by `evolve_commit`.
     pub struct CompatCommitOutput {
         pub child_id: String, pub stored: bool, pub is_new_best: bool, pub iteration: u64,
         pub generation: u64, pub island_idx: Option<usize>, pub migrated: bool, pub num_programs: usize,
         pub source_uri: String,
     }
+    /// Compatibility input parameters for `evolve_apply_diff`.
     pub struct CompatApplyDiffParams { pub session_id: String, pub parent_id: String, pub diff_text: String }
+    /// Compatibility patch output returned by `evolve_apply_diff`.
     pub struct CompatApplyDiffOutput {
         pub child_code: String, pub truncated: bool, pub num_blocks_parsed: usize,
         pub num_blocks_applied: usize, pub parent_source_uri: String,
     }
+    /// Compatibility input parameters for `evolve_migrate` and `evolve_checkpoint`.
     pub struct CompatMigrateParams { pub session_id: String }
+    /// Compatibility migration summary returned by `evolve_migrate`.
     pub struct CompatMigrateOutput {
         pub migrated: bool, pub island_sizes_before: Vec<usize>,
         pub island_sizes_after: Vec<usize>, pub island_generations: Vec<u64>,
     }
+    /// Compatibility checkpoint summary returned by `evolve_checkpoint`.
     pub struct CompatCheckpointOutput { pub checkpoint_path: String, pub iteration: u64, pub num_programs: usize }
+    /// Compatibility input parameters for `evolve_resume`.
     pub struct CompatResumeParams { pub checkpoint_path: String, #[serde(default)] pub session_name: Option<String> }
+    /// Compatibility session summary returned by `evolve_resume`.
     pub struct CompatResumeOutput {
         pub session_id: String, pub name: String, pub iteration: u64, pub num_programs: usize,
         pub num_islands: usize, pub feature_dimensions: Vec<String>, pub output_dir: String,
     }
+    /// Compatibility input parameters for `evolve_best`.
     pub struct CompatBestParams { pub session_id: String, #[serde(default)] pub metric: Option<String> }
+    /// Compatibility best-program lookup response returned by `evolve_best`.
     pub struct CompatBestOutput {
         pub found: bool,
         #[serde(skip_serializing_if = "Option::is_none")] pub id: Option<String>,
@@ -627,19 +965,26 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] pub changes_description: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")] pub source_uri: Option<String>,
     }
+    /// Compatibility input parameters for `evolve_inspect_program`.
     pub struct CompatInspectProgramParams { pub session_id: String, pub program_id: String }
+    /// Compatibility program and artifacts view returned by `evolve_inspect_program`.
     pub struct CompatInspectProgramOutput {
         pub program: CompatProgramView, pub artifacts_truncated: bool,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub artifacts: BTreeMap<String, String>,
     }
+    /// Empty parameter payload for zero-argument tools such as `evolve_list_sessions`.
     #[derive(Default)]
     pub struct EmptyParams {}
+    /// Summary of one active evolution session returned inside `ListSessionsOutput`.
     pub struct SessionSummary {
         pub session_id: String, pub name: String, pub iteration: u64, pub num_programs: usize,
         pub num_islands: usize, pub feature_dimensions: Vec<String>, pub output_dir: String,
     }
+    /// Active session listing returned by `evolve_list_sessions`.
     pub struct ListSessionsOutput { pub sessions: Vec<SessionSummary> }
+    /// Compatibility input parameters for `evolve_close`.
     pub struct CompatCloseParams { pub session_id: String, #[serde(default = "default_true")] pub checkpoint: bool }
+    /// Compatibility close confirmation returned by `evolve_close`.
     pub struct CompatCloseOutput { pub checkpoint_path: Option<String> }
 }
 

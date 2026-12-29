@@ -1,0 +1,430 @@
+//! Evaluation planning, sandbox execution, `Fast -> Full` tier escalation checks,
+//! and default [`EvalPipeline`] construction from [`EvolutionConfig`].
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+
+use crate::config::{EvolutionConfig, SandboxMode};
+use crate::error::{EvolveError, Result};
+use crate::eval::{
+    DockerEvalConfig, DockerEvaluator, JsonProtocolEvaluator, MakefunConfig, MakefunRunner,
+    PythonBridgeEvaluator, SandboxProfile,
+};
+use crate::model::{
+    CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, GitOid, IntegrityChecks,
+    MeasurementTensor, PreGateVerdict, Proposal, SandboxHandle, ScopePolicy,
+};
+use crate::traits::{ArchiveIndex, EvalPipeline, GitOidRef, WorkspaceStore};
+use crate::workspace::GitWorktreeStore;
+
+use super::Governor;
+use super::types::FAST_PROXY_YARDSTICK;
+
+pub(super) struct RunEvalPlan {
+    pub(super) evaluator: Arc<dyn EvalPipeline>,
+    pub(super) workspace: Option<GitWorktreeStore>,
+    pub(super) workspace_dir: PathBuf,
+    pub(super) base_oid: GitOidRef,
+    pub(super) scope: ScopePolicy,
+    pub(super) tier: EvalTier,
+}
+
+pub(super) enum EvalPlan {
+    Immediate(Box<EvalReport>),
+    Run(Box<RunEvalPlan>),
+}
+
+impl Governor {
+    pub(super) fn recommended_tier(&self) -> EvalTier {
+        if self.profile.enable_yardstick
+            && self.yardstick.is_active(FAST_PROXY_YARDSTICK)
+            && self.config.evaluator.cascade_evaluation
+        {
+            EvalTier::Fast
+        } else {
+            EvalTier::Full
+        }
+    }
+
+    pub(super) fn build_run_eval_plan(
+        &self,
+        proposal: &Proposal,
+        tier: EvalTier,
+        evaluator_override: Option<Arc<dyn EvalPipeline>>,
+    ) -> Result<EvalPlan> {
+        let Some(eval) = evaluator_override.or_else(|| self.evaluator.clone()) else {
+            return Err(EvolveError::Config(
+                "no evaluator configured and no pre-evaluated report supplied".to_owned(),
+            ));
+        };
+        let branch_slot = proposal
+            .branch_index
+            .and_then(|idx| self.dream_engine.branch_grid().get(idx));
+        let branch_dir = branch_slot
+            .and_then(|slot| slot.worktree_path.clone())
+            .filter(|p| p.is_dir());
+        let base_oid = branch_slot
+            .and_then(|slot| slot.git_oid.clone())
+            .or_else(|| {
+                proposal
+                    .parent_id
+                    .and_then(|pid| self.archive.get(pid))
+                    .and_then(|p| p.git_oid.clone())
+            })
+            .map_or(GitOidRef::Head, GitOidRef::Oid);
+        Ok(EvalPlan::Run(Box::new(RunEvalPlan {
+            evaluator: eval,
+            workspace: self.workspace.clone(),
+            workspace_dir: branch_dir.unwrap_or_else(|| self.config.workspace_dir.clone()),
+            base_oid,
+            scope: self.config.scope.clone(),
+            tier,
+        })))
+    }
+
+    pub(super) fn prepare_evaluation(
+        &self,
+        proposal: &Proposal,
+        pre_evaluated: Option<EvalReport>,
+        tier_override: Option<EvalTier>,
+        evaluator_override: Option<Arc<dyn EvalPipeline>>,
+    ) -> Result<(PreGateVerdict, EvalPlan)> {
+        if self.hard_stops.halted {
+            return Err(self
+                .precheck_hard_stops()
+                .err()
+                .unwrap_or_else(|| EvolveError::InvalidState("run halted".to_owned())));
+        }
+        let pre_gate = self.run_pre_gate(
+            proposal,
+            proposal.parent_id.and_then(|id| self.archive.get(id)),
+        );
+        let plan = if let PreGateVerdict::Reject { ref reasons } = pre_gate {
+            EvalPlan::Immediate(Box::new(reject_report(
+                proposal.id,
+                reasons.join("; "),
+                IntegrityChecks {
+                    blocks_preserved: !reasons.iter().any(|r| r.contains("EVOLVE-BLOCK")),
+                    scope_ok: !reasons.iter().any(|r| r.contains("scope")),
+                    notes: reasons.clone(),
+                    ..IntegrityChecks::default()
+                },
+            )))
+        } else if let Some(rep) = pre_evaluated {
+            EvalPlan::Immediate(Box::new(rep))
+        } else {
+            self.build_run_eval_plan(
+                proposal,
+                tier_override.unwrap_or_else(|| self.recommended_tier()),
+                evaluator_override,
+            )?
+        };
+        Ok((pre_gate, plan))
+    }
+
+    pub(super) fn should_escalate_fast_to_full(&self, report: &EvalReport) -> bool {
+        if report.tier != EvalTier::Fast || report.status != EvalStatus::Passed {
+            return false;
+        }
+        let Some(fast_score) = report.primary_score.filter(|s| s.is_finite()) else {
+            return false;
+        };
+        let beats_incumbent = self.progress.best_score.is_none_or(|b| fast_score > b);
+        let calibration_check = self.profile.enable_yardstick
+            && self.progress.total_evaluations > 0
+            && self.progress.total_evaluations.is_multiple_of(5);
+        beats_incumbent || calibration_check
+    }
+}
+
+/// Executes an [`EvalPlan`] without holding the [`Governor`] mutex, managing worktree sandbox
+/// creation, scope diff checking, and cleanup on failure.
+pub(super) async fn execute_eval_plan(
+    proposal: &Proposal,
+    plan: EvalPlan,
+) -> Result<(Option<SandboxHandle>, EvalReport)> {
+    let EvalPlan::Run(run) = plan else {
+        let EvalPlan::Immediate(rep) = plan else {
+            unreachable!()
+        };
+        return Ok((None, *rep));
+    };
+    let RunEvalPlan {
+        evaluator,
+        workspace,
+        workspace_dir,
+        base_oid,
+        scope,
+        tier,
+    } = *run;
+    let sandbox = match &workspace {
+        Some(ws) => match ws.create_sandbox(proposal.id, &base_oid).await {
+            Ok(sb) => Some(sb),
+            Err(err) => {
+                tracing::warn!(error = %err, candidate = %proposal.id, "failed creating git worktree sandbox; falling back to workspace_dir");
+                None
+            }
+        },
+        None => None,
+    };
+    let handle = sandbox.clone().unwrap_or_else(|| SandboxHandle {
+        id: proposal.id.to_string(),
+        worktree_path: workspace_dir,
+        branch: None,
+        base_oid: GitOid::new("HEAD"),
+        created_at: Utc::now(),
+    });
+    if let (Some(ws), Some(sb)) = (&workspace, &sandbox) {
+        let diff = match ws.apply_and_diff(sb, proposal, &scope).await {
+            Ok(d) => d,
+            Err(err) => {
+                if let Err(clean_err) = ws.cleanup(sb).await {
+                    tracing::warn!(error = %clean_err, sandbox = %sb.id, "cleanup failed after apply_and_diff error");
+                }
+                return Err(err);
+            }
+        };
+        if !diff.outside_scope_paths.is_empty() {
+            let rep = reject_report(
+                proposal.id,
+                "scope violation inside worktree".to_owned(),
+                IntegrityChecks {
+                    scope_ok: false,
+                    notes: diff.outside_scope_paths,
+                    ..IntegrityChecks::default()
+                },
+            );
+            return Ok((sandbox, rep));
+        }
+    }
+    match evaluator.evaluate(proposal, &handle, tier).await {
+        Ok(rep) => Ok((sandbox, rep)),
+        Err(err) => {
+            if let (Some(ws), Some(sb)) = (&workspace, &sandbox)
+                && let Err(clean_err) = ws.cleanup(sb).await
+            {
+                tracing::warn!(error = %clean_err, sandbox = %sb.id, "cleanup failed after evaluation error");
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Constructs a synthetic `Rejected` [`EvalReport`] for pre-gate or worktree scope failures.
+pub(super) fn reject_report(
+    candidate_id: CandidateId,
+    msg: String,
+    integrity: IntegrityChecks,
+) -> EvalReport {
+    EvalReport {
+        candidate_id,
+        status: EvalStatus::Rejected,
+        tier: EvalTier::Smoke,
+        primary_score: None,
+        measurements: MeasurementTensor::default(),
+        evidence: EvalEvidence::default(),
+        integrity,
+        duration_ms: 0,
+        evaluated_at: Utc::now(),
+        error_message: Some(msg),
+    }
+}
+
+/// Builds the default [`EvalPipeline`] configured by `config` (Makefun, Docker, Python bridge,
+/// or JSON protocol subprocess), honoring sandbox mode, sockets, mounts, env vars, and rlimits.
+#[must_use]
+pub fn build_default_evaluator(config: &EvolutionConfig) -> Option<Arc<dyn EvalPipeline>> {
+    default_evaluator_from_config(config)
+}
+
+pub(super) fn default_evaluator_from_config(
+    config: &EvolutionConfig,
+) -> Option<Arc<dyn EvalPipeline>> {
+    let mut writable_dirs = vec![config.workspace_dir.clone()];
+    writable_dirs.extend(config.evaluator.sandbox_writable_dirs.iter().cloned());
+    let local_sandbox = SandboxProfile::restricted(writable_dirs)
+        .with_unix_sockets(config.evaluator.allow_unix_sockets.iter().cloned());
+    let makefun_sandbox = match config.evaluator.sandbox_mode {
+        SandboxMode::TrustedHost => None,
+        SandboxMode::Local | SandboxMode::Docker => Some(local_sandbox.clone()),
+    };
+    if let Some(ref manifest_path) = config.evaluator.makefun_manifest {
+        let mut mf = MakefunConfig {
+            python_bin: config
+                .evaluator
+                .python_bin
+                .clone()
+                .unwrap_or_else(|| MakefunConfig::default().python_bin),
+            timeout: Duration::from_secs(config.evaluator.timeout_secs),
+            warmup_runs: config.evaluator.warmup_runs,
+            timing_repeats: config.evaluator.timing_repeats,
+            max_memory_bytes: config
+                .evaluator
+                .memory_limit_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024)),
+            max_processes: config.evaluator.max_processes,
+            sandbox: makefun_sandbox,
+            ..MakefunConfig::default()
+        };
+        if let Ok(raw) = fs::read_to_string(manifest_path)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if let Some(s) = v.get("entry_file").and_then(serde_json::Value::as_str) {
+                mf.entry_file = PathBuf::from(s);
+            }
+            if let Some(s) = v.get("python_bin").and_then(serde_json::Value::as_str) {
+                mf.python_bin = s.to_owned();
+            }
+            if let Some(arr) = v.get("sample_inputs").and_then(serde_json::Value::as_array) {
+                mf.sample_inputs = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect();
+            }
+            if let Some(arr) = v.get("oracle_cmd").and_then(serde_json::Value::as_array) {
+                let cmd: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect();
+                if !cmd.is_empty() {
+                    mf.oracle_cmd = Some(cmd);
+                }
+            }
+        }
+        return Some(Arc::new(MakefunRunner::new(mf)));
+    }
+    match config.evaluator.sandbox_mode {
+        SandboxMode::Docker => {
+            let image = config
+                .evaluator
+                .docker_image
+                .clone()
+                .unwrap_or_else(|| "python:3.12-slim".to_owned());
+            let is_py_eval = config.evaluator.command.is_none()
+                && config
+                    .evaluator_file
+                    .as_ref()
+                    .is_some_and(|f| f.extension().and_then(|e| e.to_str()) == Some("py"));
+            let cmd = match (&config.evaluator.command, &config.evaluator_file) {
+                (Some(c), _) => c.split_whitespace().map(str::to_owned).collect(),
+                (None, Some(f)) => vec!["python3".to_owned(), f.to_string_lossy().into_owned()],
+                (None, None) => return None,
+            };
+            let mut dcfg = DockerEvalConfig::new(image, cmd);
+            dcfg.timeout = Duration::from_secs(config.evaluator.timeout_secs);
+            dcfg.max_parallel = config.evaluator.parallel_evaluations.max(1);
+            if let Some(mb) = config.evaluator.memory_limit_mb {
+                dcfg.memory_mb = mb;
+            }
+            dcfg.platform = config.evaluator.docker_platform.clone();
+            dcfg.extra_mounts = config.evaluator.docker_extra_mounts.clone();
+            dcfg.env_vars = config.evaluator.docker_env.clone();
+            dcfg.pids_limit = config
+                .evaluator
+                .max_processes
+                .or(config.evaluator.docker_pids_limit);
+            dcfg.read_only_root = config.evaluator.docker_read_only;
+            if is_py_eval && let Some(ref eval_file) = config.evaluator_file {
+                dcfg.python_bridge = true;
+                dcfg.evaluator_file = Some(eval_file.clone());
+                dcfg.cascade = config.evaluator.cascade_evaluation;
+                dcfg.cascade_thresholds = config.evaluator.cascade_thresholds.clone();
+                dcfg.feature_dimensions = config.database.feature_dimensions.clone();
+                dcfg.evaluator_args = config.evaluator.evaluator_args.clone();
+                dcfg.enable_artifacts = config.evaluator.enable_artifacts;
+                if let Some(ref py) = config.evaluator.python_bin {
+                    dcfg.python_bin = py.clone();
+                }
+                if let Some(ext) = config.file_suffix.as_deref() {
+                    dcfg.program_suffix = if ext.starts_with('.') {
+                        ext.to_owned()
+                    } else {
+                        format!(".{ext}")
+                    };
+                } else if let Some(ext) = config
+                    .initial_program
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                {
+                    dcfg.program_suffix = format!(".{ext}");
+                }
+            }
+            Some(Arc::new(DockerEvaluator::new(dcfg)))
+        }
+        SandboxMode::Local | SandboxMode::TrustedHost => {
+            let is_trusted = config.evaluator.sandbox_mode == SandboxMode::TrustedHost;
+            if let Some(eval_file) = config.evaluator_file.as_ref()
+                && eval_file.extension().and_then(|e| e.to_str()) == Some("py")
+            {
+                let mut bridge = PythonBridgeEvaluator::new(
+                    eval_file,
+                    Duration::from_secs(config.evaluator.timeout_secs),
+                )
+                .with_cascade(
+                    config.evaluator.cascade_evaluation,
+                    config.evaluator.cascade_thresholds.clone(),
+                )
+                .with_feature_dimensions(config.database.feature_dimensions.clone())
+                .with_parallel_evaluations(config.evaluator.parallel_evaluations)
+                .with_memory_limit_mb(config.evaluator.memory_limit_mb)
+                .with_max_processes(config.evaluator.max_processes)
+                .with_evaluator_args(config.evaluator.evaluator_args.clone())
+                .with_max_retries(config.evaluator.max_retries)
+                .with_enable_artifacts(config.evaluator.enable_artifacts)
+                .with_sandbox_mode_label(config.evaluator.sandbox_mode.as_str())
+                .with_python_isolated_flags(if is_trusted {
+                    config.evaluator.python_isolated_flags.or(Some(false))
+                } else {
+                    config.evaluator.python_isolated_flags
+                });
+                if !is_trusted {
+                    bridge = bridge.with_sandbox(local_sandbox.clone());
+                }
+                if let Some(ref py) = config.evaluator.python_bin {
+                    bridge = bridge.with_python_bin(py.clone());
+                }
+                if let Some(ext) = config.file_suffix.as_deref() {
+                    bridge = bridge.with_suffix(if ext.starts_with('.') {
+                        ext.to_owned()
+                    } else {
+                        format!(".{ext}")
+                    });
+                } else if let Some(ext) = config
+                    .initial_program
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                {
+                    bridge = bridge.with_suffix(format!(".{ext}"));
+                }
+                return Some(Arc::new(bridge));
+            }
+            if let Some(ref cmd_str) = config.evaluator.command {
+                let mut parts = cmd_str.split_whitespace();
+                if let Some(prog) = parts.next() {
+                    let args: Vec<String> = parts.map(str::to_owned).collect();
+                    let mut ev = JsonProtocolEvaluator::new(
+                        prog,
+                        args,
+                        Duration::from_secs(config.evaluator.timeout_secs),
+                        config.evaluator.parallel_evaluations.max(1),
+                    );
+                    if !is_trusted {
+                        ev = ev.with_sandbox(local_sandbox);
+                    }
+                    if let Some(mb) = config.evaluator.memory_limit_mb {
+                        ev = ev.with_memory_limit(mb.saturating_mul(1024 * 1024));
+                    }
+                    ev = ev.with_max_processes(config.evaluator.max_processes);
+                    return Some(Arc::new(ev));
+                }
+            }
+            None
+        }
+    }
+}

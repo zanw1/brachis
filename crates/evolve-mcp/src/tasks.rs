@@ -55,7 +55,11 @@ async fn await_done_bounded(mut done_rx: watch::Receiver<bool>, grace: Duration)
 }
 
 impl EvalTaskCoordinator {
-    pub fn new() -> Self { Self::default() }
+    /// Creates an empty coordinator for SEP-2663 tasks and fallback polling jobs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Spawns a SEP-2663 MCP task with a cooperative cancel flag and bounded reap grace.
     pub fn spawn_mcp_task_cancellable<F, Fut>(&self, label: String, work: F) -> CreateTaskResult
@@ -63,7 +67,9 @@ impl EvalTaskCoordinator {
         F: FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<CallToolResult, String>> + Send + 'static,
     {
-        let opts = TaskOptions::new().with_poll_interval_ms(250).with_status_message(label);
+        let opts = TaskOptions::new()
+            .with_poll_interval_ms(250)
+            .with_status_message(label);
         CreateTaskResult::new(self.tasks.spawn(opts, move |ctx| {
             Box::pin(async move {
                 let flag = Arc::new(AtomicBool::new(false));
@@ -71,13 +77,15 @@ impl EvalTaskCoordinator {
                 let flag_worker = Arc::clone(&flag);
                 let mut handle = tokio::spawn(async move {
                     let res = work(flag_worker).await;
-                    let _ = done_tx.send(true);
+                    if done_tx.send(true).is_err() {
+                        tracing::debug!("MCP task completion receiver already dropped");
+                    }
                     res
                 });
                 tokio::select! {
                     _ = ctx.cancelled() => {
                         flag.store(true, Ordering::SeqCst);
-                        let _ = await_done_bounded(done_rx, CANCEL_REAP_GRACE).await;
+                        let _reaped = await_done_bounded(done_rx, CANCEL_REAP_GRACE).await;
                         Err(TaskExit::Cancelled)
                     }
                     join = &mut handle => match join {
@@ -99,20 +107,23 @@ impl EvalTaskCoordinator {
         let job_id = format!("job_{}", Uuid::now_v7().simple());
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = watch::channel(false);
-        self.fallback_jobs.lock().expect("fallback mutex poisoned").insert(
-            job_id.clone(),
-            FallbackEntry {
-                state: FallbackState::Running(Some(label)),
-                cancel_flag: Arc::clone(&cancel_flag),
-                done_rx,
-            },
-        );
+        self.fallback_jobs
+            .lock()
+            .expect("fallback mutex poisoned")
+            .insert(
+                job_id.clone(),
+                FallbackEntry {
+                    state: FallbackState::Running(Some(label)),
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    done_rx,
+                },
+            );
         let (jobs, id) = (Arc::clone(&self.fallback_jobs), job_id.clone());
         tokio::spawn(async move {
             let outcome = match work(Arc::clone(&cancel_flag)).await {
-                _ if cancel_flag.load(Ordering::SeqCst) => {
-                    FallbackState::Cancelled("cancelled cooperatively after worker exited and reaped".to_owned())
-                }
+                _ if cancel_flag.load(Ordering::SeqCst) => FallbackState::Cancelled(
+                    "cancelled cooperatively after worker exited and reaped".to_owned(),
+                ),
                 Ok(out) => FallbackState::Completed(Box::new(out)),
                 Err(err) => FallbackState::Failed(compact_excerpt(&err, MAX_ERROR_EXCERPT_CHARS)),
             };
@@ -121,13 +132,19 @@ impl EvalTaskCoordinator {
             {
                 e.state = outcome;
             }
-            let _ = done_tx.send(true);
+            if done_tx.send(true).is_err() {
+                tracing::debug!(job_id = %id, "fallback job completion receiver already dropped");
+            }
         });
         job_id
     }
 
     /// Polls (or cooperatively cancels and waits boundedly for reap) a fallback job or SEP-2663 task.
-    pub async fn poll_or_cancel_async(&self, job_id: &str, cancel: bool) -> Result<EvalPollOutput, String> {
+    pub async fn poll_or_cancel_async(
+        &self,
+        job_id: &str,
+        cancel: bool,
+    ) -> Result<EvalPollOutput, String> {
         let cancel_wait = {
             let jobs = self.fallback_jobs.lock().expect("fallback mutex poisoned");
             if let Some(entry) = jobs.get(job_id) {
@@ -139,8 +156,13 @@ impl EvalTaskCoordinator {
                 }
             } else {
                 drop(jobs);
-                if cancel { let _ = self.tasks.cancel_task(job_id); }
-                let d = self.tasks.get_task(job_id).map_err(|_| format!("unknown job_id or task_id {job_id:?}"))?;
+                if cancel && let Err(err) = self.tasks.cancel_task(job_id) {
+                    tracing::debug!(job_id, error = ?err, "SEP-2663 cancel_task returned non-ok");
+                }
+                let d = self
+                    .tasks
+                    .get_task(job_id)
+                    .map_err(|_| format!("unknown job_id or task_id {job_id:?}"))?;
                 return Ok(EvalPollOutput {
                     job_id: job_id.to_owned(),
                     status: format!("{:?}", d.task.status).to_ascii_lowercase(),
@@ -157,7 +179,9 @@ impl EvalTaskCoordinator {
         };
 
         let mut jobs = self.fallback_jobs.lock().expect("fallback mutex poisoned");
-        let entry = jobs.get_mut(job_id).ok_or_else(|| format!("unknown job_id or task_id {job_id:?}"))?;
+        let entry = jobs
+            .get_mut(job_id)
+            .ok_or_else(|| format!("unknown job_id or task_id {job_id:?}"))?;
         if let Some(did_reap) = reaped
             && matches!(entry.state, FallbackState::Running(_))
         {
@@ -170,14 +194,34 @@ impl EvalTaskCoordinator {
         }
         let (status, message, result, error_excerpt) = match &entry.state {
             FallbackState::Running(m) => ("working", m.clone(), None, None),
-            FallbackState::Completed(o) => ("completed", Some("evaluation completed".to_owned()), Some((**o).clone()), None),
+            FallbackState::Completed(o) => (
+                "completed",
+                Some("evaluation completed".to_owned()),
+                Some((**o).clone()),
+                None,
+            ),
             FallbackState::Failed(err) => ("failed", None, None, Some(err.clone())),
             FallbackState::Cancelled(msg) => ("cancelled", Some(msg.clone()), None, None),
         };
-        Ok(EvalPollOutput { job_id: job_id.to_owned(), status: status.to_owned(), message, result, error_excerpt })
+        Ok(EvalPollOutput {
+            job_id: job_id.to_owned(),
+            status: status.to_owned(),
+            message,
+            result,
+            error_excerpt,
+        })
     }
 
-    pub fn get_task(&self, task_id: &str) -> Result<GetTaskResult, McpError> { Ok(GetTaskResult::new(self.tasks.get_task(task_id)?)) }
-    pub fn update_task(&self, task_id: &str, responses: InputResponses) -> Result<(), McpError> { self.tasks.update_task(task_id, responses) }
-    pub fn cancel_task(&self, task_id: &str) -> Result<(), McpError> { self.tasks.cancel_task(task_id) }
+    /// Retrieves current status and result of a SEP-2663 MCP task.
+    pub fn get_task(&self, task_id: &str) -> Result<GetTaskResult, McpError> {
+        Ok(GetTaskResult::new(self.tasks.get_task(task_id)?))
+    }
+    /// Delivers follow-up input responses to a waiting SEP-2663 MCP task.
+    pub fn update_task(&self, task_id: &str, responses: InputResponses) -> Result<(), McpError> {
+        self.tasks.update_task(task_id, responses)
+    }
+    /// Requests cancellation of a running SEP-2663 MCP task.
+    pub fn cancel_task(&self, task_id: &str) -> Result<(), McpError> {
+        self.tasks.cancel_task(task_id)
+    }
 }

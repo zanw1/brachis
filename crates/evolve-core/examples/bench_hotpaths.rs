@@ -60,17 +60,28 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn summarize(
-    name: &str,
-    description: &str,
+struct BenchSummaryInput<'a> {
+    name: &'a str,
+    description: &'a str,
     warmup_iters: usize,
-    batch_us: &[f64],
+    batch_us: &'a [f64],
     ops_per_batch: usize,
-    per_op_us: Option<&[f64]>,
+    per_op_us: Option<&'a [f64]>,
     breakdown: Value,
     checksum: f64,
-) -> Value {
+}
+
+fn summarize(input: BenchSummaryInput<'_>) -> Value {
+    let BenchSummaryInput {
+        name,
+        description,
+        warmup_iters,
+        batch_us,
+        ops_per_batch,
+        per_op_us,
+        breakdown,
+        checksum,
+    } = input;
     let med = percentile_us(batch_us, 50.0);
     let p95 = percentile_us(batch_us, 95.0);
     let min = batch_us.iter().copied().fold(f64::INFINITY, f64::min);
@@ -113,7 +124,10 @@ fn make_python_program(seed: usize, mutate_variant: Option<usize>) -> String {
         };
         let coef = ((m * 37 + block * 13) % 97) as f64 / 100.0 + 0.1;
         let step = (m + block * 3) % 11 + 1;
-        let _ = writeln!(s, "def helper_{block:02}(xs: List[float], bias: float) -> float:");
+        let _ = writeln!(
+            s,
+            "def helper_{block:02}(xs: List[float], bias: float) -> float:"
+        );
         let _ = writeln!(s, "    acc = bias * {coef:.3}");
         let _ = writeln!(s, "    scale = math.sqrt({step}.0 + abs(bias))");
         let _ = writeln!(s, "    for i in range(0, len(xs), {step}):");
@@ -124,7 +138,10 @@ fn make_python_program(seed: usize, mutate_variant: Option<usize>) -> String {
         let _ = writeln!(s, "            acc -= val * 0.25 + {step}.0 * 0.01");
         let _ = writeln!(s, "    return acc + float({m} % 29) * 0.001");
     }
-    let _ = writeln!(s, "def score_candidate(xs: List[float]) -> Tuple[float, float]:");
+    let _ = writeln!(
+        s,
+        "def score_candidate(xs: List[float]) -> Tuple[float, float]:"
+    );
     let _ = writeln!(s, "    total = 0.0");
     let _ = writeln!(s, "    peak = -1e9");
     let _ = writeln!(s, "    for idx in range(19):");
@@ -143,13 +160,28 @@ fn make_python_program(seed: usize, mutate_variant: Option<usize>) -> String {
 fn make_code_ops_fixture() -> String {
     let mut s = String::with_capacity(12_000);
     let _ = writeln!(s, "# Immutable module header");
-    let _ = writeln!(s, "LR = 1e-3  # EVOLVE-PARAM(lr, low=1e-5, high=0.1, type=float, log=true)");
-    let _ = writeln!(s, "ALPHA = 0.25  # EVOLVE-PARAM(alpha, low=0.0, high=1.0, type=float)");
+    let _ = writeln!(
+        s,
+        "LR = 1e-3  # EVOLVE-PARAM(lr, low=1e-5, high=0.1, type=float, log=true)"
+    );
+    let _ = writeln!(
+        s,
+        "ALPHA = 0.25  # EVOLVE-PARAM(alpha, low=0.0, high=1.0, type=float)"
+    );
     let _ = writeln!(s, "# EVOLVE-PARAM(depth, low=2, high=16, type=int, step=2)");
     let _ = writeln!(s, "DEPTH = 4");
-    let _ = writeln!(s, "BEAM = 8  # EVOLVE-PARAM(beam, low=2, high=32, type=int, step=2)");
-    let _ = writeln!(s, "MODE = 'fast'  # EVOLVE-PARAM(mode, type=cat, choices=[\"fast\", \"exact\", \"hybrid\"])");
-    let _ = writeln!(s, "TEMP = 0.7  # EVOLVE-PARAM(temp, low=0.1, high=2.0, type=float)");
+    let _ = writeln!(
+        s,
+        "BEAM = 8  # EVOLVE-PARAM(beam, low=2, high=32, type=int, step=2)"
+    );
+    let _ = writeln!(
+        s,
+        "MODE = 'fast'  # EVOLVE-PARAM(mode, type=cat, choices=[\"fast\", \"exact\", \"hybrid\"])"
+    );
+    let _ = writeln!(
+        s,
+        "TEMP = 0.7  # EVOLVE-PARAM(temp, low=0.1, high=2.0, type=float)"
+    );
     for i in 0..80 {
         let _ = writeln!(s, "CONST_{i:02} = {}", i * 17 + 3);
     }
@@ -175,14 +207,24 @@ fn make_code_ops_fixture() -> String {
     s
 }
 
-fn make_program(run_id: &RunId, tag: u64, idx: usize, island: usize, score: f64, code: String) -> Program {
+fn make_program(
+    run_id: &RunId,
+    tag: u64,
+    idx: usize,
+    island: usize,
+    score: f64,
+    code: String,
+) -> Program {
     let mut metrics = BTreeMap::new();
     metrics.insert("combined_score".to_owned(), score);
     metrics.insert("accuracy".to_owned(), (score * 0.8 + 0.1).clamp(0.0, 1.0));
     metrics.insert("speed".to_owned(), ((idx * 17 % 100) as f64) / 100.0);
     let mut features = BTreeMap::new();
     features.insert("complexity".to_owned(), code.len() as f64);
-    features.insert("diversity".to_owned(), ((idx * 29 + island * 7) % 100) as f64 / 10.0);
+    features.insert(
+        "diversity".to_owned(),
+        ((idx * 29 + island * 7) % 100) as f64 / 10.0,
+    );
     let id = det_id(tag, idx as u64);
     let code_hash = code_sha256(&code);
     let op = match idx % 4 {
@@ -199,7 +241,11 @@ fn make_program(run_id: &RunId, tag: u64, idx: usize, island: usize, score: f64,
     Program {
         id,
         run_id: run_id.clone(),
-        parent_id: if idx > 0 { Some(det_id(tag, (idx - 1) as u64)) } else { None },
+        parent_id: if idx > 0 {
+            Some(det_id(tag, (idx - 1) as u64))
+        } else {
+            None
+        },
         secondary_parent_ids: Vec::new(),
         island_id: IslandId::new(island),
         generation: (idx / 10) as u64,
@@ -229,6 +275,13 @@ fn make_program(run_id: &RunId, tag: u64, idx: usize, island: usize, score: f64,
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        branch_index: None,
+        acceptance: evolve_core::AcceptanceState::Pending,
+        tokens_used: None,
+        changes_description: None,
+        tpe_params: None,
+        migrated_from_island: None,
+        migration_reason: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     }
@@ -270,22 +323,22 @@ fn bench_novelty_check_500() -> Value {
     }
     let batch_total_us = t_batch.elapsed().as_secs_f64() * 1_000_000.0;
 
-    summarize(
-        "novelty_check_500",
-        "LocalNoveltyChecker::check (E1Explore) against 500 200-line Python programs, 200 queries",
-        5,
-        &[batch_total_us],
-        200,
-        Some(&per_query_us),
-        json!({
+    summarize(BenchSummaryInput {
+        name: "novelty_check_500",
+        description: "LocalNoveltyChecker::check (E1Explore) against 500 200-line Python programs, 200 queries",
+        warmup_iters: 5,
+        batch_us: &[batch_total_us],
+        ops_per_batch: 200,
+        per_op_us: Some(&per_query_us),
+        breakdown: json!({
             "archive_size": 500,
             "program_lines": 200,
             "avg_program_bytes": archive_codes[0].1.len(),
             "novel_count": novel_count,
             "per_comparison_mean_us": round2(batch_total_us / (200.0 * 500.0)),
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 /// Benchmarks persistent LSH-indexed `NoveltyIndex::check` on the exact same 500x200 workload.
@@ -327,14 +380,14 @@ fn bench_novelty_index_check_500() -> Value {
     }
     let batch_total_us = t_batch.elapsed().as_secs_f64() * 1_000_000.0;
 
-    summarize(
-        "novelty_index_check_500",
-        "NoveltyIndex::check (LSH, E1Explore) against 500 indexed 200-line Python programs, 200 queries",
-        5,
-        &[batch_total_us],
-        200,
-        Some(&per_query_us),
-        json!({
+    summarize(BenchSummaryInput {
+        name: "novelty_index_check_500",
+        description: "NoveltyIndex::check (LSH, E1Explore) against 500 indexed 200-line Python programs, 200 queries",
+        warmup_iters: 5,
+        batch_us: &[batch_total_us],
+        ops_per_batch: 200,
+        per_op_us: Some(&per_query_us),
+        breakdown: json!({
             "archive_size": 500,
             "program_lines": 200,
             "avg_program_bytes": archive_codes[0].1.len(),
@@ -342,8 +395,8 @@ fn bench_novelty_index_check_500() -> Value {
             "novel_count": novel_count,
             "per_comparison_mean_us": round2(batch_total_us / (200.0 * 500.0)),
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn bench_pareto_admit_and_freq_500() -> Value {
@@ -383,7 +436,12 @@ fn bench_pareto_admit_and_freq_500() -> Value {
             sink += freqs.len() as f64 * 0.001;
             freq_us += t1.elapsed().as_secs_f64() * 1_000_000.0;
         }
-        (t_total.elapsed().as_secs_f64() * 1_000_000.0, admit_us, freq_us, sink)
+        (
+            t_total.elapsed().as_secs_f64() * 1_000_000.0,
+            admit_us,
+            freq_us,
+            sink,
+        )
     };
 
     // Warmup 1 batch.
@@ -402,20 +460,20 @@ fn bench_pareto_admit_and_freq_500() -> Value {
         sink += s;
     }
 
-    summarize(
-        "pareto_admit_and_freq_500",
-        "ParetoArchive::update_candidate + frequencies after each admit, 500 candidates x 64 buckets",
-        1,
-        &totals,
-        500,
-        None,
-        json!({
+    summarize(BenchSummaryInput {
+        name: "pareto_admit_and_freq_500",
+        description: "ParetoArchive::update_candidate + frequencies after each admit, 500 candidates x 64 buckets",
+        warmup_iters: 1,
+        batch_us: &totals,
+        ops_per_batch: 500,
+        per_op_us: None,
+        breakdown: json!({
             "admit_500_median_us": round2(percentile_us(&admits, 50.0)),
             "freq_500_median_us": round2(percentile_us(&freqs, 50.0)),
             "buckets": 64,
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn bench_map_elites_admit_rebin_5000() -> Value {
@@ -426,7 +484,10 @@ fn bench_map_elites_admit_rebin_5000() -> Value {
         .map(|i| {
             let score = rng.random_range(0.0..100.0);
             let pad_len = 80 + (i * 37) % 600;
-            let code = format!("def p{i}(x):\n    # {}\n    return x + {score:.3}\n", "a".repeat(pad_len));
+            let code = format!(
+                "def p{i}(x):\n    # {}\n    return x + {score:.3}\n",
+                "a".repeat(pad_len)
+            );
             make_program(&run_id, 3, i, i % 5, score, code)
         })
         .collect();
@@ -469,7 +530,13 @@ fn bench_map_elites_admit_rebin_5000() -> Value {
             sink += top.len() as f64 * 0.01;
         }
         let topk_us = t2.elapsed().as_secs_f64() * 1_000_000.0;
-        (t_all.elapsed().as_secs_f64() * 1_000_000.0, admit_us, rebin_us, topk_us, sink)
+        (
+            t_all.elapsed().as_secs_f64() * 1_000_000.0,
+            admit_us,
+            rebin_us,
+            topk_us,
+            sink,
+        )
     };
 
     let _ = run_once();
@@ -489,43 +556,99 @@ fn bench_map_elites_admit_rebin_5000() -> Value {
         sink += s;
     }
 
-    summarize(
-        "map_elites_admit_rebin_5000",
-        "MapElitesArchive::admit (5,000 programs, pop=1000) + rebin_all + 500 top_k queries",
-        1,
-        &totals,
-        5000,
-        None,
-        json!({
+    summarize(BenchSummaryInput {
+        name: "map_elites_admit_rebin_5000",
+        description: "MapElitesArchive::admit (5,000 programs, pop=1000) + rebin_all + 500 top_k queries",
+        warmup_iters: 1,
+        batch_us: &totals,
+        ops_per_batch: 5000,
+        per_op_us: None,
+        breakdown: json!({
             "admit_5000_median_us": round2(percentile_us(&admits, 50.0)),
             "rebin_all_median_us": round2(percentile_us(&rebins, 50.0)),
             "top_k_500_median_us": round2(percentile_us(&topks, 50.0)),
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn bench_tpe_ask_tell_300() -> Value {
     eprintln!("[bench] 4/8 tpe_ask_tell_300 ...");
     let raw = TpeSpace {
         params: vec![
-            TpeParamSpec::Float { name: "f1".into(), low: -5.0, high: 5.0, log_scale: false },
-            TpeParamSpec::Float { name: "f2".into(), low: 0.0, high: 1.0, log_scale: false },
-            TpeParamSpec::Float { name: "f3".into(), low: -10.0, high: 10.0, log_scale: false },
-            TpeParamSpec::Float { name: "f4".into(), low: 0.0, high: 100.0, log_scale: false },
-            TpeParamSpec::Float { name: "lf1".into(), low: 1e-5, high: 1.0, log_scale: true },
-            TpeParamSpec::Float { name: "lf2".into(), low: 1e-4, high: 10.0, log_scale: true },
-            TpeParamSpec::Float { name: "lf3".into(), low: 1e-3, high: 1e2, log_scale: true },
-            TpeParamSpec::Int { name: "i1".into(), low: 1, high: 32, step: Some(1) },
-            TpeParamSpec::Int { name: "i2".into(), low: 0, high: 100, step: Some(5) },
-            TpeParamSpec::Int { name: "i3".into(), low: 2, high: 64, step: Some(2) },
+            TpeParamSpec::Float {
+                name: "f1".into(),
+                low: -5.0,
+                high: 5.0,
+                log_scale: false,
+            },
+            TpeParamSpec::Float {
+                name: "f2".into(),
+                low: 0.0,
+                high: 1.0,
+                log_scale: false,
+            },
+            TpeParamSpec::Float {
+                name: "f3".into(),
+                low: -10.0,
+                high: 10.0,
+                log_scale: false,
+            },
+            TpeParamSpec::Float {
+                name: "f4".into(),
+                low: 0.0,
+                high: 100.0,
+                log_scale: false,
+            },
+            TpeParamSpec::Float {
+                name: "lf1".into(),
+                low: 1e-5,
+                high: 1.0,
+                log_scale: true,
+            },
+            TpeParamSpec::Float {
+                name: "lf2".into(),
+                low: 1e-4,
+                high: 10.0,
+                log_scale: true,
+            },
+            TpeParamSpec::Float {
+                name: "lf3".into(),
+                low: 1e-3,
+                high: 1e2,
+                log_scale: true,
+            },
+            TpeParamSpec::Int {
+                name: "i1".into(),
+                low: 1,
+                high: 32,
+                step: Some(1),
+            },
+            TpeParamSpec::Int {
+                name: "i2".into(),
+                low: 0,
+                high: 100,
+                step: Some(5),
+            },
+            TpeParamSpec::Int {
+                name: "i3".into(),
+                low: 2,
+                high: 64,
+                step: Some(2),
+            },
             TpeParamSpec::Categorical {
                 name: "c1".into(),
                 choices: vec!["a".into(), "b".into(), "c".into(), "d".into()],
             },
             TpeParamSpec::Categorical {
                 name: "c2".into(),
-                choices: vec!["m0".into(), "m1".into(), "m2".into(), "m3".into(), "m4".into()],
+                choices: vec![
+                    "m0".into(),
+                    "m1".into(),
+                    "m2".into(),
+                    "m3".into(),
+                    "m4".into(),
+                ],
             },
         ],
     };
@@ -536,9 +659,20 @@ fn bench_tpe_ask_tell_300() -> Value {
         let f2 = params["f2"].as_f64().unwrap_or(0.0);
         let lf1 = params["lf1"].as_f64().unwrap_or(1e-3).ln();
         let i1 = params["i1"].as_i64().unwrap_or(1) as f64;
-        let bonus = if params["c1"].as_str() == Some("c") { 1.5 } else { 0.0 }
-            + if params["c2"].as_str() == Some("m3") { 1.0 } else { 0.0 };
-        -(f1 - 1.2).powi(2) - (f2 - 0.7).powi(2) * 5.0 - (lf1 + 4.0).powi(2) * 0.2 - (i1 - 12.0).powi(2) * 0.01 + bonus
+        let bonus = if params["c1"].as_str() == Some("c") {
+            1.5
+        } else {
+            0.0
+        } + if params["c2"].as_str() == Some("m3") {
+            1.0
+        } else {
+            0.0
+        };
+        -(f1 - 1.2).powi(2)
+            - (f2 - 0.7).powi(2) * 5.0
+            - (lf1 + 4.0).powi(2) * 0.2
+            - (i1 - 12.0).powi(2) * 0.01
+            + bonus
     };
 
     let run_once = |capture_trials: bool| -> (f64, f64, f64, Vec<f64>, f64) {
@@ -553,7 +687,11 @@ fn bench_tpe_ask_tell_300() -> Value {
         );
         let mut ask_us = 0.0;
         let mut tell_us = 0.0;
-        let mut trial_us = if capture_trials { Vec::with_capacity(300) } else { Vec::new() };
+        let mut trial_us = if capture_trials {
+            Vec::with_capacity(300)
+        } else {
+            Vec::new()
+        };
         let mut best = f64::NEG_INFINITY;
         let t_all = Instant::now();
         for id in 0..300u64 {
@@ -579,7 +717,13 @@ fn bench_tpe_ask_tell_300() -> Value {
                 trial_us.push(a + tl);
             }
         }
-        (t_all.elapsed().as_secs_f64() * 1_000_000.0, ask_us, tell_us, trial_us, best)
+        (
+            t_all.elapsed().as_secs_f64() * 1_000_000.0,
+            ask_us,
+            tell_us,
+            trial_us,
+            best,
+        )
     };
 
     let _ = run_once(false);
@@ -599,20 +743,20 @@ fn bench_tpe_ask_tell_300() -> Value {
         sink += best;
     }
 
-    summarize(
-        "tpe_ask_tell_300",
-        "MultivariateTpe::ask + tell, 300 trials over 12 mixed (float/log/int/cat) parameters",
-        1,
-        &totals,
-        300,
-        Some(&all_post_warmup),
-        json!({
+    summarize(BenchSummaryInput {
+        name: "tpe_ask_tell_300",
+        description: "MultivariateTpe::ask + tell, 300 trials over 12 mixed (float/log/int/cat) parameters",
+        warmup_iters: 1,
+        batch_us: &totals,
+        ops_per_batch: 300,
+        per_op_us: Some(&all_post_warmup),
+        breakdown: json!({
             "ask_300_median_us": round2(percentile_us(&asks, 50.0)),
             "tell_300_median_us": round2(percentile_us(&tells, 50.0)),
             "per_op_scope": "post_startup_trials_20..300",
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn bench_sqlite_commit_batch_500() -> Value {
@@ -632,11 +776,27 @@ fn bench_sqlite_commit_batch_500() -> Value {
         .collect();
     let queries: Vec<CandidateQuery> = (0..500)
         .map(|i| CandidateQuery {
-            island_id: if i % 2 == 0 { Some(IslandId::new(i % 5)) } else { None },
-            status: if i % 3 == 0 { Some(EvalStatus::Passed) } else { None },
+            island_id: if i % 2 == 0 {
+                Some(IslandId::new(i % 5))
+            } else {
+                None
+            },
+            status: if i % 3 == 0 {
+                Some(EvalStatus::Passed)
+            } else {
+                None
+            },
             min_score: if i % 4 == 0 { Some(0.5) } else { None },
-            variation_op: if i % 5 == 0 { Some(VariationOpKind::Diff) } else { None },
-            text_contains: if i % 10 == 0 { Some(format!("cand_{}", i % 50)) } else { None },
+            variation_op: if i % 5 == 0 {
+                Some(VariationOpKind::Diff)
+            } else {
+                None
+            },
+            text_contains: if i % 10 == 0 {
+                Some(format!("cand_{}", i % 50))
+            } else {
+                None
+            },
             limit: 20,
             offset: 0,
             ..Default::default()
@@ -676,7 +836,10 @@ fn bench_sqlite_commit_batch_500() -> Value {
                 created_at: now,
                 updated_at: now,
             };
-            handle.upsert_run(run_rec.clone()).await.expect("upsert run");
+            handle
+                .upsert_run(run_rec.clone())
+                .await
+                .expect("upsert run");
 
             let t_all = Instant::now();
             let t0 = Instant::now();
@@ -695,13 +858,13 @@ fn bench_sqlite_commit_batch_500() -> Value {
                     updated_at: Utc::now(),
                 };
                 let seq = handle
-                    .commit_bundle(CandidateCommitBundle {
-                        run_id: run_id.clone(),
-                        program: p.clone(),
-                        measurement: p.eval_report.clone(),
-                        map_elite_cell: Some(cell),
-                        run_update: Some(run_rec.clone()),
-                    })
+                    .commit_bundle(CandidateCommitBundle::minimal(
+                        run_id.clone(),
+                        p.clone(),
+                        p.eval_report.clone(),
+                        Some(cell),
+                        Some(run_rec.clone()),
+                    ))
                     .await
                     .expect("commit_bundle");
                 sink += seq.0 as f64 * 0.001;
@@ -741,19 +904,19 @@ fn bench_sqlite_commit_batch_500() -> Value {
         sink += sk;
     }
 
-    summarize(
-        "sqlite_commit_batch_500",
-        "PersistenceHandle::commit_bundle (500 bundles w/ cand+meas+cell+run) + 500 search_candidates",
-        1,
-        &totals,
-        500,
-        None,
-        json!({
+    summarize(BenchSummaryInput {
+        name: "sqlite_commit_batch_500",
+        description: "PersistenceHandle::commit_bundle (500 bundles w/ cand+meas+cell+run) + 500 search_candidates",
+        warmup_iters: 1,
+        batch_us: &totals,
+        ops_per_batch: 500,
+        per_op_us: None,
+        breakdown: json!({
             "commit_500_median_us": round2(percentile_us(&commits, 50.0)),
             "search_500_median_us": round2(percentile_us(&searches, 50.0)),
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn bench_code_ops_1000() -> Value {
@@ -814,7 +977,13 @@ fn bench_code_ops_1000() -> Value {
             param_us += t2.elapsed().as_secs_f64() * 1_000_000.0;
             sink += substituted.len() as f64 * 0.0001;
         }
-        (t_all.elapsed().as_secs_f64() * 1_000_000.0, diff_us, block_us, param_us, sink)
+        (
+            t_all.elapsed().as_secs_f64() * 1_000_000.0,
+            diff_us,
+            block_us,
+            param_us,
+            sink,
+        )
     };
 
     let _ = run_once(100);
@@ -834,22 +1003,22 @@ fn bench_code_ops_1000() -> Value {
         sink += sk;
     }
 
-    summarize(
-        "code_ops_1000",
-        "apply_diff_blocks + enforce_evolve_blocks + substitute_evolve_params x 1,000 on 300-line file",
-        100,
-        &totals,
-        1000,
-        None,
-        json!({
+    summarize(BenchSummaryInput {
+        name: "code_ops_1000",
+        description: "apply_diff_blocks + enforce_evolve_blocks + substitute_evolve_params x 1,000 on 300-line file",
+        warmup_iters: 100,
+        batch_us: &totals,
+        ops_per_batch: 1000,
+        per_op_us: None,
+        breakdown: json!({
             "source_lines": orig.lines().count(),
             "source_bytes": orig.len(),
             "apply_diff_1000_median_us": round2(percentile_us(&diff_s, 50.0)),
             "enforce_blocks_1000_median_us": round2(percentile_us(&block_s, 50.0)),
             "substitute_params_1000_median_us": round2(percentile_us(&param_s, 50.0)),
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn bench_parent_select_1000() -> Value {
@@ -913,26 +1082,38 @@ fn bench_parent_select_1000() -> Value {
 
         let t0 = Instant::now();
         for i in 0..iters {
-            let plan = sel_sig.select(&arch, IslandId::new(i % 5), &signal).expect("sig");
+            let plan = sel_sig
+                .select(&arch, IslandId::new(i % 5), &signal)
+                .expect("sig");
             sink += plan.inspirations.len() as f64;
         }
         let sig_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
 
         let t1 = Instant::now();
         for i in 0..iters {
-            let plan = sel_par.select(&arch, IslandId::new(i % 5), &signal).expect("par");
+            let plan = sel_par
+                .select(&arch, IslandId::new(i % 5), &signal)
+                .expect("par");
             sink += plan.inspirations.len() as f64;
         }
         let par_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
 
         let t2 = Instant::now();
         for i in 0..iters {
-            let plan = sel_ada.select(&arch, IslandId::new(i % 5), &signal).expect("ada");
+            let plan = sel_ada
+                .select(&arch, IslandId::new(i % 5), &signal)
+                .expect("ada");
             sink += plan.inspirations.len() as f64;
         }
         let ada_us = t2.elapsed().as_secs_f64() * 1_000_000.0;
 
-        (t_all.elapsed().as_secs_f64() * 1_000_000.0, sig_us, par_us, ada_us, sink)
+        (
+            t_all.elapsed().as_secs_f64() * 1_000_000.0,
+            sig_us,
+            par_us,
+            ada_us,
+            sink,
+        )
     };
 
     let _ = run_once(50, &mut sel_sig, &mut sel_par, &mut sel_ada);
@@ -952,20 +1133,20 @@ fn bench_parent_select_1000() -> Value {
         sink += sk;
     }
 
-    summarize(
-        "parent_select_1000",
-        "UnifiedParentSelector::select (SigmoidMadWeighted + ParetoFrequency + AdaLocal) x 1,000 each over 500 programs",
-        50,
-        &totals,
-        3000,
-        None,
-        json!({
+    summarize(BenchSummaryInput {
+        name: "parent_select_1000",
+        description: "UnifiedParentSelector::select (SigmoidMadWeighted + ParetoFrequency + AdaLocal) x 1,000 each over 500 programs",
+        warmup_iters: 50,
+        batch_us: &totals,
+        ops_per_batch: 3000,
+        per_op_us: None,
+        breakdown: json!({
             "sigmoid_mad_1000_median_us": round2(percentile_us(&sigs, 50.0)),
             "pareto_freq_1000_median_us": round2(percentile_us(&pars, 50.0)),
             "ada_local_1000_median_us": round2(percentile_us(&adas, 50.0)),
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn bench_bandit_and_mcts_10000() -> Value {
@@ -992,6 +1173,7 @@ fn bench_bandit_and_mcts_10000() -> Value {
             let outcome = ArmOutcome {
                 reward,
                 success: s % 17 != 0,
+                parent_baseline: None,
                 cost: 0.01 * (1 + s % 5) as f64,
                 latency_ms: 50,
                 iteration: s as u64,
@@ -1010,11 +1192,16 @@ fn bench_bandit_and_mcts_10000() -> Value {
             let cid = det_id(80, s as u64);
             let child = tree.add_child(nid, cid, "step", q);
             tree.backpropagate(child);
-            sink += tree.nodes[nid].q * 0.0001;
+            sink += tree.nodes()[nid].q * 0.0001;
         }
         let mcts_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
 
-        (t_all.elapsed().as_secs_f64() * 1_000_000.0, bandit_us, mcts_us, sink)
+        (
+            t_all.elapsed().as_secs_f64() * 1_000_000.0,
+            bandit_us,
+            mcts_us,
+            sink,
+        )
     };
 
     // Warmup with 200 steps.
@@ -1033,19 +1220,19 @@ fn bench_bandit_and_mcts_10000() -> Value {
         sink += sk;
     }
 
-    summarize(
-        "bandit_and_mcts_10000",
-        "AsymmetricUcb (select_arm+update) + MctsTree (select_node+add_child+backpropagate) x 10,000 steps",
-        200,
-        &totals,
-        10_000,
-        None,
-        json!({
+    summarize(BenchSummaryInput {
+        name: "bandit_and_mcts_10000",
+        description: "AsymmetricUcb (select_arm+update) + MctsTree (select_node+add_child+backpropagate) x 10,000 steps",
+        warmup_iters: 200,
+        batch_us: &totals,
+        ops_per_batch: 10_000,
+        per_op_us: None,
+        breakdown: json!({
             "bandit_10000_median_us": round2(percentile_us(&bandits, 50.0)),
             "mcts_10000_median_us": round2(percentile_us(&mcts_s, 50.0)),
         }),
-        sink,
-    )
+        checksum: sink,
+    })
 }
 
 fn main() {
@@ -1069,5 +1256,8 @@ fn main() {
         "total_bench_wall_ms": round2(t_start.elapsed().as_secs_f64() * 1000.0),
         "benchmarks": results,
     });
-    println!("{}", serde_json::to_string_pretty(&payload).expect("json serialize"));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).expect("json serialize")
+    );
 }

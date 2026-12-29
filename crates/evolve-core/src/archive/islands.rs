@@ -28,29 +28,102 @@ pub struct MigrationPlan {
 /// Manages island memberships, migration planning, and dynamic island spawning.
 #[derive(Debug, Clone)]
 pub struct IslandManager {
-    pub topology: MigrationTopology,
-    pub islands: Vec<BTreeSet<CandidateId>>,
-    pub island_generations: Vec<u64>,
-    pub migration_interval: u64,
-    pub migration_rate: f64,
-    pub max_islands: usize,
-    pub spawn_threshold_g: f64,
-    pub spawn_cooldown: u64,
-    pub last_spawn_iteration: u64,
-    pub last_migration_iteration: u64,
+    topology: MigrationTopology,
+    islands: Vec<BTreeSet<CandidateId>>,
+    island_generations: Vec<u64>,
+    migration_interval: u64,
+    migration_rate: f64,
+    max_islands: usize,
+    spawn_threshold_g: f64,
+    spawn_cooldown: u64,
+    last_spawn_iteration: u64,
+    last_migration_iteration: u64,
     rng: ChaCha8Rng,
 }
 
 impl IslandManager {
     /// Creates an island manager with `num_islands` empty islands and deterministic seed.
-    pub fn new(num_islands: usize, topology: MigrationTopology, migration_interval: u64, migration_rate: f64, seed: u64) -> Self {
+    #[must_use]
+    pub fn new(
+        num_islands: usize,
+        topology: MigrationTopology,
+        migration_interval: u64,
+        migration_rate: f64,
+        seed: u64,
+    ) -> Self {
         let count = num_islands.max(1);
         Self {
-            topology, islands: vec![BTreeSet::new(); count], island_generations: vec![0; count],
-            migration_interval, migration_rate, max_islands: count.max(8), spawn_threshold_g: 1e-4,
-            spawn_cooldown: 50, last_spawn_iteration: 0, last_migration_iteration: 0,
+            topology,
+            islands: vec![BTreeSet::new(); count],
+            island_generations: vec![0; count],
+            migration_interval,
+            migration_rate,
+            max_islands: count.max(8),
+            spawn_threshold_g: 1e-4,
+            spawn_cooldown: 50,
+            last_spawn_iteration: 0,
+            last_migration_iteration: 0,
             rng: ChaCha8Rng::seed_from_u64(seed),
         }
+    }
+
+    // --- Encapsulated accessors & mutators (C-STRUCT-PRIVATE) ---
+
+    /// Returns the active cross-island migration topology.
+    #[must_use]
+    pub const fn topology(&self) -> MigrationTopology {
+        self.topology
+    }
+    /// Returns member sets for all active islands.
+    #[must_use]
+    pub fn islands(&self) -> &[BTreeSet<CandidateId>] {
+        &self.islands
+    }
+    /// Returns member IDs for one island index, if in bounds.
+    #[must_use]
+    pub fn island_members(&self, index: usize) -> Option<&BTreeSet<CandidateId>> {
+        self.islands.get(index)
+    }
+    /// Returns per-island maximum generation numbers.
+    #[must_use]
+    pub fn island_generations(&self) -> &[u64] {
+        &self.island_generations
+    }
+    /// Returns the configured migration interval.
+    #[must_use]
+    pub const fn migration_interval(&self) -> u64 {
+        self.migration_interval
+    }
+    /// Returns the configured migration fraction.
+    #[must_use]
+    pub const fn migration_rate(&self) -> f64 {
+        self.migration_rate
+    }
+    /// Returns the maximum permitted island count.
+    #[must_use]
+    pub const fn max_islands(&self) -> usize {
+        self.max_islands
+    }
+    /// Updates the maximum permitted island count.
+    pub fn set_max_islands(&mut self, max_islands: usize) {
+        self.max_islands = max_islands.max(self.islands.len());
+    }
+    /// Returns the iteration when the most recent migration ran.
+    #[must_use]
+    pub const fn last_migration_iteration(&self) -> u64 {
+        self.last_migration_iteration
+    }
+    /// Records the iteration of the most recently applied migration.
+    pub fn set_last_migration_iteration(&mut self, iteration: u64) {
+        self.last_migration_iteration = iteration;
+    }
+    /// Configures the `G_t` signal threshold used by [`Self::should_spawn_island`].
+    pub fn set_spawn_threshold_g(&mut self, threshold: f64) {
+        self.spawn_threshold_g = threshold;
+    }
+    /// Configures the spawn cooldown interval in iterations.
+    pub fn set_spawn_cooldown(&mut self, cooldown: u64) {
+        self.spawn_cooldown = cooldown;
     }
 
     /// Registers `candidate_id` on `island_id`, growing island slots if needed.
@@ -66,20 +139,32 @@ impl IslandManager {
 
     /// Removes `candidate_id` from all islands.
     pub fn remove(&mut self, cid: CandidateId) {
-        for island in &mut self.islands { island.remove(&cid); }
+        for island in &mut self.islands {
+            island.remove(&cid);
+        }
     }
 
     /// Returns the number of active islands.
     #[inline]
-    pub fn num_islands(&self) -> usize { self.islands.len() }
+    #[must_use]
+    pub fn num_islands(&self) -> usize {
+        self.islands.len()
+    }
 
     /// Returns true if all `G_t^(k) <= spawn_threshold_g` past cooldown.
+    #[must_use]
     pub fn should_spawn_island(&self, signals_g: &[f64], iteration: u64) -> bool {
-        if self.islands.len() >= self.max_islands || signals_g.is_empty() { return false; }
-        if self.last_spawn_iteration > 0 && iteration.saturating_sub(self.last_spawn_iteration) < self.spawn_cooldown {
+        if self.islands.len() >= self.max_islands || signals_g.is_empty() {
             return false;
         }
-        signals_g.iter().all(|&g| g.is_finite() && g <= self.spawn_threshold_g)
+        if self.last_spawn_iteration > 0
+            && iteration.saturating_sub(self.last_spawn_iteration) < self.spawn_cooldown
+        {
+            return false;
+        }
+        signals_g
+            .iter()
+            .all(|&g| g.is_finite() && g <= self.spawn_threshold_g)
     }
 
     /// Spawns a new island and records `iteration`.
@@ -92,12 +177,21 @@ impl IslandManager {
     }
 
     /// Plans a snapshot migration batch without mutating island state mid-scan.
-    pub fn plan_migrations(&mut self, store: &CandidateStore, dims: &[String], iteration: u64) -> MigrationPlan {
+    pub fn plan_migrations(
+        &mut self,
+        store: &CandidateStore,
+        dims: &[String],
+        iteration: u64,
+    ) -> MigrationPlan {
         let n = self.islands.len();
         let suppress = matches!(self.topology, MigrationTopology::AdaEvolveRing);
-        let due = iteration == 0 || iteration.saturating_sub(self.last_migration_iteration) >= self.migration_interval;
+        let due = iteration == 0
+            || iteration.saturating_sub(self.last_migration_iteration) >= self.migration_interval;
         if n < 2 || self.migration_rate <= 0.0 || self.migration_interval == 0 || !due {
-            return MigrationPlan { moves: Vec::new(), suppress_target_ucb_credit: suppress };
+            return MigrationPlan {
+                moves: Vec::new(),
+                suppress_target_ucb_credit: suppress,
+            };
         }
         let (mut moves, mut chosen) = (Vec::new(), BTreeSet::new());
         let is_shinka = matches!(self.topology, MigrationTopology::ShinkaElitist { .. });
@@ -107,30 +201,45 @@ impl IslandManager {
                 .filter_map(|id| store.get(id))
                 .filter(|p| !p.migrant && (!is_shinka || p.generation > 0))
                 .collect();
-            if eligible.is_empty() { continue; }
-            eligible.sort_by(|a, b| cmp_rank_key(program_rank_key(b, dims), program_rank_key(a, dims)));
+            if eligible.is_empty() {
+                continue;
+            }
+            eligible
+                .sort_by(|a, b| cmp_rank_key(program_rank_key(b, dims), program_rank_key(a, dims)));
             let k = ((eligible.len() as f64 * self.migration_rate) as usize).max(1);
             let push = |out: &mut Vec<MigrationMove>, p: &Program, dst: usize, reason: &str| {
                 if dst != i && !has_code_duplicate(store, &self.islands[dst], &p.code) {
                     out.push(MigrationMove {
-                        candidate_id: p.id, from_island: IslandId::new(i),
-                        to_island: IslandId::new(dst), reason: reason.to_owned(),
+                        candidate_id: p.id,
+                        from_island: IslandId::new(i),
+                        to_island: IslandId::new(dst),
+                        reason: reason.to_owned(),
                     });
                 }
             };
             match self.topology {
                 MigrationTopology::OpenEvolveRing => {
                     for p in eligible.into_iter().take(k) {
-                        for dst in [(i + 1) % n, (i + n - 1) % n] { push(&mut moves, p, dst, "openevolve_ring"); }
+                        for dst in [(i + 1) % n, (i + n - 1) % n] {
+                            push(&mut moves, p, dst, "openevolve_ring");
+                        }
                     }
                 }
                 MigrationTopology::AdaEvolveRing => {
-                    for p in eligible.into_iter().take(k) { push(&mut moves, p, (i + 1) % n, "adaevolve_ring_no_ucb_credit"); }
+                    for p in eligible.into_iter().take(k) {
+                        push(&mut moves, p, (i + 1) % n, "adaevolve_ring_no_ucb_credit");
+                    }
                 }
-                MigrationTopology::ShinkaElitist { protect_island_best } => {
-                    if eligible.len() <= 1 && protect_island_best { continue; }
+                MigrationTopology::ShinkaElitist {
+                    protect_island_best,
+                } => {
+                    if eligible.len() <= 1 && protect_island_best {
+                        continue;
+                    }
                     let pool = &eligible[usize::from(protect_island_best)..];
-                    if pool.is_empty() { continue; }
+                    if pool.is_empty() {
+                        continue;
+                    }
                     let mut idx: Vec<usize> = (0..pool.len()).collect();
                     for pos in 0..idx.len() {
                         let sw = pos + self.rng.random_range(0..(idx.len() - pos));
@@ -139,18 +248,30 @@ impl IslandManager {
                     let dests: Vec<usize> = (0..n).filter(|&d| d != i).collect();
                     for j in idx.into_iter().take(k.min(pool.len())) {
                         if chosen.insert(pool[j].id) {
-                            push(&mut moves, pool[j], dests[self.rng.random_range(0..dests.len())], "shinka_elitist");
+                            push(
+                                &mut moves,
+                                pool[j],
+                                dests[self.rng.random_range(0..dests.len())],
+                                "shinka_elitist",
+                            );
                         }
                     }
                 }
             }
         }
-        MigrationPlan { moves, suppress_target_ucb_credit: suppress }
+        MigrationPlan {
+            moves,
+            suppress_target_ucb_credit: suppress,
+        }
     }
 
     /// Returns per-island population sizes as a map.
     pub fn sizes(&self) -> BTreeMap<IslandId, usize> {
-        self.islands.iter().enumerate().map(|(i, s)| (IslandId::new(i), s.len())).collect()
+        self.islands
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (IslandId::new(i), s.len()))
+            .collect()
     }
 }
 
@@ -183,6 +304,13 @@ mod tests {
             entrypoint_path: None,
             paradigm: None,
             search_mode: None,
+            branch_index: None,
+            acceptance: crate::model::AcceptanceState::Pending,
+            tokens_used: None,
+            changes_description: None,
+            tpe_params: None,
+            migrated_from_island: None,
+            migration_reason: None,
             metadata: BTreeMap::new(),
             created_at: Utc::now(),
         }
@@ -192,7 +320,9 @@ mod tests {
     fn shinka_protects_island_best_and_skips_gen0() {
         let mut mgr = IslandManager::new(
             2,
-            MigrationTopology::ShinkaElitist { protect_island_best: true },
+            MigrationTopology::ShinkaElitist {
+                protect_island_best: true,
+            },
             1,
             0.5,
             99,
@@ -208,7 +338,11 @@ mod tests {
         }
         let plan = mgr.plan_migrations(&store, &[], 5);
         assert!(!plan.moves.is_empty());
-        assert!(plan.moves.iter().all(|m| m.candidate_id != best_id && m.candidate_id != gen0_id));
+        assert!(
+            plan.moves
+                .iter()
+                .all(|m| m.candidate_id != best_id && m.candidate_id != gen0_id)
+        );
     }
 
     #[test]

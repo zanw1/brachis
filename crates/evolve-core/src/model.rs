@@ -22,27 +22,63 @@ macro_rules! impl_display_inner {
 #[serde(transparent)]
 pub struct RunId(pub String);
 impl RunId {
-    pub fn new() -> Self { Self(Uuid::now_v7().to_string()) }
-    pub fn from_slug(slug: impl Into<String>) -> Self { Self(slug.into()) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7().to_string())
+    }
+    #[must_use]
+    pub fn from_slug(slug: impl Into<String>) -> Self {
+        Self(slug.into())
+    }
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
-impl Default for RunId { fn default() -> Self { Self::new() } }
-impl From<String> for RunId { fn from(v: String) -> Self { Self(v) } }
-impl From<&str> for RunId { fn from(v: &str) -> Self { Self(v.to_owned()) } }
+impl Default for RunId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl From<String> for RunId {
+    fn from(v: String) -> Self {
+        Self(v)
+    }
+}
+impl From<&str> for RunId {
+    fn from(v: &str) -> Self {
+        Self(v.to_owned())
+    }
+}
 
 /// Time-ordered UUIDv7 identifier for a candidate program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CandidateId(pub Uuid);
 impl CandidateId {
-    pub fn new() -> Self { Self(Uuid::now_v7()) }
-    pub const fn from_uuid(uuid: Uuid) -> Self { Self(uuid) }
-    pub const fn as_uuid(&self) -> Uuid { self.0 }
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+    #[must_use]
+    pub const fn from_uuid(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+    #[must_use]
+    pub const fn as_uuid(&self) -> Uuid {
+        self.0
+    }
 }
-impl Default for CandidateId { fn default() -> Self { Self::new() } }
+impl Default for CandidateId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl FromStr for CandidateId {
     type Err = uuid::Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> { Ok(Self(Uuid::parse_str(s)?)) }
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(Uuid::parse_str(s)?))
+    }
 }
 
 /// Zero-based index identifying an evolutionary island/population.
@@ -50,25 +86,46 @@ impl FromStr for CandidateId {
 #[serde(transparent)]
 pub struct IslandId(pub usize);
 impl IslandId {
-    pub const fn new(index: usize) -> Self { Self(index) }
-    pub const fn index(self) -> usize { self.0 }
+    #[must_use]
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
 }
-impl From<usize> for IslandId { fn from(v: usize) -> Self { Self(v) } }
+impl From<usize> for IslandId {
+    fn from(v: usize) -> Self {
+        Self(v)
+    }
+}
 
 /// Git object identifier (SHA-1 or SHA-256 hex digest).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct GitOid(pub String);
 impl GitOid {
-    pub fn new(oid: impl Into<String>) -> Self { Self(oid.into()) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    #[must_use]
+    pub fn new(oid: impl Into<String>) -> Self {
+        Self(oid.into())
+    }
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Monotonic sequence number in the append-only forensic ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EventSeq(pub u64);
-impl EventSeq { pub const fn next(self) -> Self { Self(self.0 + 1) } }
+impl EventSeq {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
 
 impl_display_inner!(RunId, CandidateId, IslandId, GitOid, EventSeq);
 
@@ -146,6 +203,54 @@ pub struct SampleStats {
 
 /// Ledger event kind string recorded when a paradigm hypothesis attempt is persisted.
 pub const EVENT_PARADIGM_RECORDED: &str = "paradigm_recorded";
+/// Ledger event kind string recorded when a cross-island migrant clone is applied.
+pub const EVENT_MIGRATION_APPLIED: &str = "migration_applied";
+/// Ledger event kind string recorded when an offline Dream-RSI policy is promoted.
+pub const EVENT_DREAM_POLICY_PROMOTED: &str = "dream_policy_promoted";
+
+/// Orthogonal 3-layer acceptance outcome persisted with an evaluated candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceState {
+    /// Candidate has not yet completed evaluation.
+    #[default]
+    Pending,
+    /// Candidate failed validation or did not qualify as stepping stone or champion.
+    Rejected,
+    /// Candidate passed Layer 1 and Layer 2 (stepping stone / incubating branch / MAP-Elites / Pareto).
+    SteppingStone,
+    /// Candidate passed Layer 1, Layer 2, and Layer 3 (`EvalTier::Full` champion promotion).
+    Champion,
+}
+
+impl AcceptanceState {
+    /// Returns `true` when the candidate was admitted as either a stepping stone or champion.
+    #[must_use]
+    pub const fn is_accepted(self) -> bool {
+        matches!(self, Self::SteppingStone | Self::Champion)
+    }
+
+    /// Returns `true` only when the candidate was promoted to global champion.
+    #[must_use]
+    pub const fn is_champion(self) -> bool {
+        matches!(self, Self::Champion)
+    }
+}
+
+/// Summary of the 3 orthogonal acceptance layers evaluated for one candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AcceptanceLayers {
+    /// Layer 1: evaluation passed integrity and finite-score checks (valid bandit measurement).
+    pub valid_measurement: bool,
+    /// Layer 2: admitted as a stepping stone (parent gain, incubation, MAP-Elites, or Pareto).
+    pub stepping_stone_admitted: bool,
+    /// Layer 3: promoted to global champion (`EvalTier::Full` + statistical promotion).
+    pub champion_promoted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stepping_stone_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_reason: Option<String>,
+}
 
 /// Strategic search mode guiding the current evolutionary step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -160,6 +265,7 @@ pub enum SearchMode {
 
 impl SearchMode {
     /// Returns the canonical snake_case identifier for this search mode.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Diagnose => "diagnose",
@@ -183,6 +289,7 @@ pub enum ParadigmStatus {
 
 impl ParadigmStatus {
     /// Returns the canonical snake_case identifier for this status.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Proposed => "proposed",
@@ -361,8 +468,101 @@ pub struct Program {
     #[serde(default)]
     pub search_mode: Option<SearchMode>,
     #[serde(default)]
+    pub branch_index: Option<usize>,
+    #[serde(default)]
+    pub acceptance: AcceptanceState,
+    #[serde(default)]
+    pub tokens_used: Option<u64>,
+    #[serde(default)]
+    pub changes_description: Option<String>,
+    #[serde(default)]
+    pub tpe_params: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub migrated_from_island: Option<IslandId>,
+    #[serde(default)]
+    pub migration_reason: Option<String>,
+    #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
     pub created_at: DateTime<Utc>,
+}
+
+impl Program {
+    /// Returns whether this program was accepted (checking typed [`AcceptanceState`] first,
+    /// then legacy `metadata["accepted"]`).
+    #[must_use]
+    pub fn is_accepted(&self) -> bool {
+        match self.acceptance {
+            AcceptanceState::SteppingStone | AcceptanceState::Champion => true,
+            AcceptanceState::Rejected => false,
+            AcceptanceState::Pending => self
+                .metadata
+                .get("accepted")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| {
+                    self.eval_report
+                        .as_ref()
+                        .is_some_and(|r| r.status == EvalStatus::Passed)
+                }),
+        }
+    }
+
+    /// Returns LLM tokens consumed generating this program, checking the typed field first
+    /// then legacy metadata keys (`tokens_used`, `total_tokens`, `usage.total_tokens`).
+    #[must_use]
+    pub fn effective_tokens_used(&self) -> Option<u64> {
+        self.tokens_used.or_else(|| {
+            self.metadata
+                .get("tokens_used")
+                .or_else(|| self.metadata.get("total_tokens"))
+                .or_else(|| {
+                    self.metadata
+                        .get("usage")
+                        .and_then(|u| u.get("total_tokens"))
+                })
+                .and_then(serde_json::Value::as_u64)
+        })
+    }
+
+    /// Returns the human-readable changes description from the typed field or legacy metadata.
+    #[must_use]
+    pub fn effective_changes_description(&self) -> Option<&str> {
+        self.changes_description.as_deref().or_else(|| {
+            self.metadata
+                .get("changes_description")
+                .and_then(serde_json::Value::as_str)
+        })
+    }
+
+    /// Returns recorded TPE parameter values from the typed field or legacy `metadata["tpe_params"]`.
+    #[must_use]
+    pub fn effective_tpe_params(&self) -> Option<BTreeMap<String, serde_json::Value>> {
+        self.tpe_params.clone().or_else(|| {
+            self.metadata
+                .get("tpe_params")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+        })
+    }
+
+    /// Returns the source island ID for migrated clones from the typed field or legacy metadata.
+    #[must_use]
+    pub fn effective_migrated_from_island(&self) -> Option<IslandId> {
+        self.migrated_from_island.or_else(|| {
+            self.metadata
+                .get("from_island")
+                .and_then(serde_json::Value::as_u64)
+                .map(|i| IslandId::new(i as usize))
+        })
+    }
+
+    /// Returns the migration reason from the typed field or legacy metadata.
+    #[must_use]
+    pub fn effective_migration_reason(&self) -> Option<&str> {
+        self.migration_reason.as_deref().or_else(|| {
+            self.metadata
+                .get("migration_reason")
+                .and_then(serde_json::Value::as_str)
+        })
+    }
 }
 
 /// Planned cross-island migration move for an elite candidate.
@@ -401,6 +601,14 @@ pub struct SelectionPlan {
     pub prompt_context: BTreeMap<String, serde_json::Value>,
     pub tpe_trial: Option<TpeTrial>,
     pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub mcts_node_id: Option<usize>,
+    #[serde(default)]
+    pub branch_index: Option<usize>,
+    #[serde(default)]
+    pub heterogeneous_genesis: bool,
+    #[serde(default)]
+    pub operator_weights: BTreeMap<VariationOpKind, f64>,
 }
 
 /// Candidate proposal emitted by a [`crate::traits::VariationOperator`].
@@ -429,7 +637,81 @@ pub struct Proposal {
     #[serde(default)]
     pub search_mode: Option<SearchMode>,
     #[serde(default)]
+    pub ticket_id: Option<String>,
+    #[serde(default)]
+    pub branch_index: Option<usize>,
+    #[serde(default)]
+    pub mcts_node_id: Option<usize>,
+    #[serde(default)]
+    pub tpe_trial_id: Option<u64>,
+    #[serde(default)]
+    pub tokens_used: Option<u64>,
+    #[serde(default)]
+    pub require_structural_change: bool,
+    #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+impl Proposal {
+    /// Returns the target/entrypoint file path from typed `entrypoint_path` or legacy `metadata["target_file"]`.
+    #[must_use]
+    pub fn effective_target_file(&self) -> Option<&str> {
+        self.entrypoint_path.as_deref().or_else(|| {
+            self.metadata
+                .get("target_file")
+                .and_then(serde_json::Value::as_str)
+        })
+    }
+
+    /// Returns LLM tokens consumed generating this proposal from typed `tokens_used` or legacy metadata.
+    #[must_use]
+    pub fn effective_tokens_used(&self) -> Option<u64> {
+        self.tokens_used.or_else(|| {
+            self.metadata
+                .get("tokens_used")
+                .or_else(|| self.metadata.get("total_tokens"))
+                .and_then(serde_json::Value::as_u64)
+        })
+    }
+
+    /// Returns the effective MCTS arena node ID from the typed field or legacy metadata fallback.
+    #[must_use]
+    pub fn effective_mcts_node_id(&self) -> Option<usize> {
+        self.mcts_node_id.or_else(|| {
+            self.metadata.get("mcts_node_id").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    .map(|n| n as usize)
+            })
+        })
+    }
+
+    /// Returns the effective TPE trial ID from `tpe_trial`, typed `tpe_trial_id`, or legacy metadata.
+    #[must_use]
+    pub fn effective_tpe_trial_id(&self) -> Option<u64> {
+        self.tpe_trial
+            .as_ref()
+            .map(|t| t.trial_id)
+            .or(self.tpe_trial_id)
+            .or_else(|| {
+                self.metadata.get("tpe_trial_id").and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+            })
+    }
+
+    /// Returns whether structural change enforcement is requested via typed field, search mode, or legacy metadata.
+    #[must_use]
+    pub fn effective_require_structural_change(&self) -> bool {
+        self.require_structural_change
+            || self.search_mode == Some(SearchMode::ArchitecturalPivot)
+            || self
+                .metadata
+                .get("require_structural_change")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    }
 }
 
 /// Append-only hash-chained entry stored in the forensic ledger.
@@ -489,6 +771,8 @@ pub struct ArmOutcome {
     pub cost: f64,
     pub latency_ms: u64,
     pub iteration: u64,
+    #[serde(default)]
+    pub parent_baseline: Option<f64>,
     #[serde(default)]
     pub metadata: BTreeMap<String, f64>,
 }

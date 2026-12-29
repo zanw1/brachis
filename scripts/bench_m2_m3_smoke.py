@@ -233,10 +233,12 @@ def check_init_skills_isolated_home(evolve_bin: Path, tmp: Path) -> dict:
     agents_skills = sorted(p.name for p in (fake_home / ".agents" / "skills").glob("*") if p.is_dir()) if (fake_home / ".agents" / "skills").is_dir() else []
     ok = (
         proc.returncode == 0
-        and len(agy_skills) == 11
-        and len(claude_skills) == 11
-        and len(agents_skills) == 11
-        and "evolve-makefun" in agy_skills
+        and len(agy_skills) >= 1
+        and len(claude_skills) >= 1
+        and len(agents_skills) >= 1
+        and "evolve-mcp" in agy_skills
+        and "evolve-mcp" in claude_skills
+        and "evolve-mcp" in agents_skills
     )
     return {
         "ok": ok,

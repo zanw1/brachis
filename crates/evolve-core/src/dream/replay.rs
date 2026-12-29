@@ -1,0 +1,744 @@
+//! Offline Dreaming evaluator: 5-point `beta` sweep computing normalized budget-attainment AUC
+//! minus worker-capped sequential-round penalty across historical [`TraceWorld`] pools.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dream::trace::{GridPlan, SearchEnv, TraceEnv, TraceWorld, resolve_replay_grid_plan};
+use crate::error::Result;
+use crate::model::{AdaptiveSignal, StrategyPolicy, WindowMetrics};
+use crate::selection::evox::RhaiPolicySandbox;
+
+/// Canonical 5-point exploration/pruning trade-off grid matching Dream-RSI `DRSI_REPLAY_BETA_GRID`.
+pub const DREAM_BETA_GRID: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+/// Minimum evaluated nodes required on a trace for non-degenerate budget<->attainment AUC.
+const MIN_EVAL_FOR_AUC: usize = 2;
+
+/// Summary of running one policy on one trace at a single `beta`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayRunResult {
+    pub best: Option<f64>,
+    pub total_budget: usize,
+    pub reached_target: bool,
+    pub decision_rounds: usize,
+    pub effective_sequential_rounds: usize,
+    pub batch_sizes: Vec<usize>,
+}
+
+/// Non-dominated `(budget, attainment)` frontier point at one `beta`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontierPoint {
+    pub beta: f64,
+    pub total_budget: usize,
+    pub attainment: f64,
+}
+
+/// Per-trace AUC and parallelism summary across all `beta` points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceReplaySummary {
+    pub name: String,
+    pub run_best: f64,
+    pub n_evaluated: usize,
+    pub auc: f64,
+    pub parallel_penalty: f64,
+    pub frontier: Vec<FrontierPoint>,
+}
+
+/// One row of the 5-point `beta` sweep.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BetaSweepPoint {
+    pub beta: f64,
+    pub mean_budget: f64,
+    pub mean_attainment: f64,
+    pub mean_sequential_rounds: f64,
+    pub n_reached: usize,
+    pub n_traces: usize,
+}
+
+/// Aggregate offline replay score for one candidate policy over a [`TraceWorld`] pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DreamReplayReport {
+    pub policy_id: String,
+    pub mean_auc: f64,
+    pub parallel_penalty: f64,
+    pub parallelism_weight: f64,
+    pub reward: f64,
+    pub n_traces_scored: usize,
+    pub beta_points: Vec<BetaSweepPoint>,
+    pub per_trace: Vec<TraceReplaySummary>,
+}
+
+/// Side-by-side comparison of candidate vs. incumbent policy over the same trace pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DreamReplayComparison {
+    pub candidate: DreamReplayReport,
+    pub incumbent: DreamReplayReport,
+    pub reward_delta: f64,
+    pub should_promote: bool,
+    pub reason: String,
+}
+
+/// Configuration for running offline Dream-RSI replay evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DreamReplayConfig {
+    pub max_workers: usize,
+    pub parallelism_penalty_weight: f64,
+    pub min_promotion_margin: f64,
+}
+
+impl Default for DreamReplayConfig {
+    fn default() -> Self {
+        Self {
+            max_workers: 4,
+            parallelism_penalty_weight: 0.05,
+            min_promotion_margin: 1e-6,
+        }
+    }
+}
+
+/// Pluggable search policy executed identically over [`TraceEnv`] in replay or live mode.
+pub trait DreamPolicy: Send + Sync {
+    /// Human-readable identifier of the policy.
+    fn id(&self) -> &str;
+
+    /// Optional grid shape request (`None` uses the trace's full supported grid).
+    fn plan_grid(&self, _trace: &TraceWorld) -> Option<GridPlan> {
+        None
+    }
+
+    /// Executes the search policy over `env` for trade-off knob `beta` in `[0.0, 1.0]`.
+    fn solve(&self, env: &mut TraceEnv, beta: f64) -> Result<ReplayRunResult>;
+}
+
+/// Adaptive beam/pruning branch scheduler parameterized by a [`StrategyPolicy`] (plus optional Rhai script).
+///
+/// At `beta = 0.0` (budget-tight), prunes weak branches early and focuses workers on top-performing
+/// branches; at `beta = 1.0` (exhaustive), explores all legal branches in parallel waves.
+#[derive(Debug, Clone)]
+pub struct StrategyDreamPolicy {
+    policy: StrategyPolicy,
+}
+
+impl StrategyDreamPolicy {
+    /// Wraps a [`StrategyPolicy`] for deterministic offline replay on [`TraceEnv`].
+    #[must_use]
+    pub fn new(policy: StrategyPolicy) -> Self {
+        Self { policy }
+    }
+
+    fn param(&self, key: &str, default: f64) -> f64 {
+        self.policy
+            .parameters
+            .get(key)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+    }
+
+    fn rhai_wave_controls(
+        &self,
+        env: &TraceEnv,
+        beta: f64,
+        wave: usize,
+        stall_waves: usize,
+        active_branches: usize,
+    ) -> Result<(f64, Option<f64>)> {
+        let Some(ref script) = self.policy.rhai_script else {
+            return Ok((self.policy.exploration_coeff.clamp(0.1, 5.0), None));
+        };
+        let mut metadata = BTreeMap::new();
+        metadata.insert("beta".to_owned(), beta);
+        metadata.insert("wave".to_owned(), wave as f64);
+        metadata.insert("stall_waves".to_owned(), stall_waves as f64);
+        metadata.insert("active_branches".to_owned(), active_branches as f64);
+        let signal = AdaptiveSignal {
+            iteration: env.decision_rounds() as u64,
+            global_progress: beta,
+            stagnation_steps: stall_waves as u64,
+            exploration_temperature: self.policy.exploration_coeff.clamp(0.05, 5.0),
+            metadata,
+            ..AdaptiveSignal::default()
+        };
+        let cur_best = env.best_so_far();
+        let window = WindowMetrics {
+            evaluations: env.budget_spent() as u64,
+            best_score: cur_best,
+            score_delta: cur_best.map_or(0.0, |b| (b - env.baseline_score()).max(0.0)),
+            ..WindowMetrics::default()
+        };
+        let res = RhaiPolicySandbox::default().evaluate_policy(script, &signal, &window)?;
+        Ok((res.exploration_coeff.clamp(0.1, 5.0), res.prune_ratio))
+    }
+}
+
+impl DreamPolicy for StrategyDreamPolicy {
+    fn id(&self) -> &str {
+        &self.policy.id
+    }
+
+    fn plan_grid(&self, trace: &TraceWorld) -> Option<GridPlan> {
+        let (max_w, max_r) = trace.grid_capacity();
+        let req_w = self
+            .policy
+            .parameters
+            .get("branch_count")
+            .and_then(|v| (*v >= 1.0 && v.is_finite()).then_some(v.round() as usize));
+        let req_r = self
+            .policy
+            .parameters
+            .get("refine_count")
+            .and_then(|v| (*v >= 0.0 && v.is_finite()).then_some(v.round() as usize));
+        if req_w.is_none() && req_r.is_none() {
+            return None;
+        }
+        Some(GridPlan::new(
+            req_w.unwrap_or(max_w),
+            req_r.unwrap_or(max_r),
+            "strategy policy grid",
+        ))
+    }
+
+    fn solve(&self, env: &mut TraceEnv, beta: f64) -> Result<ReplayRunResult> {
+        env.reset();
+        let beta = beta.clamp(0.0, 1.0);
+        let base_prune = self.param("prune_ratio", 0.0).clamp(0.0, 0.95);
+        let min_keep_frac = self.param("min_keep_fraction", 0.25).clamp(0.05, 1.0);
+        let root_batch_frac = self.param("root_batch_fraction", 1.0).clamp(0.25, 1.0);
+        let stop_gain_margin = self.param("early_stop_margin", 0.0).max(0.0);
+        let max_stall_waves = self.param("max_stall_waves", 10.0).max(1.0).round() as usize;
+
+        // Wave 0: open root branches in parallel.
+        let roots = env.legal_roots();
+        if roots.is_empty() {
+            return Ok(summarize_env(env, env.target_score()));
+        }
+        let (expl_scale, _) = self.rhai_wave_controls(env, beta, 0, 0, roots.len())?;
+        let width_frac =
+            (root_batch_frac * (0.5 + 0.5 * beta) * expl_scale.sqrt()).clamp(0.25, 1.0);
+        let open_count = ((roots.len() as f64) * width_frac).ceil() as usize;
+        let selected_roots: Vec<String> = roots
+            .into_iter()
+            .take(open_count.clamp(1, env.max_parallelism().max(1) * 4))
+            .collect();
+        let _root_obs = env.probe_batch(&selected_roots, None)?;
+
+        let mut stall_waves = 0usize;
+        let mut prev_best = env.best_so_far();
+        let mut pruned_branches: BTreeSet<usize> = BTreeSet::new();
+
+        // Refinement waves: prune underperforming branches based on `(1 - beta) * wave_prune`.
+        for wave in 1..=64 {
+            let legal = env.legal_actions();
+            if legal.is_empty() {
+                break;
+            }
+            // Group legal next actions by unpruned branch, picking the shallowest attempt per branch.
+            let mut next_per_branch: BTreeMap<usize, (usize, String)> = BTreeMap::new();
+            for cid in &legal {
+                if let Some(meta) = env.meta(cid)
+                    && !pruned_branches.contains(&meta.branch)
+                {
+                    next_per_branch
+                        .entry(meta.branch)
+                        .and_modify(|cur| {
+                            if meta.attempt < cur.0 {
+                                *cur = (meta.attempt, cid.clone());
+                            }
+                        })
+                        .or_insert((meta.attempt, cid.clone()));
+                }
+            }
+            if next_per_branch.is_empty() {
+                break;
+            }
+
+            let (wave_expl, rhai_prune) =
+                self.rhai_wave_controls(env, beta, wave, stall_waves, next_per_branch.len())?;
+            let wave_base_prune = rhai_prune
+                .unwrap_or_else(|| {
+                    if self.policy.rhai_script.is_some()
+                        && !self.policy.parameters.contains_key("prune_ratio")
+                    {
+                        // Allow Rhai scripts returning only `exploration_coeff` to induce pruning
+                        // when lowering exploration below 1.0.
+                        (1.0 - wave_expl.min(1.0)).clamp(0.0, 0.90)
+                    } else {
+                        base_prune
+                    }
+                })
+                .clamp(0.0, 0.95);
+
+            // Rank branches by latest valid score on that branch.
+            let mut ranked: Vec<(usize, f64, bool, String)> = next_per_branch
+                .into_iter()
+                .map(|(branch, (_att, cid))| {
+                    let branch_obs: Vec<_> = env
+                        .observed()
+                        .values()
+                        .filter(|o| o.branch == branch)
+                        .collect();
+                    let best_branch = branch_obs
+                        .iter()
+                        .filter(|o| o.valid)
+                        .map(|o| o.score)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let any_recoverable = branch_obs
+                        .iter()
+                        .any(|o| !o.valid && o.outcome_class.is_recoverable());
+                    let rank_score = if best_branch.is_finite() {
+                        best_branch
+                    } else if any_recoverable {
+                        env.baseline_score() - 1e-3
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    (branch, rank_score, !branch_obs.is_empty(), cid)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let effective_prune = wave_base_prune * (1.0 - beta);
+            let keep_frac = (1.0 - effective_prune).clamp(min_keep_frac, 1.0);
+            let keep_n = ((ranked.len() as f64) * keep_frac).ceil() as usize;
+            let keep_n = keep_n.max(1).min(ranked.len());
+            if effective_prune > 0.0 && beta < 0.99 {
+                for (branch, _, opened, _) in ranked.iter().skip(keep_n) {
+                    if *opened {
+                        pruned_branches.insert(*branch);
+                    }
+                }
+            }
+            let wave_cells: Vec<String> = ranked
+                .into_iter()
+                .take(keep_n)
+                .filter(|(branch, score, opened, _)| {
+                    if !*opened || beta >= 0.99 || effective_prune <= 0.0 {
+                        return true;
+                    }
+                    // Keep branch if valid or top-ranked; prune permanently otherwise.
+                    let keep = score.is_finite() || effective_prune < 0.5;
+                    if !keep {
+                        pruned_branches.insert(*branch);
+                    }
+                    keep
+                })
+                .map(|(_, _, _, cid)| cid)
+                .collect();
+
+            if wave_cells.is_empty() {
+                break;
+            }
+            let _wave_obs = env.probe_batch(&wave_cells, None)?;
+
+            let cur_best = env.best_so_far();
+            let improved = match (prev_best, cur_best) {
+                (None, Some(_)) => true,
+                (Some(pb), Some(cb)) => cb > pb + 1e-12,
+                _ => false,
+            };
+            if improved {
+                stall_waves = 0;
+                prev_best = cur_best;
+            } else {
+                stall_waves += 1;
+            }
+
+            if beta < 1.0
+                && stop_gain_margin > 0.0
+                && cur_best
+                    .is_some_and(|cb| cb >= env.baseline_score() + stop_gain_margin / (0.25 + beta))
+                && stall_waves >= 1
+            {
+                break;
+            }
+            if beta < 1.0 && stall_waves >= max_stall_waves {
+                break;
+            }
+        }
+
+        Ok(summarize_env(env, env.target_score()))
+    }
+}
+
+fn summarize_env(env: &TraceEnv, target: f64) -> ReplayRunResult {
+    let best = env.best_so_far();
+    ReplayRunResult {
+        best,
+        total_budget: env.budget_spent(),
+        reached_target: best.is_some_and(|b| b >= target - 1e-9),
+        decision_rounds: env.decision_rounds(),
+        effective_sequential_rounds: env.effective_sequential_rounds(),
+        batch_sizes: env.batch_sizes().to_vec(),
+    }
+}
+
+/// Computes normalized budget<->attainment hypervolume over `(budget, attainment, beta)` points.
+#[must_use]
+pub fn compute_trace_auc(pts: &[(usize, f64, f64)], ref_budget: f64) -> (f64, Vec<FrontierPoint>) {
+    if ref_budget <= 0.0 || pts.is_empty() {
+        return (0.0, Vec::new());
+    }
+    let mut best_by_budget: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    for &(budget, attain, beta) in pts {
+        let a = attain.clamp(0.0, 1.0);
+        best_by_budget
+            .entry(budget)
+            .and_modify(|cur| {
+                if a > cur.0 {
+                    *cur = (a, beta);
+                }
+            })
+            .or_insert((a, beta));
+    }
+
+    let mut frontier = Vec::new();
+    let mut best_a = -1.0f64;
+    for (budget, (attain, beta)) in best_by_budget {
+        if attain > best_a {
+            frontier.push(FrontierPoint {
+                beta,
+                total_budget: budget,
+                attainment: attain,
+            });
+            best_a = attain;
+        }
+    }
+
+    let mut hv = 0.0;
+    let mut prev_a = 0.0;
+    for pt in &frontier {
+        hv += (pt.attainment - prev_a) * (ref_budget - pt.total_budget as f64).max(0.0);
+        prev_a = pt.attainment;
+    }
+    ((hv / ref_budget).clamp(0.0, 1.0), frontier)
+}
+
+struct TraceSweepAccum {
+    run_best: f64,
+    scorable: bool,
+    n_eval: usize,
+    pts: Vec<(usize, f64, f64)>,
+    pen_ratios: Vec<f64>,
+}
+
+fn trace_score_floor(trace: &TraceWorld) -> f64 {
+    let min_valid = trace
+        .nodes
+        .iter()
+        .filter(|n| n.evaluated && n.valid && n.score.is_finite())
+        .map(|n| n.score)
+        .fold(f64::INFINITY, f64::min);
+    if min_valid.is_finite() {
+        min_valid.min(trace.baseline_score)
+    } else {
+        trace.baseline_score
+    }
+}
+
+fn normalized_attainment(best: Option<f64>, run_best: f64, floor: f64) -> (f64, bool) {
+    if !run_best.is_finite() {
+        return (0.0, false);
+    }
+    let span = run_best - floor;
+    let scorable = run_best > 0.0 || span > 1e-12;
+    if !scorable {
+        return (0.0, false);
+    }
+    let Some(b) = best.filter(|v| v.is_finite()) else {
+        // Zero valid probes always score 0.0 attainment (never fabricate 0.0 > negative floor).
+        return (0.0, true);
+    };
+    if run_best > 0.0 {
+        ((b / run_best).clamp(0.0, 1.0), true)
+    } else {
+        (((b - floor) / span).clamp(0.0, 1.0), true)
+    }
+}
+
+/// Evaluates `policy` over the 5-point `DREAM_BETA_GRID` across all traces in `traces`.
+pub fn evaluate_policy_beta_sweep(
+    policy: &dyn DreamPolicy,
+    traces: &[TraceWorld],
+    cfg: DreamReplayConfig,
+) -> Result<DreamReplayReport> {
+    let mut per_trace_pts: BTreeMap<String, TraceSweepAccum> = BTreeMap::new();
+    let mut beta_points = Vec::with_capacity(DREAM_BETA_GRID.len());
+
+    for &beta in &DREAM_BETA_GRID {
+        let mut budget_sum = 0.0;
+        let mut attain_sum = 0.0;
+        let mut seq_sum = 0.0;
+        let mut n_reached = 0usize;
+        let mut n_ok = 0usize;
+
+        for (idx, trace) in traces.iter().enumerate() {
+            let trace_name = format!("{}:c{}#{}", trace.run_id, trace.cycle, idx);
+            let run_best = trace.best_score;
+            let n_eval = trace.evaluated_count();
+            let floor = trace_score_floor(trace);
+            let resolved = resolve_replay_grid_plan(policy.plan_grid(trace), trace);
+            if resolved.out_of_support {
+                // Penalize out-of-support grid requests with 0.0 attainment & full penalty so
+                // a policy cannot cherry-pick easy large traces by skipping smaller hard traces.
+                let (_, scorable) = normalized_attainment(None, run_best, floor);
+                let slot = per_trace_pts
+                    .entry(trace_name)
+                    .or_insert_with(|| TraceSweepAccum {
+                        run_best,
+                        scorable,
+                        n_eval,
+                        pts: Vec::new(),
+                        pen_ratios: Vec::new(),
+                    });
+                slot.scorable |= scorable;
+                slot.pts.push((n_eval, 0.0, beta));
+                slot.pen_ratios.push(1.0);
+                budget_sum += n_eval as f64;
+                seq_sum += n_eval as f64;
+                n_ok += 1;
+                continue;
+            }
+            let mut env = TraceEnv::replay(
+                trace.clone(),
+                cfg.max_workers.max(1),
+                Some(resolved.effective),
+            );
+            let res = policy.solve(&mut env, beta)?;
+            let (attain, scorable) = normalized_attainment(res.best, run_best, floor);
+            if scorable && res.reached_target {
+                n_reached += 1;
+            }
+            budget_sum += res.total_budget as f64;
+            attain_sum += attain;
+            seq_sum += res.effective_sequential_rounds as f64;
+            n_ok += 1;
+
+            let slot = per_trace_pts
+                .entry(trace_name)
+                .or_insert_with(|| TraceSweepAccum {
+                    run_best,
+                    scorable,
+                    n_eval,
+                    pts: Vec::new(),
+                    pen_ratios: Vec::new(),
+                });
+            slot.scorable |= scorable;
+            slot.pts.push((res.total_budget, attain, beta));
+            if res.total_budget > 0 {
+                slot.pen_ratios
+                    .push(res.effective_sequential_rounds as f64 / res.total_budget as f64);
+            }
+        }
+
+        let denom = n_ok.max(1) as f64;
+        beta_points.push(BetaSweepPoint {
+            beta,
+            mean_budget: budget_sum / denom,
+            mean_attainment: attain_sum / denom,
+            mean_sequential_rounds: seq_sum / denom,
+            n_reached,
+            n_traces: n_ok,
+        });
+    }
+
+    let mut per_trace = Vec::new();
+    for (
+        name,
+        TraceSweepAccum {
+            run_best,
+            scorable,
+            n_eval,
+            pts,
+            pen_ratios,
+        },
+    ) in per_trace_pts
+    {
+        if !run_best.is_finite() || !scorable || n_eval < MIN_EVAL_FOR_AUC {
+            continue;
+        }
+        let (auc, frontier) = compute_trace_auc(&pts, n_eval as f64);
+        let parallel_penalty = if pen_ratios.is_empty() {
+            1.0
+        } else {
+            pen_ratios.iter().sum::<f64>() / pen_ratios.len() as f64
+        };
+        per_trace.push(TraceReplaySummary {
+            name,
+            run_best,
+            n_evaluated: n_eval,
+            auc,
+            parallel_penalty,
+            frontier,
+        });
+    }
+
+    if per_trace.is_empty() {
+        return Ok(DreamReplayReport {
+            policy_id: policy.id().to_owned(),
+            mean_auc: 0.0,
+            parallel_penalty: 1.0,
+            parallelism_weight: cfg.parallelism_penalty_weight,
+            reward: -cfg.parallelism_penalty_weight,
+            n_traces_scored: 0,
+            beta_points,
+            per_trace,
+        });
+    }
+
+    let n = per_trace.len() as f64;
+    let mean_auc = per_trace.iter().map(|t| t.auc).sum::<f64>() / n;
+    let parallel_penalty = per_trace.iter().map(|t| t.parallel_penalty).sum::<f64>() / n;
+    let reward = mean_auc - cfg.parallelism_penalty_weight * parallel_penalty;
+
+    Ok(DreamReplayReport {
+        policy_id: policy.id().to_owned(),
+        mean_auc,
+        parallel_penalty,
+        parallelism_weight: cfg.parallelism_penalty_weight,
+        reward,
+        n_traces_scored: per_trace.len(),
+        beta_points,
+        per_trace,
+    })
+}
+
+/// Evaluates `candidate` against `incumbent` on the identical `traces` pool and decides promotion.
+///
+/// Promotes ONLY when `n_traces_scored > 0` AND `candidate.reward > incumbent.reward + min_margin`.
+pub fn compare_policies_on_traces(
+    candidate: &StrategyPolicy,
+    incumbent: &StrategyPolicy,
+    traces: &[TraceWorld],
+    cfg: DreamReplayConfig,
+) -> Result<DreamReplayComparison> {
+    let cand_policy = StrategyDreamPolicy::new(candidate.clone());
+    let inc_policy = StrategyDreamPolicy::new(incumbent.clone());
+    let cand_rep = evaluate_policy_beta_sweep(&cand_policy, traces, cfg)?;
+    let inc_rep = evaluate_policy_beta_sweep(&inc_policy, traces, cfg)?;
+    let delta = cand_rep.reward - inc_rep.reward;
+    let should_promote = cand_rep.n_traces_scored > 0
+        && inc_rep.n_traces_scored > 0
+        && delta > cfg.min_promotion_margin;
+    let reason = if cand_rep.n_traces_scored == 0 {
+        "no scorable traces (need run_best > 0 and >= 2 evaluated nodes)".to_owned()
+    } else if should_promote {
+        format!(
+            "candidate replay reward {:.4} strictly beat incumbent {:.4} (+{delta:.4} across {} trace(s))",
+            cand_rep.reward, inc_rep.reward, cand_rep.n_traces_scored
+        )
+    } else {
+        format!(
+            "candidate replay reward {:.4} did not beat incumbent {:.4} (delta={delta:.4})",
+            cand_rep.reward, inc_rep.reward
+        )
+    };
+    Ok(DreamReplayComparison {
+        candidate: cand_rep,
+        incumbent: inc_rep,
+        reward_delta: delta,
+        should_promote,
+        reason,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dream::directions::OutcomeClass;
+    use crate::dream::trace::TraceNode;
+    use chrono::Utc;
+
+    fn sample_trace_with_winning_branch() -> TraceWorld {
+        // 4 branches x 4 attempts (16 nodes). Branch 0 quickly reaches 10.0 at attempt 1;
+        // Branches 1..3 remain weak (~1.0..2.0). A pruning policy beats exhaustive parallel_refine.
+        let mut nodes = Vec::new();
+        let mut seq = 0usize;
+        for b in 0..4 {
+            for a in 0..4 {
+                let id = format!("b{b}_a{a}");
+                let parent_id = (a > 0).then(|| format!("b{b}_a{}", a - 1));
+                let score = match (b, a) {
+                    (0, 0) => 5.0,
+                    (0, 1) => 10.0,
+                    (0, 2) => 10.0,
+                    (0, 3) => 10.0,
+                    _ => 1.0 + 0.1 * a as f64,
+                };
+                nodes.push(TraceNode {
+                    id,
+                    branch: b,
+                    seq,
+                    attempt: a,
+                    parent_id,
+                    score,
+                    valid: true,
+                    evaluated: true,
+                    outcome_class: OutcomeClass::Success,
+                    direction_id: Some(format!("dir_{b}")),
+                    mechanism: format!("mech_{b}"),
+                    tags: Vec::new(),
+                    cost_usd: 0.01,
+                });
+                seq += 1;
+            }
+        }
+        TraceWorld {
+            schema_version: 1,
+            run_id: "replay-bench".into(),
+            cycle: 1,
+            task_name: "two_peak".into(),
+            baseline_score: 1.0,
+            best_score: 10.0,
+            nodes,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn pruning_policy_strictly_beats_exhaustive_incumbent_on_five_point_beta_sweep() {
+        let trace = sample_trace_with_winning_branch();
+        let incumbent = StrategyPolicy {
+            id: "incumbent".into(),
+            name: "exhaustive".into(),
+            version: 1,
+            prompt_template: None,
+            operator_weights: BTreeMap::new(),
+            exploration_coeff: 1.0,
+            rhai_script: None,
+            parameters: BTreeMap::from([("prune_ratio".into(), 0.0)]),
+            score: None,
+        };
+        let candidate = StrategyPolicy {
+            id: "pruned".into(),
+            name: "adaptive_prune".into(),
+            version: 2,
+            prompt_template: None,
+            operator_weights: BTreeMap::new(),
+            exploration_coeff: 1.0,
+            rhai_script: None,
+            parameters: BTreeMap::from([
+                ("prune_ratio".into(), 0.75),
+                ("min_keep_fraction".into(), 0.25),
+                ("max_stall_waves".into(), 2.0),
+            ]),
+            score: None,
+        };
+        let cmp = compare_policies_on_traces(
+            &candidate,
+            &incumbent,
+            &[trace],
+            DreamReplayConfig::default(),
+        )
+        .expect("replay comparison");
+        assert_eq!(cmp.candidate.beta_points.len(), 5);
+        assert!(
+            cmp.candidate.mean_auc > cmp.incumbent.mean_auc,
+            "expected pruning AUC ({}) > exhaustive AUC ({})",
+            cmp.candidate.mean_auc,
+            cmp.incumbent.mean_auc
+        );
+        assert!(cmp.should_promote, "expected promotion: {}", cmp.reason);
+        assert!(cmp.reward_delta > 0.0);
+    }
+}

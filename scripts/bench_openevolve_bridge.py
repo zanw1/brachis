@@ -263,10 +263,8 @@ def search_algorithm(iterations=1000, bounds=(-5, 5)):
     results: dict = {}
     try:
         toml_map = {
-            "openevolve": "open_evolve",
             "evox": "evo_x",
             "skyopt": "sky_opt",
-            "eoh": "eo_h",
             "reevo": "re_evo",
         }
         for preset in presets:

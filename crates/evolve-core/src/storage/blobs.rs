@@ -33,18 +33,27 @@ impl BlobStore {
 
     /// Constructs a run blob store handle without touching the filesystem until a write occurs.
     pub(crate) fn for_run_lazy(state_dir: &Path, run_id: &RunId) -> Self {
-        Self { root: Self::run_root(state_dir, run_id) }
+        Self {
+            root: Self::run_root(state_dir, run_id),
+        }
     }
 
     fn run_root(state_dir: &Path, run_id: &RunId) -> PathBuf {
-        state_dir.join("runs").join(sanitize_segment(run_id.as_str())).join("blobs")
+        state_dir
+            .join("runs")
+            .join(sanitize_segment(run_id.as_str()))
+            .join("blobs")
     }
 
     /// Returns the filesystem root directory containing blob objects.
-    pub fn root(&self) -> &Path { &self.root }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
 
     /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
-    pub fn sha256_hex(bytes: &[u8]) -> String { hex_encode(&Sha256::digest(bytes)) }
+    pub fn sha256_hex(bytes: &[u8]) -> String {
+        hex_encode(&Sha256::digest(bytes))
+    }
 
     /// Stores raw bytes under their SHA-256 digest atomically and returns the hex digest.
     pub fn put_bytes(&self, data: &[u8]) -> Result<String> {
@@ -54,14 +63,21 @@ impl BlobStore {
             return Ok(hash);
         }
         fs::create_dir_all(&self.root).map_err(|e| EvolveError::io_path(&self.root, e))?;
-        let tmp = self.root.join(format!(".{hash}.{}.{}.tmp", std::process::id(), uuid::Uuid::now_v7()));
+        let tmp = self.root.join(format!(
+            ".{hash}.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
         {
             let mut file = File::create(&tmp).map_err(|e| EvolveError::io_path(&tmp, e))?;
-            file.write_all(data).map_err(|e| EvolveError::io_path(&tmp, e))?;
+            file.write_all(data)
+                .map_err(|e| EvolveError::io_path(&tmp, e))?;
             file.flush().map_err(|e| EvolveError::io_path(&tmp, e))?;
         }
         if let Err(err) = fs::rename(&tmp, &target) {
-            let _ = fs::remove_file(&tmp);
+            if let Err(rm_err) = fs::remove_file(&tmp) {
+                tracing::warn!(path = %tmp.display(), error = %rm_err, "failed to remove temporary blob file after rename failure");
+            }
             if !target.exists() {
                 return Err(EvolveError::io_path(&target, err));
             }
@@ -70,7 +86,9 @@ impl BlobStore {
     }
 
     /// Stores UTF-8 text under its SHA-256 digest and returns the hex digest.
-    pub fn put_str(&self, text: &str) -> Result<String> { self.put_bytes(text.as_bytes()) }
+    pub fn put_str(&self, text: &str) -> Result<String> {
+        self.put_bytes(text.as_bytes())
+    }
 
     /// Reads blob bytes and verifies the SHA-256 digest matches `hash`.
     pub fn get_bytes(&self, hash: &str) -> Result<Vec<u8>> {
@@ -79,7 +97,8 @@ impl BlobStore {
         let actual = Self::sha256_hex(&bytes);
         if actual != hash {
             return Err(EvolveError::InvalidState(format!(
-                "blob integrity mismatch at {}: expected {hash}, got {actual}", path.display()
+                "blob integrity mismatch at {}: expected {hash}, got {actual}",
+                path.display()
             )));
         }
         Ok(bytes)
@@ -92,7 +111,9 @@ impl BlobStore {
     }
 
     /// Returns true if a blob with the given validated SHA-256 digest exists.
-    pub fn exists(&self, hash: &str) -> bool { self.blob_path(hash).is_ok_and(|p| p.exists()) }
+    pub fn exists(&self, hash: &str) -> bool {
+        self.blob_path(hash).is_ok_and(|p| p.exists())
+    }
 
     /// Externalizes `text` when its byte length exceeds [`EXTERNALIZE_THRESHOLD_BYTES`].
     pub fn maybe_externalize_str(&self, text: &str) -> Result<(Option<String>, Option<String>)> {
@@ -115,7 +136,9 @@ impl BlobStore {
     /// Resolves the path for a validated 64-hex SHA-256 digest.
     pub fn blob_path(&self, hash: &str) -> Result<PathBuf> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(EvolveError::Validation(format!("invalid sha256 blob digest: {hash:?}")));
+            return Err(EvolveError::Validation(format!(
+                "invalid sha256 blob digest: {hash:?}"
+            )));
         }
         Ok(self.root.join(hash.to_ascii_lowercase()))
     }
@@ -134,8 +157,19 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 
 /// Prevents path traversal in run identifiers mapped to directory names.
 pub fn sanitize_segment(raw: &str) -> String {
-    let out: String = raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    if out.is_empty() || out == "." || out == ".." { "default".to_owned() } else { out }
+    if out.is_empty() || out == "." || out == ".." {
+        "default".to_owned()
+    } else {
+        out
+    }
 }

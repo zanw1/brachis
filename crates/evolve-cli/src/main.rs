@@ -2,15 +2,21 @@
 
 mod commands;
 
-use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
-#[command(name = "evolve", version, about = "Unified evolutionary optimization engine (OpenEvolve / Shinka / GEPA / AdaEvolve / EvoX / LLM4AD / Evolution Kernel)")]
+#[command(
+    name = "evolve",
+    version,
+    about = "Native Rust evolutionary algorithm discovery and code optimization engine with CLI, 24-tool MCP server, and live Web UI"
+)]
 struct Cli {
     /// Tracing verbosity level (written strictly to stderr).
-    #[arg(long, global = true, env = "EVOLVE_LOG", default_value = "info")] log_level: String,
-    #[command(subcommand)] command: Commands,
+    #[arg(long, global = true, env = "EVOLVE_LOG", default_value = "info")]
+    log_level: String,
+    #[command(subcommand)]
+    command: Commands,
 }
 
 #[derive(Debug, Subcommand)]
@@ -27,7 +33,7 @@ enum Commands {
     Status(commands::status::StatusArgs),
     /// Inspect a specific candidate, evaluation report, insights, or ledger slice.
     Inspect(commands::inspect::InspectArgs),
-    /// Migrate OpenEvolve YAML configs or checkpoint directories (`metadata.json` + `programs/`) to evolve-rs format.
+    /// Migrate external YAML/TOML configs or checkpoint directories (`metadata.json` + `programs/`) to evolve-rs format.
     Migrate(commands::migrate::MigrateArgs),
     /// Replay and verify tamper-evident forensic ledger hash chains.
     Replay(commands::replay::ReplayArgs),
@@ -40,22 +46,31 @@ enum Commands {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum McpTransport { Stdio, Http }
+enum McpTransport {
+    Stdio,
+    Http,
+}
 
 #[derive(Debug, Args)]
 struct McpArgs {
     /// Transport protocol (`stdio` keeps stdout strictly reserved for JSON-RPC frames).
-    #[arg(long, value_enum, default_value_t = McpTransport::Stdio)] transport: McpTransport,
+    #[arg(long, value_enum, default_value_t = McpTransport::Stdio)]
+    transport: McpTransport,
     /// Evolution state directory backing `EngineMcpBackend` (and `--with-ui`).
-    #[arg(long, default_value = ".evolve")] state_dir: PathBuf,
+    #[arg(long, default_value = ".evolve")]
+    state_dir: PathBuf,
     /// TCP bind address for `--transport http` (loopback only by default).
-    #[arg(long, default_value = evolve_ui::DEFAULT_BIND_ADDR)] bind: String,
+    #[arg(long, default_value = evolve_ui::DEFAULT_BIND_ADDR)]
+    bind: String,
     /// Merge the embedded `evolve-ui` dashboard onto the exact same HTTP port (`--transport http`).
-    #[arg(long)] with_ui: bool,
+    #[arg(long)]
+    with_ui: bool,
     /// Disable legacy MCP session IDs for stateless streamable HTTP mode.
-    #[arg(long)] stateless: bool,
+    #[arg(long)]
+    stateless: bool,
     /// Explicitly enable or disable legacy MCP session IDs (overrides default `true`).
-    #[arg(long)] legacy_session_mode: Option<bool>,
+    #[arg(long)]
+    legacy_session_mode: Option<bool>,
 }
 
 #[tokio::main]
@@ -82,19 +97,35 @@ async fn exec_mcp(args: McpArgs) -> anyhow::Result<()> {
     match args.transport {
         McpTransport::Stdio => {
             if args.with_ui {
-                let (ui_state, bind) = (evolve_ui::UiState::from_state_dir(&args.state_dir), args.bind.clone());
+                let (ui_state, bind) = (
+                    evolve_ui::UiState::from_state_dir(&args.state_dir),
+                    args.bind.clone(),
+                );
                 tokio::spawn(async move {
-                    if let Err(e) = evolve_ui::serve(ui_state, &bind).await { tracing::error!(error = %e, "embedded evolve-ui server failed"); }
+                    if let Err(e) = evolve_ui::serve(ui_state, &bind).await {
+                        tracing::error!(error = %e, "embedded evolve-ui server failed");
+                    }
                 });
             }
             evolve_mcp::run_stdio(backend).await
         }
         McpTransport::Http => {
-            let http_cfg = evolve_mcp::HttpConfig { legacy_session_mode: args.legacy_session_mode.unwrap_or(!args.stateless), ..evolve_mcp::HttpConfig::default() };
+            let http_cfg = evolve_mcp::HttpConfig {
+                legacy_session_mode: args.legacy_session_mode.unwrap_or(!args.stateless),
+                ..evolve_mcp::HttpConfig::default()
+            };
             if args.with_ui {
-                evolve_ui::serve_with_extra(evolve_ui::UiState::from_state_dir(&args.state_dir), &args.bind, Some(evolve_mcp::router(backend, http_cfg))).await
+                evolve_ui::serve_with_extra(
+                    evolve_ui::UiState::from_state_dir(&args.state_dir),
+                    &args.bind,
+                    Some(evolve_mcp::router(backend, http_cfg)),
+                )
+                .await
             } else {
-                let addr = args.bind.parse().map_err(|e| anyhow::anyhow!("invalid --bind '{}': {e}", args.bind))?;
+                let addr = args
+                    .bind
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("invalid --bind '{}': {e}", args.bind))?;
                 evolve_mcp::run_http(backend, addr, http_cfg).await
             }
         }

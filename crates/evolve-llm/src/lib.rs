@@ -12,9 +12,9 @@ pub mod traits;
 pub use judge::{OE_EVALUATION_USER_TEMPLATE, OE_EVALUATOR_SYSTEM_MESSAGE, ProviderLlmJudge};
 
 pub use prompt::{
-    LlmMetaReflector, LlmStrategyEvolver, LlmVariationOperator, MetaReflectionMode, PromptSampler,
-    ReflectionPersistence, RenderedPrompt, SecurityFilter, TemplateLibrary,
-    apply_search_replace_blocks, extract_fenced_code, parse_search_replace_blocks,
+    LlmMetaReflector, LlmStrategyEvolver, LlmVariationOperator, MULTIFILE_EDIT_INSTRUCTIONS,
+    MetaReflectionMode, PromptContextInput, PromptSampler, RenderedPrompt, SecurityFilter,
+    TemplateLibrary, apply_search_replace_blocks, extract_fenced_code, parse_search_replace_blocks,
 };
 pub use providers::{
     AnthropicConfig, AnthropicProvider, BudgetGuard, BudgetLimits, BudgetReservation,
@@ -24,11 +24,10 @@ pub use providers::{
     OpenAiConfig, OpenAiProvider, PricingTable, build_provider,
 };
 pub use runner::{
-    AutonomousRunner, NoveltyFilter, RunnerCheckpoint, RunnerConfig, RunnerStats,
-    VirtualLossTracker, cosine_similarity,
+    AutonomousRunner, EngineRunOptions, NoveltyFilter, RunnerCheckpoint, RunnerStats,
+    cosine_similarity,
 };
 pub use traits::{
     EmbeddingProvider, EnsembleProvider, LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmRole,
-    LlmUsage, Mutator, ProviderFactory, ProviderKind, ProviderRegistry, ProviderSpec,
-    backoff_delay, is_retryable_status,
+    LlmUsage, Mutator, ProviderKind, ProviderSpec, backoff_delay, is_retryable_status,
 };

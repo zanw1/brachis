@@ -14,8 +14,7 @@ pub use bandit::{
 };
 pub use evox::{
     PolicyEvalResult, RhaiPolicySandbox, StrategyPolicyIr, WindowMonitor,
-    frontier_weighted_fitness, frontier_weighted_fitness_raw_log, policy_script_hash,
-    validate_policy_ir,
+    frontier_weighted_fitness, policy_script_hash, validate_policy_ir,
 };
 pub use paradigm::{
     BottleneckItem, ParadigmScheduler, SearchModeDirective, SpecialistPair,

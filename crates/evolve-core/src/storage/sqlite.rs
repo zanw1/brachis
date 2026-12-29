@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::EvolutionConfig;
 use crate::error::{EvolveError, Result};
 use crate::model::{
-    CandidateId, EvalReport, EvalStatus, EvalTier, GitOid, InsightSnapshot, IslandId,
-    ParadigmAttempt, ParadigmStatus, PopulationDescriptor, Program, RunId, SearchMode,
+    AcceptanceState, CandidateId, EvalReport, EvalStatus, EvalTier, GitOid, InsightSnapshot,
+    IslandId, ParadigmAttempt, ParadigmStatus, PopulationDescriptor, Program, RunId, SearchMode,
     StrategyPolicy, TpeTrial, VariationOpKind, WindowMetrics,
 };
 use crate::storage::blobs::{BlobStore, EXTERNALIZE_THRESHOLD_BYTES};
@@ -42,6 +42,19 @@ pub struct RunRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Acceptance filter applied when querying persisted candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateAcceptanceFilter {
+    /// Return only accepted (`SteppingStone` or `Champion`) candidates.
+    #[default]
+    AcceptedOnly,
+    /// Return only rejected, failed, timed-out, or errored candidates.
+    NonAcceptedOnly,
+    /// Return all candidates regardless of acceptance outcome.
+    All,
+}
+
 /// Filter options for searching persisted candidates.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CandidateQuery {
@@ -51,7 +64,7 @@ pub struct CandidateQuery {
     pub variation_op: Option<VariationOpKind>,
     pub text_contains: Option<String>,
     #[serde(default)]
-    pub include_non_accepted: bool,
+    pub acceptance: CandidateAcceptanceFilter,
     #[serde(default)]
     pub order_by_recent: bool,
     pub limit: usize,
@@ -61,19 +74,32 @@ pub struct CandidateQuery {
 /// Persisted island summary row including AdaEvolve adaptation scalars.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IslandStateRow {
-    pub run_id: RunId, pub island_id: IslandId, pub size: usize, pub generation: u64,
-    pub best_score: Option<f64>, pub mean_score: Option<f64>, pub diversity: Option<f64>,
-    pub stagnation_steps: u64, pub archive_fill_ratio: f64, pub rmsprop_g: f64,
-    pub local_exploration_i: f64, pub updated_at: DateTime<Utc>,
+    pub run_id: RunId,
+    pub island_id: IslandId,
+    pub size: usize,
+    pub generation: u64,
+    pub best_score: Option<f64>,
+    pub mean_score: Option<f64>,
+    pub diversity: Option<f64>,
+    pub stagnation_steps: u64,
+    pub archive_fill_ratio: f64,
+    pub rmsprop_g: f64,
+    pub local_exploration_i: f64,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl IslandStateRow {
     /// Converts this row into the frozen [`PopulationDescriptor`] view.
     pub fn to_descriptor(&self) -> PopulationDescriptor {
         PopulationDescriptor {
-            island_id: self.island_id, size: self.size, generation: self.generation,
-            best_score: self.best_score, mean_score: self.mean_score, diversity: self.diversity,
-            stagnation_steps: self.stagnation_steps, archive_fill_ratio: self.archive_fill_ratio,
+            island_id: self.island_id,
+            size: self.size,
+            generation: self.generation,
+            best_score: self.best_score,
+            mean_score: self.mean_score,
+            diversity: self.diversity,
+            stagnation_steps: self.stagnation_steps,
+            archive_fill_ratio: self.archive_fill_ratio,
         }
     }
 }
@@ -81,15 +107,25 @@ impl IslandStateRow {
 /// Persisted MAP-Elites cell occupancy row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapEliteCellRow {
-    pub run_id: RunId, pub island_id: IslandId, pub cell_key: String, pub candidate_id: CandidateId,
-    pub score: f64, pub features: BTreeMap<String, f64>, pub updated_at: DateTime<Utc>,
+    pub run_id: RunId,
+    pub island_id: IslandId,
+    pub cell_key: String,
+    pub candidate_id: CandidateId,
+    pub score: f64,
+    pub features: BTreeMap<String, f64>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Persisted Pareto frontier entry row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParetoRow {
-    pub run_id: RunId, pub frontier_type: String, pub frontier_key: String, pub candidate_id: CandidateId,
-    pub score: Option<f64>, pub objective_values: BTreeMap<String, f64>, pub updated_at: DateTime<Utc>,
+    pub run_id: RunId,
+    pub frontier_type: String,
+    pub frontier_key: String,
+    pub candidate_id: CandidateId,
+    pub score: Option<f64>,
+    pub objective_values: BTreeMap<String, f64>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Summary tuple returned for persisted candidate measurements.
@@ -98,24 +134,40 @@ pub type MeasurementSummaryRow = (EvalTier, EvalStatus, Option<f64>, u64, DateTi
 /// Detailed persisted measurement row for UI/inspection views.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeasurementDetailRow {
-    pub tier: String, pub status: String, pub primary_score: Option<f64>, pub duration_ms: u64,
-    pub runtime_ms: Option<f64>, pub cost_usd: Option<f64>, pub error_message: Option<String>,
+    pub tier: String,
+    pub status: String,
+    pub primary_score: Option<f64>,
+    pub duration_ms: u64,
+    pub runtime_ms: Option<f64>,
+    pub cost_usd: Option<f64>,
+    pub error_message: Option<String>,
     pub evaluated_at: DateTime<Utc>,
 }
 
 /// Persisted insight history row carrying its SQLite primary key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InsightHistoryRow { pub id: i64, pub insight: InsightSnapshot }
+pub struct InsightHistoryRow {
+    pub id: i64,
+    pub insight: InsightSnapshot,
+}
 
 /// Persisted bandit scheduler state row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BanditStateRow { pub name: String, pub state: serde_json::Value, pub updated_at: DateTime<Utc> }
+pub struct BanditStateRow {
+    pub name: String,
+    pub state: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
 
 /// Persisted strategy history row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StrategyHistoryRow { pub policy: StrategyPolicy, pub window: Option<WindowMetrics>, pub created_at: DateTime<Utc> }
+pub struct StrategyHistoryRow {
+    pub policy: StrategyPolicy,
+    pub window: Option<WindowMetrics>,
+    pub created_at: DateTime<Utc>,
+}
 
-/// Persisted v0.2 structured candidate payload (externalized to `BlobStore` when >64 KB).
+/// Persisted structured candidate payload (externalized to `BlobStore` when >64 KB).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CandidatePayload {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -126,6 +178,20 @@ struct CandidatePayload {
     paradigm: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     search_mode: Option<SearchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_index: Option<usize>,
+    #[serde(default)]
+    acceptance: AcceptanceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tokens_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tpe_params: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migrated_from_island: Option<IslandId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migration_reason: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     phase_breakdown_ms: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,11 +205,26 @@ impl CandidatePayload {
             .as_ref()
             .map(|r| r.measurements.phase_breakdown_ms.clone())
             .unwrap_or_default();
-        let compile_tax_ms = p.eval_report.as_ref().and_then(|r| r.measurements.compile_tax_ms);
+        let compile_tax_ms = p
+            .eval_report
+            .as_ref()
+            .and_then(|r| r.measurements.compile_tax_ms);
+        let tokens_used = p.effective_tokens_used();
+        let changes_description = p.effective_changes_description().map(str::to_owned);
+        let tpe_params = p.effective_tpe_params();
+        let migrated_from_island = p.effective_migrated_from_island();
+        let migration_reason = p.effective_migration_reason().map(str::to_owned);
         if p.candidate_files.is_empty()
             && p.entrypoint_path.is_none()
             && p.paradigm.is_none()
             && p.search_mode.is_none()
+            && p.branch_index.is_none()
+            && p.acceptance == AcceptanceState::Pending
+            && tokens_used.is_none()
+            && changes_description.is_none()
+            && tpe_params.is_none()
+            && migrated_from_island.is_none()
+            && migration_reason.is_none()
             && phase_breakdown_ms.is_empty()
             && compile_tax_ms.is_none()
         {
@@ -154,6 +235,13 @@ impl CandidatePayload {
                 entrypoint_path: p.entrypoint_path.clone(),
                 paradigm: p.paradigm.clone(),
                 search_mode: p.search_mode,
+                branch_index: p.branch_index,
+                acceptance: p.acceptance,
+                tokens_used,
+                changes_description,
+                tpe_params,
+                migrated_from_island,
+                migration_reason,
                 phase_breakdown_ms,
                 compile_tax_ms,
             })
@@ -203,7 +291,7 @@ CREATE INDEX IF NOT EXISTS idx_paradigm_ledger_run_status ON paradigm_ledger(run
 
 const RUN_COLS: &str = "id, name, preset, status, config_json, workspace_dir, baseline_score, best_score, best_candidate_id, iteration, max_iterations, total_evaluations, accepted_count, rejected_count, stagnation_steps, total_cost_usd, git_accepted_oid, created_at, updated_at";
 const CAND_COLS: &str = "id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, metrics_json, features_json, eval_report_json, variation_op, migrant, offspring_count, metadata_json, created_at";
-const CAND_COLS_V2: &str = "id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, metrics_json, features_json, eval_report_json, variation_op, migrant, offspring_count, metadata_json, created_at, candidate_payload_json, candidate_payload_blob_hash";
+const CAND_COLS_WITH_PAYLOAD: &str = "id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, metrics_json, features_json, eval_report_json, variation_op, migrant, offspring_count, metadata_json, created_at, candidate_payload_json, candidate_payload_blob_hash";
 const WRITE_PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -64000; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;";
 const READ_PRAGMAS: &str = "PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -64000; PRAGMA busy_timeout = 5000;";
 
@@ -211,7 +299,9 @@ impl SqliteStore {
     /// Opens or creates a WAL-mode SQLite database at `path` and ensures schema creation.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?; }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+        }
         let store = Self {
             conn: Connection::open(path)?,
             has_accepted_col: false,
@@ -223,12 +313,20 @@ impl SqliteStore {
 
     /// Opens a read-only WAL connection with mmap and prepared-statement caching.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open_with_flags(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let conn = Connection::open_with_flags(
+            path.as_ref(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(READ_PRAGMAS)?;
         let (has_accepted_col, has_payload_cols) = inspect_candidate_cols(&conn)?;
         let has_paradigm_table = table_exists(&conn, "paradigm_ledger")?;
-        Ok(Self { conn, has_accepted_col, has_payload_cols, has_paradigm_table })
+        Ok(Self {
+            conn,
+            has_accepted_col,
+            has_payload_cols,
+            has_paradigm_table,
+        })
     }
 
     /// Opens an in-memory SQLite store initialized with the full schema (for tests).
@@ -246,15 +344,23 @@ impl SqliteStore {
         self.conn.set_prepared_statement_cache_capacity(64);
         self.conn.execute_batch(WRITE_PRAGMAS)?;
         self.conn.execute_batch(SCHEMA_SQL)?;
-        let (has_accepted, has_payload_json, has_payload_blob) = inspect_candidate_col_flags(&self.conn)?;
+        let (has_accepted, has_payload_json, has_payload_blob) =
+            inspect_candidate_col_flags(&self.conn)?;
         if !has_accepted {
-            self.conn.execute("ALTER TABLE candidates ADD COLUMN accepted INTEGER", [])?;
+            self.conn
+                .execute("ALTER TABLE candidates ADD COLUMN accepted INTEGER", [])?;
         }
         if !has_payload_json {
-            self.conn.execute("ALTER TABLE candidates ADD COLUMN candidate_payload_json TEXT", [])?;
+            self.conn.execute(
+                "ALTER TABLE candidates ADD COLUMN candidate_payload_json TEXT",
+                [],
+            )?;
         }
         if !has_payload_blob {
-            self.conn.execute("ALTER TABLE candidates ADD COLUMN candidate_payload_blob_hash TEXT", [])?;
+            self.conn.execute(
+                "ALTER TABLE candidates ADD COLUMN candidate_payload_blob_hash TEXT",
+                [],
+            )?;
         }
         self.has_accepted_col = true;
         self.has_payload_cols = true;
@@ -263,30 +369,79 @@ impl SqliteStore {
     }
 
     fn cand_cols(&self) -> &'static str {
-        if self.has_payload_cols { CAND_COLS_V2 } else { CAND_COLS }
+        if self.has_payload_cols {
+            CAND_COLS_WITH_PAYLOAD
+        } else {
+            CAND_COLS
+        }
     }
 
     /// Borrows the underlying `rusqlite::Connection`.
-    pub fn connection(&self) -> &Connection { &self.conn }
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
 
     /// Executes `PRAGMA wal_checkpoint(TRUNCATE)` to flush WAL pages into the main database file.
     pub fn checkpoint_wal(&self) -> Result<(i64, i64, i64)> {
-        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(Into::into)
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(Into::into)
     }
 
     /// Begins an immediate transaction for single-writer atomic multi-table mutations.
-    pub fn begin_immediate(&self) -> Result<()> { self.conn.execute("BEGIN IMMEDIATE", [])?; Ok(()) }
-    /// Commits the active transaction.
-    pub fn commit(&self) -> Result<()> { self.conn.execute("COMMIT", [])?; Ok(()) }
-    /// Rolls back the active transaction (best effort if already closed).
-    pub fn rollback(&self) { let _ = self.conn.execute("ROLLBACK", []); }
-
-    fn exec_cached(&self, sql: &str, p: impl Params) -> Result<()> { self.conn.prepare_cached(sql)?.execute(p)?; Ok(()) }
-    fn query_opt<T>(&self, sql: &str, p: impl Params, f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>) -> Result<Option<T>> {
-        self.conn.prepare_cached(sql)?.query_row(p, f).optional().map_err(Into::into)
+    pub fn begin_immediate(&self) -> Result<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        Ok(())
     }
-    fn query_vec<T>(&self, sql: &str, p: impl Params, f: impl FnMut(&Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {
-        self.conn.prepare_cached(sql)?.query_map(p, f)?.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    /// Commits the active transaction.
+    pub fn commit(&self) -> Result<()> {
+        self.conn.execute("COMMIT", [])?;
+        Ok(())
+    }
+    /// Rolls back the active transaction (best effort if already closed).
+    pub fn rollback(&self) {
+        if let Err(err) = self.conn.execute("ROLLBACK", []) {
+            tracing::debug!(error = %err, "sqlite rollback ignored");
+        }
+    }
+
+    /// Atomically increments a parent candidate's `offspring_count` in SQLite.
+    pub fn increment_offspring_count(&self, parent_id: CandidateId) -> Result<()> {
+        self.exec_cached(
+            "UPDATE candidates SET offspring_count = offspring_count + 1 WHERE id = ?1",
+            params![parent_id.to_string()],
+        )
+    }
+
+    fn exec_cached(&self, sql: &str, p: impl Params) -> Result<()> {
+        self.conn.prepare_cached(sql)?.execute(p)?;
+        Ok(())
+    }
+    fn query_opt<T>(
+        &self,
+        sql: &str,
+        p: impl Params,
+        f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        self.conn
+            .prepare_cached(sql)?
+            .query_row(p, f)
+            .optional()
+            .map_err(Into::into)
+    }
+    fn query_vec<T>(
+        &self,
+        sql: &str,
+        p: impl Params,
+        f: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        self.conn
+            .prepare_cached(sql)?
+            .query_map(p, f)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     /// Inserts or updates a run metadata row.
@@ -308,17 +463,28 @@ impl SqliteStore {
 
     /// Loads a run record by identifier.
     pub fn get_run(&self, run_id: &RunId) -> Result<Option<RunRecord>> {
-        self.query_opt(&format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1"), params![run_id.as_str()], parse_run_row)
+        self.query_opt(
+            &format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1"),
+            params![run_id.as_str()],
+            parse_run_row,
+        )
     }
 
     /// Lists runs ordered by most recently updated first.
     pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>> {
-        self.query_vec(&format!("SELECT {RUN_COLS} FROM runs ORDER BY updated_at DESC LIMIT ?1"), params![limit.max(1) as i64], parse_run_row)
+        self.query_vec(
+            &format!("SELECT {RUN_COLS} FROM runs ORDER BY updated_at DESC LIMIT ?1"),
+            params![limit.max(1) as i64],
+            parse_run_row,
+        )
     }
 
     /// Upserts a candidate program, optionally externalizing large source code and payload JSON into `blobs`.
     pub fn upsert_candidate(&self, p: &Program, blobs: Option<&BlobStore>) -> Result<()> {
-        let (inline, blob_hash) = match blobs { Some(s) => s.maybe_externalize_str(&p.code)?, None => (Some(p.code.clone()), None) };
+        let (inline, blob_hash) = match blobs {
+            Some(s) => s.maybe_externalize_str(&p.code)?,
+            None => (Some(p.code.clone()), None),
+        };
         let (payload_inline, payload_blob_hash) = match CandidatePayload::from_program(p) {
             Some(payload) => {
                 let raw = serde_json::to_string(&payload)?;
@@ -330,18 +496,33 @@ impl SqliteStore {
             None => (None, None),
         };
         let variation_op = p.variation_op.map(enum_to_str).transpose()?;
-        let primary_score = p.eval_report.as_ref().and_then(|r| r.primary_score)
-            .or_else(|| p.metrics.get("combined_score").copied()).or_else(|| p.metrics.get("score").copied());
-        let status = match &p.eval_report { Some(r) => enum_to_str(r.status)?, None => "pending".to_owned() };
-        let accepted_col: Option<i64> = p
-            .metadata
-            .get("accepted")
-            .and_then(serde_json::Value::as_bool)
-            .map(i64::from)
-            .or(match status.as_str() {
-                "failed" | "rejected" | "timed_out" | "error" => Some(0),
-                _ => None,
-            });
+        let primary_score = p
+            .eval_report
+            .as_ref()
+            .and_then(|r| r.primary_score)
+            .or_else(|| p.metrics.get("combined_score").copied())
+            .or_else(|| p.metrics.get("score").copied());
+        let status = match &p.eval_report {
+            Some(r) => enum_to_str(r.status)?,
+            None => "pending".to_owned(),
+        };
+        let accepted_col: Option<i64> = match p.acceptance {
+            AcceptanceState::SteppingStone | AcceptanceState::Champion => Some(1),
+            AcceptanceState::Rejected => Some(0),
+            AcceptanceState::Pending => p
+                .metadata
+                .get("accepted")
+                .and_then(serde_json::Value::as_bool)
+                .map(i64::from)
+                .or(match status.as_str() {
+                    "failed" | "rejected" | "timed_out" | "error" => Some(0),
+                    _ => None,
+                }),
+        };
+        let sanitized_metrics = finite_f64_map(&p.metrics);
+        let sanitized_features = finite_f64_map(&p.features);
+        let sanitized_report = p.eval_report.as_ref().map(sanitize_eval_report_for_json);
+        let primary_score = primary_score.filter(|s| s.is_finite());
         self.exec_cached(
             "INSERT INTO candidates (id, run_id, parent_id, secondary_parents_json, island_id, generation, iteration_found, code, code_blob_hash, language, code_hash, git_oid, primary_score, metrics_json, features_json, eval_report_json, variation_op, status, accepted, migrant, offspring_count, metadata_json, candidate_payload_json, candidate_payload_blob_hash, created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
@@ -351,8 +532,8 @@ impl SqliteStore {
                 serde_json::to_string(&p.secondary_parent_ids)?, p.island_id.index() as i64,
                 p.generation as i64, p.iteration_found as i64, inline, blob_hash, p.language,
                 p.code_hash, p.git_oid.as_ref().map(GitOid::as_str), primary_score,
-                serde_json::to_string(&p.metrics)?, serde_json::to_string(&p.features)?,
-                p.eval_report.as_ref().map(serde_json::to_string).transpose()?, variation_op,
+                serde_json::to_string(&sanitized_metrics)?, serde_json::to_string(&sanitized_features)?,
+                sanitized_report.as_ref().map(serde_json::to_string).transpose()?, variation_op,
                 status, accepted_col, i64::from(p.migrant), p.offspring_count as i64,
                 serde_json::to_string(&p.metadata)?, payload_inline, payload_blob_hash,
                 p.created_at.to_rfc3339(),
@@ -361,37 +542,80 @@ impl SqliteStore {
     }
 
     /// Reads a candidate program by ID, hydrating externalized source code and payload JSON if `blobs` is supplied.
-    pub fn get_candidate(&self, id: CandidateId, blobs: Option<&BlobStore>) -> Result<Option<Program>> {
+    pub fn get_candidate(
+        &self,
+        id: CandidateId,
+        blobs: Option<&BlobStore>,
+    ) -> Result<Option<Program>> {
         let cols = self.cand_cols();
         let has_payload = self.has_payload_cols;
-        self.query_opt(&format!("SELECT {cols} FROM candidates WHERE id = ?1"), params![id.to_string()], |r| parse_candidate_row(r, blobs, has_payload))
+        self.query_opt(
+            &format!("SELECT {cols} FROM candidates WHERE id = ?1"),
+            params![id.to_string()],
+            |r| parse_candidate_row(r, blobs, has_payload),
+        )
     }
 
     /// Returns all candidates for a run ordered by `iteration_found ASC, created_at ASC`.
-    pub fn list_candidates_for_run(&self, run_id: &RunId, blobs: Option<&BlobStore>) -> Result<Vec<Program>> {
+    pub fn list_candidates_for_run(
+        &self,
+        run_id: &RunId,
+        blobs: Option<&BlobStore>,
+    ) -> Result<Vec<Program>> {
         let cols = self.cand_cols();
         let has_payload = self.has_payload_cols;
         self.query_vec(&format!("SELECT {cols} FROM candidates WHERE run_id = ?1 ORDER BY iteration_found ASC, created_at ASC"), params![run_id.as_str()], |r| parse_candidate_row(r, blobs, has_payload))
     }
 
     /// Queries candidates with SQL-pushed island, status, non-accepted, score, operator, substring, and ordering filters.
-    pub fn search_candidates(&self, run_id: &RunId, q: &CandidateQuery, blobs: Option<&BlobStore>) -> Result<Vec<Program>> {
+    pub fn search_candidates(
+        &self,
+        run_id: &RunId,
+        q: &CandidateQuery,
+        blobs: Option<&BlobStore>,
+    ) -> Result<Vec<Program>> {
         let cols = self.cand_cols();
         let has_payload = self.has_payload_cols;
         let mut sql = format!("SELECT {cols} FROM candidates WHERE run_id = ?");
         let mut binds = vec![SqlVal::Text(run_id.as_str().to_owned())];
-        if let Some(isl) = q.island_id { sql.push_str(" AND island_id = ?"); binds.push(SqlVal::Integer(isl.index() as i64)); }
-        if let Some(st) = q.status { sql.push_str(" AND status = ?"); binds.push(SqlVal::Text(enum_to_str(st)?)); }
-        if q.include_non_accepted {
-            if self.has_accepted_col {
-                sql.push_str(" AND (status IN ('failed','rejected','timed_out','error') OR accepted = 0)");
-            } else {
-                sql.push_str(" AND status IN ('failed','rejected','timed_out','error')");
-            }
+        if let Some(isl) = q.island_id {
+            sql.push_str(" AND island_id = ?");
+            binds.push(SqlVal::Integer(isl.index() as i64));
         }
-        if let Some(ms) = q.min_score { sql.push_str(" AND primary_score >= ?"); binds.push(SqlVal::Real(ms)); }
-        if let Some(op) = q.variation_op { sql.push_str(" AND variation_op = ?"); binds.push(SqlVal::Text(enum_to_str(op)?)); }
-        if let Some(needle) = &q.text_contains && !needle.is_empty() {
+        if let Some(st) = q.status {
+            sql.push_str(" AND status = ?");
+            binds.push(SqlVal::Text(enum_to_str(st)?));
+        }
+        match q.acceptance {
+            CandidateAcceptanceFilter::AcceptedOnly => {
+                if self.has_accepted_col {
+                    sql.push_str(" AND (accepted = 1 OR (accepted IS NULL AND status = 'passed'))");
+                } else {
+                    sql.push_str(" AND status = 'passed'");
+                }
+            }
+            CandidateAcceptanceFilter::NonAcceptedOnly => {
+                if self.has_accepted_col {
+                    sql.push_str(
+                        " AND (status IN ('failed','rejected','timed_out','error') OR accepted = 0)",
+                    );
+                } else {
+                    sql.push_str(" AND status IN ('failed','rejected','timed_out','error')");
+                }
+            }
+            CandidateAcceptanceFilter::All => {}
+        }
+        if let Some(ms) = q.min_score {
+            sql.push_str(" AND primary_score >= ?");
+            binds.push(SqlVal::Real(ms));
+        }
+        if let Some(op) = q.variation_op {
+            sql.push_str(" AND variation_op = ?");
+            binds.push(SqlVal::Text(enum_to_str(op)?));
+        }
+        if let Some(needle) = &q.text_contains
+            && !needle.is_empty()
+        {
             sql.push_str(" AND (code LIKE ? OR metadata_json LIKE ?)");
             let pat = format!("%{needle}%");
             binds.push(SqlVal::Text(pat.clone()));
@@ -403,15 +627,28 @@ impl SqliteStore {
             // SQLite sorts NULLs last under DESC, matching COALESCE(primary_score, -1e308) while preserving index order.
             sql.push_str(" ORDER BY primary_score DESC, created_at DESC LIMIT ? OFFSET ?");
         }
-        binds.push(SqlVal::Integer(if q.limit == 0 { 50 } else { q.limit } as i64));
+        binds.push(SqlVal::Integer(
+            if q.limit == 0 { 50 } else { q.limit } as i64
+        ));
         binds.push(SqlVal::Integer(q.offset as i64));
-        self.query_vec(&sql, params_from_iter(binds), |r| parse_candidate_row(r, blobs, has_payload))
+        self.query_vec(&sql, params_from_iter(binds), |r| {
+            parse_candidate_row(r, blobs, has_payload)
+        })
     }
 
     /// Inserts an evaluation measurement row, externalizing oversized evidence JSON when `blobs` is supplied.
-    pub fn insert_measurement(&self, run_id: &RunId, rep: &EvalReport, blobs: Option<&BlobStore>) -> Result<()> {
+    pub fn insert_measurement(
+        &self,
+        run_id: &RunId,
+        rep: &EvalReport,
+        blobs: Option<&BlobStore>,
+    ) -> Result<()> {
+        let rep = sanitize_eval_report_for_json(rep);
         let ev_json = serde_json::to_string(&rep.evidence)?;
-        let ev_hash = match blobs { Some(s) if ev_json.len() > EXTERNALIZE_THRESHOLD_BYTES => Some(s.put_str(&ev_json)?), _ => None };
+        let ev_hash = match blobs {
+            Some(s) if ev_json.len() > EXTERNALIZE_THRESHOLD_BYTES => Some(s.put_str(&ev_json)?),
+            _ => None,
+        };
         self.exec_cached(
             "INSERT INTO measurements (run_id, candidate_id, tier, status, primary_score, duration_ms, runtime_ms, cost_usd, scalar_scores_json, per_task_scores_json, sample_stats_json, artifacts_json, evidence_blob_hash, error_message, evaluated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
@@ -427,12 +664,18 @@ impl SqliteStore {
 
     /// Counts measurement rows persisted for `run_id`.
     pub fn count_measurements(&self, run_id: &RunId) -> Result<u64> {
-        Ok(self.conn.prepare_cached("SELECT COUNT(*) FROM measurements WHERE run_id = ?1")?
+        Ok(self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM measurements WHERE run_id = ?1")?
             .query_row(params![run_id.as_str()], |r| r.get::<_, i64>(0))? as u64)
     }
 
     /// Lists measurement summaries for a candidate ordered by insertion sequence.
-    pub fn list_measurements_for_candidate(&self, run_id: &RunId, cid: CandidateId) -> Result<Vec<MeasurementSummaryRow>> {
+    pub fn list_measurements_for_candidate(
+        &self,
+        run_id: &RunId,
+        cid: CandidateId,
+    ) -> Result<Vec<MeasurementSummaryRow>> {
         self.query_vec(
             "SELECT tier, status, primary_score, duration_ms, evaluated_at FROM measurements WHERE run_id = ?1 AND candidate_id = ?2 ORDER BY id ASC",
             params![run_id.as_str(), cid.to_string()],
@@ -441,7 +684,11 @@ impl SqliteStore {
     }
 
     /// Lists detailed measurement rows for a candidate ordered by insertion sequence.
-    pub fn list_measurement_details(&self, run_id: &RunId, cid: CandidateId) -> Result<Vec<MeasurementDetailRow>> {
+    pub fn list_measurement_details(
+        &self,
+        run_id: &RunId,
+        cid: CandidateId,
+    ) -> Result<Vec<MeasurementDetailRow>> {
         self.query_vec(
             "SELECT tier, status, primary_score, duration_ms, runtime_ms, cost_usd, error_message, evaluated_at FROM measurements WHERE run_id = ?1 AND candidate_id = ?2 ORDER BY id ASC",
             params![run_id.as_str(), cid.to_string()],
@@ -492,12 +739,22 @@ impl SqliteStore {
     }
 
     /// Lists MAP-Elites cells for a run (optionally scoped to one island).
-    pub fn list_map_elite_cells(&self, run_id: &RunId, island_id: Option<IslandId>) -> Result<Vec<MapEliteCellRow>> {
-        let map = |r: &Row<'_>| Ok(MapEliteCellRow {
-            run_id: RunId(r.get(0)?), island_id: IslandId::new(r.get::<_, i64>(1)? as usize),
-            cell_key: r.get(2)?, candidate_id: parse_cid_sql(col_str(r, 3)?, 3)?, score: r.get(4)?,
-            features: json_map_sql(col_str(r, 5)?, 5)?, updated_at: parse_dt_sql(col_str(r, 6)?, 6)?,
-        });
+    pub fn list_map_elite_cells(
+        &self,
+        run_id: &RunId,
+        island_id: Option<IslandId>,
+    ) -> Result<Vec<MapEliteCellRow>> {
+        let map = |r: &Row<'_>| {
+            Ok(MapEliteCellRow {
+                run_id: RunId(r.get(0)?),
+                island_id: IslandId::new(r.get::<_, i64>(1)? as usize),
+                cell_key: r.get(2)?,
+                candidate_id: parse_cid_sql(col_str(r, 3)?, 3)?,
+                score: r.get(4)?,
+                features: json_map_sql(col_str(r, 5)?, 5)?,
+                updated_at: parse_dt_sql(col_str(r, 6)?, 6)?,
+            })
+        };
         match island_id {
             Some(i) => self.query_vec("SELECT run_id, island_id, cell_key, candidate_id, score, features_json, updated_at FROM map_elites_cells WHERE run_id = ?1 AND island_id = ?2 ORDER BY score DESC", params![run_id.as_str(), i.index() as i64], map),
             None => self.query_vec("SELECT run_id, island_id, cell_key, candidate_id, score, features_json, updated_at FROM map_elites_cells WHERE run_id = ?1 ORDER BY island_id ASC, score DESC", params![run_id.as_str()], map),
@@ -505,22 +762,48 @@ impl SqliteStore {
     }
 
     /// Replaces the persisted Pareto frontier rows for `(run_id, frontier_type)`.
-    pub fn replace_pareto_frontier(&self, run_id: &RunId, frontier_type: &str, rows: &[ParetoRow]) -> Result<()> {
-        self.exec_cached("DELETE FROM pareto_frontier WHERE run_id = ?1 AND frontier_type = ?2", params![run_id.as_str(), frontier_type])?;
+    pub fn replace_pareto_frontier(
+        &self,
+        run_id: &RunId,
+        frontier_type: &str,
+        rows: &[ParetoRow],
+    ) -> Result<()> {
+        self.exec_cached(
+            "DELETE FROM pareto_frontier WHERE run_id = ?1 AND frontier_type = ?2",
+            params![run_id.as_str(), frontier_type],
+        )?;
         let mut ins = self.conn.prepare_cached("INSERT INTO pareto_frontier (run_id, frontier_type, frontier_key, candidate_id, score, objective_values_json, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
         for row in rows {
-            ins.execute(params![run_id.as_str(), frontier_type, row.frontier_key, row.candidate_id.to_string(), row.score, serde_json::to_string(&row.objective_values)?, row.updated_at.to_rfc3339()])?;
+            ins.execute(params![
+                run_id.as_str(),
+                frontier_type,
+                row.frontier_key,
+                row.candidate_id.to_string(),
+                row.score,
+                serde_json::to_string(&row.objective_values)?,
+                row.updated_at.to_rfc3339()
+            ])?;
         }
         Ok(())
     }
 
     /// Lists Pareto frontier rows for `run_id` and optional `frontier_type`.
-    pub fn list_pareto_frontier(&self, run_id: &RunId, frontier_type: Option<&str>) -> Result<Vec<ParetoRow>> {
-        let map = |r: &Row<'_>| Ok(ParetoRow {
-            run_id: RunId(r.get(0)?), frontier_type: r.get(1)?, frontier_key: r.get(2)?,
-            candidate_id: parse_cid_sql(col_str(r, 3)?, 3)?, score: r.get(4)?,
-            objective_values: json_map_sql(col_str(r, 5)?, 5)?, updated_at: parse_dt_sql(col_str(r, 6)?, 6)?,
-        });
+    pub fn list_pareto_frontier(
+        &self,
+        run_id: &RunId,
+        frontier_type: Option<&str>,
+    ) -> Result<Vec<ParetoRow>> {
+        let map = |r: &Row<'_>| {
+            Ok(ParetoRow {
+                run_id: RunId(r.get(0)?),
+                frontier_type: r.get(1)?,
+                frontier_key: r.get(2)?,
+                candidate_id: parse_cid_sql(col_str(r, 3)?, 3)?,
+                score: r.get(4)?,
+                objective_values: json_map_sql(col_str(r, 5)?, 5)?,
+                updated_at: parse_dt_sql(col_str(r, 6)?, 6)?,
+            })
+        };
         match frontier_type {
             Some(ft) => self.query_vec("SELECT run_id, frontier_type, frontier_key, candidate_id, score, objective_values_json, updated_at FROM pareto_frontier WHERE run_id = ?1 AND frontier_type = ?2", params![run_id.as_str(), ft], map),
             None => self.query_vec("SELECT run_id, frontier_type, frontier_key, candidate_id, score, objective_values_json, updated_at FROM pareto_frontier WHERE run_id = ?1", params![run_id.as_str()], map),
@@ -528,7 +811,12 @@ impl SqliteStore {
     }
 
     /// Upserts a named bandit scheduler (or e-process) JSON state blob.
-    pub fn upsert_bandit_state(&self, run_id: &RunId, name: &str, state: &serde_json::Value) -> Result<()> {
+    pub fn upsert_bandit_state(
+        &self,
+        run_id: &RunId,
+        name: &str,
+        state: &serde_json::Value,
+    ) -> Result<()> {
         self.exec_cached(
             "INSERT INTO bandit_states (run_id, name, state_json, updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(run_id, name) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at",
             params![run_id.as_str(), name, serde_json::to_string(state)?, Utc::now().to_rfc3339()],
@@ -536,8 +824,16 @@ impl SqliteStore {
     }
 
     /// Loads a named bandit scheduler JSON state blob.
-    pub fn get_bandit_state(&self, run_id: &RunId, name: &str) -> Result<Option<serde_json::Value>> {
-        self.query_opt("SELECT state_json FROM bandit_states WHERE run_id = ?1 AND name = ?2", params![run_id.as_str(), name], |r| serde_json::from_str(col_str(r, 0)?).map_err(|e| sql_err(0, e)))
+    pub fn get_bandit_state(
+        &self,
+        run_id: &RunId,
+        name: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        self.query_opt(
+            "SELECT state_json FROM bandit_states WHERE run_id = ?1 AND name = ?2",
+            params![run_id.as_str(), name],
+            |r| serde_json::from_str(col_str(r, 0)?).map_err(|e| sql_err(0, e)),
+        )
     }
 
     /// Lists all named bandit state rows ordered by name ascending.
@@ -585,7 +881,12 @@ impl SqliteStore {
     }
 
     /// Upserts a TPE/surrogate optimization trial record.
-    pub fn upsert_tpe_trial(&self, run_id: &RunId, trial: &TpeTrial, cid: Option<CandidateId>) -> Result<()> {
+    pub fn upsert_tpe_trial(
+        &self,
+        run_id: &RunId,
+        trial: &TpeTrial,
+        cid: Option<CandidateId>,
+    ) -> Result<()> {
         self.exec_cached(
             "INSERT INTO tpe_trials (run_id, trial_id, params_json, score, state, candidate_id, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(run_id, trial_id) DO UPDATE SET params_json=excluded.params_json, score=excluded.score, state=excluded.state, candidate_id=excluded.candidate_id",
@@ -603,7 +904,12 @@ impl SqliteStore {
     }
 
     /// Inserts an evolved strategy policy record into history.
-    pub fn insert_strategy(&self, run_id: &RunId, policy: &StrategyPolicy, window: Option<&WindowMetrics>) -> Result<()> {
+    pub fn insert_strategy(
+        &self,
+        run_id: &RunId,
+        policy: &StrategyPolicy,
+        window: Option<&WindowMetrics>,
+    ) -> Result<()> {
         self.exec_cached(
             "INSERT INTO strategy_history (run_id, strategy_id, name, version, score, policy_json, window_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![run_id.as_str(), policy.id, policy.name, policy.version as i64, policy.score, serde_json::to_string(policy)?, window.map(serde_json::to_string).transpose()?, Utc::now().to_rfc3339()],
@@ -650,7 +956,11 @@ impl SqliteStore {
     }
 
     /// Lists paradigm attempts for `run_id` ordered newest first, bounded by `limit`.
-    pub fn list_paradigm_attempts(&self, run_id: &RunId, limit: usize) -> Result<Vec<ParadigmAttempt>> {
+    pub fn list_paradigm_attempts(
+        &self,
+        run_id: &RunId,
+        limit: usize,
+    ) -> Result<Vec<ParadigmAttempt>> {
         if !self.has_paradigm_table || limit == 0 {
             return Ok(Vec::new());
         }
@@ -683,28 +993,49 @@ impl SqliteStore {
 
 fn parse_run_row(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
-        id: RunId(r.get(0)?), name: r.get(1)?, preset: r.get(2)?, status: r.get(3)?,
+        id: RunId(r.get(0)?),
+        name: r.get(1)?,
+        preset: r.get(2)?,
+        status: r.get(3)?,
         config: serde_json::from_str(col_str(r, 4)?).map_err(|e| sql_err(4, e))?,
-        workspace_dir: r.get(5)?, baseline_score: r.get(6)?, best_score: r.get(7)?,
-        best_candidate_id: col_opt_str(r, 8)?.map(|s| parse_cid_sql(s, 8)).transpose()?,
-        iteration: r.get::<_, i64>(9)? as u64, max_iterations: r.get::<_, i64>(10)? as u64,
-        total_evaluations: r.get::<_, i64>(11)? as u64, accepted_count: r.get::<_, i64>(12)? as u64,
-        rejected_count: r.get::<_, i64>(13)? as u64, stagnation_steps: r.get::<_, i64>(14)? as u64,
-        total_cost_usd: r.get(15)?, git_accepted_oid: r.get::<_, Option<String>>(16)?.map(GitOid::new),
-        created_at: parse_dt_sql(col_str(r, 17)?, 17)?, updated_at: parse_dt_sql(col_str(r, 18)?, 18)?,
+        workspace_dir: r.get(5)?,
+        baseline_score: r.get(6)?,
+        best_score: r.get(7)?,
+        best_candidate_id: col_opt_str(r, 8)?
+            .map(|s| parse_cid_sql(s, 8))
+            .transpose()?,
+        iteration: r.get::<_, i64>(9)? as u64,
+        max_iterations: r.get::<_, i64>(10)? as u64,
+        total_evaluations: r.get::<_, i64>(11)? as u64,
+        accepted_count: r.get::<_, i64>(12)? as u64,
+        rejected_count: r.get::<_, i64>(13)? as u64,
+        stagnation_steps: r.get::<_, i64>(14)? as u64,
+        total_cost_usd: r.get(15)?,
+        git_accepted_oid: r.get::<_, Option<String>>(16)?.map(GitOid::new),
+        created_at: parse_dt_sql(col_str(r, 17)?, 17)?,
+        updated_at: parse_dt_sql(col_str(r, 18)?, 18)?,
     })
 }
 
-fn parse_candidate_row(r: &Row<'_>, blobs: Option<&BlobStore>, has_payload_cols: bool) -> rusqlite::Result<Program> {
+fn parse_candidate_row(
+    r: &Row<'_>,
+    blobs: Option<&BlobStore>,
+    has_payload_cols: bool,
+) -> rusqlite::Result<Program> {
     let code = match (col_opt_str(r, 7)?, col_opt_str(r, 8)?, blobs) {
         (Some(s), _, _) => s.to_owned(),
-        (None, Some(h), Some(b)) => b.get_str(h).map_err(|e| sql_err(8, std::io::Error::other(e.to_string())))?,
+        (None, Some(h), Some(b)) => b
+            .get_str(h)
+            .map_err(|e| sql_err(8, std::io::Error::other(e.to_string())))?,
         _ => String::new(),
     };
     let payload: CandidatePayload = if has_payload_cols {
         let raw = match (col_opt_str(r, 20)?, col_opt_str(r, 21)?, blobs) {
             (Some(s), _, _) => Some(s.to_owned()),
-            (None, Some(h), Some(b)) => Some(b.get_str(h).map_err(|e| sql_err(21, std::io::Error::other(e.to_string())))?),
+            (None, Some(h), Some(b)) => Some(
+                b.get_str(h)
+                    .map_err(|e| sql_err(21, std::io::Error::other(e.to_string())))?,
+            ),
             _ => None,
         };
         match raw {
@@ -714,9 +1045,13 @@ fn parse_candidate_row(r: &Row<'_>, blobs: Option<&BlobStore>, has_payload_cols:
     } else {
         CandidatePayload::default()
     };
-    let mut eval_report: Option<EvalReport> = col_opt_str(r, 14)?.map(serde_json::from_str).transpose().map_err(|e| sql_err(14, e))?;
+    let mut eval_report: Option<EvalReport> = col_opt_str(r, 14)?
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| sql_err(14, e))?;
     if let Some(ref mut rep) = eval_report {
-        if rep.measurements.phase_breakdown_ms.is_empty() && !payload.phase_breakdown_ms.is_empty() {
+        if rep.measurements.phase_breakdown_ms.is_empty() && !payload.phase_breakdown_ms.is_empty()
+        {
             rep.measurements.phase_breakdown_ms = payload.phase_breakdown_ms;
         }
         if rep.measurements.compile_tax_ms.is_none() && payload.compile_tax_ms.is_some() {
@@ -724,22 +1059,40 @@ fn parse_candidate_row(r: &Row<'_>, blobs: Option<&BlobStore>, has_payload_cols:
         }
     }
     Ok(Program {
-        id: parse_cid_sql(col_str(r, 0)?, 0)?, run_id: RunId(r.get(1)?),
-        parent_id: col_opt_str(r, 2)?.map(|s| parse_cid_sql(s, 2)).transpose()?,
+        id: parse_cid_sql(col_str(r, 0)?, 0)?,
+        run_id: RunId(r.get(1)?),
+        parent_id: col_opt_str(r, 2)?
+            .map(|s| parse_cid_sql(s, 2))
+            .transpose()?,
         secondary_parent_ids: json_vec_sql(col_str(r, 3)?, 3)?,
         island_id: IslandId::new(r.get::<_, i64>(4)? as usize),
-        generation: r.get::<_, i64>(5)? as u64, iteration_found: r.get::<_, i64>(6)? as u64,
-        code, language: r.get(9)?, code_hash: r.get(10)?,
+        generation: r.get::<_, i64>(5)? as u64,
+        iteration_found: r.get::<_, i64>(6)? as u64,
+        code,
+        language: r.get(9)?,
+        code_hash: r.get(10)?,
         git_oid: r.get::<_, Option<String>>(11)?.map(GitOid::new),
-        metrics: json_map_sql(col_str(r, 12)?, 12)?, features: json_map_sql(col_str(r, 13)?, 13)?,
+        metrics: json_map_sql(col_str(r, 12)?, 12)?,
+        features: json_map_sql(col_str(r, 13)?, 13)?,
         eval_report,
-        variation_op: col_opt_str(r, 15)?.map(|s| enum_from_sql(s, 15)).transpose()?,
-        migrant: r.get::<_, i64>(16)? != 0, offspring_count: r.get::<_, i64>(17)? as u64,
+        variation_op: col_opt_str(r, 15)?
+            .map(|s| enum_from_sql(s, 15))
+            .transpose()?,
+        migrant: r.get::<_, i64>(16)? != 0,
+        offspring_count: r.get::<_, i64>(17)? as u64,
         candidate_files: payload.candidate_files,
         entrypoint_path: payload.entrypoint_path,
         paradigm: payload.paradigm,
         search_mode: payload.search_mode,
-        metadata: json_map_sql(col_str(r, 18)?, 18)?, created_at: parse_dt_sql(col_str(r, 19)?, 19)?,
+        branch_index: payload.branch_index,
+        acceptance: payload.acceptance,
+        tokens_used: payload.tokens_used,
+        changes_description: payload.changes_description,
+        tpe_params: payload.tpe_params,
+        migrated_from_island: payload.migrated_from_island,
+        migration_reason: payload.migration_reason,
+        metadata: json_map_sql(col_str(r, 18)?, 18)?,
+        created_at: parse_dt_sql(col_str(r, 19)?, 19)?,
     })
 }
 
@@ -748,7 +1101,9 @@ fn parse_paradigm_row(r: &Row<'_>) -> rusqlite::Result<ParadigmAttempt> {
         id: r.get(0)?,
         run_id: r.get(1)?,
         paradigm: r.get(2)?,
-        search_mode: col_opt_str(r, 3)?.map(|s| enum_from_sql::<SearchMode>(s, 3)).transpose()?,
+        search_mode: col_opt_str(r, 3)?
+            .map(|s| enum_from_sql::<SearchMode>(s, 3))
+            .transpose()?,
         hypothesis: r.get(4)?,
         candidate_id: r.get(5)?,
         status: enum_from_sql::<ParadigmStatus>(col_str(r, 6)?, 6)?,
@@ -796,26 +1151,112 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
 fn sql_err(col: usize, e: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
 }
-fn col_str<'a>(r: &'a Row<'_>, c: usize) -> rusqlite::Result<&'a str> { r.get_ref(c)?.as_str().map_err(|e| sql_err(c, e)) }
-fn col_opt_str<'a>(r: &'a Row<'_>, c: usize) -> rusqlite::Result<Option<&'a str>> {
-    match r.get_ref(c)? { ValueRef::Null => Ok(None), v => v.as_str().map(Some).map_err(|e| sql_err(c, e)) }
+fn col_str<'a>(r: &'a Row<'_>, c: usize) -> rusqlite::Result<&'a str> {
+    r.get_ref(c)?.as_str().map_err(|e| sql_err(c, e))
 }
-fn json_map_sql<V: for<'de> Deserialize<'de>>(s: &str, c: usize) -> rusqlite::Result<BTreeMap<String, V>> {
-    if s == "{}" { Ok(BTreeMap::new()) } else { serde_json::from_str(s).map_err(|e| sql_err(c, e)) }
+fn col_opt_str<'a>(r: &'a Row<'_>, c: usize) -> rusqlite::Result<Option<&'a str>> {
+    match r.get_ref(c)? {
+        ValueRef::Null => Ok(None),
+        v => v.as_str().map(Some).map_err(|e| sql_err(c, e)),
+    }
+}
+fn json_map_sql<V: for<'de> Deserialize<'de>>(
+    s: &str,
+    c: usize,
+) -> rusqlite::Result<BTreeMap<String, V>> {
+    if s == "{}" {
+        Ok(BTreeMap::new())
+    } else {
+        serde_json::from_str(s).map_err(|e| sql_err(c, e))
+    }
 }
 fn json_vec_sql<T: for<'de> Deserialize<'de>>(s: &str, c: usize) -> rusqlite::Result<Vec<T>> {
-    if s == "[]" { Ok(Vec::new()) } else { serde_json::from_str(s).map_err(|e| sql_err(c, e)) }
+    if s == "[]" {
+        Ok(Vec::new())
+    } else {
+        serde_json::from_str(s).map_err(|e| sql_err(c, e))
+    }
 }
-fn parse_cid_sql(s: &str, c: usize) -> rusqlite::Result<CandidateId> { s.parse().map_err(|e| sql_err(c, e)) }
-fn parse_dt_sql(s: &str, c: usize) -> rusqlite::Result<DateTime<Utc>> { DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&Utc)).map_err(|e| sql_err(c, e)) }
+fn parse_cid_sql(s: &str, c: usize) -> rusqlite::Result<CandidateId> {
+    s.parse().map_err(|e| sql_err(c, e))
+}
+fn parse_dt_sql(s: &str, c: usize) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| sql_err(c, e))
+}
 fn enum_to_str<T: Serialize>(value: T) -> Result<String> {
     let raw = serde_json::to_string(&value)?;
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        if !raw[1..raw.len() - 1].contains('\\') { Ok(raw[1..raw.len() - 1].to_owned()) } else { Ok(serde_json::from_str(&raw)?) }
+        if !raw[1..raw.len() - 1].contains('\\') {
+            Ok(raw[1..raw.len() - 1].to_owned())
+        } else {
+            Ok(serde_json::from_str(&raw)?)
+        }
     } else {
-        Err(EvolveError::Internal(format!("expected string enum encoding, got {raw}")))
+        Err(EvolveError::Internal(format!(
+            "expected string enum encoding, got {raw}"
+        )))
     }
 }
+fn finite_f64_map(map: &BTreeMap<String, f64>) -> BTreeMap<&str, f64> {
+    map.iter()
+        .filter(|(_, v)| v.is_finite())
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect()
+}
+
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Strips non-finite IEEE-754 floats before JSON serialization so `BTreeMap<String, f64>`
+/// and `SampleStats` fields never encode as JSON `null` and break SQLite/ledger deserialization.
+pub(crate) fn sanitize_eval_report_for_json(rep: &EvalReport) -> EvalReport {
+    let mut out = rep.clone();
+    out.primary_score = out.primary_score.filter(|s| s.is_finite());
+    out.measurements.scalar_scores.retain(|_, v| v.is_finite());
+    out.measurements
+        .per_task_scores
+        .retain(|_, v| v.is_finite());
+    out.measurements
+        .phase_breakdown_ms
+        .retain(|_, v| v.is_finite());
+    out.measurements.compile_tax_ms = out.measurements.compile_tax_ms.filter(|v| v.is_finite());
+    out.measurements.runtime_ms = out.measurements.runtime_ms.filter(|v| v.is_finite());
+    out.measurements.cost_usd = out.measurements.cost_usd.filter(|v| v.is_finite());
+    for stats in out.measurements.sample_stats.values_mut() {
+        stats.mean = finite_or_zero(stats.mean);
+        stats.median = finite_or_zero(stats.median);
+        stats.std_dev = finite_or_zero(stats.std_dev);
+        stats.min = finite_or_zero(stats.min);
+        stats.max = finite_or_zero(stats.max);
+        stats.mad = finite_or_zero(stats.mad);
+        stats.iqr = finite_or_zero(stats.iqr);
+        stats.p95 = finite_or_zero(stats.p95);
+        stats.samples.retain(|v| v.is_finite());
+    }
+    if out
+        .integrity
+        .null_model_delta
+        .is_some_and(|v| !v.is_finite())
+    {
+        out.status = crate::model::EvalStatus::Rejected;
+    }
+    out.integrity.null_model_delta = out.integrity.null_model_delta.filter(|v| v.is_finite());
+    out
+}
+
+/// Strips non-finite IEEE-754 floats from a [`Program`] before JSON ledger serialization.
+pub(crate) fn sanitize_program_for_json(prog: &Program) -> Program {
+    let mut out = prog.clone();
+    out.metrics.retain(|_, v| v.is_finite());
+    out.features.retain(|_, v| v.is_finite());
+    out.eval_report = out.eval_report.as_ref().map(sanitize_eval_report_for_json);
+    out
+}
+
 fn enum_from_sql<T: for<'de> Deserialize<'de>>(s: &str, c: usize) -> rusqlite::Result<T> {
-    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(s)).map_err(|e| sql_err(c, e))
+    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(s))
+        .map_err(|e| sql_err(c, e))
 }

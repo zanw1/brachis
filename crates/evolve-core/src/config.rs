@@ -42,11 +42,21 @@ pub enum Preset {
 
 impl Preset {
     /// Returns all 12 supported presets in canonical order.
+    #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
-            Self::Hybrid, Self::OpenEvolve, Self::Shinka, Self::Gepa,
-            Self::AdaEvolve, Self::EvoX, Self::SkyOpt, Self::EoH,
-            Self::ReEvo, Self::MctsAhd, Self::Autoresearch, Self::EvolutionKernel,
+            Self::Hybrid,
+            Self::OpenEvolve,
+            Self::Shinka,
+            Self::Gepa,
+            Self::AdaEvolve,
+            Self::EvoX,
+            Self::SkyOpt,
+            Self::EoH,
+            Self::ReEvo,
+            Self::MctsAhd,
+            Self::Autoresearch,
+            Self::EvolutionKernel,
         ]
     }
 }
@@ -115,6 +125,7 @@ pub enum SandboxMode {
 
 impl SandboxMode {
     /// Returns the canonical snake_case identifier recorded in telemetry.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
@@ -134,6 +145,7 @@ pub enum FeatureBinsSpec {
 
 impl FeatureBinsSpec {
     /// Returns the uniform bin count or the maximum per-dimension bin count (defaulting to `10` when empty).
+    #[must_use]
     pub fn default_bins(&self) -> usize {
         match self {
             Self::Uniform(n) => *n,
@@ -142,6 +154,7 @@ impl FeatureBinsSpec {
     }
 
     /// Returns the per-dimension bin map when specified as a mapping.
+    #[must_use]
     pub fn per_dim(&self) -> Option<&BTreeMap<String, usize>> {
         match self {
             Self::Uniform(_) => None,
@@ -399,6 +412,65 @@ impl Default for PromptConfig {
     }
 }
 
+/// Starting-state policy for newly opened exploration branches (Dream-RSI baseline toggle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineMode {
+    /// Start new branches from clean seed while supplying champion history as context.
+    #[default]
+    CleanWithChampionHistory,
+    /// Start new branches directly from the current global champion state.
+    RatchetChampion,
+}
+
+/// Multi-branch worktree grid (`W x R`) and Dream-RSI offline policy dreaming settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DreamConfig {
+    /// Number of parallel branch slots (`W`) in the branch grid.
+    pub branch_width: usize,
+    /// Protected incubation refinement steps (`R`) per branch before refutation.
+    pub refine_steps: usize,
+    /// Baseline starting-state mode for newly opened branches.
+    pub baseline_mode: BaselineMode,
+    /// Minimum normalized structural token change ratio required during `ArchitecturalPivot`.
+    pub min_structural_change_ratio: f64,
+    /// Enables Dream-RSI offline replay gating before promoting candidate strategies.
+    pub enable_dream_replay: bool,
+    /// Enables reading/mirroring traces against the cross-run shared trace pool (`~/.local/share/evolve/trace_pool`).
+    pub use_shared_trace_pool: bool,
+    /// Optional shared cross-run trace pool directory (defaults to `~/.local/share/evolve/trace_pool`).
+    pub shared_trace_pool_dir: Option<PathBuf>,
+    /// Worker concurrency cap `W` assumed during offline replay parallelism scoring.
+    pub replay_max_workers: usize,
+    /// Sequential-round penalty weight `lambda` in replay reward `mean_auc - lambda * parallel_penalty`.
+    pub replay_parallelism_penalty: f64,
+}
+
+impl Default for DreamConfig {
+    fn default() -> Self {
+        Self {
+            branch_width: 4,
+            refine_steps: 3,
+            baseline_mode: BaselineMode::CleanWithChampionHistory,
+            min_structural_change_ratio: 0.20,
+            enable_dream_replay: true,
+            use_shared_trace_pool: false,
+            shared_trace_pool_dir: None,
+            replay_max_workers: 4,
+            replay_parallelism_penalty: 0.05,
+        }
+    }
+}
+
+impl DreamConfig {
+    /// Returns `true` when cross-run shared trace pooling is enabled explicitly or via a custom path.
+    #[must_use]
+    pub const fn shared_pool_enabled(&self) -> bool {
+        self.use_shared_trace_pool || self.shared_trace_pool_dir.is_some()
+    }
+}
+
 /// Top-level `evolve-rs` configuration shared across CLI, core, UI, and MCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -411,6 +483,8 @@ pub struct EvolutionConfig {
     pub language: Option<String>,
     pub file_suffix: Option<String>,
     pub initial_program: Option<PathBuf>,
+    #[serde(default)]
+    pub candidate_paths: Vec<PathBuf>,
     pub evaluator_file: Option<PathBuf>,
     pub workspace_dir: PathBuf,
     pub state_dir: PathBuf,
@@ -425,6 +499,7 @@ pub struct EvolutionConfig {
     pub evaluator: EvaluatorConfig,
     pub prompt: PromptConfig,
     pub scope: ScopePolicy,
+    pub dream: DreamConfig,
 }
 
 impl Default for EvolutionConfig {
@@ -438,6 +513,7 @@ impl Default for EvolutionConfig {
             language: None,
             file_suffix: None,
             initial_program: None,
+            candidate_paths: Vec::new(),
             evaluator_file: None,
             workspace_dir: PathBuf::from("."),
             state_dir: PathBuf::from(".evolve"),
@@ -452,6 +528,7 @@ impl Default for EvolutionConfig {
             evaluator: EvaluatorConfig::default(),
             prompt: PromptConfig::default(),
             scope: ScopePolicy::default(),
+            dream: DreamConfig::default(),
         }
     }
 }
@@ -499,10 +576,18 @@ impl EvolutionConfig {
     /// Loads configuration from `.toml`, `.yaml`, or `.yml` based on file extension.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("toml") => Self::from_toml_file(path),
             Some("yaml" | "yml") => Self::from_openevolve_yaml_file(path),
-            other => Err(EvolveError::Config(format!("unsupported config file extension {other:?} for {}", path.display()))),
+            other => Err(EvolveError::Config(format!(
+                "unsupported config file extension {other:?} for {}",
+                path.display()
+            ))),
         }
     }
 
@@ -529,15 +614,23 @@ impl EvolutionConfig {
         let positive = [
             (self.max_iterations == 0, "max_iterations"),
             (self.database.num_islands == 0, "database.num_islands"),
-            (self.database.population_size == 0, "database.population_size"),
+            (
+                self.database.population_size == 0,
+                "database.population_size",
+            ),
             (self.database.archive_size == 0, "database.archive_size"),
             (self.database.feature_bins == 0, "database.feature_bins"),
-            (self.evaluator.parallel_evaluations == 0, "evaluator.parallel_evaluations"),
+            (
+                self.evaluator.parallel_evaluations == 0,
+                "evaluator.parallel_evaluations",
+            ),
             (self.evaluator.timeout_secs == 0, "evaluator.timeout_secs"),
         ];
         for (bad, name) in positive {
             if bad {
-                return Err(EvolveError::Validation(format!("{name} must be greater than 0")));
+                return Err(EvolveError::Validation(format!(
+                    "{name} must be greater than 0"
+                )));
             }
         }
         for (dim, &bins) in &self.database.feature_bins_per_dim {
@@ -554,8 +647,12 @@ impl EvolutionConfig {
                 "evaluator.llm_score_bounds must be finite with lo <= hi".to_owned(),
             ));
         }
-        if let Some(t) = self.target_score && !t.is_finite() {
-            return Err(EvolveError::Validation("target_score must be finite".to_owned()));
+        if let Some(t) = self.target_score
+            && !t.is_finite()
+        {
+            return Err(EvolveError::Validation(
+                "target_score must be finite".to_owned(),
+            ));
         }
         if !self.convergence_threshold.is_finite() || self.convergence_threshold < 0.0 {
             return Err(EvolveError::Validation(
@@ -570,13 +667,54 @@ impl EvolutionConfig {
             ));
         }
         if !(0.0..=1.0).contains(&self.database.migration_rate) {
-            return Err(EvolveError::Validation("database.migration_rate must be within [0.0, 1.0]".to_owned()));
+            return Err(EvolveError::Validation(
+                "database.migration_rate must be within [0.0, 1.0]".to_owned(),
+            ));
         }
-        if let Some(b) = self.max_cost_usd && (!b.is_finite() || b <= 0.0) {
-            return Err(EvolveError::Validation("max_cost_usd must be finite and positive".to_owned()));
+        if let Some(b) = self.max_cost_usd
+            && (!b.is_finite() || b <= 0.0)
+        {
+            return Err(EvolveError::Validation(
+                "max_cost_usd must be finite and positive".to_owned(),
+            ));
         }
-        if let Some(r) = self.scope.max_diff_ratio && (!r.is_finite() || !(0.0..=1.0).contains(&r)) {
-            return Err(EvolveError::Validation("scope.max_diff_ratio must be within [0.0, 1.0]".to_owned()));
+        if let Some(r) = self.scope.max_diff_ratio
+            && (!r.is_finite() || !(0.0..=1.0).contains(&r))
+        {
+            return Err(EvolveError::Validation(
+                "scope.max_diff_ratio must be within [0.0, 1.0]".to_owned(),
+            ));
+        }
+        if self.dream.branch_width == 0 {
+            return Err(EvolveError::Validation(
+                "dream.branch_width must be greater than 0".to_owned(),
+            ));
+        }
+        if !self.dream.min_structural_change_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.dream.min_structural_change_ratio)
+        {
+            return Err(EvolveError::Validation(
+                "dream.min_structural_change_ratio must be within [0.0, 1.0]".to_owned(),
+            ));
+        }
+        if self.dream.replay_max_workers == 0 {
+            return Err(EvolveError::Validation(
+                "dream.replay_max_workers must be greater than 0".to_owned(),
+            ));
+        }
+        if !self.dream.replay_parallelism_penalty.is_finite()
+            || self.dream.replay_parallelism_penalty < 0.0
+        {
+            return Err(EvolveError::Validation(
+                "dream.replay_parallelism_penalty must be finite and non-negative".to_owned(),
+            ));
+        }
+        if let Some(thr) = self.database.similarity_threshold
+            && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+        {
+            return Err(EvolveError::Validation(
+                "database.similarity_threshold must be within [0.0, 1.0]".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -672,7 +810,9 @@ impl OpenEvolveModelYaml {
             top_p: self.top_p.or(shared.top_p),
             max_tokens: self.max_tokens.or(shared.max_tokens),
             timeout_secs: self.timeout.or(self.timeout_secs).or(shared.timeout_secs),
-            reasoning_effort: self.reasoning_effort.or_else(|| shared.reasoning_effort.clone()),
+            reasoning_effort: self
+                .reasoning_effort
+                .or_else(|| shared.reasoning_effort.clone()),
             max_budget_usd: self.max_budget_usd.or(shared.max_budget_usd),
         }
     }
@@ -774,9 +914,31 @@ impl OpenEvolveYaml {
     fn into_evolution_config(self) -> EvolutionConfig {
         let mut cfg = EvolutionConfig::default();
         cfg.apply_preset(Preset::OpenEvolve);
-        assign_some!(cfg, self, max_iterations, checkpoint_interval, random_seed, convergence_threshold, early_stopping_metric);
-        assign_opt!(cfg, self, language, file_suffix, target_score, early_stopping_patience, max_total_tokens);
-        assign_some!(cfg.prompt, self, diff_based_evolution, full_rewrite_probability, max_code_length);
+        assign_some!(
+            cfg,
+            self,
+            max_iterations,
+            checkpoint_interval,
+            random_seed,
+            convergence_threshold,
+            early_stopping_metric
+        );
+        assign_opt!(
+            cfg,
+            self,
+            language,
+            file_suffix,
+            target_score,
+            early_stopping_patience,
+            max_total_tokens
+        );
+        assign_some!(
+            cfg.prompt,
+            self,
+            diff_based_evolution,
+            full_rewrite_probability,
+            max_code_length
+        );
         assign_some!(cfg.scope, self, enforce_evolve_blocks);
 
         if let Some(llm) = self.llm {
@@ -827,15 +989,28 @@ impl OpenEvolveYaml {
                 reasoning_effort: llm.reasoning_effort,
                 max_budget_usd: llm.max_budget_usd,
             };
-            cfg.llm.models = raw_models.into_iter().map(|m| m.into_endpoint(&shared)).collect();
+            cfg.llm.models = raw_models
+                .into_iter()
+                .map(|m| m.into_endpoint(&shared))
+                .collect();
             cfg.llm.evaluator_models = if llm.evaluator_models.is_empty() {
                 cfg.llm.models.clone()
             } else {
-                llm.evaluator_models.into_iter().map(|m| m.into_endpoint(&shared)).collect()
+                llm.evaluator_models
+                    .into_iter()
+                    .map(|m| m.into_endpoint(&shared))
+                    .collect()
             };
         }
         if let Some(p) = self.prompt {
-            assign_opt!(cfg.prompt, p, system_message, evaluator_system_message, template_dir, num_inspirations);
+            assign_opt!(
+                cfg.prompt,
+                p,
+                system_message,
+                evaluator_system_message,
+                template_dir,
+                num_inspirations
+            );
             assign_some!(
                 cfg.prompt,
                 p,
@@ -862,7 +1037,14 @@ impl OpenEvolveYaml {
                 exploitation_ratio,
                 exploration_ratio
             );
-            assign_opt!(cfg.database, db, db_path, embedding_model, similarity_threshold, parent_strategy);
+            assign_opt!(
+                cfg.database,
+                db,
+                db_path,
+                embedding_model,
+                similarity_threshold,
+                parent_strategy
+            );
             if let Some(cases) = db.lexicase_cases {
                 cfg.database.lexicase_cases = cases;
             }
@@ -890,7 +1072,13 @@ impl OpenEvolveYaml {
             if let Some(v) = ev.timeout {
                 cfg.evaluator.timeout_secs = v;
             }
-            assign_opt!(cfg.evaluator, ev, memory_limit_mb, llm_score_bounds, python_bin);
+            assign_opt!(
+                cfg.evaluator,
+                ev,
+                memory_limit_mb,
+                llm_score_bounds,
+                python_bin
+            );
             assign_some!(
                 cfg.evaluator,
                 ev,

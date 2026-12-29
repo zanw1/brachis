@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 use crate::model::{CandidateId, EvalStatus, Program, SearchMode};
 
 const DIAGNOSE_JUMP_THRESHOLD: f64 = 0.15;
+/// Minimum relative margin (2%) for declaring a specialist win on a benchmark bucket.
+pub const DEFAULT_SPECIALIST_MARGIN_REL: f64 = 0.02;
+/// Maximum consecutive unimproved `LocalTune` evaluations before resetting `accepted_structural_wins`.
+const LOCAL_TUNE_BUDGET: u64 = 3;
+/// Maximum failed `MergeSpecialists` attempts per specialist pair before retiring that pair.
+const MAX_PAIR_MERGE_ATTEMPTS: u32 = 2;
+/// Maximum consecutive unimproved `MergeSpecialists` steps before yielding priority to `ArchitecturalPivot`.
+const MAX_CONSECUTIVE_MERGE_SPECIALISTS: u32 = 2;
 
 /// Single phase entry in an Amdahl bottleneck attribution table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,17 +35,6 @@ pub struct SpecialistPair {
     pub secondary_wins: Vec<String>,
 }
 
-impl SpecialistPair {
-    /// Returns a symmetric canonical key identifying this pair regardless of ordering.
-    pub fn pair_key(&self) -> String {
-        if self.primary_id <= self.secondary_id {
-            format!("{}:{}", self.primary_id, self.secondary_id)
-        } else {
-            format!("{}:{}", self.secondary_id, self.primary_id)
-        }
-    }
-}
-
 /// Actionable directive emitted by [`ParadigmScheduler::select_mode`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchModeDirective {
@@ -53,20 +50,26 @@ pub struct SearchModeDirective {
 /// structural refactors, and post-architecture local tuning.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParadigmScheduler {
-    pub min_meaningful_delta: f64,
-    pub pivot_cadence: u64,
-    pub stagnation_window: usize,
-    pub meaningful_gain_rate_floor: f64,
-    pub evals_since_pivot: u64,
-    pub evals_since_meaningful_gain: u64,
+    min_meaningful_delta: f64,
+    pivot_cadence: u64,
+    stagnation_window: usize,
+    meaningful_gain_rate_floor: f64,
+    evals_since_pivot: u64,
+    evals_since_meaningful_gain: u64,
     #[serde(default)]
     recent_meaningful_gains: VecDeque<bool>,
     #[serde(default)]
-    pub last_diagnosed_best_score: Option<f64>,
+    last_diagnosed_best_score: Option<f64>,
     #[serde(default)]
-    pub accepted_structural_wins: u64,
+    accepted_structural_wins: u64,
+    #[serde(default)]
+    consecutive_local_tunes: u64,
+    #[serde(default)]
+    consecutive_merge_specialists: u32,
     #[serde(default)]
     merged_pair_keys: BTreeSet<String>,
+    #[serde(default)]
+    attempted_pair_counts: BTreeMap<String, u32>,
 }
 
 impl Default for ParadigmScheduler {
@@ -81,35 +84,120 @@ impl Default for ParadigmScheduler {
             recent_meaningful_gains: VecDeque::new(),
             last_diagnosed_best_score: None,
             accepted_structural_wins: 0,
+            consecutive_local_tunes: 0,
+            consecutive_merge_specialists: 0,
             merged_pair_keys: BTreeSet::new(),
+            attempted_pair_counts: BTreeMap::new(),
         }
     }
 }
 
 impl ParadigmScheduler {
     /// Creates a scheduler with default anti-tuning-collapse thresholds.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Marks a specialist pair as already merged so it is not proposed repeatedly.
-    pub fn mark_pair_merged(&mut self, primary: CandidateId, secondary: CandidateId) {
-        let key = if primary <= secondary {
-            format!("{primary}:{secondary}")
-        } else {
-            format!("{secondary}:{primary}")
-        };
-        self.merged_pair_keys.insert(key);
+    /// Configures the monotonic architectural-pivot cadence.
+    #[must_use]
+    pub const fn with_pivot_cadence(mut self, cadence: u64) -> Self {
+        self.pivot_cadence = cadence;
+        self
     }
 
-    /// Returns `true` if the pair has already been merged.
-    pub fn is_pair_merged(&self, primary: CandidateId, secondary: CandidateId) -> bool {
-        let key = if primary <= secondary {
+    /// Configures the stagnation evaluation window length.
+    #[must_use]
+    pub fn with_stagnation_window(mut self, window: usize) -> Self {
+        self.stagnation_window = window.max(1);
+        self
+    }
+
+    /// Configures the minimum relative delta counted as a meaningful improvement.
+    #[must_use]
+    pub const fn with_min_meaningful_delta(mut self, delta: f64) -> Self {
+        self.min_meaningful_delta = delta;
+        self
+    }
+
+    /// Returns the configured monotonic architectural-pivot cadence.
+    #[must_use]
+    pub const fn pivot_cadence(&self) -> u64 {
+        self.pivot_cadence
+    }
+
+    /// Updates the monotonic architectural-pivot cadence.
+    pub fn set_pivot_cadence(&mut self, cadence: u64) {
+        self.pivot_cadence = cadence;
+    }
+
+    /// Updates the stagnation window size.
+    pub fn set_stagnation_window(&mut self, window: usize) {
+        self.stagnation_window = window.max(1);
+    }
+
+    /// Returns evaluations elapsed since the last executed `ArchitecturalPivot`.
+    #[must_use]
+    pub const fn evals_since_pivot(&self) -> u64 {
+        self.evals_since_pivot
+    }
+
+    /// Sets the evaluations-since-pivot counter (used for deterministic testing/replay).
+    pub fn set_evals_since_pivot(&mut self, evals: u64) {
+        self.evals_since_pivot = evals;
+    }
+
+    /// Returns consecutive unimproved `MergeSpecialists` evaluations.
+    #[must_use]
+    pub const fn consecutive_merge_specialists(&self) -> u32 {
+        self.consecutive_merge_specialists
+    }
+
+    /// Returns evaluations elapsed since the last meaningful improvement.
+    #[must_use]
+    pub const fn evals_since_meaningful_gain(&self) -> u64 {
+        self.evals_since_meaningful_gain
+    }
+
+    /// Returns accepted structural wins accumulated since the last pivot.
+    #[must_use]
+    pub const fn accepted_structural_wins(&self) -> u64 {
+        self.accepted_structural_wins
+    }
+
+    /// Returns the best score recorded at the last bottleneck diagnosis.
+    #[must_use]
+    pub const fn last_diagnosed_best_score(&self) -> Option<f64> {
+        self.last_diagnosed_best_score
+    }
+
+    fn canonical_pair_key(primary: CandidateId, secondary: CandidateId) -> String {
+        if primary <= secondary {
             format!("{primary}:{secondary}")
         } else {
             format!("{secondary}:{primary}")
-        };
+        }
+    }
+
+    /// Marks a specialist pair as already merged so it is not proposed repeatedly.
+    pub fn mark_pair_merged(&mut self, primary: CandidateId, secondary: CandidateId) {
+        self.merged_pair_keys
+            .insert(Self::canonical_pair_key(primary, secondary));
+    }
+
+    /// Records an attempted specialist merge so unmergeable pairs cannot starve pivots forever.
+    pub fn mark_pair_attempted(&mut self, primary: CandidateId, secondary: CandidateId) {
+        let key = Self::canonical_pair_key(primary, secondary);
+        let count = self.attempted_pair_counts.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Returns `true` if the pair has already been merged or exhausted its retry cap.
+    #[must_use]
+    pub fn is_pair_merged(&self, primary: CandidateId, secondary: CandidateId) -> bool {
+        let key = Self::canonical_pair_key(primary, secondary);
         self.merged_pair_keys.contains(&key)
+            || self.attempted_pair_counts.get(&key).copied().unwrap_or(0) >= MAX_PAIR_MERGE_ATTEMPTS
     }
 
     /// Records that bottleneck diagnosis was completed at `best_score`.
@@ -120,6 +208,7 @@ impl ParadigmScheduler {
     }
 
     /// Computes the fraction of recent sliding-window evaluations with meaningful gains.
+    #[must_use]
     pub fn meaningful_gain_rate(&self) -> f64 {
         if self.recent_meaningful_gains.is_empty() {
             return 1.0;
@@ -129,6 +218,7 @@ impl ParadigmScheduler {
     }
 
     /// Returns `true` when both the stagnation window and gain-rate floor indicate collapse.
+    #[must_use]
     pub fn is_dual_stagnated(&self) -> bool {
         let win = self.stagnation_window.max(1);
         self.recent_meaningful_gains.len() >= win
@@ -166,10 +256,39 @@ impl ParadigmScheduler {
         }
 
         // Only ArchitecturalPivot resets the monotonic pivot counter; tweaks never reset it.
+        // Also reset accepted_structural_wins across pivots so StructuralRefactor never becomes unreachable.
         if mode == Some(SearchMode::ArchitecturalPivot) {
             self.evals_since_pivot = 0;
+            self.accepted_structural_wins = 0;
+            self.consecutive_local_tunes = 0;
+            self.consecutive_merge_specialists = 0;
         } else {
             self.evals_since_pivot = self.evals_since_pivot.saturating_add(1);
+        }
+
+        if mode == Some(SearchMode::MergeSpecialists) {
+            if meaningful {
+                self.consecutive_merge_specialists = 0;
+            } else {
+                self.consecutive_merge_specialists =
+                    self.consecutive_merge_specialists.saturating_add(1);
+            }
+        } else if mode != Some(SearchMode::Diagnose) {
+            self.consecutive_merge_specialists = 0;
+        }
+
+        if mode == Some(SearchMode::LocalTune) {
+            if meaningful {
+                self.consecutive_local_tunes = 0;
+            } else {
+                self.consecutive_local_tunes = self.consecutive_local_tunes.saturating_add(1);
+                if self.consecutive_local_tunes >= LOCAL_TUNE_BUDGET {
+                    self.accepted_structural_wins = 0;
+                    self.consecutive_local_tunes = 0;
+                }
+            }
+        } else {
+            self.consecutive_local_tunes = 0;
         }
 
         if accepted
@@ -221,7 +340,11 @@ impl ParadigmScheduler {
         };
 
         if let Some(mode) = explicit_mode {
-            return make(mode, "explicit search_mode override".to_owned(), unmerged_pair);
+            return make(
+                mode,
+                "explicit search_mode override".to_owned(),
+                unmerged_pair,
+            );
         }
 
         if !has_phase_breakdown {
@@ -244,7 +367,9 @@ impl ParadigmScheduler {
             );
         }
 
-        if let Some(pair) = unmerged_pair {
+        if self.consecutive_merge_specialists < MAX_CONSECUTIVE_MERGE_SPECIALISTS
+            && let Some(pair) = unmerged_pair
+        {
             return make(
                 SearchMode::MergeSpecialists,
                 format!(
@@ -304,11 +429,73 @@ impl ParadigmScheduler {
 }
 
 /// Computes sorted Amdahl phase shares (`ms` descending) and optional `compile_tax_pct`.
+///
+/// Automatically converts cumulative nested decompose keys (`null_entry_ms`, `imports_only_ms`,
+/// `compile_load_ms`, `full_solve_ms`) into mutually exclusive phase deltas so Amdahl shares
+/// never double-count nested totals.
+#[must_use]
 pub fn compute_amdahl_attribution(
     phase_breakdown_ms: &BTreeMap<String, f64>,
     compile_tax_ms: Option<f64>,
 ) -> (Vec<BottleneckItem>, Option<f64>) {
-    let mut entries: Vec<(String, f64)> = phase_breakdown_ms
+    let normalized_map;
+    let source = if phase_breakdown_ms.contains_key("full_solve_ms")
+        && (phase_breakdown_ms.contains_key("compile_load_ms")
+            || phase_breakdown_ms.contains_key("imports_only_ms"))
+        && !phase_breakdown_ms.contains_key("solve_net_ms")
+    {
+        let null_ms = phase_breakdown_ms
+            .get("null_entry_ms")
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let imports_ms = phase_breakdown_ms
+            .get("imports_only_ms")
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let compile_ms = phase_breakdown_ms
+            .get("compile_load_ms")
+            .copied()
+            .unwrap_or(imports_ms)
+            .max(0.0);
+        let full_ms = phase_breakdown_ms
+            .get("full_solve_ms")
+            .copied()
+            .unwrap_or(compile_ms)
+            .max(0.0);
+        let mut disjoint = BTreeMap::new();
+        for (k, &v) in phase_breakdown_ms {
+            if !matches!(
+                k.as_str(),
+                "null_entry_ms" | "imports_only_ms" | "compile_load_ms" | "full_solve_ms"
+            ) {
+                disjoint.insert(k.clone(), v);
+            }
+        }
+        if null_ms > 0.0 || phase_breakdown_ms.contains_key("null_entry_ms") {
+            disjoint.insert("null_entry_ms".to_owned(), null_ms);
+        }
+        if phase_breakdown_ms.contains_key("imports_only_ms") {
+            disjoint.insert("imports_delta_ms".to_owned(), imports_ms);
+        }
+        if phase_breakdown_ms.contains_key("compile_load_ms") {
+            disjoint.insert(
+                "compile_delta_ms".to_owned(),
+                (compile_ms - imports_ms).max(0.0),
+            );
+        }
+        disjoint.insert(
+            "solve_net_ms".to_owned(),
+            (full_ms - compile_ms.max(imports_ms)).max(0.0),
+        );
+        normalized_map = disjoint;
+        &normalized_map
+    } else {
+        phase_breakdown_ms
+    };
+
+    let mut entries: Vec<(String, f64)> = source
         .iter()
         .filter(|(_, ms)| ms.is_finite() && **ms >= 0.0)
         .map(|(k, v)| (k.clone(), *v))
@@ -327,7 +514,12 @@ pub fn compute_amdahl_attribution(
             } else {
                 0.0
             };
-            BottleneckItem { name, ms, pct, is_compile_tax }
+            BottleneckItem {
+                name,
+                ms,
+                pct,
+                is_compile_tax,
+            }
         })
         .collect();
 
@@ -341,8 +533,25 @@ pub fn compute_amdahl_attribution(
     (items, compile_tax_pct)
 }
 
-/// Finds two passing programs with `per_task_scores` where each strictly beats the other on >= 1 bucket.
+/// Finds two passing programs with `per_task_scores` where each strictly beats the other by a
+/// statistically meaningful margin (`DEFAULT_SPECIALIST_MARGIN_REL`) on >= 1 bucket.
+#[must_use]
 pub fn find_disjoint_specialist_pair(programs: &[Program]) -> Option<SpecialistPair> {
+    find_disjoint_specialist_pair_with_margin(programs, DEFAULT_SPECIALIST_MARGIN_REL)
+}
+
+/// Finds two passing programs with `per_task_scores` where each beats the other by at least
+/// `min_rel_margin` (relative to the larger score, floor `1e-6`) on >= 1 bucket.
+#[must_use]
+pub fn find_disjoint_specialist_pair_with_margin(
+    programs: &[Program],
+    min_rel_margin: f64,
+) -> Option<SpecialistPair> {
+    let rel = if min_rel_margin.is_finite() && min_rel_margin >= 0.0 {
+        min_rel_margin
+    } else {
+        DEFAULT_SPECIALIST_MARGIN_REL
+    };
     let eligible: Vec<(&Program, f64, &BTreeMap<String, f64>)> = programs
         .iter()
         .filter_map(|p| {
@@ -372,9 +581,10 @@ pub fn find_disjoint_specialist_pair(programs: &[Program]) -> Option<SpecialistP
                 let Some(&vb) = mb.get(bucket).filter(|v| v.is_finite()) else {
                     continue;
                 };
-                if va > vb + 1e-12 {
+                let margin = (rel * va.abs().max(vb.abs())).max(1e-6);
+                if va > vb + margin {
                     a_wins.push(bucket.clone());
-                } else if vb > va + 1e-12 {
+                } else if vb > va + margin {
                     b_wins.push(bucket.clone());
                 }
             }
@@ -389,7 +599,11 @@ pub fn find_disjoint_specialist_pair(programs: &[Program]) -> Option<SpecialistP
                 };
             let rank = (
                 primary_wins.len() + secondary_wins.len(),
-                if sa.is_finite() && sb.is_finite() { sa + sb } else { f64::NEG_INFINITY },
+                if sa.is_finite() && sb.is_finite() {
+                    sa + sb
+                } else {
+                    f64::NEG_INFINITY
+                },
             );
             let pair = SpecialistPair {
                 primary_id,
@@ -427,7 +641,9 @@ fn relative_gain(before: f64, after: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{EvalEvidence, EvalReport, EvalTier, IntegrityChecks, MeasurementTensor, RunId};
+    use crate::model::{
+        EvalEvidence, EvalReport, EvalTier, IntegrityChecks, MeasurementTensor, RunId,
+    };
     use chrono::Utc;
 
     fn mk_specialist(score: f64, tasks: &[(&str, f64)]) -> Program {
@@ -469,6 +685,13 @@ mod tests {
             entrypoint_path: None,
             paradigm: None,
             search_mode: None,
+            branch_index: None,
+            acceptance: crate::model::AcceptanceState::Pending,
+            tokens_used: None,
+            changes_description: None,
+            tpe_params: None,
+            migrated_from_island: None,
+            migration_reason: None,
             metadata: BTreeMap::new(),
             created_at: Utc::now(),
         }
@@ -477,7 +700,10 @@ mod tests {
     #[test]
     fn micro_tweaks_never_reset_pivot_cadence_and_priority_order_holds() {
         let mut sched = ParadigmScheduler::new();
-        let phases = BTreeMap::from([("compile_load_ms".to_owned(), 25.0), ("solve_ms".to_owned(), 75.0)]);
+        let phases = BTreeMap::from([
+            ("compile_load_ms".to_owned(), 25.0),
+            ("solve_ms".to_owned(), 75.0),
+        ]);
         let (items, tax_pct) = compute_amdahl_attribution(&phases, Some(25.0));
         assert_eq!(items[0].name, "solve_ms");
         assert!((items[0].pct - 75.0).abs() < 1e-9);
@@ -492,7 +718,13 @@ mod tests {
         let mut cur = 1.0;
         for _ in 0..5 {
             let next = cur * 1.002; // +0.2% micro-tweak
-            sched.observe_eval(Some(SearchMode::LocalTune), Some(cur), Some(next), true, true);
+            sched.observe_eval(
+                Some(SearchMode::LocalTune),
+                Some(cur),
+                Some(next),
+                true,
+                true,
+            );
             cur = next;
         }
         assert_eq!(sched.evals_since_pivot, 6);
@@ -503,11 +735,19 @@ mod tests {
         );
 
         // Pivot resets evals_since_pivot.
-        sched.observe_eval(Some(SearchMode::ArchitecturalPivot), Some(cur), Some(cur * 1.2), true, true);
+        sched.observe_eval(
+            Some(SearchMode::ArchitecturalPivot),
+            Some(cur),
+            Some(cur * 1.2),
+            true,
+            true,
+        );
         assert_eq!(sched.evals_since_pivot, 0);
         // >=15% jump since last diagnosed best re-triggers Diagnose.
         assert_eq!(
-            sched.select_mode(Some(cur * 1.2), true, &phases, None, None).mode,
+            sched
+                .select_mode(Some(cur * 1.2), true, &phases, None, None)
+                .mode,
             SearchMode::Diagnose
         );
 

@@ -14,32 +14,63 @@ const PARAM_MARKER: &str = "EVOLVE-PARAM(";
 /// Byte-exact location and formatting metadata for one tunable literal in source code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParamBinding {
-    pub name: String, pub spec: TpeParamSpec, pub value_start: usize,
-    pub value_end: usize, pub original_literal: String, pub initial_value: Value,
+    pub name: String,
+    pub spec: TpeParamSpec,
+    pub value_start: usize,
+    pub value_end: usize,
+    pub original_literal: String,
+    pub initial_value: Value,
 }
 
 /// Optional activation guard (`when=parent==value`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ParamCondition { pub param_name: String, pub depends_on: String, pub expected_values: Vec<Value> }
+pub struct ParamCondition {
+    pub param_name: String,
+    pub depends_on: String,
+    pub expected_values: Vec<Value>,
+}
 
 /// Parsed tunable parameter schema bound to a specific source template.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ParamSchema { pub space: TpeSpace, pub bindings: Vec<ParamBinding>, pub conditions: Vec<ParamCondition> }
+pub struct ParamSchema {
+    pub space: TpeSpace,
+    pub bindings: Vec<ParamBinding>,
+    pub conditions: Vec<ParamCondition>,
+}
 
 impl ParamSchema {
-    pub fn binding(&self, name: &str) -> Option<&ParamBinding> { self.bindings.iter().find(|b| b.name == name) }
+    pub fn binding(&self, name: &str) -> Option<&ParamBinding> {
+        self.bindings.iter().find(|b| b.name == name)
+    }
     pub fn is_active(&self, param_name: &str, values: &BTreeMap<String, Value>) -> bool {
-        self.conditions.iter().filter(|c| c.param_name == param_name)
-            .all(|c| values.get(&c.depends_on).is_some_and(|v| c.expected_values.iter().any(|e| e == v)))
+        self.conditions
+            .iter()
+            .filter(|c| c.param_name == param_name)
+            .all(|c| {
+                values
+                    .get(&c.depends_on)
+                    .is_some_and(|v| c.expected_values.iter().any(|e| e == v))
+            })
     }
 }
 
 #[inline]
 fn step_quote(b: u8, quote: &mut Option<u8>, esc: &mut bool) -> bool {
     if let Some(q) = *quote {
-        if *esc { *esc = false; } else if b == b'\\' { *esc = true; } else if b == q { *quote = None; }
+        if *esc {
+            *esc = false;
+        } else if b == b'\\' {
+            *esc = true;
+        } else if b == q {
+            *quote = None;
+        }
         true
-    } else if matches!(b, b'"' | b'\'') { *quote = Some(b); true } else { false }
+    } else if matches!(b, b'"' | b'\'') {
+        *quote = Some(b);
+        true
+    } else {
+        false
+    }
 }
 
 /// Parses all `EVOLVE-PARAM(...)` annotations from `code`, jumping straight between markers.
@@ -63,33 +94,72 @@ pub fn parse_evolve_params(code: &str) -> Result<ParamSchema> {
                     let nl = code[cur..].find('\n').map_or(code.len(), |i| cur + i + 1);
                     let next = code[cur..nl].trim_end_matches(['\r', '\n']);
                     let t = next.trim();
-                    if next.contains(PARAM_MARKER) && extract_annotation_args(next).is_some() { break; }
-                    if !t.is_empty() && !(t.starts_with('#') || t.starts_with("//") || t.starts_with("--") || t.starts_with("/*")) {
+                    if next.contains(PARAM_MARKER) && extract_annotation_args(next).is_some() {
+                        break;
+                    }
+                    if !t.is_empty()
+                        && !(t.starts_with('#')
+                            || t.starts_with("//")
+                            || t.starts_with("--")
+                            || t.starts_with("/*"))
+                    {
                         if let Some((_, pc)) = pending.take() {
-                            register(bind_assignment(next, cur, spec)?, pc, &mut specs, &mut bindings, &mut conditions)?;
+                            register(
+                                bind_assignment(next, cur, spec)?,
+                                pc,
+                                &mut specs,
+                                &mut bindings,
+                                &mut conditions,
+                            )?;
                         }
                         pos = nl;
                         break;
                     }
                     cur = nl;
                 }
-                if pending.is_some() { pos = cur; if cur >= code.len() { break; } }
+                if pending.is_some() {
+                    pos = cur;
+                    if cur >= code.len() {
+                        break;
+                    }
+                }
                 continue;
             }
-            register(bind_assignment(code_part, line_start, spec)?, conds, &mut specs, &mut bindings, &mut conditions)?;
+            register(
+                bind_assignment(code_part, line_start, spec)?,
+                conds,
+                &mut specs,
+                &mut bindings,
+                &mut conditions,
+            )?;
         }
         pos = line_end;
     }
 
     if let Some((args, _)) = pending {
-        return Err(EvolveError::Validation(format!("dangling EVOLVE-PARAM({args}) annotation with no following assignment line")));
+        return Err(EvolveError::Validation(format!(
+            "dangling EVOLVE-PARAM({args}) annotation with no following assignment line"
+        )));
     }
-    Ok(ParamSchema { space: TpeSpace { params: specs }, bindings, conditions })
+    Ok(ParamSchema {
+        space: TpeSpace { params: specs },
+        bindings,
+        conditions,
+    })
 }
 
-fn register(b: ParamBinding, conds: Vec<ParamCondition>, specs: &mut Vec<TpeParamSpec>, bindings: &mut Vec<ParamBinding>, conditions: &mut Vec<ParamCondition>) -> Result<()> {
+fn register(
+    b: ParamBinding,
+    conds: Vec<ParamCondition>,
+    specs: &mut Vec<TpeParamSpec>,
+    bindings: &mut Vec<ParamBinding>,
+    conditions: &mut Vec<ParamCondition>,
+) -> Result<()> {
     if bindings.iter().any(|x| x.name == b.name) {
-        return Err(EvolveError::Validation(format!("duplicate EVOLVE-PARAM name: {}", b.name)));
+        return Err(EvolveError::Validation(format!(
+            "duplicate EVOLVE-PARAM name: {}",
+            b.name
+        )));
     }
     specs.push(b.spec.clone());
     bindings.push(b);
@@ -103,7 +173,10 @@ fn extract_annotation_args(line: &str) -> Option<(usize, &str)> {
     while i < bytes.len() {
         let b = bytes[i];
         if !step_quote(b, &mut quote, &mut esc)
-            && (b == b'#' || (i + 1 < bytes.len() && ((b == b'/' && matches!(bytes[i + 1], b'/' | b'*')) || (b == b'-' && bytes[i + 1] == b'-'))))
+            && (b == b'#'
+                || (i + 1 < bytes.len()
+                    && ((b == b'/' && matches!(bytes[i + 1], b'/' | b'*'))
+                        || (b == b'-' && bytes[i + 1] == b'-'))))
         {
             cs = Some(i);
             break;
@@ -115,65 +188,145 @@ fn extract_annotation_args(line: &str) -> Option<(usize, &str)> {
     let (mut depth, mut quote, mut esc) = (1usize, None, false);
     for (idx, &b) in rest.as_bytes().iter().enumerate() {
         if !step_quote(b, &mut quote, &mut esc) {
-            if b == b'(' { depth += 1; } else if b == b')' { depth -= 1; if depth == 0 { return Some((cs, &rest[..idx])); } }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((cs, &rest[..idx]));
+                }
+            }
         }
     }
     None
 }
 
 fn split_top_level(input: &str) -> Vec<&str> {
-    let (mut parts, mut start, mut depth, mut quote, mut esc) = (Vec::with_capacity(8), 0usize, 0usize, None, false);
+    let (mut parts, mut start, mut depth, mut quote, mut esc) =
+        (Vec::with_capacity(8), 0usize, 0usize, None, false);
     for (idx, &b) in input.as_bytes().iter().enumerate() {
         if !step_quote(b, &mut quote, &mut esc) {
             match b {
                 b'[' | b'(' => depth += 1,
                 b']' | b')' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => { parts.push(input[start..idx].trim()); start = idx + 1; }
+                b',' if depth == 0 => {
+                    parts.push(input[start..idx].trim());
+                    start = idx + 1;
+                }
                 _ => {}
             }
         }
     }
     let tail = input[start..].trim();
-    if !tail.is_empty() { parts.push(tail); }
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
     parts
 }
 
 fn parse_param_spec(args: &str) -> Result<(TpeParamSpec, Vec<ParamCondition>)> {
     let parts = split_top_level(args);
-    let name = parts.first().ok_or_else(|| EvolveError::Validation("empty EVOLVE-PARAM()".to_owned()))?.trim_matches(['"', '\'']).trim();
-    if name.is_empty() { return Err(EvolveError::Validation("EVOLVE-PARAM requires a non-empty parameter name".to_owned())); }
-    let (mut kind, mut low, mut high, mut step, mut log_scale, mut choices, mut conds) = (None, None, None, None, false, None, Vec::new());
+    let name = parts
+        .first()
+        .ok_or_else(|| EvolveError::Validation("empty EVOLVE-PARAM()".to_owned()))?
+        .trim_matches(['"', '\''])
+        .trim();
+    if name.is_empty() {
+        return Err(EvolveError::Validation(
+            "EVOLVE-PARAM requires a non-empty parameter name".to_owned(),
+        ));
+    }
+    let (mut kind, mut low, mut high, mut step, mut log_scale, mut choices, mut conds) =
+        (None, None, None, None, false, None, Vec::new());
 
     for part in &parts[1..] {
-        let (k, v) = part.split_once('=').ok_or_else(|| EvolveError::Validation(format!("invalid EVOLVE-PARAM field '{part}' for '{name}'")))?;
+        let (k, v) = part.split_once('=').ok_or_else(|| {
+            EvolveError::Validation(format!("invalid EVOLVE-PARAM field '{part}' for '{name}'"))
+        })?;
         let (key, val) = (k.trim(), v.trim());
         match key {
             "type" => kind = Some(val.trim_matches(['"', '\''])),
             "low" => low = Some(val),
             "high" => high = Some(val),
             "step" => {
-                let p: i64 = val.parse().map_err(|_| EvolveError::Validation(format!("invalid step '{val}' for '{name}'")))?;
-                if p <= 0 { return Err(EvolveError::Validation(format!("step must be positive for '{name}'"))); }
+                let p: i64 = val.parse().map_err(|_| {
+                    EvolveError::Validation(format!("invalid step '{val}' for '{name}'"))
+                })?;
+                if p <= 0 {
+                    return Err(EvolveError::Validation(format!(
+                        "step must be positive for '{name}'"
+                    )));
+                }
                 step = Some(p);
             }
-            "log" => log_scale = if val.eq_ignore_ascii_case("true") || val == "1" || val.eq_ignore_ascii_case("yes") { true }
-                else if val.eq_ignore_ascii_case("false") || val == "0" || val.eq_ignore_ascii_case("no") { false }
-                else { return Err(EvolveError::Validation(format!("invalid log flag '{val}' for '{name}'"))); },
+            "log" => {
+                log_scale = if val.eq_ignore_ascii_case("true")
+                    || val == "1"
+                    || val.eq_ignore_ascii_case("yes")
+                {
+                    true
+                } else if val.eq_ignore_ascii_case("false")
+                    || val == "0"
+                    || val.eq_ignore_ascii_case("no")
+                {
+                    false
+                } else {
+                    return Err(EvolveError::Validation(format!(
+                        "invalid log flag '{val}' for '{name}'"
+                    )));
+                }
+            }
             "choices" => {
-                let inner = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')).ok_or_else(|| EvolveError::Validation(format!("choices must be bracketed list for '{name}'")))?;
-                let items: Vec<String> = split_top_level(inner).into_iter().map(|s| s.trim_matches(['"', '\'']).to_owned()).collect();
-                if items.is_empty() { return Err(EvolveError::Validation(format!("choices must not be empty for '{name}'"))); }
+                let inner = val
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or_else(|| {
+                        EvolveError::Validation(format!(
+                            "choices must be bracketed list for '{name}'"
+                        ))
+                    })?;
+                let items: Vec<String> = split_top_level(inner)
+                    .into_iter()
+                    .map(|s| s.trim_matches(['"', '\'']).to_owned())
+                    .collect();
+                if items.is_empty() {
+                    return Err(EvolveError::Validation(format!(
+                        "choices must not be empty for '{name}'"
+                    )));
+                }
                 choices = Some(items);
             }
             "when" => {
-                let (dep, exp) = val.split_once("==").ok_or_else(|| EvolveError::Validation(format!("unsupported when clause '{val}' for '{name}'")))?;
+                let (dep, exp) = val.split_once("==").ok_or_else(|| {
+                    EvolveError::Validation(format!("unsupported when clause '{val}' for '{name}'"))
+                })?;
                 let raw = exp.trim();
-                let ev = raw.parse::<i64>().map(|i| Value::Number(Number::from(i)))
-                    .or_else(|_| raw.parse::<f64>().ok().and_then(Number::from_f64).map(Value::Number).ok_or(()))
-                    .unwrap_or_else(|_| match raw { "true" | "True" => Value::Bool(true), "false" | "False" => Value::Bool(false), _ => Value::String(raw.trim_matches(['"', '\'']).to_owned()) });
-                conds.push(ParamCondition { param_name: name.to_owned(), depends_on: dep.trim().to_owned(), expected_values: vec![ev] });
+                let ev = raw
+                    .parse::<i64>()
+                    .map(|i| Value::Number(Number::from(i)))
+                    .or_else(|_| {
+                        raw.parse::<f64>()
+                            .ok()
+                            .and_then(Number::from_f64)
+                            .map(Value::Number)
+                            .ok_or(())
+                    })
+                    .unwrap_or_else(|_| match raw {
+                        "true" | "True" => Value::Bool(true),
+                        "false" | "False" => Value::Bool(false),
+                        _ => Value::String(raw.trim_matches(['"', '\'']).to_owned()),
+                    });
+                conds.push(ParamCondition {
+                    param_name: name.to_owned(),
+                    depends_on: dep.trim().to_owned(),
+                    expected_values: vec![ev],
+                });
             }
-            other => return Err(EvolveError::Validation(format!("unknown EVOLVE-PARAM option '{other}' for '{name}'"))),
+            other => {
+                return Err(EvolveError::Validation(format!(
+                    "unknown EVOLVE-PARAM option '{other}' for '{name}'"
+                )));
+            }
         }
     }
 
@@ -183,66 +336,156 @@ fn parse_param_spec(args: &str) -> Result<(TpeParamSpec, Vec<ParamCondition>)> {
         o.ok_or_else(|| EvolveError::Validation(format!("missing {k} for {kind} '{name}'")))
     }
     let spec = if kind.eq_ignore_ascii_case("float") || kind.eq_ignore_ascii_case("real") {
-        let lo: f64 = req(low, "low", kind, &name)?.parse().map_err(|_| EvolveError::Validation(format!("invalid low for '{name}'")))?;
-        let hi: f64 = req(high, "high", kind, &name)?.parse().map_err(|_| EvolveError::Validation(format!("invalid high for '{name}'")))?;
-        if !lo.is_finite() || !hi.is_finite() || lo >= hi { return Err(EvolveError::Validation(format!("float bounds must satisfy finite low < high for '{name}'"))); }
-        if log_scale && lo <= 0.0 { return Err(EvolveError::Validation(format!("log-scale float '{name}' requires low > 0"))); }
-        TpeParamSpec::Float { name, low: lo, high: hi, log_scale }
+        let lo: f64 = req(low, "low", kind, &name)?
+            .parse()
+            .map_err(|_| EvolveError::Validation(format!("invalid low for '{name}'")))?;
+        let hi: f64 = req(high, "high", kind, &name)?
+            .parse()
+            .map_err(|_| EvolveError::Validation(format!("invalid high for '{name}'")))?;
+        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+            return Err(EvolveError::Validation(format!(
+                "float bounds must satisfy finite low < high for '{name}'"
+            )));
+        }
+        if log_scale && lo <= 0.0 {
+            return Err(EvolveError::Validation(format!(
+                "log-scale float '{name}' requires low > 0"
+            )));
+        }
+        TpeParamSpec::Float {
+            name,
+            low: lo,
+            high: hi,
+            log_scale,
+        }
     } else if kind.eq_ignore_ascii_case("int") || kind.eq_ignore_ascii_case("integer") {
-        let lo: i64 = req(low, "low", kind, &name)?.parse().map_err(|_| EvolveError::Validation(format!("invalid low for '{name}'")))?;
-        let hi: i64 = req(high, "high", kind, &name)?.parse().map_err(|_| EvolveError::Validation(format!("invalid high for '{name}'")))?;
-        if lo >= hi { return Err(EvolveError::Validation(format!("int bounds must satisfy low < high for '{name}'"))); }
-        TpeParamSpec::Int { name, low: lo, high: hi, step }
+        let lo: i64 = req(low, "low", kind, &name)?
+            .parse()
+            .map_err(|_| EvolveError::Validation(format!("invalid low for '{name}'")))?;
+        let hi: i64 = req(high, "high", kind, &name)?
+            .parse()
+            .map_err(|_| EvolveError::Validation(format!("invalid high for '{name}'")))?;
+        if lo >= hi {
+            return Err(EvolveError::Validation(format!(
+                "int bounds must satisfy low < high for '{name}'"
+            )));
+        }
+        TpeParamSpec::Int {
+            name,
+            low: lo,
+            high: hi,
+            step,
+        }
     } else if kind.eq_ignore_ascii_case("cat") || kind.eq_ignore_ascii_case("categorical") {
-        let choices = choices.ok_or_else(|| EvolveError::Validation(format!("missing choices for categorical '{name}'")))?;
+        let choices = choices.ok_or_else(|| {
+            EvolveError::Validation(format!("missing choices for categorical '{name}'"))
+        })?;
         TpeParamSpec::Categorical { name, choices }
     } else {
-        return Err(EvolveError::Validation(format!("unknown EVOLVE-PARAM type '{kind}' for '{name}'")));
+        return Err(EvolveError::Validation(format!(
+            "unknown EVOLVE-PARAM type '{kind}' for '{name}'"
+        )));
     };
     Ok((spec, conds))
 }
 
 fn spec_name(spec: &TpeParamSpec) -> &str {
-    match spec { TpeParamSpec::Float { name, .. } | TpeParamSpec::Int { name, .. } | TpeParamSpec::Categorical { name, .. } => name }
+    match spec {
+        TpeParamSpec::Float { name, .. }
+        | TpeParamSpec::Int { name, .. }
+        | TpeParamSpec::Categorical { name, .. } => name,
+    }
 }
 
-fn bind_assignment(code_part: &str, line_offset: usize, spec: TpeParamSpec) -> Result<ParamBinding> {
-    let sep = code_part.find('=').or_else(|| code_part.rfind(':'))
-        .ok_or_else(|| EvolveError::Validation(format!("EVOLVE-PARAM '{}' must annotate an assignment line", spec_name(&spec))))?;
+fn bind_assignment(
+    code_part: &str,
+    line_offset: usize,
+    spec: TpeParamSpec,
+) -> Result<ParamBinding> {
+    let sep = code_part
+        .find('=')
+        .or_else(|| code_part.rfind(':'))
+        .ok_or_else(|| {
+            EvolveError::Validation(format!(
+                "EVOLVE-PARAM '{}' must annotate an assignment line",
+                spec_name(&spec)
+            ))
+        })?;
     let after = &code_part[sep + 1..];
     let lead = after.len() - after.trim_start().len();
-    let lit = after[lead..].trim_end().trim_end_matches([';', ',']).trim_end();
-    if lit.is_empty() { return Err(EvolveError::Validation(format!("missing literal value for EVOLVE-PARAM '{}'", spec_name(&spec)))); }
+    let lit = after[lead..]
+        .trim_end()
+        .trim_end_matches([';', ','])
+        .trim_end();
+    if lit.is_empty() {
+        return Err(EvolveError::Validation(format!(
+            "missing literal value for EVOLVE-PARAM '{}'",
+            spec_name(&spec)
+        )));
+    }
     let initial_value = match &spec {
         TpeParamSpec::Float { name, .. } => {
-            let v: f64 = if lit.contains('_') { lit.replace('_', "").parse() } else { lit.parse() }
-                .map_err(|_| EvolveError::Validation(format!("expected float literal for '{name}', got '{lit}'")))?;
-            Number::from_f64(v).map(Value::Number).ok_or_else(|| EvolveError::Validation(format!("non-finite float literal for '{name}'")))?
+            let v: f64 = if lit.contains('_') {
+                lit.replace('_', "").parse()
+            } else {
+                lit.parse()
+            }
+            .map_err(|_| {
+                EvolveError::Validation(format!("expected float literal for '{name}', got '{lit}'"))
+            })?;
+            Number::from_f64(v).map(Value::Number).ok_or_else(|| {
+                EvolveError::Validation(format!("non-finite float literal for '{name}'"))
+            })?
         }
         TpeParamSpec::Int { name, .. } => {
-            let v: i64 = if lit.contains('_') { lit.replace('_', "").parse() } else { lit.parse() }
-                .map_err(|_| EvolveError::Validation(format!("expected int literal for '{name}', got '{lit}'")))?;
+            let v: i64 = if lit.contains('_') {
+                lit.replace('_', "").parse()
+            } else {
+                lit.parse()
+            }
+            .map_err(|_| {
+                EvolveError::Validation(format!("expected int literal for '{name}', got '{lit}'"))
+            })?;
             Value::Number(Number::from(v))
         }
         TpeParamSpec::Categorical { name, choices } => {
             let s = lit.trim_matches(['"', '\'']);
-            if !choices.iter().any(|c| c == s) { return Err(EvolveError::Validation(format!("initial value '{s}' for '{name}' not in choices {choices:?}"))); }
+            if !choices.iter().any(|c| c == s) {
+                return Err(EvolveError::Validation(format!(
+                    "initial value '{s}' for '{name}' not in choices {choices:?}"
+                )));
+            }
             Value::String(s.to_owned())
         }
     };
     let start = line_offset + sep + 1 + lead;
-    Ok(ParamBinding { name: spec_name(&spec).to_owned(), spec, value_start: start, value_end: start + lit.len(), original_literal: lit.to_owned(), initial_value })
+    Ok(ParamBinding {
+        name: spec_name(&spec).to_owned(),
+        spec,
+        value_start: start,
+        value_end: start + lit.len(),
+        original_literal: lit.to_owned(),
+        initial_value,
+    })
 }
 
 /// Extracts the current parameter values declared in `code`.
 pub fn extract_current_param_values(code: &str) -> Result<BTreeMap<String, Value>> {
-    Ok(parse_evolve_params(code)?.bindings.into_iter().map(|b| (b.name, b.initial_value)).collect())
+    Ok(parse_evolve_params(code)?
+        .bindings
+        .into_iter()
+        .map(|b| (b.name, b.initial_value))
+        .collect())
 }
 
 /// Losslessly substitutes `EVOLVE-PARAM` values into `code` in a single forward pass.
 pub fn substitute_evolve_params(code: &str, values: &BTreeMap<String, Value>) -> Result<String> {
     let schema = parse_evolve_params(code)?;
-    let (mut out, mut tmp, mut cursor) = (String::with_capacity(code.len() + 64), String::with_capacity(32), 0usize);
+    let (mut out, mut tmp, mut cursor) = (
+        String::with_capacity(code.len() + 64),
+        String::with_capacity(32),
+        0usize,
+    );
     for b in &schema.bindings {
         if let Some(val) = values.get(&b.name) {
             out.push_str(&code[cursor..b.value_start]);
@@ -254,37 +497,98 @@ pub fn substitute_evolve_params(code: &str, values: &BTreeMap<String, Value>) ->
     Ok(out)
 }
 
-fn write_formatted(val: &Value, b: &ParamBinding, out: &mut String, tmp: &mut String) -> Result<()> {
+fn write_formatted(
+    val: &Value,
+    b: &ParamBinding,
+    out: &mut String,
+    tmp: &mut String,
+) -> Result<()> {
     match &b.spec {
-        TpeParamSpec::Float { name, low, high, .. } => {
-            let f = val.as_f64().ok_or_else(|| EvolveError::Validation(format!("expected numeric value for float '{name}'")))?;
-            if !f.is_finite() { return Err(EvolveError::Validation(format!("non-finite value for float '{name}'"))); }
-            if f < *low - 1e-12 || f > *high + 1e-12 { return Err(EvolveError::Validation(format!("value {f} out of bounds [{low}, {high}] for '{name}'"))); }
-            if b.original_literal.contains(['e', 'E']) || (f.abs() > 0.0 && !(1e-4..1e6).contains(&f.abs())) {
+        TpeParamSpec::Float {
+            name, low, high, ..
+        } => {
+            let f = val.as_f64().ok_or_else(|| {
+                EvolveError::Validation(format!("expected numeric value for float '{name}'"))
+            })?;
+            if !f.is_finite() {
+                return Err(EvolveError::Validation(format!(
+                    "non-finite value for float '{name}'"
+                )));
+            }
+            if f < *low - 1e-12 || f > *high + 1e-12 {
+                return Err(EvolveError::Validation(format!(
+                    "value {f} out of bounds [{low}, {high}] for '{name}'"
+                )));
+            }
+            if b.original_literal.contains(['e', 'E'])
+                || (f.abs() > 0.0 && !(1e-4..1e6).contains(&f.abs()))
+            {
                 let _ = write!(out, "{f:.8e}");
             } else {
                 tmp.clear();
                 let _ = write!(tmp, "{f:.10}");
-                let trimmed = if tmp.contains('.') { tmp.trim_end_matches('0') } else { tmp.as_str() };
+                let trimmed = if tmp.contains('.') {
+                    tmp.trim_end_matches('0')
+                } else {
+                    tmp.as_str()
+                };
                 out.push_str(trimmed);
-                if trimmed.ends_with('.') { out.push('0'); }
+                if trimmed.ends_with('.') {
+                    out.push('0');
+                }
             }
         }
-        TpeParamSpec::Int { name, low, high, step } => {
-            let i = val.as_i64().map(Ok).or_else(|| val.as_f64().map(|f| if f.is_finite() { Ok(f.round() as i64) } else { Err("non-finite value") }))
+        TpeParamSpec::Int {
+            name,
+            low,
+            high,
+            step,
+        } => {
+            let i = val
+                .as_i64()
+                .map(Ok)
+                .or_else(|| {
+                    val.as_f64().map(|f| {
+                        if f.is_finite() {
+                            Ok(f.round() as i64)
+                        } else {
+                            Err("non-finite value")
+                        }
+                    })
+                })
                 .unwrap_or(Err("expected integer value"))
                 .map_err(|m| EvolveError::Validation(format!("{m} for int '{name}'")))?;
-            if i < *low || i > *high { return Err(EvolveError::Validation(format!("value {i} out of bounds [{low}, {high}] for '{name}'"))); }
-            if let Some(s) = step && (i - *low).rem_euclid(*s) != 0 {
-                return Err(EvolveError::Validation(format!("value {i} does not align with step={s} from low={low} for '{name}'")));
+            if i < *low || i > *high {
+                return Err(EvolveError::Validation(format!(
+                    "value {i} out of bounds [{low}, {high}] for '{name}'"
+                )));
+            }
+            if let Some(s) = step
+                && (i - *low).rem_euclid(*s) != 0
+            {
+                return Err(EvolveError::Validation(format!(
+                    "value {i} does not align with step={s} from low={low} for '{name}'"
+                )));
             }
             let _ = write!(out, "{i}");
         }
         TpeParamSpec::Categorical { name, choices } => {
-            let s = val.as_str().ok_or_else(|| EvolveError::Validation(format!("expected string value for categorical '{name}'")))?;
-            if !choices.iter().any(|c| c == s) { return Err(EvolveError::Validation(format!("value '{s}' not in choices {choices:?} for '{name}'"))); }
-            let q = if b.original_literal.starts_with('\'') { '\'' } else { '"' };
-            out.push(q); out.push_str(s); out.push(q);
+            let s = val.as_str().ok_or_else(|| {
+                EvolveError::Validation(format!("expected string value for categorical '{name}'"))
+            })?;
+            if !choices.iter().any(|c| c == s) {
+                return Err(EvolveError::Validation(format!(
+                    "value '{s}' not in choices {choices:?} for '{name}'"
+                )));
+            }
+            let q = if b.original_literal.starts_with('\'') {
+                '\''
+            } else {
+                '"'
+            };
+            out.push(q);
+            out.push_str(s);
+            out.push(q);
         }
     }
     Ok(())
@@ -306,7 +610,9 @@ ALPHA = 0.25  # EVOLVE-PARAM(alpha, low=0.0, high=1.0, type=float, when=mode==\"
         let schema = parse_evolve_params(src).unwrap();
         assert_eq!((schema.space.params.len(), schema.conditions.len()), (4, 1));
         let cur = extract_current_param_values(src).unwrap();
-        assert!(cur["mode"] == Value::String("fast".to_owned()) && !schema.is_active("alpha", &cur));
+        assert!(
+            cur["mode"] == Value::String("fast".to_owned()) && !schema.is_active("alpha", &cur)
+        );
 
         let next = BTreeMap::from([
             ("lr".to_owned(), serde_json::json!(0.005)),
@@ -316,14 +622,30 @@ ALPHA = 0.25  # EVOLVE-PARAM(alpha, low=0.0, high=1.0, type=float, when=mode==\"
         ]);
         assert!(schema.is_active("alpha", &next));
         let replaced = substitute_evolve_params(src, &next).unwrap();
-        assert!(replaced.starts_with("HEADER = 'keep'\n") && replaced.contains("DEPTH = 8\n") && replaced.contains("MODE = 'exact'") && replaced.contains("ALPHA = 0.75"));
-        assert!((extract_current_param_values(&replaced).unwrap()["lr"].as_f64().unwrap() - 0.005).abs() < 1e-9);
+        assert!(
+            replaced.starts_with("HEADER = 'keep'\n")
+                && replaced.contains("DEPTH = 8\n")
+                && replaced.contains("MODE = 'exact'")
+                && replaced.contains("ALPHA = 0.75")
+        );
+        assert!(
+            (extract_current_param_values(&replaced).unwrap()["lr"]
+                .as_f64()
+                .unwrap()
+                - 0.005)
+                .abs()
+                < 1e-9
+        );
     }
 
     #[test]
     fn parses_slash_comment_rust_style() {
-        let src = "const THRESH: usize = 16; // EVOLVE-PARAM(thresh, low=4, high=64, type=int, step=4)\n";
+        let src =
+            "const THRESH: usize = 16; // EVOLVE-PARAM(thresh, low=4, high=64, type=int, step=4)\n";
         let vals = BTreeMap::from([("thresh".to_owned(), serde_json::json!(32))]);
-        assert_eq!(substitute_evolve_params(src, &vals).unwrap(), "const THRESH: usize = 32; // EVOLVE-PARAM(thresh, low=4, high=64, type=int, step=4)\n");
+        assert_eq!(
+            substitute_evolve_params(src, &vals).unwrap(),
+            "const THRESH: usize = 32; // EVOLVE-PARAM(thresh, low=4, high=64, type=int, step=4)\n"
+        );
     }
 }

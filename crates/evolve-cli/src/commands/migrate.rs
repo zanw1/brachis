@@ -1,8 +1,6 @@
 //! `evolve migrate`: convert OpenEvolve YAML configs into native `evolve.toml`,
 //! or import OpenEvolve checkpoint directories (`metadata.json` + `programs/`) into `evolve.db` + `ledger.jsonl`.
 
-use std::collections::{BTreeMap, HashMap};
-use std::{fs, path::{Path, PathBuf}};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::Args;
@@ -15,6 +13,11 @@ use evolve_core::{
     IslandId, MeasurementTensor, Preset, Program, RunId,
 };
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 /// Arguments for `evolve migrate`.
@@ -23,7 +26,8 @@ pub struct MigrateArgs {
     /// OpenEvolve config (`.yaml`/`.yml`/`.toml`) or checkpoint directory containing `metadata.json` and `programs/`.
     pub input: PathBuf,
     /// Output TOML path for configs (defaults to stdout) or state directory for checkpoints (defaults to `.evolve`).
-    #[arg(short, long)] pub output: Option<PathBuf>,
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
 }
 
 /// Executes `evolve migrate`.
@@ -32,12 +36,20 @@ pub async fn exec(args: MigrateArgs) -> Result<()> {
         let out_dir = args.output.unwrap_or_else(|| PathBuf::from(".evolve"));
         return import_openevolve_checkpoint(&args.input, &out_dir).await;
     }
-    let toml_out = EvolutionConfig::from_file(&args.input).with_context(|| format!("parsing {}", args.input.display()))?.to_toml_string()?;
+    let toml_out = EvolutionConfig::from_file(&args.input)
+        .with_context(|| format!("parsing {}", args.input.display()))?
+        .to_toml_string()?;
     if let Some(out) = args.output {
-        if let Some(parent) = out.parent() && !parent.as_os_str().is_empty() { fs::create_dir_all(parent)?; }
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&out, &toml_out).with_context(|| format!("writing {}", out.display()))?;
         println!("Migrated {} -> {}", args.input.display(), out.display());
-    } else { print!("{toml_out}"); }
+    } else {
+        print!("{toml_out}");
+    }
     Ok(())
 }
 
@@ -113,8 +125,10 @@ fn extract_numeric_map(val: Option<&Value>) -> BTreeMap<String, f64> {
 
 async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> Result<()> {
     let meta_path = checkpoint_dir.join("metadata.json");
-    let meta_raw = fs::read_to_string(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?;
-    let meta: Value = serde_json::from_str(&meta_raw).with_context(|| format!("parsing {}", meta_path.display()))?;
+    let meta_raw = fs::read_to_string(&meta_path)
+        .with_context(|| format!("reading {}", meta_path.display()))?;
+    let meta: Value = serde_json::from_str(&meta_raw)
+        .with_context(|| format!("parsing {}", meta_path.display()))?;
 
     let mut island_of: HashMap<String, IslandId> = HashMap::new();
     if let Some(islands) = meta.get("islands").and_then(Value::as_array) {
@@ -126,8 +140,14 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
             }
         }
     }
-    let meta_best_id = meta.get("best_program_id").and_then(Value::as_str).map(map_candidate_id);
-    let meta_last_iter = meta.get("last_iteration").and_then(Value::as_u64).unwrap_or(0);
+    let meta_best_id = meta
+        .get("best_program_id")
+        .and_then(Value::as_str)
+        .map(map_candidate_id);
+    let meta_last_iter = meta
+        .get("last_iteration")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
 
     let mut program_files: Vec<PathBuf> = fs::read_dir(checkpoint_dir.join("programs"))
         .with_context(|| format!("reading {}/programs", checkpoint_dir.display()))?
@@ -140,12 +160,16 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
-        .map_or_else(|| "migrated-openevolve".to_owned(), |s| format!("migrated-{s}"));
+        .map_or_else(
+            || "migrated-openevolve".to_owned(),
+            |s| format!("migrated-{s}"),
+        );
     let run_id = RunId::from_slug(&run_slug);
 
     let mut imported: Vec<(Program, EvalReport)> = Vec::new();
     for path in program_files {
-        let raw = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let raw =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let val: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(err) => {
@@ -153,15 +177,21 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
                 continue;
             }
         };
-        let Some(obj) = val.as_object() else { continue; };
-        let Some(code) = obj.get("code").and_then(Value::as_str) else { continue; };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let Some(code) = obj.get("code").and_then(Value::as_str) else {
+            continue;
+        };
         let raw_id = obj
             .get("id")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
             .unwrap_or_default();
-        if raw_id.is_empty() { continue; }
+        if raw_id.is_empty() {
+            continue;
+        }
         let id = map_candidate_id(&raw_id);
         let parent_id = obj
             .get("parent_id")
@@ -171,31 +201,64 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
         let island_id = island_of
             .get(&raw_id)
             .copied()
-            .or_else(|| obj.get("island").and_then(Value::as_u64).map(|n| IslandId::new(n as usize)))
-            .or_else(|| obj.get("metadata").and_then(|m| m.get("island")).and_then(Value::as_u64).map(|n| IslandId::new(n as usize)))
+            .or_else(|| {
+                obj.get("island")
+                    .and_then(Value::as_u64)
+                    .map(|n| IslandId::new(n as usize))
+            })
+            .or_else(|| {
+                obj.get("metadata")
+                    .and_then(|m| m.get("island"))
+                    .and_then(Value::as_u64)
+                    .map(|n| IslandId::new(n as usize))
+            })
             .unwrap_or_else(|| IslandId::new(0));
         let generation = obj.get("generation").and_then(Value::as_u64).unwrap_or(0);
-        let iteration_found = obj.get("iteration_found").and_then(Value::as_u64).unwrap_or(0);
-        let language = obj.get("language").and_then(Value::as_str).unwrap_or("python").to_owned();
+        let iteration_found = obj
+            .get("iteration_found")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let language = obj
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("python")
+            .to_owned();
         let metrics = extract_numeric_map(obj.get("metrics"));
         let mut features = extract_numeric_map(obj.get("features"));
         for dim in ["complexity", "diversity"] {
-            if let Some(v) = obj.get(dim).and_then(Value::as_f64).filter(|x| x.is_finite()) {
+            if let Some(v) = obj
+                .get(dim)
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite())
+            {
                 features.entry(dim.to_owned()).or_insert(v);
             }
         }
         let artifacts = extract_artifacts(obj);
         let created_at = parse_timestamp(obj.get("timestamp"));
         let mut metadata = match obj.get("metadata").and_then(Value::as_object) {
-            Some(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>(),
+            Some(map) => map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
             None => BTreeMap::new(),
         };
-        metadata.entry("openevolve_id".to_owned()).or_insert_with(|| Value::String(raw_id));
-        if let Some(cd) = obj.get("changes_description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            metadata.entry("changes_description".to_owned()).or_insert_with(|| Value::String(cd.to_owned()));
-        }
-        if let Some(ad) = obj.get("artifact_dir").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            metadata.entry("artifact_dir".to_owned()).or_insert_with(|| Value::String(ad.to_owned()));
+        metadata
+            .entry("openevolve_id".to_owned())
+            .or_insert_with(|| Value::String(raw_id));
+        let changes_description = obj
+            .get("changes_description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ad) = obj
+            .get("artifact_dir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            metadata
+                .entry("artifact_dir".to_owned())
+                .or_insert_with(|| Value::String(ad.to_owned()));
         }
         let primary_score = metrics
             .get("combined_score")
@@ -206,6 +269,15 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
             EvalStatus::Failed
         } else {
             EvalStatus::Passed
+        };
+        let acceptance = if status == EvalStatus::Passed {
+            if meta_best_id == Some(id) {
+                evolve_core::AcceptanceState::Champion
+            } else {
+                evolve_core::AcceptanceState::SteppingStone
+            }
+        } else {
+            evolve_core::AcceptanceState::Rejected
         };
         let report = EvalReport {
             candidate_id: id,
@@ -248,6 +320,13 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
             entrypoint_path: None,
             paradigm: None,
             search_mode: None,
+            branch_index: None,
+            acceptance,
+            tokens_used: None,
+            changes_description,
+            tpe_params: None,
+            migrated_from_island: None,
+            migration_reason: None,
             metadata,
             created_at,
         };
@@ -261,13 +340,23 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
         ..EvolutionConfig::default()
     };
     cfg.apply_preset(Preset::OpenEvolve);
-    let max_island = imported.iter().map(|(p, _)| p.island_id.index()).max().unwrap_or(0);
+    let max_island = imported
+        .iter()
+        .map(|(p, _)| p.island_id.index())
+        .max()
+        .unwrap_or(0);
     if let Some(islands) = meta.get("islands").and_then(Value::as_array) {
         cfg.database.num_islands = islands.len().max(max_island + 1).max(1);
     } else {
         cfg.database.num_islands = (max_island + 1).max(1);
     }
-    let max_iter = meta_last_iter.max(imported.iter().map(|(p, _)| p.iteration_found).max().unwrap_or(0));
+    let max_iter = meta_last_iter.max(
+        imported
+            .iter()
+            .map(|(p, _)| p.iteration_found)
+            .max()
+            .unwrap_or(0),
+    );
     cfg.max_iterations = cfg.max_iterations.max(max_iter.max(1));
 
     let persistence = PersistenceHandle::spawn(PersistenceConfig::from_state_dir(out_dir))?;
@@ -320,13 +409,13 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
             explicit_best = Some((program.id, report.primary_score));
         }
         persistence
-            .commit_bundle(CandidateCommitBundle {
-                run_id: run_id.clone(),
+            .commit_bundle(CandidateCommitBundle::minimal(
+                run_id.clone(),
                 program,
-                measurement: Some(report),
-                map_elite_cell: None,
-                run_update: None,
-            })
+                Some(report),
+                None,
+                None,
+            ))
             .await?;
     }
     if let Some((eid, esc)) = explicit_best {
@@ -417,28 +506,65 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        fs::write(
+            progs.join("p3.json"),
+            serde_json::json!({
+                "id": "p3",
+                "parent_id": "p1",
+                "code": "def f(): raise RuntimeError()\n",
+                "language": "python",
+                "generation": 1,
+                "iteration_found": 6,
+                "metrics": {"error": 0.0}
+            })
+            .to_string(),
+        )
+        .unwrap();
 
-        exec(MigrateArgs { input: cp, output: Some(out.clone()) }).await.unwrap();
+        exec(MigrateArgs {
+            input: cp,
+            output: Some(out.clone()),
+        })
+        .await
+        .unwrap();
         assert!(out.join("evolve.db").is_file());
         let store = SqliteStore::open_read_only(out.join("evolve.db")).unwrap();
         let runs = store.list_runs(5).unwrap();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].total_evaluations, 2);
+        assert_eq!(runs[0].total_evaluations, 3);
+        assert_eq!(runs[0].accepted_count, 2);
+        assert_eq!(runs[0].rejected_count, 1);
         assert_eq!(runs[0].best_score, Some(0.9));
-        let ledger_path = out.join("runs").join("migrated-checkpoint_10").join("ledger.jsonl");
-        assert!(ledger_path.is_file(), "expected ledger at {}", ledger_path.display());
+        let ledger_path = out
+            .join("runs")
+            .join("migrated-checkpoint_10")
+            .join("ledger.jsonl");
+        assert!(
+            ledger_path.is_file(),
+            "expected ledger at {}",
+            ledger_path.display()
+        );
 
         let cands = store.list_candidates_for_run(&runs[0].id, None).unwrap();
-        assert_eq!(cands.len(), 2);
+        assert_eq!(cands.len(), 3);
         let p1 = cands.iter().find(|c| c.iteration_found == 1).unwrap();
         let p2 = cands.iter().find(|c| c.iteration_found == 5).unwrap();
+        let p3 = cands.iter().find(|c| c.iteration_found == 6).unwrap();
+        assert_eq!(p3.acceptance, evolve_core::AcceptanceState::Rejected);
+        assert_eq!(p2.acceptance, evolve_core::AcceptanceState::Champion);
         assert_eq!(p2.parent_id, Some(p1.id));
         assert_eq!(p1.island_id, IslandId::new(0));
         assert_eq!(p2.island_id, IslandId::new(1));
         assert_eq!(p1.features.get("complexity"), Some(&1.0));
         assert_eq!(p2.features.get("complexity"), Some(&2.0));
         assert_eq!(
-            p2.eval_report.as_ref().unwrap().evidence.artifacts.get("reasoning").map(String::as_str),
+            p2.eval_report
+                .as_ref()
+                .unwrap()
+                .evidence
+                .artifacts
+                .get("reasoning")
+                .map(String::as_str),
             Some("faster")
         );
 

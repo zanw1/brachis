@@ -7,7 +7,10 @@ type ByteSpan = (usize, usize);
 
 /// Kind of evolve-block marker discovered on a source line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MarkerKind { Start, End }
+pub enum MarkerKind {
+    Start,
+    End,
+}
 
 /// Parsed editable region bounded by `EVOLVE-BLOCK-START` and `EVOLVE-BLOCK-END`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,21 +24,37 @@ pub struct EvolveBlock {
 
 /// Detects an evolve-block marker line across `#`, `//`, `/*`, `--`, `%`, `<!--`, etc.
 pub fn evolve_marker(line: &str) -> Option<MarkerKind> {
-    if !line.contains(MARKER_PREFIX) { return None; }
+    if !line.contains(MARKER_PREFIX) {
+        return None;
+    }
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let rest = trimmed.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_');
     if let Some(after) = rest.strip_prefix(MARKER_PREFIX) {
-        if let Some(t) = after.strip_prefix("START") && is_word_boundary(t) { return Some(MarkerKind::Start); }
-        if let Some(t) = after.strip_prefix("END") && is_word_boundary(t) { return Some(MarkerKind::End); }
+        if let Some(t) = after.strip_prefix("START")
+            && is_word_boundary(t)
+        {
+            return Some(MarkerKind::Start);
+        }
+        if let Some(t) = after.strip_prefix("END")
+            && is_word_boundary(t)
+        {
+            return Some(MarkerKind::End);
+        }
     }
-    if trimmed.contains("# EVOLVE-BLOCK-START") { Some(MarkerKind::Start) }
-    else if trimmed.contains("# EVOLVE-BLOCK-END") { Some(MarkerKind::End) }
-    else { None }
+    if trimmed.contains("# EVOLVE-BLOCK-START") {
+        Some(MarkerKind::Start)
+    } else if trimmed.contains("# EVOLVE-BLOCK-END") {
+        Some(MarkerKind::End)
+    } else {
+        None
+    }
 }
 
 #[inline]
 fn is_word_boundary(tail: &str) -> bool {
-    tail.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    tail.chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
 }
 
 /// Jumps directly between lines containing `EVOLVE-BLOCK-`, avoiding full line splitting.
@@ -45,7 +64,11 @@ fn visit_markers(code: &str, mut f: impl FnMut(usize, usize, MarkerKind) -> bool
         let abs = pos + rel;
         let line_start = code[..abs].rfind('\n').map_or(0, |i| i + 1);
         let line_end = code[abs..].find('\n').map_or(code.len(), |i| abs + i + 1);
-        if let Some(kind) = evolve_marker(&code[line_start..line_end]) && !f(line_start, line_end, kind) { return; }
+        if let Some(kind) = evolve_marker(&code[line_start..line_end])
+            && !f(line_start, line_end, kind)
+        {
+            return;
+        }
         pos = line_end;
     }
 }
@@ -59,18 +82,29 @@ pub fn has_evolve_blocks(code: &str) -> bool {
 pub fn parse_evolve_blocks(code: &str) -> Vec<EvolveBlock> {
     let (mut blocks, mut open, mut counted, mut line_idx) = (Vec::new(), None, 0usize, 0usize);
     visit_markers(code, |line_start, line_end, kind| {
-        line_idx += code.as_bytes()[counted..line_start].iter().filter(|&&b| b == b'\n').count();
+        line_idx += code.as_bytes()[counted..line_start]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
         counted = line_start;
         match kind {
             MarkerKind::Start => open = Some((line_idx, line_end)),
-            MarkerKind::End => if let Some((start_line, cs)) = open.take() {
-                let raw = &code[cs..line_start];
-                let content = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
-                blocks.push(EvolveBlock {
-                    start_line, end_line: line_idx, content: content.to_owned(),
-                    content_start_byte: cs, content_end_byte: line_start,
-                });
-            },
+            MarkerKind::End => {
+                if let Some((start_line, cs)) = open.take() {
+                    let raw = &code[cs..line_start];
+                    let content = raw
+                        .strip_suffix("\r\n")
+                        .or_else(|| raw.strip_suffix('\n'))
+                        .unwrap_or(raw);
+                    blocks.push(EvolveBlock {
+                        start_line,
+                        end_line: line_idx,
+                        content: content.to_owned(),
+                        content_start_byte: cs,
+                        content_end_byte: line_start,
+                    });
+                }
+            }
         }
         true
     });
@@ -78,34 +112,59 @@ pub fn parse_evolve_blocks(code: &str) -> Vec<EvolveBlock> {
 }
 
 fn split_region_bytes(code: &str) -> Option<(Vec<ByteSpan>, Vec<ByteSpan>)> {
-    if !code.contains(MARKER_PREFIX) { return None; }
+    if !code.contains(MARKER_PREFIX) {
+        return None;
+    }
     let (mut outside, mut blocks) = (Vec::with_capacity(4), Vec::with_capacity(4));
     let (mut seg_start, mut open, mut ok) = (0usize, None, true);
     visit_markers(code, |ls, le, kind| match kind {
-        MarkerKind::Start if open.is_none() => { outside.push((seg_start, le)); open = Some(le); true }
+        MarkerKind::Start if open.is_none() => {
+            outside.push((seg_start, le));
+            open = Some(le);
+            true
+        }
         MarkerKind::End => match open.take() {
-            Some(cs) => { blocks.push((cs, ls)); seg_start = ls; true }
-            None => { ok = false; false }
+            Some(cs) => {
+                blocks.push((cs, ls));
+                seg_start = ls;
+                true
+            }
+            None => {
+                ok = false;
+                false
+            }
         },
-        _ => { ok = false; false }
+        _ => {
+            ok = false;
+            false
+        }
     });
-    if !ok || open.is_some() { return None; }
+    if !ok || open.is_some() {
+        return None;
+    }
     outside.push((seg_start, code.len()));
     Some((outside, blocks))
 }
 
 /// Restores every byte outside `EVOLVE-BLOCK` regions from `original_code`.
 pub fn enforce_evolve_blocks(original_code: &str, new_code: &str) -> Result<String> {
-    let Some((orig_out, orig_blk)) = split_region_bytes(original_code) else { return Ok(new_code.to_owned()); };
-    if orig_blk.is_empty() { return Ok(new_code.to_owned()); }
+    let Some((orig_out, orig_blk)) = split_region_bytes(original_code) else {
+        return Ok(new_code.to_owned());
+    };
+    if orig_blk.is_empty() {
+        return Ok(new_code.to_owned());
+    }
     let Some((_, prop_blk)) = split_region_bytes(new_code) else {
         return Err(EvolveError::Validation(format!(
-            "EVOLVE-BLOCK markers were changed or removed; expected {} evolve block(s)", orig_blk.len()
+            "EVOLVE-BLOCK markers were changed or removed; expected {} evolve block(s)",
+            orig_blk.len()
         )));
     };
     if prop_blk.len() != orig_blk.len() {
         return Err(EvolveError::Validation(format!(
-            "EVOLVE-BLOCK markers were changed or removed; expected {} evolve block(s), found {}", orig_blk.len(), prop_blk.len()
+            "EVOLVE-BLOCK markers were changed or removed; expected {} evolve block(s), found {}",
+            orig_blk.len(),
+            prop_blk.len()
         )));
     }
     let mut out = String::with_capacity(new_code.len().max(original_code.len()));
@@ -120,11 +179,20 @@ pub fn enforce_evolve_blocks(original_code: &str, new_code: &str) -> Result<Stri
 
 /// Returns `true` if all regions outside `EVOLVE-BLOCK` markers match byte-for-byte.
 pub fn immutable_regions_identical(original_code: &str, candidate_code: &str) -> bool {
-    let Some((orig_out, orig_blk)) = split_region_bytes(original_code) else { return true; };
-    if orig_blk.is_empty() { return true; }
-    let Some((cand_out, cand_blk)) = split_region_bytes(candidate_code) else { return false; };
+    let Some((orig_out, orig_blk)) = split_region_bytes(original_code) else {
+        return true;
+    };
+    if orig_blk.is_empty() {
+        return true;
+    }
+    let Some((cand_out, cand_blk)) = split_region_bytes(candidate_code) else {
+        return false;
+    };
     cand_blk.len() == orig_blk.len()
-        && orig_out.iter().zip(cand_out.iter()).all(|(&(os, oe), &(cs, ce))| original_code[os..oe] == candidate_code[cs..ce])
+        && orig_out
+            .iter()
+            .zip(cand_out.iter())
+            .all(|(&(os, oe), &(cs, ce))| original_code[os..oe] == candidate_code[cs..ce])
 }
 
 #[cfg(test)]
@@ -160,10 +228,15 @@ x = 3
 
     #[test]
     fn enforces_byte_identical_outside_regions() {
-        let orig = "HEADER = 1\r\n# EVOLVE-BLOCK-START\r\nx = 1\r\n# EVOLVE-BLOCK-END\r\nFOOTER = 2";
-        let edited = "TAMPERED = 9\n# EVOLVE-BLOCK-START\r\nx = 42\r\n# EVOLVE-BLOCK-END\r\nTAMPERED = 8";
+        let orig =
+            "HEADER = 1\r\n# EVOLVE-BLOCK-START\r\nx = 1\r\n# EVOLVE-BLOCK-END\r\nFOOTER = 2";
+        let edited =
+            "TAMPERED = 9\n# EVOLVE-BLOCK-START\r\nx = 42\r\n# EVOLVE-BLOCK-END\r\nTAMPERED = 8";
         let enforced = enforce_evolve_blocks(orig, edited).expect("should restore");
-        assert_eq!(enforced, "HEADER = 1\r\n# EVOLVE-BLOCK-START\r\nx = 42\r\n# EVOLVE-BLOCK-END\r\nFOOTER = 2");
+        assert_eq!(
+            enforced,
+            "HEADER = 1\r\n# EVOLVE-BLOCK-START\r\nx = 42\r\n# EVOLVE-BLOCK-END\r\nFOOTER = 2"
+        );
         assert!(immutable_regions_identical(orig, &enforced));
         assert!(!immutable_regions_identical(orig, edited));
     }
@@ -172,11 +245,20 @@ x = 3
     fn rejects_missing_or_nested_markers() {
         let orig = "# EVOLVE-BLOCK-START\na = 1\n# EVOLVE-BLOCK-END\n";
         assert!(enforce_evolve_blocks(orig, "a = 2\n").is_err());
-        assert!(enforce_evolve_blocks(orig, "# EVOLVE-BLOCK-START\n# EVOLVE-BLOCK-START\na = 2\n# EVOLVE-BLOCK-END\n").is_err());
+        assert!(
+            enforce_evolve_blocks(
+                orig,
+                "# EVOLVE-BLOCK-START\n# EVOLVE-BLOCK-START\na = 2\n# EVOLVE-BLOCK-END\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn passthrough_when_no_markers_in_original() {
-        assert_eq!(enforce_evolve_blocks("def f(): return 1\n", "def f(): return 2\n").unwrap(), "def f(): return 2\n");
+        assert_eq!(
+            enforce_evolve_blocks("def f(): return 1\n", "def f(): return 2\n").unwrap(),
+            "def f(): return 2\n"
+        );
     }
 }

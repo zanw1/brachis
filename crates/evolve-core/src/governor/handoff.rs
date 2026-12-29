@@ -1,0 +1,314 @@
+//! Multi-file candidate diff reporting (`get_diff`) and compact Fork-and-Flush Markdown
+//! handoff brief synthesis (`handoff_brief`) for [`EngineHandle`].
+
+use similar::TextDiff;
+
+use crate::code::{has_evolve_blocks, immutable_regions_identical};
+use crate::error::{EvolveError, Result};
+use crate::model::{CandidateId, DiffReport, IslandScope};
+use crate::selection::compute_amdahl_attribution;
+use crate::traits::ArchiveIndex;
+use crate::workspace::check_scope_violations;
+
+use super::handle::EngineHandle;
+use super::types::MAX_HANDOFF_BRIEF_BYTES;
+
+impl EngineHandle {
+    /// Computes a structured [`DiffReport`] between a candidate and its parent (or `against_id`),
+    /// covering both single-file and multi-file `candidate_files` candidates.
+    pub async fn get_diff(
+        &self,
+        candidate_id: CandidateId,
+        against_id: Option<CandidateId>,
+    ) -> Result<DiffReport> {
+        let cand = self
+            .inspect_program(candidate_id)
+            .await?
+            .ok_or_else(|| EvolveError::NotFound(format!("candidate {candidate_id} not found")))?;
+        let base_prog = match against_id.or(cand.parent_id) {
+            Some(pid) => self.inspect_program(pid).await?,
+            None => None,
+        };
+        let (scope, strict_empty_scope) = {
+            let gov = self.inner.lock().await;
+            (gov.config.scope.clone(), gov.profile.strict_empty_scope)
+        };
+
+        let (mut added_lines, mut removed_lines) = (0usize, 0usize);
+        let mut changed_files = Vec::new();
+        let mut unified_diff = String::new();
+        let mut blocks_intact = true;
+
+        let base_has_files = base_prog
+            .as_ref()
+            .is_some_and(|p| !p.candidate_files.is_empty());
+        if !cand.candidate_files.is_empty() || base_has_files {
+            let mut all_paths = std::collections::BTreeSet::new();
+            if let Some(ref bp) = base_prog {
+                all_paths.extend(bp.candidate_files.keys().cloned());
+            }
+            all_paths.extend(cand.candidate_files.keys().cloned());
+            let fallback_base_ep = base_prog
+                .as_ref()
+                .filter(|p| p.candidate_files.is_empty())
+                .and_then(|p| {
+                    p.entrypoint_path
+                        .as_deref()
+                        .or(cand.entrypoint_path.as_deref())
+                });
+            let fallback_cand_ep = cand
+                .candidate_files
+                .is_empty()
+                .then(|| {
+                    cand.entrypoint_path.as_deref().or_else(|| {
+                        base_prog
+                            .as_ref()
+                            .and_then(|p| p.entrypoint_path.as_deref())
+                    })
+                })
+                .flatten();
+            for path in all_paths {
+                let old_src = base_prog
+                    .as_ref()
+                    .and_then(|p| {
+                        p.candidate_files
+                            .get(&path)
+                            .map(String::as_str)
+                            .or_else(|| {
+                                (fallback_base_ep == Some(path.as_str())).then_some(p.code.as_str())
+                            })
+                    })
+                    .unwrap_or("");
+                let new_src = cand
+                    .candidate_files
+                    .get(&path)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        (fallback_cand_ep == Some(path.as_str())).then_some(cand.code.as_str())
+                    })
+                    .unwrap_or("");
+                if has_evolve_blocks(old_src) && !immutable_regions_identical(old_src, new_src) {
+                    blocks_intact = false;
+                }
+                if old_src == new_src {
+                    continue;
+                }
+                changed_files.push(path.clone());
+                let diff = TextDiff::from_lines(old_src, new_src);
+                for ch in diff.iter_all_changes() {
+                    match ch.tag() {
+                        similar::ChangeTag::Insert => added_lines += 1,
+                        similar::ChangeTag::Delete => removed_lines += 1,
+                        similar::ChangeTag::Equal => {}
+                    }
+                }
+                unified_diff.push_str(
+                    &diff
+                        .unified_diff()
+                        .context_radius(3)
+                        .header(&format!("a/{path}"), &format!("b/{path}"))
+                        .to_string(),
+                );
+            }
+        } else {
+            let base_code = base_prog.as_ref().map_or("", |p| p.code.as_str());
+            let diff = TextDiff::from_lines(base_code, &cand.code);
+            for ch in diff.iter_all_changes() {
+                match ch.tag() {
+                    similar::ChangeTag::Insert => added_lines += 1,
+                    similar::ChangeTag::Delete => removed_lines += 1,
+                    similar::ChangeTag::Equal => {}
+                }
+            }
+            let target_label = cand
+                .entrypoint_path
+                .as_deref()
+                .unwrap_or("program")
+                .to_owned();
+            unified_diff = diff
+                .unified_diff()
+                .context_radius(3)
+                .header(&format!("a/{target_label}"), &format!("b/{target_label}"))
+                .to_string();
+            changed_files.push(target_label);
+            blocks_intact =
+                !has_evolve_blocks(base_code) || immutable_regions_identical(base_code, &cand.code);
+        }
+
+        let scope_paths: Vec<String> = if !cand.candidate_files.is_empty() {
+            cand.candidate_files.keys().cloned().collect()
+        } else {
+            cand.entrypoint_path.iter().cloned().collect()
+        };
+        let outside_scope_paths = if scope_paths.is_empty() {
+            Vec::new()
+        } else {
+            check_scope_violations(&scope_paths, &scope, strict_empty_scope)
+        };
+
+        Ok(DiffReport {
+            added_lines,
+            removed_lines,
+            changed_files,
+            unified_diff,
+            outside_scope_paths,
+            blocks_intact,
+        })
+    }
+
+    /// Generates a compact <=2.5 KB Fork-and-Flush Markdown handoff brief for fresh agent contexts.
+    pub async fn handoff_brief(&self) -> Result<String> {
+        let gov = self.inner.lock().await;
+        let p = &gov.progress;
+        let top = gov.archive.top_k(&IslandScope::Global, 3);
+        let specialist_pair = gov.find_specialist_pair();
+        let (bottlenecks, compile_tax_pct) =
+            compute_amdahl_attribution(&gov.active_phase_breakdown_ms, gov.active_compile_tax_ms);
+        let directive = gov.paradigm_scheduler.select_mode(
+            p.best_score,
+            !gov.active_phase_breakdown_ms.is_empty(),
+            &gov.active_phase_breakdown_ms,
+            specialist_pair.clone(),
+            None,
+        );
+        let fmt_opt = |v: Option<f64>| v.map_or_else(|| "none".to_owned(), |x| format!("{x:.6}"));
+        let mut out = format!(
+            "# evolve-rs handoff: {}\n- Preset: `{}` | Iter: `{}/{}` | Evals: `{}` (acc `{}`, rej `{}`)\n- Baseline: `{}` | Best: `{}` ({})\n- Stagnation: `{}` | Cost: `${:.4}` | Accepted Ref: `{}`\n\n## Next SearchMode\n- Mode: `{}` (since_pivot=`{}`, since_gain=`{}`)\n- Reason: {}\n",
+            p.run_id,
+            gov.config.preset,
+            p.iteration,
+            p.max_iterations,
+            p.total_evaluations,
+            p.accepted_count,
+            p.rejected_count,
+            fmt_opt(p.baseline_score),
+            fmt_opt(p.best_score),
+            p.best_candidate_id
+                .map_or_else(|| "none".to_owned(), |id| id.to_string()),
+            p.stagnation_steps,
+            p.total_cost_usd,
+            gov.git_accepted_oid.as_ref().map_or_else(
+                || "none".to_owned(),
+                |o| o.as_str().chars().take(12).collect()
+            ),
+            directive.mode.as_str(),
+            directive.evals_since_pivot,
+            directive.evals_since_meaningful_gain,
+            directive.reason,
+        );
+        if let Some(ref b) = directive.target_bottleneck {
+            out.push_str(&format!("- Target bottleneck: `{b}`\n"));
+        }
+        if !bottlenecks.is_empty() || compile_tax_pct.is_some() {
+            out.push_str("\n## Amdahl Bottlenecks\n");
+            for item in bottlenecks.iter().take(4) {
+                let tag = if item.is_compile_tax {
+                    " [compile]"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "- `{}`: {:.2}ms ({:.1}%){tag}\n",
+                    item.name, item.ms, item.pct
+                ));
+            }
+            if let Some(tax) = compile_tax_pct {
+                out.push_str(&format!("- `compile_tax_pct`: {tax:.1}%\n"));
+            }
+        }
+        if !gov.dead_ends.is_empty() {
+            out.push_str("\n## Refuted Paradigms (Dead-End Ledger)\n");
+            for de in gov.dead_ends.iter().take(4) {
+                let note = de
+                    .failure_reason
+                    .as_deref()
+                    .unwrap_or(de.hypothesis.as_str());
+                out.push_str(&format!(
+                    "- `{}` ({}): {}\n",
+                    de.paradigm,
+                    de.status.as_str(),
+                    note
+                ));
+            }
+        }
+        if let Some(ref pair) = specialist_pair {
+            out.push_str(&format!(
+                "\n## Pareto Specialist Pair\n- Primary `{}` (wins: {}) vs Secondary `{}` (wins: {})\n",
+                pair.primary_id,
+                pair.primary_wins.join(", "),
+                pair.secondary_id,
+                pair.secondary_wins.join(", "),
+            ));
+        }
+        let dream_recs = gov.dream_engine.catalog().recommend_candidates();
+        let (dir_branches, dir_unique, dir_dup_rate) = gov.dream_engine.direction_diversity();
+        let live_rounds = gov.dream_engine.live_env().execution_rounds().len();
+        if !dream_recs.is_empty() || dir_branches > 0 || live_rounds > 0 {
+            out.push_str("\n## Dream-RSI Branch Recommendations\n");
+            if dir_branches > 0 || live_rounds > 0 {
+                out.push_str(&format!(
+                    "- Diversity: `{dir_unique}/{dir_branches}` unique directions (dup_rate={:.0}%), live_rounds=`{live_rounds}`\n",
+                    dir_dup_rate * 100.0
+                ));
+            }
+            for rec in dream_recs.iter().take(3) {
+                out.push_str(&format!(
+                    "- `{}` ({:?}): {}\n",
+                    rec.id, rec.origin, rec.reason
+                ));
+            }
+        }
+        if let Some(ref ws) = gov.workspace
+            && let Ok(refs) = ws.list_candidate_refs()
+            && !refs.is_empty()
+        {
+            out.push_str(&format!("- Git DAG candidate refs: `{}`\n", refs.len()));
+        }
+        out.push_str("\n## Top Elites\n");
+        for (i, prog) in top.iter().enumerate() {
+            let sc = prog
+                .eval_report
+                .as_ref()
+                .and_then(|r| r.primary_score)
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.6}"));
+            out.push_str(&format!(
+                "{}. `{}` island={} score=`{}` op=`{:?}`\n",
+                i + 1,
+                prog.id,
+                prog.island_id,
+                sc,
+                prog.variation_op
+            ));
+        }
+        if let Some(ref ins) = gov.latest_insight {
+            out.push_str(&format!(
+                "\n## Active Meta-Scratchpad (iter {})\n{}\n",
+                ins.iteration, ins.summary
+            ));
+            for rec in ins.recommendations.iter().take(3) {
+                out.push_str(&format!("- Try: {rec}\n"));
+            }
+            for av in ins.avoid_patterns.iter().take(3) {
+                out.push_str(&format!("- Avoid: {av}\n"));
+            }
+        }
+        if gov.hard_stops.halted {
+            out.push_str(&format!(
+                "\n## Halted\n{}\n",
+                gov.hard_stops
+                    .halt_reason
+                    .as_deref()
+                    .unwrap_or("limit reached")
+            ));
+        }
+        if out.len() > MAX_HANDOFF_BRIEF_BYTES {
+            let mut cut = MAX_HANDOFF_BRIEF_BYTES - 16;
+            while !out.is_char_boundary(cut) && cut > 0 {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str("\n…[truncated]\n");
+        }
+        Ok(out)
+    }
+}

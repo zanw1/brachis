@@ -1,0 +1,882 @@
+//! Steps 4–8 (`PreGate -> Evaluate -> AcceptGate -> Commit -> MetaHooks`), atomic SQLite
+//! commit bundle assembly, git snapshot promotion, `step_once`, and TPE trial updates.
+
+use std::collections::BTreeMap;
+
+use chrono::Utc;
+
+use crate::archive::compute_code_size_metrics;
+use crate::code::code_sha256;
+use crate::code::novelty::canonical_candidate_text;
+use crate::dream::{DirectionAttempt, OutcomeClass, TraceNode};
+use crate::error::{EvolveError, Result};
+use crate::eval::{MeasurementValidity, evaluate_measurement_validity, is_champion_eligible_tier};
+use crate::model::{
+    AcceptanceState, ArmOutcome, CandidateId, CommitMeta, EvalReport, EvalStatus, EvalTier,
+    GateDecision, GitOid, PreGateVerdict, Program, Proposal, SandboxHandle, SearchMode,
+    SelectionPlan,
+};
+use crate::storage::actor::{CandidateCommitBundle, PersistedMigrant};
+use crate::storage::sqlite::MapEliteCellRow;
+use crate::traits::{ArchiveIndex, ParentSelector, VariationOperator, WorkspaceStore};
+
+use super::Governor;
+use super::branches::write_program_files_to_dir;
+use super::eval_plan::execute_eval_plan;
+use super::recovery::{program_primary_score, slim_program_for_trace};
+use super::types::{
+    CommitResult, FAST_PROXY_YARDSTICK, FailedAttemptSummary, GitCommitContext,
+    MAX_RECENT_FAILURES, ProgressUpdateContext, ProposalCommitMeta,
+};
+
+impl Governor {
+    fn build_program_from_proposal(
+        &self,
+        proposal: Proposal,
+        report: &EvalReport,
+        next_iter: u64,
+    ) -> (Program, ProposalCommitMeta) {
+        let parent_generation = proposal
+            .parent_id
+            .and_then(|id| self.archive.get(id))
+            .map(|p| p.generation);
+        let mut metrics: BTreeMap<String, f64> = report
+            .measurements
+            .scalar_scores
+            .iter()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        if let Some(s) = report.primary_score.filter(|s| s.is_finite()) {
+            metrics.entry("combined_score".to_owned()).or_insert(s);
+        }
+        let auto_tpe_id = proposal.effective_tpe_trial_id();
+        let mcts_node_id = proposal.effective_mcts_node_id();
+        let tokens_used_opt = proposal.effective_tokens_used();
+        let Proposal {
+            id: prop_id,
+            parent_id: prop_parent_id,
+            secondary_parent_ids: prop_secondary_parents,
+            island_id: prop_island_id,
+            variation_op: prop_variation_op,
+            proposed_code: prop_code,
+            rationale: prop_rationale,
+            thought: prop_thought,
+            cost_usd: prop_cost_usd,
+            tpe_trial: prop_tpe_trial,
+            candidate_files: prop_candidate_files,
+            entrypoint_path: prop_entrypoint_path,
+            paradigm: prop_paradigm,
+            search_mode: prop_search_mode,
+            branch_index: prop_branch_index,
+            metadata: prop_metadata,
+            ..
+        } = proposal;
+
+        let (code_bytes, code_kb, main_kb, file_count) = compute_code_size_metrics(
+            &prop_code,
+            &prop_candidate_files,
+            prop_entrypoint_path.as_deref(),
+        );
+        metrics.entry("code_bytes".to_owned()).or_insert(code_bytes);
+        metrics.entry("code_kb".to_owned()).or_insert(code_kb);
+        metrics.entry("main_kb".to_owned()).or_insert(main_kb);
+        metrics.entry("file_count".to_owned()).or_insert(file_count);
+
+        let tokens_used = tokens_used_opt.unwrap_or(0);
+        let canonical_for_hash = canonical_candidate_text(
+            &prop_code,
+            &prop_candidate_files,
+            prop_entrypoint_path.as_deref(),
+        );
+        let code_hash = code_sha256(&canonical_for_hash);
+        let tpe_params = prop_tpe_trial.as_ref().map(|t| t.params.clone());
+        let changes_description = prop_rationale.clone().or_else(|| {
+            prop_metadata
+                .get("changes_description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+
+        let mut program = Program {
+            id: prop_id,
+            run_id: self.run_id.clone(),
+            parent_id: prop_parent_id,
+            secondary_parent_ids: prop_secondary_parents,
+            island_id: prop_island_id,
+            generation: parent_generation.map_or(0, |g| g + 1),
+            iteration_found: next_iter,
+            code: prop_code,
+            language: self
+                .config
+                .language
+                .clone()
+                .unwrap_or_else(|| "python".to_owned()),
+            code_hash,
+            git_oid: None,
+            metrics,
+            features: BTreeMap::new(),
+            eval_report: Some(report.clone()),
+            variation_op: Some(prop_variation_op),
+            migrant: false,
+            offspring_count: 0,
+            candidate_files: prop_candidate_files,
+            entrypoint_path: prop_entrypoint_path,
+            paradigm: prop_paradigm,
+            search_mode: prop_search_mode,
+            branch_index: prop_branch_index,
+            acceptance: AcceptanceState::Pending,
+            tokens_used: tokens_used_opt,
+            changes_description,
+            tpe_params,
+            migrated_from_island: None,
+            migration_reason: None,
+            metadata: prop_metadata,
+            created_at: Utc::now(),
+        };
+        if let Some(me) = self.archive.map_elites() {
+            program.features = me.resolve_features(&program);
+        }
+        let meta = ProposalCommitMeta {
+            rationale: prop_rationale,
+            thought: prop_thought,
+            cost_usd: prop_cost_usd,
+            tokens_used,
+            tpe_trial: prop_tpe_trial,
+            auto_tpe_id,
+            mcts_node_id,
+            variation_op: prop_variation_op,
+            search_mode: prop_search_mode,
+        };
+        (program, meta)
+    }
+
+    async fn commit_git_snapshot(
+        &mut self,
+        program: &mut Program,
+        report: &EvalReport,
+        sandbox: Option<&SandboxHandle>,
+        ctx: GitCommitContext<'_>,
+    ) -> (Option<GitOid>, bool) {
+        let GitCommitContext {
+            next_iter,
+            rationale,
+            accepted,
+            champion_promoted,
+        } = ctx;
+        let (mut git_oid, mut promoted) = (None, false);
+        if let (Some(ws), Some(handle)) = (&self.workspace, sandbox) {
+            if accepted {
+                let meta = CommitMeta {
+                    run_id: self.run_id.clone(),
+                    candidate_id: Some(program.id),
+                    island_id: Some(program.island_id),
+                    iteration: next_iter,
+                    score: report.primary_score,
+                    message: rationale
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("accepted candidate iter {next_iter}")),
+                    tags: Vec::new(),
+                };
+                match ws.commit_candidate(handle, &meta) {
+                    Ok(oid) => {
+                        program.git_oid = Some(oid.clone());
+                        git_oid = Some(oid.clone());
+                        if champion_promoted {
+                            match ws.promote_accepted(&oid, self.git_accepted_oid.as_ref()) {
+                                Ok(_) => {
+                                    self.git_accepted_oid = Some(oid);
+                                    promoted = true;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed promoting refs/evo/accepted");
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed committing accepted candidate snapshot");
+                    }
+                }
+            }
+            if let Err(err) = ws.cleanup(handle).await {
+                tracing::warn!(error = %err, sandbox = %handle.id, "failed cleaning up evaluation sandbox");
+            }
+        }
+        // Keep physical branch worktree aligned with newly admitted stepping stone / champion.
+        if accepted
+            && let Some(bidx) = program.branch_index
+            && let Some(wt_path) = self
+                .dream_engine
+                .branch_grid()
+                .get(bidx)
+                .and_then(|s| s.worktree_path.clone())
+            && wt_path.is_dir()
+            && let Err(err) = write_program_files_to_dir(
+                &wt_path,
+                program,
+                self.config.initial_program.as_deref(),
+            )
+        {
+            tracing::warn!(error = %err, branch = bidx, "failed syncing accepted program into branch worktree");
+        }
+        (git_oid, promoted)
+    }
+
+    pub(super) async fn commit_evaluated(
+        &mut self,
+        mut proposal: Proposal,
+        pre_gate: PreGateVerdict,
+        sandbox: Option<SandboxHandle>,
+        mut report: EvalReport,
+    ) -> Result<CommitResult> {
+        if self.hard_stops.halted {
+            if let Some(ref tid) = proposal.ticket_id {
+                self.release_ticket(tid, false);
+            }
+            if let (Some(ws), Some(handle)) = (&self.workspace, sandbox.as_ref())
+                && let Err(err) = ws.cleanup(handle).await
+            {
+                tracing::warn!(error = %err, sandbox = %handle.id, "failed cleaning up sandbox for post-halt commit");
+            }
+            return Err(self
+                .precheck_hard_stops()
+                .err()
+                .unwrap_or_else(|| EvolveError::InvalidState("run halted".to_owned())));
+        }
+        self.bind_proposal_ticket(&mut proposal);
+        let next_iter = self.progress.iteration + 1;
+
+        if self.config.evaluator.enable_profiler
+            && !matches!(pre_gate, PreGateVerdict::Reject { .. })
+        {
+            self.attach_profiler_hotspots(&mut report, sandbox.as_ref());
+        }
+
+        let parent_score = proposal
+            .parent_id
+            .and_then(|id| self.archive.get(id))
+            .and_then(program_primary_score);
+        let prev_best = self.progress.best_score;
+        let (mut program, meta) = self.build_program_from_proposal(proposal, &report, next_iter);
+
+        // Non-mutating Layer 1/2/3 decision BEFORE mutating live archive views so rejected
+        // or failed candidates never pollute MAP-Elites, Pareto frontiers, or island pools.
+        let validity = evaluate_measurement_validity(&report, true, self.null_ablation_max_delta);
+        let preview = if matches!(validity, MeasurementValidity::Valid { .. }) {
+            Some(self.archive.preview_admission(&program)?)
+        } else {
+            None
+        };
+
+        let (decision, acceptance, hard_stop_reject) = self.evaluate_three_layer_acceptance(
+            &mut program,
+            &mut report,
+            parent_score,
+            preview,
+            prev_best,
+        );
+        if self.profile.enable_yardstick
+            && acceptance.valid_measurement
+            && is_champion_eligible_tier(report.tier)
+            && let (Some(&proxy), Some(truth)) = (
+                report.measurements.scalar_scores.get("proxy_score"),
+                report.primary_score,
+            )
+            && proxy.is_finite()
+            && truth.is_finite()
+            && let Some(fidelity) = self
+                .yardstick
+                .record_pair(FAST_PROXY_YARDSTICK, proxy, truth)
+        {
+            tracing::debug!(
+                tau = fidelity.rank_correlation,
+                reliable = fidelity.is_reliable,
+                "yardstick fidelity updated"
+            );
+        }
+        let hard_stop_reason = hard_stop_reject.then(|| match &decision {
+            GateDecision::Reject { reason, .. } => reason.clone(),
+            _ => "hard stop triggered by acceptance gate".to_owned(),
+        });
+        let accepted =
+            matches!(decision, GateDecision::Accept { .. }) || acceptance.stepping_stone_admitted;
+        let champion_promoted = acceptance.champion_promoted;
+        program.eval_report = Some(report.clone());
+
+        let (git_oid, promoted) = self
+            .commit_git_snapshot(
+                &mut program,
+                &report,
+                sandbox.as_ref(),
+                GitCommitContext {
+                    next_iter,
+                    rationale: meta.rationale.as_deref(),
+                    accepted,
+                    champion_promoted,
+                },
+            )
+            .await;
+
+        let admit_detail = if accepted {
+            let novelty_text = canonical_candidate_text(
+                &program.code,
+                &program.candidate_files,
+                program.entrypoint_path.as_deref(),
+            );
+            self.novelty_index.insert(program.id, &novelty_text);
+            self.selector.set_seed_candidate_id(program.id);
+            Some(self.archive.admit_detailed(program.clone())?)
+        } else {
+            None
+        };
+        self.trace_history.push(slim_program_for_trace(&program));
+        // Increment parent offspring_count in memory + atomic SQLite bundle.
+        let parent_offspring_increment = program
+            .parent_id
+            .filter(|&pid| self.archive.increment_offspring_count(pid));
+
+        let cost = meta
+            .cost_usd
+            .or(report.measurements.cost_usd)
+            .unwrap_or(0.0);
+        self.update_progress_and_hard_stops(
+            &program,
+            &report,
+            ProgressUpdateContext {
+                valid_measurement: acceptance.valid_measurement,
+                accepted,
+                champion_promoted,
+                hard_stop_reason,
+                cost,
+                tokens_used: meta.tokens_used,
+                next_iter,
+            },
+        );
+        if champion_promoted {
+            self.archive
+                .set_best_program_id(self.progress.best_candidate_id);
+        }
+
+        // Update failure buffer for TaskTicket::recent_failures.
+        if !accepted {
+            let delta = report
+                .primary_score
+                .zip(parent_score.or(prev_best))
+                .map(|(s, r)| s - r);
+            self.recent_failures.insert(
+                0,
+                FailedAttemptSummary {
+                    candidate_id: program.id,
+                    iteration: next_iter,
+                    status: if report.status == EvalStatus::Passed {
+                        EvalStatus::Rejected
+                    } else {
+                        report.status
+                    },
+                    score: report.primary_score,
+                    score_delta: delta,
+                    paradigm: program.paradigm.clone(),
+                    rationale: meta.rationale.clone(),
+                    error_excerpt: report.error_message.clone().or_else(|| match &decision {
+                        GateDecision::Reject { reason, .. }
+                        | GateDecision::Defer { reason, .. }
+                        | GateDecision::Rollback { reason, .. } => Some(reason.clone()),
+                        GateDecision::Accept { .. } => None,
+                    }),
+                },
+            );
+            self.recent_failures.truncate(MAX_RECENT_FAILURES);
+        }
+
+        // Layer 1 feeds bandits cleanly: valid measurements NEVER go to update_failed!
+        self.scheduler.update(
+            &program.island_id,
+            &ArmOutcome {
+                reward: report.primary_score.unwrap_or(0.0),
+                success: acceptance.valid_measurement,
+                parent_baseline: parent_score.or(self.progress.baseline_score),
+                cost,
+                latency_ms: report.duration_ms,
+                iteration: next_iter,
+                metadata: BTreeMap::new(),
+            },
+        );
+        if self.profile.enable_adaevolve
+            && acceptance.valid_measurement
+            && let Some(score) = report.primary_score.filter(|s| s.is_finite())
+        {
+            self.adaevolve.record_evaluation(program.island_id, score);
+            if self.adaevolve.should_spawn_island()
+                && self.archive.num_islands() < self.archive.islands().max_islands()
+            {
+                let new_id = self.archive.spawn_island(next_iter);
+                self.adaevolve.record_spawn();
+                let _added = self.adaevolve.add_island();
+                while self.adaevolve.island_count() < self.archive.num_islands() {
+                    let _extra = self.adaevolve.add_island();
+                }
+                self.scheduler
+                    .add_arm(new_id, format!("island-{}", new_id.index()));
+            }
+        }
+        if self.profile.enable_window_monitor
+            && let Some(best) = self.progress.best_score
+        {
+            self.window_monitor.record(best);
+        }
+
+        // Paradigm scheduler + phase breakdown + Dream-RSI catalog & branch grid updates.
+        // PreGate-rejected proposals never executed an evaluation and must NOT reset pivot cadence.
+        let has_breakdown = !report.measurements.phase_breakdown_ms.is_empty();
+        if !matches!(pre_gate, PreGateVerdict::Reject { .. })
+            && acceptance.valid_measurement
+            && report.status != EvalStatus::Rejected
+        {
+            self.paradigm_scheduler.observe_eval(
+                meta.search_mode,
+                prev_best,
+                report.primary_score,
+                accepted,
+                has_breakdown,
+            );
+        }
+        if meta.search_mode == Some(SearchMode::MergeSpecialists) {
+            let pair_ids = match (program.parent_id, program.secondary_parent_ids.first()) {
+                (Some(pid), Some(&sec_id)) => Some((pid, sec_id)),
+                _ => self
+                    .find_specialist_pair()
+                    .map(|p| (p.primary_id, p.secondary_id)),
+            };
+            if let Some((pid, sec_id)) = pair_ids {
+                self.paradigm_scheduler.mark_pair_attempted(pid, sec_id);
+                if accepted {
+                    self.paradigm_scheduler.mark_pair_merged(pid, sec_id);
+                }
+            }
+        }
+        if has_breakdown
+            && (champion_promoted || (accepted && self.active_phase_breakdown_ms.is_empty()))
+        {
+            self.active_phase_breakdown_ms = report.measurements.phase_breakdown_ms.clone();
+            self.active_compile_tax_ms = report.measurements.compile_tax_ms;
+        }
+        if let Some(bidx) = program.branch_index {
+            self.dream_engine.branch_grid_mut().record_branch_eval(
+                bidx,
+                program.id,
+                report.primary_score,
+                accepted,
+                champion_promoted,
+                git_oid.clone(),
+            );
+        }
+        if let Some(ref dir_name) = program.paradigm {
+            let valid_score = acceptance
+                .valid_measurement
+                .then_some(report.primary_score)
+                .flatten()
+                .filter(|s| s.is_finite());
+            let improved_parent = parent_score.zip(valid_score).is_some_and(|(ps, s)| s > ps);
+            let outcome_class = OutcomeClass::classify(
+                acceptance.valid_measurement,
+                report.error_message.as_deref(),
+                champion_promoted || improved_parent,
+            );
+            let branch_idx = program
+                .branch_index
+                .unwrap_or_else(|| program.island_id.index());
+            let step = self
+                .dream_engine
+                .branch_grid()
+                .get(branch_idx)
+                .map_or(next_iter as usize, |s| s.refine_step);
+            self.dream_engine
+                .catalog_mut()
+                .record_attempt(&DirectionAttempt {
+                    attempt_id: program.id.to_string(),
+                    direction_id: dir_name.clone(),
+                    mechanism: meta.rationale.clone().unwrap_or_else(|| dir_name.clone()),
+                    branch: branch_idx,
+                    step,
+                    outcome_class,
+                    score: valid_score,
+                    improved_over_parent: improved_parent,
+                    improved_over_best: champion_promoted,
+                    evidence: report.error_message.clone().unwrap_or_default(),
+                });
+        }
+        let live_branch = program
+            .branch_index
+            .unwrap_or_else(|| program.island_id.index());
+        let live_attempt = self
+            .dream_engine
+            .live_env()
+            .trace()
+            .nodes
+            .iter()
+            .filter(|n| n.branch == live_branch)
+            .count();
+        let live_parent =
+            (live_attempt > 0).then(|| format!("b{live_branch}_a{}", live_attempt - 1));
+        let live_passed = acceptance.valid_measurement;
+        let live_score = if live_passed {
+            report
+                .primary_score
+                .filter(|s| s.is_finite())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let live_outcome = OutcomeClass::classify(
+            live_passed,
+            report.error_message.as_deref(),
+            live_passed
+                && (champion_promoted
+                    || parent_score
+                        .zip(report.primary_score)
+                        .is_some_and(|(ps, s)| s > ps)),
+        );
+        self.dream_engine.record_live_evaluation(TraceNode {
+            id: format!("b{live_branch}_a{live_attempt}"),
+            branch: live_branch,
+            seq: self.trace_history.len().saturating_sub(1),
+            attempt: live_attempt,
+            parent_id: live_parent,
+            score: live_score,
+            valid: live_passed,
+            evaluated: true,
+            outcome_class: live_outcome,
+            direction_id: program.paradigm.clone(),
+            mechanism: meta.rationale.clone().unwrap_or_default(),
+            tags: Vec::new(),
+            cost_usd: cost,
+        });
+
+        let trace_cadence =
+            (self.config.dream.branch_width * self.config.dream.refine_steps.max(1)).max(4) as u64;
+        if self.config.dream.enable_dream_replay
+            && self
+                .progress
+                .total_evaluations
+                .is_multiple_of(trace_cadence)
+            && self.trace_history.len() >= 2
+        {
+            let base = self.progress.baseline_score.unwrap_or(0.0);
+            let mirror_shared = self.config.dream.shared_pool_enabled();
+            if let Err(err) = self.dream_engine.archive_cycle_trace(
+                self.run_id.as_str(),
+                base,
+                &self.trace_history,
+                mirror_shared,
+            ) {
+                tracing::warn!(error = %err, "failed archiving Dream-RSI cycle trace");
+            }
+        }
+
+        // Observe in selector (updates MCTS tree using typed mcts_node_id).
+        let mut prompt_context = BTreeMap::new();
+        if let Some(nid) = meta.mcts_node_id {
+            prompt_context.insert("mcts_node_id".to_owned(), serde_json::json!(nid));
+        }
+        if let Some(th) = meta.thought.or_else(|| {
+            program
+                .metadata
+                .get("thought")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        }) {
+            prompt_context.insert("thought".to_owned(), serde_json::Value::String(th));
+        }
+        self.selector.observe(
+            &SelectionPlan {
+                island_id: program.island_id,
+                parent_id: program.parent_id,
+                inspirations: Vec::new(),
+                secondary_parents: program.secondary_parent_ids.clone(),
+                variation_op: meta.variation_op,
+                prompt_context,
+                tpe_trial: meta.tpe_trial,
+                strategy_id: Some(self.strategy.id.clone()),
+                mcts_node_id: meta.mcts_node_id,
+                branch_index: program.branch_index,
+                heterogeneous_genesis: false,
+                operator_weights: BTreeMap::new(),
+            },
+            &report,
+        );
+
+        // Apply migrations and capture newly cloned migrant programs for atomic persistence.
+        let migrations = self.archive.plan_migrations(next_iter);
+        let migrated_programs: Vec<PersistedMigrant> = if !migrations.is_empty() {
+            let now = Utc::now();
+            let created = self.archive.apply_migrations_returning(&migrations)?;
+            if self.profile.enable_adaevolve {
+                for (m_prog, _, _) in &created {
+                    if let Some(m_score) = program_primary_score(m_prog) {
+                        let _delta = self
+                            .adaevolve
+                            .receive_external_improvement(m_prog.island_id, m_score);
+                    }
+                }
+            }
+            created
+                .into_iter()
+                .map(|(m_prog, cell_key, move_record)| {
+                    let map_elite_cell = cell_key.and_then(|ck| {
+                        Some(MapEliteCellRow {
+                            run_id: self.run_id.clone(),
+                            island_id: m_prog.island_id,
+                            cell_key: ck,
+                            candidate_id: m_prog.id,
+                            score: program_primary_score(&m_prog)?,
+                            features: m_prog.features.clone(),
+                            updated_at: now,
+                        })
+                    });
+                    PersistedMigrant {
+                        program: m_prog,
+                        map_elite_cell,
+                        move_record,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Resolve optional TPE trial update so it commits inside the SAME atomic transaction.
+        let tpe_trial_update = if let Some(tid) = meta.auto_tpe_id {
+            let valid_tpe_score = acceptance
+                .valid_measurement
+                .then_some(report.primary_score)
+                .flatten()
+                .filter(|s| s.is_finite());
+            self.persistence
+                .list_tpe_trials(self.run_id.clone())
+                .await?
+                .into_iter()
+                .find(|t| t.trial_id == tid)
+                .map(|mut trial| {
+                    trial.score = valid_tpe_score;
+                    trial.state = if valid_tpe_score.is_some() {
+                        report.status
+                    } else if report.status == EvalStatus::Passed {
+                        EvalStatus::Rejected
+                    } else {
+                        report.status
+                    };
+                    (trial, Some(program.id))
+                })
+        } else {
+            None
+        };
+
+        self.progress.islands = self.archive.populations();
+        let admit = admit_detail.map(|d| d.outcome);
+        let map_cell = admit.as_ref().and_then(|a| {
+            Some(MapEliteCellRow {
+                run_id: self.run_id.clone(),
+                island_id: program.island_id,
+                cell_key: a.cell_key.clone()?,
+                candidate_id: program.id,
+                score: report.primary_score?,
+                features: program.features.clone(),
+                updated_at: Utc::now(),
+            })
+        });
+        let run_update = self.to_run_record(if self.hard_stops.halted {
+            "halted"
+        } else {
+            "running"
+        });
+        let islands = self.build_island_rows();
+        let bandit_states = self.collect_persisted_states();
+        let pareto_update = self.archive.pareto_frontier_rows(&self.run_id);
+        let promoted_payload = promoted.then(|| {
+            serde_json::json!({
+                "candidate_id": program.id,
+                "git_oid": git_oid,
+                "score": report.primary_score,
+            })
+        });
+
+        let _seq = self
+            .persistence
+            .commit_bundle(CandidateCommitBundle {
+                run_id: self.run_id.clone(),
+                program: program.clone(),
+                measurement: Some(report.clone()),
+                map_elite_cell: map_cell,
+                run_update: Some(run_update),
+                parent_offspring_increment,
+                islands,
+                bandit_states,
+                pareto_update,
+                tpe_trial_update,
+                migrated_programs,
+                promoted_payload,
+            })
+            .await?;
+
+        self.hard_stops.save(&self.run_dir())?;
+        if self.config.checkpoint_interval > 0
+            && next_iter.is_multiple_of(self.config.checkpoint_interval)
+            && let Err(err) = self.persistence.checkpoint(self.run_id.clone()).await
+        {
+            tracing::warn!(error = %err, "periodic persistence checkpoint failed");
+        }
+        Ok(CommitResult {
+            candidate_id: program.id,
+            pre_gate,
+            report,
+            decision,
+            acceptance,
+            admit,
+            git_oid,
+            promoted,
+            migrations,
+            progress: self.progress.clone(),
+        })
+    }
+
+    /// Executes Steps 4–8 (`PreGate -> Evaluate -> AcceptGate -> Commit -> MetaHooks`) for `proposal`.
+    pub async fn evaluate_and_commit(
+        &mut self,
+        proposal: Proposal,
+        pre_evaluated: Option<EvalReport>,
+    ) -> Result<CommitResult> {
+        self.evaluate_and_commit_with_tier(proposal, pre_evaluated, None)
+            .await
+    }
+
+    /// Executes Steps 4–8 using an explicit evaluation tier override when provided.
+    /// Automatically escalates `EvalTier::Fast` candidates to `EvalTier::Full` when a live
+    /// evaluator ran and the candidate beats the incumbent best or triggers periodic calibration.
+    pub async fn evaluate_and_commit_with_tier(
+        &mut self,
+        mut proposal: Proposal,
+        pre_evaluated: Option<EvalReport>,
+        tier: Option<EvalTier>,
+    ) -> Result<CommitResult> {
+        let had_pre_eval = pre_evaluated.is_some();
+        self.apply_ticket_fields(&mut proposal);
+        let ticket_id = proposal.ticket_id.clone();
+        let (pre_gate, plan) = match self.prepare_evaluation(&proposal, pre_evaluated, tier, None) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(ref tid) = ticket_id {
+                    self.release_ticket(tid, false);
+                }
+                return Err(err);
+            }
+        };
+        let (mut sandbox, mut report) = match execute_eval_plan(&proposal, plan).await {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(ref tid) = ticket_id {
+                    self.release_ticket(tid, false);
+                }
+                return Err(err);
+            }
+        };
+        if !had_pre_eval
+            && self.evaluator.is_some()
+            && self.should_escalate_fast_to_full(&report)
+            && let Some(fast_score) = report.primary_score.filter(|s| s.is_finite())
+        {
+            if let (Some(ws), Some(sb)) = (&self.workspace, sandbox.take())
+                && let Err(err) = ws.cleanup(&sb).await
+            {
+                tracing::warn!(error = %err, sandbox = %sb.id, "failed cleaning up fast-tier sandbox before full escalation");
+            }
+            let full_plan = match self.build_run_eval_plan(&proposal, EvalTier::Full, None) {
+                Ok(pl) => pl,
+                Err(err) => {
+                    if let Some(ref tid) = ticket_id {
+                        self.release_ticket(tid, false);
+                    }
+                    return Err(err);
+                }
+            };
+            match execute_eval_plan(&proposal, full_plan).await {
+                Ok((full_sb, mut full_rep)) => {
+                    full_rep
+                        .measurements
+                        .scalar_scores
+                        .entry("proxy_score".to_owned())
+                        .or_insert(fast_score);
+                    sandbox = full_sb;
+                    report = full_rep;
+                }
+                Err(err) => {
+                    if let Some(ref tid) = ticket_id {
+                        self.release_ticket(tid, false);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.commit_evaluated(proposal, pre_gate, sandbox, report)
+            .await
+    }
+
+    pub(super) async fn tell_tpe_trial_inner(
+        &self,
+        trial_id: &str,
+        score: f64,
+        candidate_id: Option<CandidateId>,
+        status: Option<EvalStatus>,
+    ) -> Result<bool> {
+        if !score.is_finite() {
+            return Err(EvolveError::Validation(format!(
+                "tpe trial score must be finite, got {score}"
+            )));
+        }
+        let Ok(tid) = trial_id.trim().parse::<u64>() else {
+            return Ok(false);
+        };
+        let trials = self
+            .persistence
+            .list_tpe_trials(self.run_id.clone())
+            .await?;
+        let Some(mut trial) = trials.into_iter().find(|t| t.trial_id == tid) else {
+            return Ok(false);
+        };
+        trial.score = Some(score);
+        trial.state = status.unwrap_or(EvalStatus::Passed);
+        self.persistence
+            .upsert_tpe_trial(self.run_id.clone(), trial, candidate_id)
+            .await?;
+        Ok(true)
+    }
+
+    /// Executes one full deterministic 8-step cycle using the provided [`VariationOperator`].
+    pub async fn step_once(&mut self, proposer: &dyn VariationOperator) -> Result<CommitResult> {
+        let ticket = self.next_task()?;
+        let insp_refs: Vec<&Program> = ticket.inspirations.iter().collect();
+        let mut proposal = match proposer
+            .propose(
+                &ticket.selection,
+                ticket.parent.as_ref(),
+                &insp_refs,
+                ticket.insights.as_ref(),
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.release_ticket(&ticket.ticket_id, true);
+                return Err(err);
+            }
+        };
+        if proposal.ticket_id.is_none() {
+            proposal.ticket_id = Some(ticket.ticket_id.clone());
+        }
+        if proposal.branch_index.is_none() {
+            proposal.branch_index = ticket.branch_index;
+        }
+        self.evaluate_and_commit_with_tier(proposal, None, Some(ticket.recommended_tier))
+            .await
+    }
+}

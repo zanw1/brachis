@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-gp-ego = ["evolve-core/gp-ego"]
+gp-ego = ["evolve-core/gp-ego", "evolve-mcp/gp-ego"]
 
 [dependencies]
 anyhow.workspace = true

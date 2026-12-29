@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1. Build, lint, and test (default + optional gp-ego feature)
+# 1. Formatting, build, lint, and test (default + optional gp-ego feature)
+cargo fmt --all -- --check
 cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -22,6 +23,7 @@ fi
 
 # 5. Optional extended verification (--full)
 if [[ "${1:-}" == "--full" ]]; then
-  PYTHONDONTWRITEBYTECODE=1 python3 scripts/bench_calibration_verify.py
-  PYTHONDONTWRITEBYTECODE=1 python3 scripts/bench_m2_m3_smoke.py
+  cargo build --bin evolve
+  PYTHONDONTWRITEBYTECODE=1 python3 scripts/bench_calibration_verify.py --self-test
+  PYTHONDONTWRITEBYTECODE=1 python3 scripts/bench_m2_m3_smoke.py --evolve-bin target/debug/evolve
 fi

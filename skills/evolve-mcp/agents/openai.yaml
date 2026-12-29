@@ -1,5 +1,5 @@
 display_name: evolve-mcp
-short_description: Drive the 21-tool evolve-mcp server (7 evolve:// resources, 3 prompts) with diagnostic-first 4-phase optimization and bounded context.
+short_description: Drive the 24-tool evolve-mcp server (7 evolve:// resources, 3 prompts) with diagnostic-first 4-phase search, W×R branch worktrees, and offline trace-replay policy promotion.
 brand_color: "#0F766E"
 default_prompt: "Use $evolve-mcp to initialize or resume a run, diagnose bottlenecks with evolve_probe(mode=\"decompose\"), follow evolve_next_task.search_mode across native multi-file edits, evaluate with evolve_evaluate (closed-loop tpe_trial_id only in local_tune), and hand off via evolve_handoff_brief on stagnation."
 policy:

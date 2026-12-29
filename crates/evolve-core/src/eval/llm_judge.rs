@@ -41,7 +41,10 @@ pub fn is_failed_evaluation_map(metrics: &BTreeMap<String, f64>) -> bool {
     if metrics.is_empty() {
         return true;
     }
-    if metrics.get("timeout").is_some_and(|&v| !v.is_finite() || v != 0.0) {
+    if metrics
+        .get("timeout")
+        .is_some_and(|&v| !v.is_finite() || v != 0.0)
+    {
         return true;
     }
     for stage_flag in ["stage1_passed", "stage2_passed", "stage3_passed"] {
@@ -144,7 +147,11 @@ fn scan_py_string(bytes: &[u8], quote_start: usize, is_interp: bool) -> Option<u
             if p + 1 >= n {
                 return None;
             }
-            p += if p + 2 < n && bytes[p + 1] == b'\r' && bytes[p + 2] == b'\n' { 3 } else { 2 };
+            p += if p + 2 < n && bytes[p + 1] == b'\r' && bytes[p + 2] == b'\n' {
+                3
+            } else {
+                2
+            };
             continue;
         }
         if is_interp && b == b'{' {
@@ -198,7 +205,11 @@ fn tokenize_python(code: &str) -> Option<Vec<PyTok>> {
                 }
             }
             b'\r' => {
-                i += if i + 1 < n && bytes[i + 1] == b'\n' { 2 } else { 1 };
+                i += if i + 1 < n && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
                 if paren_depth == 0 {
                     tokens.push(PyTok::Newline);
                 }
@@ -248,7 +259,11 @@ fn tokenize_python(code: &str) -> Option<Vec<PyTok>> {
             b if !b.is_ascii() => {
                 // Consume contiguous non-ASCII/identifier chars so trailing ASCII letters
                 // inside a Unicode identifier are not mistaken for string prefixes.
-                while i < n && (!bytes[i].is_ascii() || bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while i < n
+                    && (!bytes[i].is_ascii()
+                        || bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_')
+                {
                     i += 1;
                 }
                 tokens.push(PyTok::Other);
@@ -295,7 +310,10 @@ pub fn strip_python_comments(code: &str) -> String {
                     last_end = next_end;
                 }
                 let following = tokens.get(last + 1).copied();
-                if matches!(following, None | Some(PyTok::Newline | PyTok::Semicolon | PyTok::Comment(..))) {
+                if matches!(
+                    following,
+                    None | Some(PyTok::Newline | PyTok::Semicolon | PyTok::Comment(..))
+                ) {
                     edits.push((start, last_end, "\"\""));
                 }
                 statement_start = false;
@@ -362,7 +380,9 @@ pub fn parse_judge_json_response(
                 if !score.is_finite() {
                     continue;
                 }
-                if let Some((lo, hi)) = bounds && !(lo <= score && score <= hi) {
+                if let Some((lo, hi)) = bounds
+                    && !(lo <= score && score <= hi)
+                {
                     continue;
                 }
                 metrics.insert(name, score);
@@ -436,7 +456,9 @@ pub fn blend_llm_feedback(
     llm_feedback_weight: f64,
     feature_dims: &[String],
 ) {
-    if report.status != EvalStatus::Passed || is_failed_evaluation_map(&report.measurements.scalar_scores) {
+    if report.status != EvalStatus::Passed
+        || is_failed_evaluation_map(&report.measurements.scalar_scores)
+    {
         return;
     }
 
@@ -542,7 +564,11 @@ impl EvalPipeline for LlmFeedbackEvaluator {
         {
             match self
                 .judge
-                .evaluate_code(&proposal.proposed_code, &self.program_suffix, &self.feature_dims)
+                .evaluate_code(
+                    &proposal.proposed_code,
+                    &self.program_suffix,
+                    &self.feature_dims,
+                )
                 .await
             {
                 Ok(mut judge_out) => {

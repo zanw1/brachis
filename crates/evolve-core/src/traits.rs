@@ -6,15 +6,19 @@ use crate::error::Result;
 use crate::model::{
     AdaptiveSignal, AdmitOutcome, ArmOutcome, CandidateId, CommitMeta, DiffReport, EvalReport,
     EvalTier, EventSeq, FidelityReport, GateDecision, GlobalProgress, InsightSnapshot, IslandId,
-    IslandScope, LedgerEvent, MigrationMove, PopulationDescriptor, PreGateVerdict, Program,
-    Proposal, RunId, SandboxHandle, ScopePolicy, SelectionPlan, StrategyPolicy, WindowMetrics,
+    IslandScope, LedgerEvent, MigrationMove, PopulationDescriptor, Program, Proposal, RunId,
+    SandboxHandle, ScopePolicy, SelectionPlan, StrategyPolicy, WindowMetrics,
 };
 
 /// Persistent workspace backing store for candidate sandboxes, diffs, and commits.
 #[async_trait]
 pub trait WorkspaceStore: Send + Sync {
     /// Creates an isolated sandbox workspace rooted at `base_oid`.
-    async fn create_sandbox(&self, candidate_id: CandidateId, base_oid: &GitOidRef) -> Result<SandboxHandle>;
+    async fn create_sandbox(
+        &self,
+        candidate_id: CandidateId,
+        base_oid: &GitOidRef,
+    ) -> Result<SandboxHandle>;
 
     /// Applies a proposal's edits inside the given sandbox and returns a structural diff report.
     async fn apply_and_diff(
@@ -116,6 +120,9 @@ where
     /// Records the observed reward, cost, and success status for `arm`.
     fn update(&mut self, arm: &ArmId, outcome: &ArmOutcome);
 
+    /// Sets the baseline reference score used for relative reward normalization.
+    fn set_baseline(&mut self, _baseline: f64) {}
+
     /// Dynamically registers a new arm without wiping existing arm statistics.
     fn add_arm(&mut self, _arm: ArmId, _name: String) {}
 
@@ -139,18 +146,6 @@ pub trait VariationOperator: Send + Sync {
     ) -> Result<Proposal>;
 }
 
-/// Fast static/scope gate executed before invoking potentially expensive evaluators.
-pub trait PreEvalGate: Send + Sync {
-    /// Checks syntax, scope policy, `EVOLVE-BLOCK` integrity, and diff budgets.
-    fn check(
-        &self,
-        proposal: &Proposal,
-        parent: Option<&Program>,
-        diff: &DiffReport,
-        policy: &ScopePolicy,
-    ) -> PreGateVerdict;
-}
-
 /// Evaluation harness executing candidates across cascade fidelity tiers.
 #[async_trait]
 pub trait EvalPipeline: Send + Sync {
@@ -163,7 +158,11 @@ pub trait EvalPipeline: Send + Sync {
     ) -> Result<EvalReport>;
 
     /// Optionally reports calibration fidelity between low- and high-tier evaluations.
-    async fn calibrate_fidelity(&self, _low: EvalTier, _high: EvalTier) -> Result<Option<FidelityReport>> {
+    async fn calibrate_fidelity(
+        &self,
+        _low: EvalTier,
+        _high: EvalTier,
+    ) -> Result<Option<FidelityReport>> {
         Ok(None)
     }
 }

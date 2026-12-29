@@ -20,8 +20,8 @@ use evolve_core::eval::{
 };
 use evolve_core::governor::{EngineHandle, Governor, preset_profile};
 use evolve_core::model::{
-    CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, IslandId,
-    MeasurementTensor, PreGateVerdict, Proposal, SandboxHandle, VariationOpKind,
+    CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, IslandId, MeasurementTensor,
+    PreGateVerdict, Proposal, SandboxHandle, VariationOpKind,
 };
 use evolve_core::selection::{ParentStrategyKind, UnifiedParentSelector};
 use evolve_core::traits::{ArchiveIndex, EvalPipeline, ParentSelector};
@@ -32,7 +32,8 @@ use uuid::Uuid;
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("evolve-oe-{prefix}-{}", Uuid::now_v7().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("evolve-oe-{prefix}-{}", Uuid::now_v7().simple()));
         fs::create_dir_all(&dir).expect("mkdir temp");
         Self(dir)
     }
@@ -62,11 +63,22 @@ fn mk_proposal(island: usize, parent_id: Option<CandidateId>, code: &str) -> Pro
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
         metadata: BTreeMap::new(),
     }
 }
 
-fn mk_report(id: CandidateId, status: EvalStatus, primary: Option<f64>, scalars: BTreeMap<String, f64>) -> EvalReport {
+fn mk_report(
+    id: CandidateId,
+    status: EvalStatus,
+    primary: Option<f64>,
+    scalars: BTreeMap<String, f64>,
+) -> EvalReport {
     EvalReport {
         candidate_id: id,
         status,
@@ -87,7 +99,12 @@ fn mk_report(id: CandidateId, status: EvalStatus, primary: Option<f64>, scalars:
 struct FixedEval(EvalReport);
 #[async_trait]
 impl EvalPipeline for FixedEval {
-    async fn evaluate(&self, proposal: &Proposal, _sandbox: &SandboxHandle, _tier: EvalTier) -> Result<EvalReport> {
+    async fn evaluate(
+        &self,
+        proposal: &Proposal,
+        _sandbox: &SandboxHandle,
+        _tier: EvalTier,
+    ) -> Result<EvalReport> {
         let mut r = self.0.clone();
         r.candidate_id = proposal.id;
         Ok(r)
@@ -97,7 +114,12 @@ impl EvalPipeline for FixedEval {
 struct FailingJudge;
 #[async_trait]
 impl LlmFeedbackJudge for FailingJudge {
-    async fn evaluate_code(&self, _code: &str, _suffix: &str, _dims: &[String]) -> Result<LlmJudgeOutput> {
+    async fn evaluate_code(
+        &self,
+        _code: &str,
+        _suffix: &str,
+        _dims: &[String],
+    ) -> Result<LlmJudgeOutput> {
         Err(EvolveError::Evaluation("judge offline".to_owned()))
     }
 }
@@ -105,7 +127,12 @@ impl LlmFeedbackJudge for FailingJudge {
 struct StaticJudge(LlmJudgeOutput);
 #[async_trait]
 impl LlmFeedbackJudge for StaticJudge {
-    async fn evaluate_code(&self, _code: &str, _suffix: &str, _dims: &[String]) -> Result<LlmJudgeOutput> {
+    async fn evaluate_code(
+        &self,
+        _code: &str,
+        _suffix: &str,
+        _dims: &[String],
+    ) -> Result<LlmJudgeOutput> {
         Ok(self.0.clone())
     }
 }
@@ -113,14 +140,20 @@ impl LlmFeedbackJudge for StaticJudge {
 #[test]
 fn llm_judge_blend_exact_formula_absent_branch_and_error_skip() {
     let judge_out = LlmJudgeOutput {
-        metrics: BTreeMap::from([("readability".to_owned(), 0.8), ("maintainability".to_owned(), 0.6)]),
+        metrics: BTreeMap::from([
+            ("readability".to_owned(), 0.8),
+            ("maintainability".to_owned(), 0.6),
+        ]),
         artifacts: BTreeMap::from([("notes".to_owned(), "clean".to_owned())]),
     };
     let mut rep = mk_report(
         CandidateId::new(),
         EvalStatus::Passed,
         Some(0.9),
-        BTreeMap::from([("combined_score".to_owned(), 0.9), ("complexity".to_owned(), 12.0)]),
+        BTreeMap::from([
+            ("combined_score".to_owned(), 0.9),
+            ("complexity".to_owned(), 12.0),
+        ]),
     );
     blend_llm_feedback(&mut rep, &judge_out, 0.25, &["complexity".to_owned()]);
     let llm_avg = (0.8 + 0.6) / 2.0;
@@ -130,8 +163,14 @@ fn llm_judge_blend_exact_formula_absent_branch_and_error_skip() {
     assert!((rep.measurements.scalar_scores["llm_average"] - llm_avg * 0.25).abs() < 1e-12);
     assert!((rep.measurements.scalar_scores["combined_score"] - expected_blended).abs() < 1e-12);
     assert!((rep.primary_score.unwrap() - expected_blended).abs() < 1e-12);
-    assert_eq!(rep.evidence.artifacts.get("notes").map(String::as_str), Some("clean"));
-    assert_eq!(rep.measurements.artifacts.get("notes").map(String::as_str), Some("clean"));
+    assert_eq!(
+        rep.evidence.artifacts.get("notes").map(String::as_str),
+        Some("clean")
+    );
+    assert_eq!(
+        rep.measurements.artifacts.get("notes").map(String::as_str),
+        Some("clean")
+    );
 
     // combined_score absent branch: must NOT synthesize combined_score.
     let mut no_cs = mk_report(
@@ -141,16 +180,33 @@ fn llm_judge_blend_exact_formula_absent_branch_and_error_skip() {
         BTreeMap::from([("acc".to_owned(), 0.8), ("complexity".to_owned(), 99.0)]),
     );
     blend_llm_feedback(&mut no_cs, &judge_out, 0.5, &["complexity".to_owned()]);
-    assert!(!no_cs.measurements.scalar_scores.contains_key("combined_score"));
+    assert!(
+        !no_cs
+            .measurements
+            .scalar_scores
+            .contains_key("combined_score")
+    );
     let expected_mean = (0.8 + 0.8 * 0.5 + 0.6 * 0.5 + llm_avg * 0.5) / 4.0;
     assert!((no_cs.primary_score.unwrap() - expected_mean).abs() < 1e-12);
 
     // Failed evaluation maps including canonical {"error": 0.0} alone must be skipped.
     assert!(is_failed_evaluation_map(&BTreeMap::new()));
-    assert!(is_failed_evaluation_map(&BTreeMap::from([("error".to_owned(), 0.0)])));
-    assert!(is_failed_evaluation_map(&BTreeMap::from([("timeout".to_owned(), 1.0), ("combined_score".to_owned(), 1.0)])));
-    assert!(is_failed_evaluation_map(&BTreeMap::from([("stage2_passed".to_owned(), 0.0), ("combined_score".to_owned(), 0.8)])));
-    assert!(!is_failed_evaluation_map(&BTreeMap::from([("score".to_owned(), 1.0), ("error".to_owned(), 0.0)])));
+    assert!(is_failed_evaluation_map(&BTreeMap::from([(
+        "error".to_owned(),
+        0.0
+    )])));
+    assert!(is_failed_evaluation_map(&BTreeMap::from([
+        ("timeout".to_owned(), 1.0),
+        ("combined_score".to_owned(), 1.0)
+    ])));
+    assert!(is_failed_evaluation_map(&BTreeMap::from([
+        ("stage2_passed".to_owned(), 0.0),
+        ("combined_score".to_owned(), 0.8)
+    ])));
+    assert!(!is_failed_evaluation_map(&BTreeMap::from([
+        ("score".to_owned(), 1.0),
+        ("error".to_owned(), 0.0)
+    ])));
 
     let mut err_only = mk_report(
         CandidateId::new(),
@@ -159,7 +215,12 @@ fn llm_judge_blend_exact_formula_absent_branch_and_error_skip() {
         BTreeMap::from([("error".to_owned(), 0.0)]),
     );
     blend_llm_feedback(&mut err_only, &judge_out, 0.1, &[]);
-    assert!(!err_only.measurements.scalar_scores.contains_key("llm_average"));
+    assert!(
+        !err_only
+            .measurements
+            .scalar_scores
+            .contains_key("llm_average")
+    );
     assert!(err_only.evidence.artifacts.is_empty());
 }
 
@@ -188,7 +249,10 @@ async fn llm_feedback_evaluator_fallback_and_artifact_toggle() {
         ".py",
         true,
     );
-    let out = ev_err.evaluate(&prop, &sb, EvalTier::Full).await.expect("fallback");
+    let out = ev_err
+        .evaluate(&prop, &sb, EvalTier::Full)
+        .await
+        .expect("fallback");
     assert_eq!(out.primary_score, Some(0.5));
     assert!(!out.measurements.scalar_scores.contains_key("llm_average"));
 
@@ -203,7 +267,10 @@ async fn llm_feedback_evaluator_fallback_and_artifact_toggle() {
         ".py",
         false,
     );
-    let out2 = ev_no_art.evaluate(&prop, &sb, EvalTier::Full).await.expect("blend no art");
+    let out2 = ev_no_art
+        .evaluate(&prop, &sb, EvalTier::Full)
+        .await
+        .expect("blend no art");
     assert!((out2.primary_score.unwrap() - (0.5 * 0.7 + 1.0 * 0.3)).abs() < 1e-12);
     assert!(out2.evidence.artifacts.is_empty());
     assert!(out2.measurements.artifacts.is_empty());
@@ -272,7 +339,10 @@ fn parse_and_aggregate_judge_responses_respect_bounds_and_weights() {
     // "c" reported ONLY by judge 2 -> normalized by w=3 only!
     assert!((agg.metrics["c"] - 0.9).abs() < 1e-12);
     assert!(!agg.metrics.contains_key("b"));
-    assert_eq!(agg.artifacts.get("note").map(String::as_str), Some("second"));
+    assert_eq!(
+        agg.artifacts.get("note").map(String::as_str),
+        Some("second")
+    );
     assert_eq!(agg.artifacts.get("flag").map(String::as_str), Some("true"));
 }
 
@@ -359,7 +429,10 @@ evaluator:
     assert!((cfg.prompt.full_rewrite_probability - 0.25).abs() < 1e-12);
     assert!(cfg.scope.enforce_evolve_blocks);
     assert_eq!(cfg.prompt.max_code_length, 12345);
-    assert_eq!(cfg.prompt.evaluator_system_message.as_deref(), Some("Judge carefully"));
+    assert_eq!(
+        cfg.prompt.evaluator_system_message.as_deref(),
+        Some("Judge carefully")
+    );
     assert!(!cfg.prompt.include_artifacts);
     assert_eq!(cfg.prompt.max_artifact_bytes, 4096);
     assert!(!cfg.prompt.artifact_security_filter);
@@ -388,7 +461,10 @@ evaluator:
 
     assert_eq!(cfg.database.feature_bins, 8);
     assert_eq!(cfg.database.feature_bins_per_dim.get("latency"), Some(&5));
-    assert_eq!(cfg.database.embedding_model.as_deref(), Some("text-embedding-3-small"));
+    assert_eq!(
+        cfg.database.embedding_model.as_deref(),
+        Some("text-embedding-3-small")
+    );
     assert_eq!(cfg.database.similarity_threshold, Some(0.92));
     assert_eq!(cfg.database.parent_strategy.as_deref(), Some("lexicase"));
     assert_eq!(cfg.database.lexicase_cases, vec!["case_1", "case_2"]);
@@ -399,8 +475,14 @@ evaluator:
     assert_eq!(cfg.evaluator.llm_score_bounds, Some([0.0, 10.0]));
     assert!(cfg.evaluator.llm_feedback_strip_comments);
     assert!(!cfg.evaluator.enable_artifacts);
-    assert_eq!(cfg.evaluator.python_bin.as_deref(), Some("/opt/venv/bin/python"));
-    assert_eq!(cfg.evaluator.evaluator_args.get("mode"), Some(&serde_json::json!("strict")));
+    assert_eq!(
+        cfg.evaluator.python_bin.as_deref(),
+        Some("/opt/venv/bin/python")
+    );
+    assert_eq!(
+        cfg.evaluator.evaluator_args.get("mode"),
+        Some(&serde_json::json!("strict"))
+    );
 
     // Uniform int FeatureBinsSpec + explicit disabled lexicase + diff_based_evolution=false profile flip.
     let spec: FeatureBinsSpec = serde_yaml_ng::from_str("6").unwrap();
@@ -469,43 +551,103 @@ def evaluate_stage2(path, **kwargs):
         .with_max_retries(1);
 
     // {"error": 0.0} alone must be treated as failure.
-    let err0 = bridge.evaluate_code(CandidateId::new(), "# S1_ERR_ZERO\n", Some(&tmp.0), EvalTier::Full).await.unwrap();
+    let err0 = bridge
+        .evaluate_code(
+            CandidateId::new(),
+            "# S1_ERR_ZERO\n",
+            Some(&tmp.0),
+            EvalTier::Full,
+        )
+        .await
+        .unwrap();
     assert_eq!(err0.status, EvalStatus::Failed);
 
     // Non-raising Stage 2 {"error": 0.0} must overwrite stale Stage-1 combined_score=0.8.
-    let s2_err0 = bridge.evaluate_code(CandidateId::new(), "# S2_ERR_ZERO\n", Some(&tmp.0), EvalTier::Full).await.unwrap();
+    let s2_err0 = bridge
+        .evaluate_code(
+            CandidateId::new(),
+            "# S2_ERR_ZERO\n",
+            Some(&tmp.0),
+            EvalTier::Full,
+        )
+        .await
+        .unwrap();
     assert_eq!(s2_err0.status, EvalStatus::Failed);
     assert_eq!(s2_err0.primary_score, Some(0.0));
-    assert_eq!(s2_err0.evidence.artifacts.get("cascade_stopped_at").map(String::as_str), Some("evaluate_stage2"));
+    assert_eq!(
+        s2_err0
+            .evidence
+            .artifacts
+            .get("cascade_stopped_at")
+            .map(String::as_str),
+        Some("evaluate_stage2")
+    );
 
     // EvalTier::Fast stops after Stage 1.
-    let fast = bridge.evaluate_code(CandidateId::new(), "# ok\n", Some(&tmp.0), EvalTier::Fast).await.unwrap();
+    let fast = bridge
+        .evaluate_code(CandidateId::new(), "# ok\n", Some(&tmp.0), EvalTier::Fast)
+        .await
+        .unwrap();
     assert_eq!(fast.status, EvalStatus::Passed);
     assert_eq!(fast.primary_score, Some(0.8));
     assert!(!fast.evidence.artifacts.contains_key("s2"));
 
     // EvalTier::Full runs Stage 2 with **kwargs bonus=0.5.
-    let full = bridge.evaluate_code(CandidateId::new(), "# ok\n", Some(&tmp.0), EvalTier::Full).await.unwrap();
+    let full = bridge
+        .evaluate_code(CandidateId::new(), "# ok\n", Some(&tmp.0), EvalTier::Full)
+        .await
+        .unwrap();
     assert_eq!(full.status, EvalStatus::Passed);
     assert_eq!(full.primary_score, Some(1.5));
 
     // Empty cascade_thresholds stops after Stage 1 even on Full.
     let no_thr = bridge.clone().with_cascade(true, vec![]);
-    let stop_s1 = no_thr.evaluate_code(CandidateId::new(), "# ok\n", Some(&tmp.0), EvalTier::Full).await.unwrap();
+    let stop_s1 = no_thr
+        .evaluate_code(CandidateId::new(), "# ok\n", Some(&tmp.0), EvalTier::Full)
+        .await
+        .unwrap();
     assert_eq!(stop_s1.status, EvalStatus::Passed);
     assert!(!stop_s1.evidence.artifacts.contains_key("s2"));
 
     // Retry succeeds on second attempt after transient non-timeout exception.
     let flaky_code = format!("# FLAKY: {}\n", counter_file.display());
-    let retried = bridge.evaluate_code(CandidateId::new(), &flaky_code, Some(&tmp.0), EvalTier::Full).await.unwrap();
+    let retried = bridge
+        .evaluate_code(
+            CandidateId::new(),
+            &flaky_code,
+            Some(&tmp.0),
+            EvalTier::Full,
+        )
+        .await
+        .unwrap();
     assert_eq!(retried.status, EvalStatus::Passed);
     assert_eq!(retried.primary_score, Some(1.25));
-    assert_eq!(retried.evidence.artifacts.get("attempt").map(String::as_str), Some("2"));
-    assert!(!retried.evidence.artifacts.contains_key("cascade_failed_stage"));
+    assert_eq!(
+        retried
+            .evidence
+            .artifacts
+            .get("attempt")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert!(
+        !retried
+            .evidence
+            .artifacts
+            .contains_key("cascade_failed_stage")
+    );
 
     // enable_artifacts=false sets ENABLE_ARTIFACTS=false and drops artifacts.
     let no_art = bridge.with_enable_artifacts(false);
-    let na_rep = no_art.evaluate_code(CandidateId::new(), "# CHECK_ENV_OFF\n", Some(&tmp.0), EvalTier::Fast).await.unwrap();
+    let na_rep = no_art
+        .evaluate_code(
+            CandidateId::new(),
+            "# CHECK_ENV_OFF\n",
+            Some(&tmp.0),
+            EvalTier::Fast,
+        )
+        .await
+        .unwrap();
     assert_eq!(na_rep.status, EvalStatus::Passed);
     assert!(na_rep.evidence.artifacts.is_empty());
     assert!(na_rep.measurements.artifacts.is_empty());
@@ -532,7 +674,12 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
 
     let mut gov = Governor::init_run(cfg.clone()).await.unwrap();
     assert_eq!(
-        gov.archive.map_elites.as_ref().unwrap().bins_per_dim.get("custom_dim"),
+        gov.archive()
+            .map_elites()
+            .as_ref()
+            .unwrap()
+            .bins_per_dim()
+            .get("custom_dim"),
         Some(&4)
     );
 
@@ -547,10 +694,13 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
         p1.id,
         EvalStatus::Passed,
         Some(1.0),
-        BTreeMap::from([("combined_score".to_owned(), 1.0), ("custom_dim".to_owned(), 3.5)]),
+        BTreeMap::from([
+            ("combined_score".to_owned(), 1.0),
+            ("custom_dim".to_owned(), 3.5),
+        ]),
     );
     let c1 = gov.evaluate_and_commit(p1.clone(), Some(r1)).await.unwrap();
-    let stored = gov.archive.get(c1.candidate_id).unwrap();
+    let stored = gov.archive().get(c1.candidate_id).unwrap();
     assert_eq!(stored.features.get("complexity"), Some(&18.0));
     assert_eq!(stored.features.get("custom_dim"), Some(&3.5));
 
@@ -560,12 +710,15 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
         p2.id,
         EvalStatus::Passed,
         Some(2.1),
-        BTreeMap::from([("combined_score".to_owned(), 2.1), ("custom_dim".to_owned(), 4.0)]),
+        BTreeMap::from([
+            ("combined_score".to_owned(), 2.1),
+            ("custom_dim".to_owned(), 4.0),
+        ]),
     );
     let _ = gov.evaluate_and_commit(p2, Some(r2)).await.unwrap();
-    assert!(gov.hard_stops.halted);
+    assert!(gov.hard_stops().halted);
     assert!(
-        gov.hard_stops
+        gov.hard_stops()
             .halt_reason
             .as_deref()
             .unwrap()
@@ -577,8 +730,10 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
     gov.export_best_files(&out_dir).unwrap();
     let best_code = fs::read_to_string(out_dir.join("best/best_program.py")).unwrap();
     assert_eq!(best_code, "def b(): return 2\n");
-    let info: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(out_dir.join("best/best_program_info.json")).unwrap()).unwrap();
+    let info: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(out_dir.join("best/best_program_info.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(info["metrics"]["combined_score"], 2.1);
     assert_eq!(info["features"]["custom_dim"], 4.0);
 
@@ -595,22 +750,62 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
     pcfg.database.feature_dimensions = vec!["complexity".to_owned()];
     let mut pgov = Governor::init_run(pcfg).await.unwrap();
     let a = mk_proposal(0, None, "def p1(): return 1\n");
-    pgov.evaluate_and_commit(a.clone(), Some(mk_report(a.id, EvalStatus::Passed, Some(1.0), BTreeMap::from([("combined_score".to_owned(), 1.0)])))).await.unwrap();
+    pgov.evaluate_and_commit(
+        a.clone(),
+        Some(mk_report(
+            a.id,
+            EvalStatus::Passed,
+            Some(1.0),
+            BTreeMap::from([("combined_score".to_owned(), 1.0)]),
+        )),
+    )
+    .await
+    .unwrap();
     // Failed eval must NOT advance plateau stagnation.
     let bad = mk_proposal(0, Some(a.id), "def bad(): pass\n");
-    pgov.evaluate_and_commit(bad.clone(), Some(mk_report(bad.id, EvalStatus::Failed, None, BTreeMap::from([("error".to_owned(), 0.0)])))).await.unwrap();
-    assert_eq!(pgov.hard_stops.stagnation_steps, 0);
-    assert!(!pgov.hard_stops.halted);
+    pgov.evaluate_and_commit(
+        bad.clone(),
+        Some(mk_report(
+            bad.id,
+            EvalStatus::Failed,
+            None,
+            BTreeMap::from([("error".to_owned(), 0.0)]),
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pgov.hard_stops().stagnation_steps, 0);
+    assert!(!pgov.hard_stops().halted);
     // Two sub-threshold improvements trigger plateau halt.
     let b = mk_proposal(0, Some(a.id), "def p2(): return 2\n");
-    pgov.evaluate_and_commit(b.clone(), Some(mk_report(b.id, EvalStatus::Passed, Some(1.05), BTreeMap::from([("combined_score".to_owned(), 1.05)])))).await.unwrap();
-    assert_eq!(pgov.hard_stops.stagnation_steps, 1);
-    assert!(!pgov.hard_stops.halted);
+    pgov.evaluate_and_commit(
+        b.clone(),
+        Some(mk_report(
+            b.id,
+            EvalStatus::Passed,
+            Some(1.05),
+            BTreeMap::from([("combined_score".to_owned(), 1.05)]),
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pgov.hard_stops().stagnation_steps, 1);
+    assert!(!pgov.hard_stops().halted);
     let c = mk_proposal(0, Some(b.id), "def p3(): return 3\n");
-    pgov.evaluate_and_commit(c.clone(), Some(mk_report(c.id, EvalStatus::Passed, Some(1.09), BTreeMap::from([("combined_score".to_owned(), 1.09)])))).await.unwrap();
-    assert!(pgov.hard_stops.halted);
+    pgov.evaluate_and_commit(
+        c.clone(),
+        Some(mk_report(
+            c.id,
+            EvalStatus::Passed,
+            Some(1.09),
+            BTreeMap::from([("combined_score".to_owned(), 1.09)]),
+        )),
+    )
+    .await
+    .unwrap();
+    assert!(pgov.hard_stops().halted);
     assert!(
-        pgov.hard_stops
+        pgov.hard_stops()
             .halt_reason
             .as_deref()
             .unwrap()
@@ -626,7 +821,7 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
     cmd_cfg.evaluator.sandbox_mode = SandboxMode::Local;
     cmd_cfg.evaluator.command = Some("python3 -c 'import sys,json; json.load(sys.stdin); print(json.dumps({\"primary_score\":0.77,\"metrics\":{\"combined_score\":0.77}}))'".to_owned());
     let cmd_gov = Governor::init_run(cmd_cfg).await.unwrap();
-    assert!(cmd_gov.evaluator.is_some());
+    assert!(cmd_gov.evaluator().is_some());
 }
 
 #[test]
@@ -664,6 +859,13 @@ fn elite_selection_ratio_limits_three_way_exploitation_pool() {
             entrypoint_path: None,
             paradigm: None,
             search_mode: None,
+            branch_index: None,
+            acceptance: evolve_core::AcceptanceState::Pending,
+            tokens_used: None,
+            changes_description: None,
+            tpe_params: None,
+            migrated_from_island: None,
+            migration_reason: None,
             metadata: BTreeMap::new(),
             created_at: Utc::now(),
         };
@@ -698,7 +900,12 @@ struct BarrierEval {
 }
 #[async_trait]
 impl EvalPipeline for BarrierEval {
-    async fn evaluate(&self, proposal: &Proposal, _sandbox: &SandboxHandle, _tier: EvalTier) -> Result<EvalReport> {
+    async fn evaluate(
+        &self,
+        proposal: &Proposal,
+        _sandbox: &SandboxHandle,
+        _tier: EvalTier,
+    ) -> Result<EvalReport> {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(cur, Ordering::SeqCst);
         let _ = tokio::time::timeout(Duration::from_secs(2), self.barrier.wait()).await;
@@ -733,12 +940,22 @@ async fn engine_handle_evaluates_concurrently_without_holding_lock() {
 
     let h1 = handle.clone();
     let h2 = handle.clone();
-    let t1 = tokio::spawn(async move { h1.evaluate_and_commit(mk_proposal(0, None, "def x(): return 1\n"), None).await });
-    let t2 = tokio::spawn(async move { h2.evaluate_and_commit(mk_proposal(0, None, "def y(): return 2\n"), None).await });
+    let t1 = tokio::spawn(async move {
+        h1.evaluate_and_commit(mk_proposal(0, None, "def x(): return 1\n"), None)
+            .await
+    });
+    let t2 = tokio::spawn(async move {
+        h2.evaluate_and_commit(mk_proposal(0, None, "def y(): return 2\n"), None)
+            .await
+    });
     let (r1, r2) = tokio::join!(t1, t2);
     assert!(r1.unwrap().is_ok());
     assert!(r2.unwrap().is_ok());
-    assert_eq!(max_active.load(Ordering::SeqCst), 2, "both evals must overlap concurrently");
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        2,
+        "both evals must overlap concurrently"
+    );
 
     let out_dir = tmp.0.join("best-export");
     handle.export_best_files(&out_dir).await.unwrap();
@@ -750,7 +967,12 @@ async fn engine_handle_evaluates_concurrently_without_holding_lock() {
 fn map_elites_builtin_size_dimensions_and_pick_inspirations_fallback() {
     let db = DatabaseConfig {
         num_islands: 2,
-        feature_dimensions: vec!["code_bytes".to_owned(), "code_kb".to_owned(), "main_kb".to_owned(), "file_count".to_owned()],
+        feature_dimensions: vec![
+            "code_bytes".to_owned(),
+            "code_kb".to_owned(),
+            "main_kb".to_owned(),
+            "file_count".to_owned(),
+        ],
         archive_size: 16,
         population_size: 50,
         ..DatabaseConfig::default()
@@ -785,6 +1007,13 @@ fn map_elites_builtin_size_dimensions_and_pick_inspirations_fallback() {
         entrypoint_path: Some("main.py".to_owned()),
         paradigm: None,
         search_mode: None,
+        branch_index: None,
+        acceptance: evolve_core::AcceptanceState::Pending,
+        tokens_used: None,
+        changes_description: None,
+        tpe_params: None,
+        migrated_from_island: None,
+        migration_reason: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     };
@@ -819,6 +1048,13 @@ fn map_elites_builtin_size_dimensions_and_pick_inspirations_fallback() {
         entrypoint_path: None,
         paradigm: None,
         search_mode: None,
+        branch_index: None,
+        acceptance: evolve_core::AcceptanceState::Pending,
+        tokens_used: None,
+        changes_description: None,
+        tpe_params: None,
+        migrated_from_island: None,
+        migration_reason: None,
         metadata: BTreeMap::new(),
         created_at: Utc::now(),
     };
@@ -826,15 +1062,24 @@ fn map_elites_builtin_size_dimensions_and_pick_inspirations_fallback() {
     arch.admit(p1).unwrap();
 
     let mut sel = UnifiedParentSelector::new(
-        ParentStrategyKind::ThreeWayRatio { exploration_ratio: 0.0, exploitation_ratio: 1.0 },
+        ParentStrategyKind::ThreeWayRatio {
+            exploration_ratio: 0.0,
+            exploitation_ratio: 1.0,
+        },
         db.feature_dimensions.clone(),
         VariationOpKind::Diff,
         2,
         13,
     );
-    let plan = sel.select(&arch, IslandId::new(1), &AdaptiveSignal::default()).unwrap();
+    let plan = sel
+        .select(&arch, IslandId::new(1), &AdaptiveSignal::default())
+        .unwrap();
     assert_eq!(plan.parent_id, Some(p1_id));
-    assert_eq!(plan.inspirations, vec![p0_id], "expected Global fallback inspiration deduplicated against parent");
+    assert_eq!(
+        plan.inspirations,
+        vec![p0_id],
+        "expected Global fallback inspiration deduplicated against parent"
+    );
 }
 
 #[tokio::test]
@@ -877,43 +1122,92 @@ async fn sqlite_legacy_migration_non_accepted_query_payload_and_export_multifile
     p_win.entrypoint_path = Some("main.py".to_owned());
     p_win.paradigm = Some("divide_and_conquer".to_owned());
     p_win.search_mode = Some(SearchMode::StructuralRefactor);
-    let mut r_win = mk_report(p_win.id, EvalStatus::Passed, Some(5.0), BTreeMap::from([("combined_score".to_owned(), 5.0)]));
-    r_win.measurements.phase_breakdown_ms = BTreeMap::from([("solve_ms".to_owned(), 80.0), ("compile_load_ms".to_owned(), 20.0)]);
+    let mut r_win = mk_report(
+        p_win.id,
+        EvalStatus::Passed,
+        Some(5.0),
+        BTreeMap::from([("combined_score".to_owned(), 5.0)]),
+    );
+    r_win.measurements.phase_breakdown_ms = BTreeMap::from([
+        ("solve_ms".to_owned(), 80.0),
+        ("compile_load_ms".to_owned(), 20.0),
+    ]);
     r_win.measurements.compile_tax_ms = Some(20.0);
-    let win_res = handle.evaluate_and_commit(p_win.clone(), Some(r_win)).await.unwrap();
-    assert!(matches!(win_res.pre_gate, PreGateVerdict::Pass), "max_code_length=0 must allow >20KB payload");
+    let win_res = handle
+        .evaluate_and_commit(p_win.clone(), Some(r_win))
+        .await
+        .unwrap();
+    assert!(
+        matches!(win_res.pre_gate, PreGateVerdict::Pass),
+        "max_code_length=0 must allow >20KB payload"
+    );
 
     // Gate-rejected passing candidate (score < best) must appear under include_non_accepted.
     let p_worse = mk_proposal(0, Some(p_win.id), "def worse(): return 0\n");
-    let r_worse = mk_report(p_worse.id, EvalStatus::Passed, Some(1.0), BTreeMap::from([("combined_score".to_owned(), 1.0)]));
-    let _ = handle.evaluate_and_commit(p_worse.clone(), Some(r_worse)).await.unwrap();
+    let r_worse = mk_report(
+        p_worse.id,
+        EvalStatus::Passed,
+        Some(1.0),
+        BTreeMap::from([("combined_score".to_owned(), 1.0)]),
+    );
+    let _ = handle
+        .evaluate_and_commit(p_worse.clone(), Some(r_worse))
+        .await
+        .unwrap();
 
     // Failed candidate recorded most recently.
     let p_fail = mk_proposal(0, Some(p_win.id), "def fail(): raise ValueError()\n");
-    let r_fail = mk_report(p_fail.id, EvalStatus::Failed, None, BTreeMap::from([("error".to_owned(), 0.0)]));
-    let _ = handle.evaluate_and_commit(p_fail.clone(), Some(r_fail)).await.unwrap();
+    let r_fail = mk_report(
+        p_fail.id,
+        EvalStatus::Failed,
+        None,
+        BTreeMap::from([("error".to_owned(), 0.0)]),
+    );
+    let _ = handle
+        .evaluate_and_commit(p_fail.clone(), Some(r_fail))
+        .await
+        .unwrap();
 
     let non_acc = handle
         .search_archive(CandidateQuery {
-            include_non_accepted: true,
+            acceptance: evolve_core::storage::CandidateAcceptanceFilter::NonAcceptedOnly,
             order_by_recent: true,
             limit: 10,
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(non_acc.len(), 2, "expected gate-rejected and failed candidates");
-    assert_eq!(non_acc[0].id, p_fail.id, "order_by_recent must place newest candidate first");
+    assert_eq!(
+        non_acc.len(),
+        2,
+        "expected gate-rejected and failed candidates"
+    );
+    assert_eq!(
+        non_acc[0].id, p_fail.id,
+        "order_by_recent must place newest candidate first"
+    );
     assert_eq!(non_acc[1].id, p_worse.id);
 
-    // Reload from disk and verify full v0.2 payload (externalized blob + metadata + breakdown) survives.
-    let reopened = EngineHandle::open_run(&cfg.state_dir, handle.run_id().clone()).await.unwrap();
-    let loaded = reopened.inspect_program(p_win.id).await.unwrap().expect("loaded program");
-    assert_eq!(loaded.candidate_files.get("pkg/helper.py"), Some(&big_helper));
+    // Reload from disk and verify full multi-file payload (externalized blob + metadata + breakdown) survives.
+    let reopened = EngineHandle::open_run(&cfg.state_dir, handle.run_id().clone())
+        .await
+        .unwrap();
+    let loaded = reopened
+        .inspect_program(p_win.id)
+        .await
+        .unwrap()
+        .expect("loaded program");
+    assert_eq!(
+        loaded.candidate_files.get("pkg/helper.py"),
+        Some(&big_helper)
+    );
     assert_eq!(loaded.entrypoint_path.as_deref(), Some("main.py"));
     assert_eq!(loaded.paradigm.as_deref(), Some("divide_and_conquer"));
     assert_eq!(loaded.search_mode, Some(SearchMode::StructuralRefactor));
-    assert_eq!(loaded.eval_report.unwrap().measurements.compile_tax_ms, Some(20.0));
+    assert_eq!(
+        loaded.eval_report.unwrap().measurements.compile_tax_ms,
+        Some(20.0)
+    );
     assert!(loaded.metrics["code_bytes"] > EXTERNALIZE_THRESHOLD_BYTES as f64);
     assert_eq!(loaded.metrics["file_count"], 2.0);
 
@@ -946,12 +1240,12 @@ async fn sqlite_legacy_migration_non_accepted_query_payload_and_export_multifile
 }
 
 #[tokio::test]
-async fn governor_v2_engine_handle_methods_tpe_mcts_and_handoff_brief() {
+async fn governor_engine_handle_methods_tpe_mcts_and_handoff_brief() {
     use evolve_core::governor::MAX_HANDOFF_BRIEF_BYTES;
     use evolve_core::model::{ParadigmAttempt, ParadigmStatus, SearchMode};
     use evolve_core::tuner::TunerAlgorithm;
 
-    let tmp = TempDir::new("v2-handle");
+    let tmp = TempDir::new("engine-handle");
     let cfg = EvolutionConfig {
         preset: Preset::MctsAhd,
         workspace_dir: tmp.0.clone(),
@@ -964,34 +1258,73 @@ async fn governor_v2_engine_handle_methods_tpe_mcts_and_handoff_brief() {
     handle.set_pivot_cadence(4).await;
     handle.set_max_code_length(0).await;
 
-    let ticket = handle.next_task_for_island(Some(IslandId::new(0))).await.unwrap();
+    let ticket = handle
+        .next_task_for_island(Some(IslandId::new(0)))
+        .await
+        .unwrap();
     assert_eq!(ticket.island_id, IslandId::new(0));
     assert_eq!(ticket.search_mode_directive.mode, SearchMode::Diagnose);
 
     // Record phase breakdown externally and verify Diagnose clears to StructuralRefactor.
     handle
         .record_phase_breakdown(
-            BTreeMap::from([("compile_load_ms".to_owned(), 30.0), ("solve_ms".to_owned(), 70.0)]),
+            BTreeMap::from([
+                ("compile_load_ms".to_owned(), 30.0),
+                ("solve_ms".to_owned(), 70.0),
+            ]),
             Some(30.0),
         )
         .await
         .unwrap();
-    let ticket2 = handle.next_task_for_island(Some(IslandId::new(0))).await.unwrap();
-    assert_eq!(ticket2.search_mode_directive.mode, SearchMode::StructuralRefactor);
-    assert_eq!(ticket2.search_mode_directive.target_bottleneck.as_deref(), Some("solve_ms"));
+    let ticket2 = handle
+        .next_task_for_island(Some(IslandId::new(0)))
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket2.search_mode_directive.mode,
+        SearchMode::StructuralRefactor
+    );
+    assert_eq!(
+        ticket2.search_mode_directive.target_bottleneck.as_deref(),
+        Some("solve_ms")
+    );
     assert!((ticket2.compile_tax_pct.unwrap() - 30.0).abs() < 1e-9);
 
     // Auto TPE tell via metadata["tpe_trial_id"] + manual tell_tpe_trial.
     let src = "K = 1.0 # EVOLVE-PARAM(k, low=0.0, high=10.0, type=float)\n";
-    let (trial, _) = handle.tpe_suggest(Some(src), None, TunerAlgorithm::MultivariateTpe).await.unwrap();
+    let (trial, _) = handle
+        .tpe_suggest(Some(src), None, TunerAlgorithm::MultivariateTpe)
+        .await
+        .unwrap();
     let mut p = mk_proposal(0, None, "K = 2.0\n");
-    p.metadata.insert("tpe_trial_id".to_owned(), serde_json::json!(trial.trial_id.to_string()));
-    p.metadata.insert("mcts_node_id".to_owned(), serde_json::json!("0"));
-    let r = mk_report(p.id, EvalStatus::Passed, Some(4.25), BTreeMap::from([("combined_score".to_owned(), 4.25)]));
+    p.metadata.insert(
+        "tpe_trial_id".to_owned(),
+        serde_json::json!(trial.trial_id.to_string()),
+    );
+    p.metadata
+        .insert("mcts_node_id".to_owned(), serde_json::json!("0"));
+    let r = mk_report(
+        p.id,
+        EvalStatus::Passed,
+        Some(4.25),
+        BTreeMap::from([("combined_score".to_owned(), 4.25)]),
+    );
     let _ = handle.evaluate_and_commit(p, Some(r)).await.unwrap();
     let trials = handle.list_tpe_trials().await.unwrap();
-    assert_eq!(trials.iter().find(|t| t.trial_id == trial.trial_id).unwrap().score, Some(4.25));
-    assert!(handle.tell_tpe_trial(&trial.trial_id.to_string(), 9.0).await.unwrap());
+    assert_eq!(
+        trials
+            .iter()
+            .find(|t| t.trial_id == trial.trial_id)
+            .unwrap()
+            .score,
+        Some(4.25)
+    );
+    assert!(
+        handle
+            .tell_tpe_trial(&trial.trial_id.to_string(), 9.0)
+            .await
+            .unwrap()
+    );
     assert!(!handle.tell_tpe_trial("999999", 1.0).await.unwrap());
 
     // Dead-end ledger + brief <= 2560 bytes with Amdahl + Dead-End + SearchMode sections.

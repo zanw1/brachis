@@ -1,6 +1,6 @@
 //! Git worktree DAG workspace store implementing [`WorkspaceStore`] via `git` CLI.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -11,7 +11,7 @@ use similar::TextDiff;
 
 use crate::error::{EvolveError, Result};
 use crate::model::{
-    CandidateId, CommitMeta, DiffReport, GitOid, Proposal, SandboxHandle, ScopePolicy,
+    CandidateId, CommitMeta, DiffReport, GitOid, Proposal, RunId, SandboxHandle, ScopePolicy,
 };
 use crate::storage::blobs::sanitize_segment;
 use crate::traits::{GitOidRef, WorkspaceStore};
@@ -32,6 +32,7 @@ pub struct GitWorktreeConfig {
 
 impl GitWorktreeConfig {
     /// Creates a config rooted at `repo_dir` storing worktrees under `<state_dir>/worktrees`.
+    #[must_use]
     pub fn new(repo_dir: impl Into<PathBuf>, state_dir: impl AsRef<Path>) -> Self {
         Self {
             repo_dir: repo_dir.into(),
@@ -49,18 +50,36 @@ pub struct GitWorktreeStore {
 }
 
 impl GitWorktreeStore {
-    pub fn new(config: GitWorktreeConfig) -> Self { Self { config } }
-    pub fn repo_dir(&self) -> &Path { &self.config.repo_dir }
-    pub fn worktrees_dir(&self) -> &Path { &self.config.worktrees_dir }
+    /// Creates a new [`GitWorktreeStore`] from the given workspace configuration.
+    #[must_use]
+    pub fn new(config: GitWorktreeConfig) -> Self {
+        Self { config }
+    }
+    /// Returns the root path of the source git repository.
+    #[must_use]
+    pub fn repo_dir(&self) -> &Path {
+        &self.config.repo_dir
+    }
+    /// Returns the directory under which isolated candidate worktrees are created.
+    #[must_use]
+    pub fn worktrees_dir(&self) -> &Path {
+        &self.config.worktrees_dir
+    }
 
     /// Resolves `HEAD` to its full commit SHA.
     pub fn head_oid(&self) -> Result<GitOid> {
-        Ok(GitOid::new(self.git(&self.config.repo_dir, &["rev-parse", "--verify", "HEAD"])?.trim()))
+        Ok(GitOid::new(
+            self.git(&self.config.repo_dir, &["rev-parse", "--verify", "HEAD"])?
+                .trim(),
+        ))
     }
 
     /// Returns the commit currently pointed to by `refs/evo/accepted`, if initialized.
     pub fn accepted_oid(&self) -> Result<Option<GitOid>> {
-        let (code, out, _) = self.git_raw(&self.config.repo_dir, &["rev-parse", "--verify", ACCEPTED_REF])?;
+        let (code, out, _) = self.git_raw(
+            &self.config.repo_dir,
+            &["rev-parse", "--verify", ACCEPTED_REF],
+        )?;
         Ok((code == 0).then(|| GitOid::new(out.trim())))
     }
 
@@ -70,12 +89,138 @@ impl GitWorktreeStore {
             return Ok(oid);
         }
         let head = self.head_oid()?;
-        self.git(&self.config.repo_dir, &["update-ref", ACCEPTED_REF, head.as_str()])?;
+        self.git(
+            &self.config.repo_dir,
+            &["update-ref", ACCEPTED_REF, head.as_str()],
+        )?;
         Ok(head)
     }
 
+    /// Computes the physical per-branch worktree directory `<state_dir>/runs/<run_id>/branches/b<idx>`.
+    #[must_use]
+    pub fn branch_worktree_path(&self, run_id: &RunId, branch_index: usize) -> PathBuf {
+        let state_root = self
+            .config
+            .worktrees_dir
+            .parent()
+            .unwrap_or(&self.config.worktrees_dir);
+        state_root
+            .join("runs")
+            .join(sanitize_segment(run_id.as_str()))
+            .join("branches")
+            .join(format!("b{branch_index}"))
+    }
+
+    /// Checks out or refreshes a persistent physical per-branch git worktree at
+    /// `<state_dir>/runs/<run_id>/branches/b<branch_index>`.
+    pub fn checkout_branch_worktree(
+        &self,
+        run_id: &RunId,
+        branch_index: usize,
+        base_oid: &GitOidRef,
+        reset_to_base: bool,
+    ) -> Result<SandboxHandle> {
+        let wt_path = self.branch_worktree_path(run_id, branch_index);
+        if let Some(parent) = wt_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+        }
+        let base = match base_oid {
+            GitOidRef::Head => self.head_oid()?,
+            GitOidRef::Oid(oid) => oid.clone(),
+        };
+        let branch_name = format!("evo/{}/b{branch_index}", sanitize_segment(run_id.as_str()));
+        if wt_path.join(".git").exists() {
+            if reset_to_base {
+                self.git(&wt_path, &["checkout", "--detach", base.as_str()])?;
+                self.git(&wt_path, &["reset", "--hard", base.as_str()])?;
+                self.git(&wt_path, &["clean", "-fd"])?;
+            }
+        } else {
+            if wt_path.exists()
+                && let Err(err) = self.discard_worktree_path(&wt_path)
+            {
+                tracing::warn!(path = %wt_path.display(), error = %err, "cleaning stale branch directory");
+            }
+            let wt_str = wt_path.to_string_lossy();
+            self.git(
+                &self.config.repo_dir,
+                &["worktree", "add", "--detach", &wt_str, base.as_str()],
+            )?;
+        }
+        Ok(SandboxHandle {
+            id: format!(
+                "branch-{}-b{branch_index}",
+                sanitize_segment(run_id.as_str())
+            ),
+            worktree_path: wt_path,
+            branch: Some(branch_name),
+            base_oid: base,
+            created_at: Utc::now(),
+        })
+    }
+
+    /// Writes candidate file contents into a checked-out branch worktree directory.
+    pub fn sync_files_into_worktree(
+        &self,
+        wt_path: &Path,
+        candidate_files: &BTreeMap<String, String>,
+        fallback_code: Option<&str>,
+        target_file: Option<&Path>,
+    ) -> Result<()> {
+        if !candidate_files.is_empty() {
+            for (rel_str, content) in candidate_files {
+                let rel = Path::new(rel_str);
+                if rel_str.is_empty()
+                    || rel.is_absolute()
+                    || rel.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(EvolveError::Validation(format!(
+                        "candidate_file escapes branch worktree: {rel_str}"
+                    )));
+                }
+                let dest = wt_path.join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+                }
+                fs::write(&dest, content).map_err(|e| EvolveError::io_path(&dest, e))?;
+            }
+        } else if let (Some(code), Some(rel)) = (
+            fallback_code,
+            target_file.or(self.config.target_file.as_deref()),
+        ) {
+            if rel.is_absolute()
+                || rel.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(EvolveError::Validation(format!(
+                    "target_file escapes branch worktree: {}",
+                    rel.display()
+                )));
+            }
+            let dest = wt_path.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+            }
+            fs::write(&dest, code).map_err(|e| EvolveError::io_path(&dest, e))?;
+        }
+        Ok(())
+    }
+
     /// Creates an isolated detached git worktree rooted at `base_oid`.
-    pub fn create_worktree(&self, candidate_id: CandidateId, base_oid: &GitOidRef) -> Result<SandboxHandle> {
+    pub fn create_worktree(
+        &self,
+        candidate_id: CandidateId,
+        base_oid: &GitOidRef,
+    ) -> Result<SandboxHandle> {
         fs::create_dir_all(&self.config.worktrees_dir)
             .map_err(|e| EvolveError::io_path(&self.config.worktrees_dir, e))?;
         let base = match base_oid {
@@ -84,24 +229,47 @@ impl GitWorktreeStore {
         };
         let handle_id = format!("{candidate_id}-{}", uuid::Uuid::now_v7().simple());
         let wt_path = self.config.worktrees_dir.join(sanitize_segment(&handle_id));
-        if wt_path.exists() {
-            let _ = self.discard_worktree_path(&wt_path);
+        if wt_path.exists()
+            && let Err(err) = self.discard_worktree_path(&wt_path)
+        {
+            tracing::warn!(path = %wt_path.display(), error = %err, "failed removing stale worktree before recreate");
         }
         let wt_str = wt_path.to_string_lossy();
-        self.git(&self.config.repo_dir, &["worktree", "add", "--detach", &wt_str, base.as_str()])?;
-        Ok(SandboxHandle { id: handle_id, worktree_path: wt_path, branch: None, base_oid: base, created_at: Utc::now() })
+        self.git(
+            &self.config.repo_dir,
+            &["worktree", "add", "--detach", &wt_str, base.as_str()],
+        )?;
+        Ok(SandboxHandle {
+            id: handle_id,
+            worktree_path: wt_path,
+            branch: None,
+            base_oid: base,
+            created_at: Utc::now(),
+        })
     }
 
     /// Checks changed files inside `worktree_path` against `policy` and returns a [`DiffReport`].
-    pub fn verify_scope(&self, worktree_path: &Path, base_oid: &GitOid, policy: &ScopePolicy) -> Result<DiffReport> {
+    pub fn verify_scope(
+        &self,
+        worktree_path: &Path,
+        base_oid: &GitOid,
+        policy: &ScopePolicy,
+    ) -> Result<DiffReport> {
         let changed = self.changed_files_in_worktree(worktree_path, base_oid)?;
         let outside = check_scope_violations(&changed, policy, self.config.strict_empty_scope);
-        let (mut unified_diff, mut added_lines, mut removed_lines) = (String::new(), 0usize, 0usize);
+        let (mut unified_diff, mut added_lines, mut removed_lines) =
+            (String::new(), 0usize, 0usize);
 
         for rel in &changed {
-            let old_text = self.show_file_at_commit(worktree_path, base_oid, rel).unwrap_or_default();
+            let old_text = self
+                .show_file_at_commit(worktree_path, base_oid, rel)
+                .unwrap_or_default();
             let new_path = worktree_path.join(rel);
-            let new_text = if new_path.is_file() { fs::read_to_string(&new_path).unwrap_or_default() } else { String::new() };
+            let new_text = if new_path.is_file() {
+                fs::read_to_string(&new_path).unwrap_or_default()
+            } else {
+                String::new()
+            };
             let diff = TextDiff::from_lines(&old_text, &new_text);
             for ch in diff.iter_all_changes() {
                 match ch.tag() {
@@ -110,10 +278,23 @@ impl GitWorktreeStore {
                     similar::ChangeTag::Equal => {}
                 }
             }
-            unified_diff.push_str(&diff.unified_diff().context_radius(3).header(&format!("a/{rel}"), &format!("b/{rel}")).to_string());
+            unified_diff.push_str(
+                &diff
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{rel}"), &format!("b/{rel}"))
+                    .to_string(),
+            );
         }
 
-        Ok(DiffReport { added_lines, removed_lines, changed_files: changed, unified_diff, outside_scope_paths: outside, blocks_intact: true })
+        Ok(DiffReport {
+            added_lines,
+            removed_lines,
+            changed_files: changed,
+            unified_diff,
+            outside_scope_paths: outside,
+            blocks_intact: true,
+        })
     }
 
     /// Commits changes in `handle.worktree_path` and stores a DAG ref at `refs/evo/candidates/<id>`.
@@ -137,23 +318,60 @@ impl GitWorktreeStore {
             }
             self.git(
                 &handle.worktree_path,
-                &["-c", "user.name=evolve-rs", "-c", "user.email=evolve-rs@local", "commit", "--no-verify", "-m", &msg],
+                &[
+                    "-c",
+                    "user.name=evolve-rs",
+                    "-c",
+                    "user.email=evolve-rs@local",
+                    "commit",
+                    "--no-verify",
+                    "-m",
+                    &msg,
+                ],
             )?;
         }
-        let oid = GitOid::new(self.git(&handle.worktree_path, &["rev-parse", "--verify", "HEAD"])?.trim());
+        let oid = GitOid::new(
+            self.git(&handle.worktree_path, &["rev-parse", "--verify", "HEAD"])?
+                .trim(),
+        );
         if let Some(cid) = meta.candidate_id {
             let ref_name = format!("{CANDIDATE_REF_PREFIX}{cid}");
-            self.git(&self.config.repo_dir, &["update-ref", &ref_name, oid.as_str()])?;
+            self.git(
+                &self.config.repo_dir,
+                &["update-ref", &ref_name, oid.as_str()],
+            )?;
         }
         Ok(oid)
     }
 
     /// Strict ratchet promoting `refs/evo/accepted` to `candidate_oid` (CAS when `expected_prev` is `Some`).
-    pub fn promote_accepted(&self, candidate_oid: &GitOid, expected_prev: Option<&GitOid>) -> Result<GitOid> {
-        self.git(&self.config.repo_dir, &["cat-file", "-e", &format!("{}^{{commit}}", candidate_oid.as_str())])?;
+    pub fn promote_accepted(
+        &self,
+        candidate_oid: &GitOid,
+        expected_prev: Option<&GitOid>,
+    ) -> Result<GitOid> {
+        self.git(
+            &self.config.repo_dir,
+            &[
+                "cat-file",
+                "-e",
+                &format!("{}^{{commit}}", candidate_oid.as_str()),
+            ],
+        )?;
         match expected_prev {
-            Some(prev) => self.git(&self.config.repo_dir, &["update-ref", ACCEPTED_REF, candidate_oid.as_str(), prev.as_str()])?,
-            None => self.git(&self.config.repo_dir, &["update-ref", ACCEPTED_REF, candidate_oid.as_str()])?,
+            Some(prev) => self.git(
+                &self.config.repo_dir,
+                &[
+                    "update-ref",
+                    ACCEPTED_REF,
+                    candidate_oid.as_str(),
+                    prev.as_str(),
+                ],
+            )?,
+            None => self.git(
+                &self.config.repo_dir,
+                &["update-ref", ACCEPTED_REF, candidate_oid.as_str()],
+            )?,
         };
         Ok(candidate_oid.clone())
     }
@@ -166,12 +384,22 @@ impl GitWorktreeStore {
     fn discard_worktree_path(&self, wt_path: &Path) -> Result<()> {
         if wt_path.exists() {
             let wt_str = wt_path.to_string_lossy();
-            let (code, _, stderr) = self.git_raw(&self.config.repo_dir, &["worktree", "remove", "--force", &wt_str])?;
+            let (code, _, stderr) = self.git_raw(
+                &self.config.repo_dir,
+                &["worktree", "remove", "--force", &wt_str],
+            )?;
             if code != 0 {
-                let _ = fs::remove_dir_all(wt_path);
-                let _ = self.git_raw(&self.config.repo_dir, &["worktree", "prune"]);
+                if let Err(err) = fs::remove_dir_all(wt_path) {
+                    tracing::warn!(path = %wt_path.display(), error = %err, "fallback remove_dir_all failed");
+                }
+                if let Err(err) = self.git_raw(&self.config.repo_dir, &["worktree", "prune"]) {
+                    tracing::warn!(error = %err, "git worktree prune failed after fallback cleanup");
+                }
                 if wt_path.exists() {
-                    return Err(EvolveError::Git(format!("failed to remove worktree {}: {stderr}", wt_path.display())));
+                    return Err(EvolveError::Git(format!(
+                        "failed to remove worktree {}: {stderr}",
+                        wt_path.display()
+                    )));
                 }
             }
         }
@@ -189,9 +417,15 @@ impl GitWorktreeStore {
             .collect();
         let mut removed = 0usize;
         if self.config.worktrees_dir.is_dir() {
-            for entry in fs::read_dir(&self.config.worktrees_dir).map_err(|e| EvolveError::io_path(&self.config.worktrees_dir, e))? {
-                let path = entry.map_err(|e| EvolveError::io_path(&self.config.worktrees_dir, e))?.path();
-                if path.is_dir() && !active.contains(&fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+            for entry in fs::read_dir(&self.config.worktrees_dir)
+                .map_err(|e| EvolveError::io_path(&self.config.worktrees_dir, e))?
+            {
+                let path = entry
+                    .map_err(|e| EvolveError::io_path(&self.config.worktrees_dir, e))?
+                    .path();
+                if path.is_dir()
+                    && !active.contains(&fs::canonicalize(&path).unwrap_or_else(|_| path.clone()))
+                {
                     fs::remove_dir_all(&path).map_err(|e| EvolveError::io_path(&path, e))?;
                     removed += 1;
                 }
@@ -200,35 +434,54 @@ impl GitWorktreeStore {
         Ok(removed)
     }
 
-    /// Returns a unified diff between two commit OIDs.
-    pub fn diff_between(&self, from: &GitOid, to: &GitOid) -> Result<String> {
-        self.git(&self.config.repo_dir, &["diff", "--no-ext-diff", from.as_str(), to.as_str()])
-    }
-
     /// Lists all `refs/evo/candidates/*` entries as `(candidate_id_str, oid)`.
     pub fn list_candidate_refs(&self) -> Result<Vec<(String, GitOid)>> {
-        let out = self.git(&self.config.repo_dir, &["for-each-ref", "--format=%(refname) %(objectname)", CANDIDATE_REF_PREFIX])?;
+        let out = self.git(
+            &self.config.repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                CANDIDATE_REF_PREFIX,
+            ],
+        )?;
         Ok(out
             .lines()
             .filter_map(|l| l.split_once(' '))
-            .map(|(name, oid)| (name.strip_prefix(CANDIDATE_REF_PREFIX).unwrap_or(name).to_owned(), GitOid::new(oid)))
+            .map(|(name, oid)| {
+                (
+                    name.strip_prefix(CANDIDATE_REF_PREFIX)
+                        .unwrap_or(name)
+                        .to_owned(),
+                    GitOid::new(oid),
+                )
+            })
             .collect())
     }
 
-    fn resolve_target_file(&self, worktree_path: &Path, proposal: &Proposal) -> Result<Option<PathBuf>> {
+    fn resolve_target_file(
+        &self,
+        worktree_path: &Path,
+        proposal: &Proposal,
+    ) -> Result<Option<PathBuf>> {
         let Some(rel) = proposal
-            .metadata
-            .get("target_file")
-            .and_then(|v| v.as_str())
+            .effective_target_file()
             .map(PathBuf::from)
             .or_else(|| self.config.target_file.clone())
         else {
             return Ok(None);
         };
         if rel.is_absolute()
-            || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
         {
-            return Err(EvolveError::Validation(format!("target_file escapes worktree: {}", rel.display())));
+            return Err(EvolveError::Validation(format!(
+                "target_file escapes worktree: {}",
+                rel.display()
+            )));
         }
         let dest = worktree_path.join(&rel);
         if let Some(parent) = dest.parent() {
@@ -237,9 +490,16 @@ impl GitWorktreeStore {
         Ok(Some(dest))
     }
 
-    fn changed_files_in_worktree(&self, worktree_path: &Path, base_oid: &GitOid) -> Result<Vec<String>> {
+    fn changed_files_in_worktree(
+        &self,
+        worktree_path: &Path,
+        base_oid: &GitOid,
+    ) -> Result<Vec<String>> {
         let mut files = BTreeSet::new();
-        for line in self.git(worktree_path, &["diff", "--name-only", base_oid.as_str()])?.lines() {
+        for line in self
+            .git(worktree_path, &["diff", "--name-only", base_oid.as_str()])?
+            .lines()
+        {
             let t = line.trim();
             if !t.is_empty() {
                 files.insert(normalize_rel(t));
@@ -260,15 +520,29 @@ impl GitWorktreeStore {
         Ok(files.into_iter().collect())
     }
 
-    fn show_file_at_commit(&self, worktree_path: &Path, oid: &GitOid, rel_path: &str) -> Option<String> {
-        let (code, stdout, _) = self.git_raw(worktree_path, &["show", &format!("{}:{rel_path}", oid.as_str())]).ok()?;
+    fn show_file_at_commit(
+        &self,
+        worktree_path: &Path,
+        oid: &GitOid,
+        rel_path: &str,
+    ) -> Option<String> {
+        let (code, stdout, _) = self
+            .git_raw(
+                worktree_path,
+                &["show", &format!("{}:{rel_path}", oid.as_str())],
+            )
+            .ok()?;
         (code == 0).then_some(stdout)
     }
 
     fn git(&self, cwd: &Path, args: &[&str]) -> Result<String> {
         let (code, stdout, stderr) = self.git_raw(cwd, args)?;
         if code != 0 {
-            return Err(EvolveError::Git(format!("git {} failed (exit {code}): {}", args.join(" "), stderr.trim())));
+            return Err(EvolveError::Git(format!(
+                "git {} failed (exit {code}): {}",
+                args.join(" "),
+                stderr.trim()
+            )));
         }
         Ok(stdout)
     }
@@ -290,9 +564,16 @@ impl GitWorktreeStore {
 }
 
 /// Checks changed relative paths against [`ScopePolicy`], returning every violating path.
-pub fn check_scope_violations(changed_files: &[String], policy: &ScopePolicy, strict_empty_scope: bool) -> Vec<String> {
+pub fn check_scope_violations(
+    changed_files: &[String],
+    policy: &ScopePolicy,
+    strict_empty_scope: bool,
+) -> Vec<String> {
     let norm_list = |xs: &[String]| -> Vec<String> {
-        xs.iter().map(|s| normalize_rel(s)).filter(|s| !s.is_empty()).collect()
+        xs.iter()
+            .map(|s| normalize_rel(s))
+            .filter(|s| !s.is_empty())
+            .collect()
     };
     let allowed = norm_list(&policy.allowed_paths);
     let forbidden = norm_list(&policy.forbidden_paths);
@@ -307,7 +588,11 @@ pub fn check_scope_violations(changed_files: &[String], policy: &ScopePolicy, st
             let invalid = norm.starts_with('/')
                 || norm.split('/').any(|seg| seg == "..")
                 || matches_any(&norm, &forbidden)
-                || if allowed.is_empty() { strict_empty_scope } else { !matches_any(&norm, &allowed) };
+                || if allowed.is_empty() {
+                    strict_empty_scope
+                } else {
+                    !matches_any(&norm, &allowed)
+                };
             invalid.then_some(norm)
         })
         .collect()
@@ -324,7 +609,9 @@ fn normalize_rel(path: &str) -> String {
 fn matches_any(file_path: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|entry| {
         if let Some(prefix) = entry.strip_suffix('/') {
-            !prefix.is_empty() && file_path.starts_with(prefix) && file_path.as_bytes().get(prefix.len()) == Some(&b'/')
+            !prefix.is_empty()
+                && file_path.starts_with(prefix)
+                && file_path.as_bytes().get(prefix.len()) == Some(&b'/')
         } else {
             file_path == entry
         }
@@ -343,13 +630,30 @@ where
 
 #[async_trait]
 impl WorkspaceStore for GitWorktreeStore {
-    async fn create_sandbox(&self, candidate_id: CandidateId, base_oid: &GitOidRef) -> Result<SandboxHandle> {
+    async fn create_sandbox(
+        &self,
+        candidate_id: CandidateId,
+        base_oid: &GitOidRef,
+    ) -> Result<SandboxHandle> {
         let (this, base_oid) = (self.clone(), base_oid.clone());
-        run_blocking("worktree", move || this.create_worktree(candidate_id, &base_oid)).await
+        run_blocking("worktree", move || {
+            this.create_worktree(candidate_id, &base_oid)
+        })
+        .await
     }
 
-    async fn apply_and_diff(&self, handle: &SandboxHandle, proposal: &Proposal, policy: &ScopePolicy) -> Result<DiffReport> {
-        let (this, handle, proposal, policy) = (self.clone(), handle.clone(), proposal.clone(), policy.clone());
+    async fn apply_and_diff(
+        &self,
+        handle: &SandboxHandle,
+        proposal: &Proposal,
+        policy: &ScopePolicy,
+    ) -> Result<DiffReport> {
+        let (this, handle, proposal, policy) = (
+            self.clone(),
+            handle.clone(),
+            proposal.clone(),
+            policy.clone(),
+        );
         run_blocking("apply_and_diff", move || {
             if !proposal.candidate_files.is_empty() {
                 let mut rel_paths = Vec::with_capacity(proposal.candidate_files.len());
@@ -357,13 +661,21 @@ impl WorkspaceStore for GitWorktreeStore {
                     let rel = Path::new(rel_str);
                     if rel_str.is_empty()
                         || rel.is_absolute()
-                        || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+                        || rel.components().any(|c| {
+                            matches!(
+                                c,
+                                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                            )
+                        })
                     {
-                        return Err(EvolveError::Validation(format!("candidate_file escapes worktree: {rel_str}")));
+                        return Err(EvolveError::Validation(format!(
+                            "candidate_file escapes worktree: {rel_str}"
+                        )));
                     }
                     rel_paths.push(normalize_rel(rel_str));
                 }
-                let violations = check_scope_violations(&rel_paths, &policy, this.config.strict_empty_scope);
+                let violations =
+                    check_scope_violations(&rel_paths, &policy, this.config.strict_empty_scope);
                 if !violations.is_empty() {
                     return Err(EvolveError::Validation(format!(
                         "candidate_files violate ScopePolicy: {}",
@@ -377,8 +689,11 @@ impl WorkspaceStore for GitWorktreeStore {
                     }
                     fs::write(&dest, content).map_err(|e| EvolveError::io_path(&dest, e))?;
                 }
-            } else if let Some(target_path) = this.resolve_target_file(&handle.worktree_path, &proposal)? {
-                fs::write(&target_path, &proposal.proposed_code).map_err(|e| EvolveError::io_path(&target_path, e))?;
+            } else if let Some(target_path) =
+                this.resolve_target_file(&handle.worktree_path, &proposal)?
+            {
+                fs::write(&target_path, &proposal.proposed_code)
+                    .map_err(|e| EvolveError::io_path(&target_path, e))?;
             }
             this.verify_scope(&handle.worktree_path, &handle.base_oid, &policy)
         })
@@ -409,16 +724,24 @@ impl WorkspaceStore for GitWorktreeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use crate::model::{IslandId, VariationOpKind};
+    use std::collections::BTreeMap;
 
     #[tokio::test]
     async fn apply_and_diff_writes_multifile_and_blocks_traversal_and_scope() {
-        let base = std::env::temp_dir().join(format!("evolve-ws-mf-{}", uuid::Uuid::now_v7().simple()));
+        let base =
+            std::env::temp_dir().join(format!("evolve-ws-mf-{}", uuid::Uuid::now_v7().simple()));
         let repo = base.join("repo");
         fs::create_dir_all(&repo).unwrap();
         let run_git = |args: &[&str]| {
-            assert!(Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         };
         run_git(&["init", "-b", "main"]);
         run_git(&["config", "user.name", "t"]);
@@ -428,26 +751,57 @@ mod tests {
         run_git(&["commit", "-m", "init"]);
 
         let store = GitWorktreeStore::new(GitWorktreeConfig::new(&repo, base.join(".evolve")));
-        let wt = store.create_sandbox(CandidateId::new(), &GitOidRef::Head).await.unwrap();
-        let policy = ScopePolicy { allowed_paths: vec!["src/".to_owned(), "main.py".to_owned()], ..ScopePolicy::default() };
+        let wt = store
+            .create_sandbox(CandidateId::new(), &GitOidRef::Head)
+            .await
+            .unwrap();
+        let policy = ScopePolicy {
+            allowed_paths: vec!["src/".to_owned(), "main.py".to_owned()],
+            ..ScopePolicy::default()
+        };
 
         let mk_prop = |files: BTreeMap<String, String>| Proposal {
-            id: CandidateId::new(), parent_id: None, secondary_parent_ids: Vec::new(),
-            island_id: IslandId::new(0), variation_op: VariationOpKind::Diff, proposed_code: String::new(),
-            diff_patch: None, rationale: None, thought: None, model: None, cost_usd: None, latency_ms: None,
-            tpe_trial: None, candidate_files: files, entrypoint_path: Some("main.py".to_owned()),
-            paradigm: None, search_mode: None, metadata: BTreeMap::new(),
+            id: CandidateId::new(),
+            parent_id: None,
+            secondary_parent_ids: Vec::new(),
+            island_id: IslandId::new(0),
+            variation_op: VariationOpKind::Diff,
+            proposed_code: String::new(),
+            diff_patch: None,
+            rationale: None,
+            thought: None,
+            model: None,
+            cost_usd: None,
+            latency_ms: None,
+            tpe_trial: None,
+            candidate_files: files,
+            entrypoint_path: Some("main.py".to_owned()),
+            paradigm: None,
+            search_mode: None,
+            ticket_id: None,
+            branch_index: None,
+            mcts_node_id: None,
+            tpe_trial_id: None,
+            tokens_used: None,
+            require_structural_change: false,
+            metadata: BTreeMap::new(),
         };
 
         let ok_prop = mk_prop(BTreeMap::from([
             ("main.py".to_owned(), "x = 2\n".to_owned()),
             ("src/helper.py".to_owned(), "def h(): return 3\n".to_owned()),
         ]));
-        let diff = store.apply_and_diff(&wt, &ok_prop, &policy).await.expect("apply ok");
+        let diff = store
+            .apply_and_diff(&wt, &ok_prop, &policy)
+            .await
+            .expect("apply ok");
         assert!(diff.outside_scope_paths.is_empty());
         assert!(wt.worktree_path.join("src/helper.py").is_file());
 
-        let trav = mk_prop(BTreeMap::from([("../evil.py".to_owned(), "bad".to_owned())]));
+        let trav = mk_prop(BTreeMap::from([(
+            "../evil.py".to_owned(),
+            "bad".to_owned(),
+        )]));
         assert!(store.apply_and_diff(&wt, &trav, &policy).await.is_err());
 
         let oos = mk_prop(BTreeMap::from([("README.md".to_owned(), "bad".to_owned())]));

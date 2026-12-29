@@ -1,0 +1,320 @@
+//! Deterministic 8-step evolutionary governor (`Schedule -> Select -> Propose -> PreGate ->
+//! Evaluate -> AcceptGate -> Commit -> MetaHooks`) and shared [`EngineHandle`] service API
+//! used identically by `evolve-llm`, `evolve-mcp`, `evolve-ui`, and `evolve-cli`.
+
+mod acceptance;
+mod branches;
+mod commit;
+mod eval_plan;
+mod handle;
+mod handoff;
+mod pregate;
+mod presets;
+mod recovery;
+mod schedule;
+mod types;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+
+use crate::archive::CompositeArchiveIndex;
+use crate::code::{MergeTracker, NoveltyIndex};
+use crate::config::EvolutionConfig;
+use crate::dream::DreamEngine;
+use crate::error::{EvolveError, Result};
+use crate::eval::{CompositeGate, InfoClockEProcess, StatisticalPromoteGate, YardstickRegistry};
+use crate::model::{
+    CandidateId, GitOid, GlobalProgress, InsightSnapshot, IslandId, ParadigmAttempt, Program,
+    RunId, StrategyPolicy, WindowMetrics,
+};
+use crate::selection::{
+    AdaEvolveController, ParadigmScheduler, RhaiPolicySandbox, UnifiedParentSelector, WindowMonitor,
+};
+use crate::storage::actor::PersistenceHandle;
+use crate::storage::blobs::sanitize_segment;
+use crate::traits::{ArmScheduler, EvalPipeline};
+use crate::workspace::GitWorktreeStore;
+
+use self::types::WindowAccum;
+
+pub use self::eval_plan::build_default_evaluator;
+pub use self::handle::EngineHandle;
+pub use self::presets::{BanditKind, PresetProfile, preset_profile};
+pub use self::types::{
+    BranchCheckoutRequest, BranchCheckoutResult, CommitResult, FailedAttemptSummary,
+    HARD_STOP_FILENAME, HardStopState, IssuedTicket, MAX_HANDOFF_BRIEF_BYTES, TaskTicket,
+};
+
+/// Deterministic 8-step evolutionary governor unifying `core-algo` and `core-infra`.
+pub struct Governor {
+    config: EvolutionConfig,
+    run_id: RunId,
+    profile: PresetProfile,
+    persistence: PersistenceHandle,
+    workspace: Option<GitWorktreeStore>,
+    archive: CompositeArchiveIndex,
+    selector: UnifiedParentSelector,
+    scheduler: Box<dyn ArmScheduler<IslandId>>,
+    adaevolve: AdaEvolveController,
+    window_monitor: WindowMonitor,
+    yardstick: YardstickRegistry,
+    novelty_index: NoveltyIndex,
+    rhai_sandbox: RhaiPolicySandbox,
+    eprocess: Option<InfoClockEProcess>,
+    paradigm_scheduler: ParadigmScheduler,
+    merge_tracker: MergeTracker,
+    dream_engine: DreamEngine,
+    trace_history: Vec<Program>,
+    dead_ends: Vec<ParadigmAttempt>,
+    recent_failures: Vec<FailedAttemptSummary>,
+    active_tickets: BTreeMap<String, IssuedTicket>,
+    active_phase_breakdown_ms: BTreeMap<String, f64>,
+    active_compile_tax_ms: Option<f64>,
+    hard_stops: HardStopState,
+    strategy: StrategyPolicy,
+    latest_insight: Option<InsightSnapshot>,
+    progress: GlobalProgress,
+    evaluator: Option<Arc<dyn EvalPipeline>>,
+    champion_gate: StatisticalPromoteGate,
+    integrity_gate: Option<CompositeGate>,
+    null_ablation_max_delta: Option<f64>,
+    created_at: DateTime<Utc>,
+    git_accepted_oid: Option<GitOid>,
+    win: WindowAccum,
+}
+
+impl Governor {
+    // --- Encapsulated accessors (Rust API Guideline C-STRUCT-PRIVATE) ---
+
+    /// Returns the immutable run configuration.
+    #[must_use]
+    pub fn config(&self) -> &EvolutionConfig {
+        &self.config
+    }
+
+    /// Returns the run identifier.
+    #[must_use]
+    pub fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+
+    /// Returns the resolved algorithm preset profile.
+    #[must_use]
+    pub fn profile(&self) -> &PresetProfile {
+        &self.profile
+    }
+
+    /// Returns the multi-view archive index.
+    #[must_use]
+    pub fn archive(&self) -> &CompositeArchiveIndex {
+        &self.archive
+    }
+
+    /// Mutably borrows the multi-view archive index.
+    pub fn archive_mut(&mut self) -> &mut CompositeArchiveIndex {
+        &mut self.archive
+    }
+
+    /// Returns the active island arm scheduler.
+    #[must_use]
+    pub fn scheduler(&self) -> &dyn ArmScheduler<IslandId> {
+        self.scheduler.as_ref()
+    }
+
+    /// Returns the AdaEvolve adaptive controller.
+    #[must_use]
+    pub fn adaevolve(&self) -> &AdaEvolveController {
+        &self.adaevolve
+    }
+
+    /// Mutably borrows the AdaEvolve adaptive controller.
+    pub fn adaevolve_mut(&mut self) -> &mut AdaEvolveController {
+        &mut self.adaevolve
+    }
+
+    /// Returns the circuit-breaker state.
+    #[must_use]
+    pub fn hard_stops(&self) -> &HardStopState {
+        &self.hard_stops
+    }
+
+    /// Mutably borrows the circuit-breaker state.
+    pub fn hard_stops_mut(&mut self) -> &mut HardStopState {
+        &mut self.hard_stops
+    }
+
+    /// Returns the information-clock e-process state when enabled.
+    #[must_use]
+    pub fn eprocess(&self) -> Option<&InfoClockEProcess> {
+        self.eprocess.as_ref()
+    }
+
+    /// Returns the proxy-vs-full fidelity yardstick registry.
+    #[must_use]
+    pub fn yardstick(&self) -> &YardstickRegistry {
+        &self.yardstick
+    }
+
+    /// Returns the configured evaluation pipeline, if any.
+    #[must_use]
+    pub fn evaluator(&self) -> Option<&Arc<dyn EvalPipeline>> {
+        self.evaluator.as_ref()
+    }
+
+    /// Returns the Dream-RSI engine (trace pool, branch grid, direction catalog).
+    #[must_use]
+    pub fn dream_engine(&self) -> &DreamEngine {
+        &self.dream_engine
+    }
+
+    /// Mutably borrows the Dream-RSI engine.
+    pub fn dream_engine_mut(&mut self) -> &mut DreamEngine {
+        &mut self.dream_engine
+    }
+
+    /// Returns the rolling progress snapshot.
+    #[must_use]
+    pub fn progress(&self) -> &GlobalProgress {
+        &self.progress
+    }
+
+    /// Returns the active strategy policy.
+    #[must_use]
+    pub fn strategy(&self) -> &StrategyPolicy {
+        &self.strategy
+    }
+
+    /// Returns the unified parent/operator selector.
+    #[must_use]
+    pub fn selector(&self) -> &UnifiedParentSelector {
+        &self.selector
+    }
+
+    /// Returns the active paradigm/search-mode scheduler.
+    #[must_use]
+    pub fn paradigm_scheduler(&self) -> &ParadigmScheduler {
+        &self.paradigm_scheduler
+    }
+
+    /// Returns the window monitor state.
+    #[must_use]
+    pub fn window_monitor(&self) -> &WindowMonitor {
+        &self.window_monitor
+    }
+
+    /// Returns the persistent GEPA merge tracker.
+    #[must_use]
+    pub fn merge_tracker(&self) -> &MergeTracker {
+        &self.merge_tracker
+    }
+
+    /// Returns the filesystem run directory under `state_dir`.
+    #[must_use]
+    pub fn run_dir(&self) -> PathBuf {
+        self.config
+            .state_dir
+            .join("runs")
+            .join(sanitize_segment(self.run_id.as_str()))
+    }
+
+    /// Returns `true` when the sliding window monitor signals stagnation for EvoX meta-evolution.
+    #[must_use]
+    pub fn needs_strategy_evolution(&self) -> bool {
+        self.window_monitor.is_stagnating()
+    }
+
+    /// Returns `true` when AdaEvolve Level 3 signals that paradigm-level meta-guidance is needed.
+    #[must_use]
+    pub fn needs_ada_meta_guidance(&self) -> bool {
+        self.profile.enable_adaevolve && self.adaevolve.needs_meta_guidance()
+    }
+
+    /// Summarizes the current rolling evaluation window for EvoX policy evolution.
+    #[must_use]
+    pub fn current_window_metrics(&self) -> WindowMetrics {
+        WindowMetrics {
+            window_start: self.win.start_iter,
+            window_end: self.progress.iteration,
+            evaluations: self.win.evals,
+            accepted: self.win.accepted,
+            rejected: self.win.rejected,
+            best_score: self.progress.best_score,
+            score_delta: self.window_monitor.delta(),
+            mean_reward: if self.win.evals > 0 {
+                self.win.reward_sum / self.win.evals as f64
+            } else {
+                0.0
+            },
+            cost_usd: self.win.cost_usd,
+            diversity: Some(self.window_monitor.window_fitness()),
+        }
+    }
+
+    /// Raises `max_iterations` for resumed runs and clears a `max_iterations reached` hard-stop
+    /// when additional budget is now available (preserving non-iteration safety halts).
+    pub fn extend_max_iterations(&mut self, new_max_iterations: u64) -> Result<bool> {
+        if new_max_iterations <= self.config.max_iterations {
+            return Ok(false);
+        }
+        self.config.max_iterations = new_max_iterations;
+        self.progress.max_iterations = new_max_iterations;
+        if self.hard_stops.halted
+            && self.hard_stops.iterations < new_max_iterations
+            && self
+                .hard_stops
+                .halt_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("max_iterations reached"))
+        {
+            self.hard_stops.halted = false;
+            self.hard_stops.halt_reason = None;
+            self.hard_stops.save(&self.run_dir())?;
+        }
+        Ok(true)
+    }
+
+    /// Updates MCTS-AHD `ThoughtAlign` rationale on the node owning `candidate_id`.
+    pub fn update_mcts_thought(&mut self, candidate_id: CandidateId, thought: &str) -> bool {
+        self.selector.update_mcts_thought(candidate_id, thought)
+    }
+
+    /// Returns `true` when the run circuit-breaker is currently halted.
+    #[must_use]
+    pub const fn is_halted(&self) -> bool {
+        self.hard_stops.halted
+    }
+
+    /// Validates all configured hard stops (halted flag, iteration, cost, and token caps).
+    pub fn precheck_hard_stops(&self) -> Result<()> {
+        self.hard_stops
+            .precheck_with_tokens(
+                self.config.max_iterations,
+                None,
+                self.config.max_cost_usd,
+                self.config.max_total_tokens,
+            )
+            .map_err(EvolveError::InvalidState)
+    }
+
+    /// Returns persisted cumulative `(tokens, cost_usd)` across circuit-breaker and all evaluated attempts.
+    #[must_use]
+    pub fn persisted_budget_usage(&self) -> (u64, f64) {
+        let candidate_tokens = self
+            .trace_history
+            .iter()
+            .filter_map(Program::effective_tokens_used)
+            .fold(0u64, u64::saturating_add);
+        let tokens = self.hard_stops.total_tokens.max(candidate_tokens);
+        let cost_usd = self.progress.total_cost_usd.max(self.hard_stops.total_usd);
+        (tokens, cost_usd)
+    }
+
+    /// Returns persisted run-level `(max_total_tokens, max_cost_usd)` hard limits.
+    #[must_use]
+    pub const fn persisted_budget_limits(&self) -> (Option<u64>, Option<f64>) {
+        (self.config.max_total_tokens, self.config.max_cost_usd)
+    }
+}

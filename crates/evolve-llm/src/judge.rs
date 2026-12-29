@@ -27,6 +27,7 @@ pub struct ProviderLlmJudge {
 
 impl ProviderLlmJudge {
     /// Creates a judge using OpenEvolve's built-in evaluator system and user templates.
+    #[must_use]
     pub fn new(ensemble: Arc<EnsembleProvider>) -> Self {
         Self {
             ensemble,
@@ -39,15 +40,16 @@ impl ProviderLlmJudge {
     }
 
     /// Constructs a judge configured from `PromptConfig` and `EvaluatorConfig`.
+    #[must_use]
     pub fn from_configs(
         ensemble: Arc<EnsembleProvider>,
         prompt_cfg: &PromptConfig,
         eval_cfg: &EvaluatorConfig,
     ) -> Self {
-        let templates = prompt_cfg
-            .template_dir
-            .as_deref()
-            .map_or_else(TemplateLibrary::built_in, TemplateLibrary::with_override_dir);
+        let templates = prompt_cfg.template_dir.as_deref().map_or_else(
+            TemplateLibrary::built_in,
+            TemplateLibrary::with_override_dir,
+        );
         let system_message = match prompt_cfg.evaluator_system_message.as_deref() {
             Some(raw) => templates.resolve_system_message(Some(raw), false),
             None => templates
@@ -72,6 +74,7 @@ impl ProviderLlmJudge {
     }
 
     /// Applies `evaluator_system_message.txt` and `evaluation.txt` overrides from `dir` when present.
+    #[must_use]
     pub fn with_template_dir(mut self, dir: &Path) -> Self {
         let templates = TemplateLibrary::with_override_dir(dir);
         if templates.has_override("evaluator_system_message")
@@ -89,6 +92,7 @@ impl ProviderLlmJudge {
     }
 
     /// Overrides the judge system prompt (resolving known template names).
+    #[must_use]
     pub fn with_system_message(mut self, message: impl Into<String>) -> Self {
         let raw = message.into();
         self.system_message = TemplateLibrary::built_in().resolve_system_message(Some(&raw), false);
@@ -96,6 +100,7 @@ impl ProviderLlmJudge {
     }
 
     /// Overrides the evaluation user prompt template and whether it is a custom schema.
+    #[must_use]
     pub fn with_user_template(mut self, template: impl Into<String>, is_custom: bool) -> Self {
         self.user_template = template.into();
         self.is_custom_template = is_custom;
@@ -103,12 +108,14 @@ impl ProviderLlmJudge {
     }
 
     /// Configures explicit `[min, max]` score bounds for parsed numeric judge metrics.
+    #[must_use]
     pub fn with_score_bounds(mut self, bounds: Option<(f64, f64)>) -> Self {
         self.score_bounds = bounds;
         self
     }
 
     /// Enables or disables comment/docstring stripping for `.py` inputs before judging.
+    #[must_use]
     pub fn with_strip_comments(mut self, strip: bool) -> Self {
         self.strip_comments = strip;
         self
@@ -187,10 +194,8 @@ impl LlmFeedbackJudge for ProviderLlmJudge {
             return Err(err);
         }
 
-        let borrowed: Vec<(f64, Option<&str>)> = owned
-            .iter()
-            .map(|(w, s)| (*w, s.as_deref()))
-            .collect();
+        let borrowed: Vec<(f64, Option<&str>)> =
+            owned.iter().map(|(w, s)| (*w, s.as_deref())).collect();
         let bounds = self
             .score_bounds
             .or_else(|| (!self.is_custom_template).then_some(BUILTIN_LLM_SCORE_BOUNDS));

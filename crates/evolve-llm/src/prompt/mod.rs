@@ -6,8 +6,7 @@ pub mod templates;
 
 pub use reflector::{
     LlmMetaReflector, LlmStrategyEvolver, LlmVariationOperator, MetaReflectionMode,
-    ReflectionPersistence, parse_search_replace_blocks, apply_search_replace_blocks,
-    extract_fenced_code,
+    apply_search_replace_blocks, extract_fenced_code, parse_search_replace_blocks,
 };
-pub use sampler::{PromptSampler, RenderedPrompt, SecurityFilter};
-pub use templates::TemplateLibrary;
+pub use sampler::{PromptContextInput, PromptSampler, RenderedPrompt, SecurityFilter};
+pub use templates::{MULTIFILE_EDIT_INSTRUCTIONS, TemplateLibrary};

@@ -45,17 +45,36 @@ Custom non-builtin dimensions require either `seed_metrics` or `evaluate_seed=tr
 /// Parsed target of an `evolve://` resource URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceTarget {
-    Summary { run_id: String },
-    ProgramSource { run_id: String, program_id: String, lines: Option<(usize, usize)> },
-    ProgramDiff { run_id: String, program_id: String },
-    ProgramProfile { run_id: String, program_id: String },
-    ProgramLog { run_id: String, program_id: String },
-    ProgramArtifacts { run_id: String, program_id: String },
+    Summary {
+        run_id: String,
+    },
+    ProgramSource {
+        run_id: String,
+        program_id: String,
+        lines: Option<(usize, usize)>,
+    },
+    ProgramDiff {
+        run_id: String,
+        program_id: String,
+    },
+    ProgramProfile {
+        run_id: String,
+        program_id: String,
+    },
+    ProgramLog {
+        run_id: String,
+        program_id: String,
+    },
+    ProgramArtifacts {
+        run_id: String,
+        program_id: String,
+    },
     DocsEvaluatorContract,
 }
 
 impl ResourceTarget {
     /// Returns the run/session ID encoded in this resource target, if scoped to a run.
+    #[must_use]
     pub fn run_id(&self) -> Option<&str> {
         match self {
             Self::Summary { run_id }
@@ -70,6 +89,7 @@ impl ResourceTarget {
 }
 
 /// Lists all 7 `evolve://` RFC 6570 URI templates.
+#[must_use]
 pub fn list_resource_templates() -> Vec<ResourceTemplate> {
     [
         ("evolve://runs/{run_id}/summary", "run-summary", "Run Summary", "Compact JSON summary of run progress, islands, and best candidate.", "application/json"),
@@ -83,16 +103,25 @@ pub fn list_resource_templates() -> Vec<ResourceTemplate> {
 }
 
 /// Builds concrete resource descriptors for active runs plus static docs.
+#[must_use]
 pub fn summary_resources(run_ids: &[String]) -> Vec<Resource> {
     let mut out = vec![
-        Resource::new("evolve://docs/evaluator-contract", "docs:evaluator-contract")
-            .with_description("Evaluator contract, multi-file staging, telemetry keys, and sandbox modes")
-            .with_mime_type("text/markdown"),
+        Resource::new(
+            "evolve://docs/evaluator-contract",
+            "docs:evaluator-contract",
+        )
+        .with_description(
+            "Evaluator contract, multi-file staging, telemetry keys, and sandbox modes",
+        )
+        .with_mime_type("text/markdown"),
     ];
     out.extend(run_ids.iter().map(|id| {
-        Resource::new(format!("evolve://runs/{id}/summary"), format!("summary:{id}"))
-            .with_description(format!("Run summary for {id}"))
-            .with_mime_type("application/json")
+        Resource::new(
+            format!("evolve://runs/{id}/summary"),
+            format!("summary:{id}"),
+        )
+        .with_description(format!("Run summary for {id}"))
+        .with_mime_type("application/json")
     }));
     out
 }
@@ -102,38 +131,81 @@ pub fn parse_resource_uri(uri: &str) -> Result<ResourceTarget, String> {
     if uri == "evolve://docs/evaluator-contract" {
         return Ok(ResourceTarget::DocsEvaluatorContract);
     }
-    let rest = uri.strip_prefix("evolve://runs/").ok_or_else(|| format!("unsupported resource URI scheme/prefix: {uri:?}"))?;
-    let (path, query) = rest.split_once('?').map_or((rest, None), |(p, q)| (p, Some(q)));
+    let rest = uri
+        .strip_prefix("evolve://runs/")
+        .ok_or_else(|| format!("unsupported resource URI scheme/prefix: {uri:?}"))?;
+    let (path, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(p, q)| (p, Some(q)));
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match segs.as_slice() {
-        [r, "summary"] => Ok(ResourceTarget::Summary { run_id: (*r).to_owned() }),
-        [r, "programs", pid, "source"] => Ok(ResourceTarget::ProgramSource { run_id: (*r).to_owned(), program_id: (*pid).to_owned(), lines: query.map(parse_lines_query).transpose()?.flatten() }),
-        [r, "programs", pid, "diff"] => Ok(ResourceTarget::ProgramDiff { run_id: (*r).to_owned(), program_id: (*pid).to_owned() }),
-        [r, "programs", pid, "profile"] => Ok(ResourceTarget::ProgramProfile { run_id: (*r).to_owned(), program_id: (*pid).to_owned() }),
-        [r, "programs", pid, "log"] => Ok(ResourceTarget::ProgramLog { run_id: (*r).to_owned(), program_id: (*pid).to_owned() }),
-        [r, "programs", pid, "artifacts"] => Ok(ResourceTarget::ProgramArtifacts { run_id: (*r).to_owned(), program_id: (*pid).to_owned() }),
+        [r, "summary"] => Ok(ResourceTarget::Summary {
+            run_id: (*r).to_owned(),
+        }),
+        [r, "programs", pid, "source"] => Ok(ResourceTarget::ProgramSource {
+            run_id: (*r).to_owned(),
+            program_id: (*pid).to_owned(),
+            lines: query.map(parse_lines_query).transpose()?.flatten(),
+        }),
+        [r, "programs", pid, "diff"] => Ok(ResourceTarget::ProgramDiff {
+            run_id: (*r).to_owned(),
+            program_id: (*pid).to_owned(),
+        }),
+        [r, "programs", pid, "profile"] => Ok(ResourceTarget::ProgramProfile {
+            run_id: (*r).to_owned(),
+            program_id: (*pid).to_owned(),
+        }),
+        [r, "programs", pid, "log"] => Ok(ResourceTarget::ProgramLog {
+            run_id: (*r).to_owned(),
+            program_id: (*pid).to_owned(),
+        }),
+        [r, "programs", pid, "artifacts"] => Ok(ResourceTarget::ProgramArtifacts {
+            run_id: (*r).to_owned(),
+            program_id: (*pid).to_owned(),
+        }),
         _ => Err(format!("invalid evolve:// resource URI: {uri:?}")),
     }
 }
 
 fn parse_lines_query(query: &str) -> Result<Option<(usize, usize)>, String> {
-    let Some(v) = query.split('&').find_map(|pair| pair.strip_prefix("lines=")) else { return Ok(None) };
-    let (s, e) = v.split_once('-').ok_or_else(|| format!("invalid lines range {v:?}; expected start-end"))?;
+    let Some(v) = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("lines="))
+    else {
+        return Ok(None);
+    };
+    let (s, e) = v
+        .split_once('-')
+        .ok_or_else(|| format!("invalid lines range {v:?}; expected start-end"))?;
     let start: usize = s.parse().map_err(|_| format!("invalid start line {s:?}"))?;
     let end: usize = e.parse().map_err(|_| format!("invalid end line {e:?}"))?;
-    if start == 0 || end < start { return Err(format!("invalid lines range {start}-{end} (must satisfy 1 <= start <= end)")); }
+    if start == 0 || end < start {
+        return Err(format!(
+            "invalid lines range {start}-{end} (must satisfy 1 <= start <= end)"
+        ));
+    }
     Ok(Some((start, end)))
 }
 
 /// Slices text to 1-indexed inclusive `[start, end]` lines.
+#[must_use]
 pub fn slice_lines(text: &str, range: Option<(usize, usize)>) -> String {
-    let Some((start, end)) = range else { return text.to_owned() };
-    text.lines().enumerate().filter_map(|(i, line)| (i + 1 >= start && i < end).then_some(line)).collect::<Vec<_>>().join("\n")
+    let Some((start, end)) = range else {
+        return text.to_owned();
+    };
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, line)| (i + 1 >= start && i < end).then_some(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Wraps text payload in an MCP [`ReadResourceResult`].
+#[must_use]
 pub fn text_resource_result(uri: String, mime_type: &str, text: String) -> ReadResourceResult {
-    ReadResourceResult::new(vec![ResourceContents::text(text, uri).with_mime_type(mime_type)])
+    ReadResourceResult::new(vec![
+        ResourceContents::text(text, uri).with_mime_type(mime_type),
+    ])
 }
 
 #[cfg(test)]
@@ -143,13 +215,52 @@ mod tests {
     #[test]
     fn parses_all_seven_templates_and_lines_query() {
         assert_eq!(list_resource_templates().len(), 7);
-        assert_eq!(parse_resource_uri("evolve://runs/r1/summary").unwrap(), ResourceTarget::Summary { run_id: "r1".into() });
-        assert_eq!(parse_resource_uri("evolve://runs/r1/programs/p9/source?lines=10-25").unwrap(), ResourceTarget::ProgramSource { run_id: "r1".into(), program_id: "p9".into(), lines: Some((10, 25)) });
-        assert_eq!(parse_resource_uri("evolve://runs/r1/programs/p9/diff").unwrap(), ResourceTarget::ProgramDiff { run_id: "r1".into(), program_id: "p9".into() });
-        assert_eq!(parse_resource_uri("evolve://runs/r1/programs/p9/profile").unwrap(), ResourceTarget::ProgramProfile { run_id: "r1".into(), program_id: "p9".into() });
-        assert_eq!(parse_resource_uri("evolve://runs/r1/programs/p9/log").unwrap(), ResourceTarget::ProgramLog { run_id: "r1".into(), program_id: "p9".into() });
-        assert_eq!(parse_resource_uri("evolve://runs/r1/programs/p9/artifacts").unwrap(), ResourceTarget::ProgramArtifacts { run_id: "r1".into(), program_id: "p9".into() });
-        assert_eq!(parse_resource_uri("evolve://docs/evaluator-contract").unwrap(), ResourceTarget::DocsEvaluatorContract);
+        assert_eq!(
+            parse_resource_uri("evolve://runs/r1/summary").unwrap(),
+            ResourceTarget::Summary {
+                run_id: "r1".into()
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("evolve://runs/r1/programs/p9/source?lines=10-25").unwrap(),
+            ResourceTarget::ProgramSource {
+                run_id: "r1".into(),
+                program_id: "p9".into(),
+                lines: Some((10, 25))
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("evolve://runs/r1/programs/p9/diff").unwrap(),
+            ResourceTarget::ProgramDiff {
+                run_id: "r1".into(),
+                program_id: "p9".into()
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("evolve://runs/r1/programs/p9/profile").unwrap(),
+            ResourceTarget::ProgramProfile {
+                run_id: "r1".into(),
+                program_id: "p9".into()
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("evolve://runs/r1/programs/p9/log").unwrap(),
+            ResourceTarget::ProgramLog {
+                run_id: "r1".into(),
+                program_id: "p9".into()
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("evolve://runs/r1/programs/p9/artifacts").unwrap(),
+            ResourceTarget::ProgramArtifacts {
+                run_id: "r1".into(),
+                program_id: "p9".into()
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("evolve://docs/evaluator-contract").unwrap(),
+            ResourceTarget::DocsEvaluatorContract
+        );
         assert_eq!(ResourceTarget::DocsEvaluatorContract.run_id(), None);
         assert!(parse_resource_uri("evolve://runs/r1/programs/p9/source?lines=0-5").is_err());
         assert!(parse_resource_uri("evolve://runs/r1/programs/p9/source?lines=9-3").is_err());
