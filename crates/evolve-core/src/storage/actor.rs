@@ -1,7 +1,9 @@
 //! Single-writer persistence actor keeping WAL SQLite, buffered JSONL ledger, and SSE subscribers aligned.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -21,7 +23,39 @@ use crate::storage::sqlite::{
     BanditStateRow, CandidateQuery, InsightHistoryRow, IslandStateRow, MapEliteCellRow,
     MeasurementDetailRow, ParetoRow, RunRecord, SqliteStore, StrategyHistoryRow,
 };
+use crate::storage::sqlite_ledger::{EvaluationAttemptRow, RequestReceiptRow};
 use crate::traits::ForensicLedger;
+
+/// Atomic receipt template committed inside the same SQLite transaction as `CandidateCommitBundle` (`R05`).
+#[derive(Debug, Clone)]
+pub struct PendingReceiptCommit {
+    pub request_id: String,
+    pub caller_id: Option<String>,
+    pub request_hash: String,
+    pub response_template: serde_json::Value,
+}
+
+/// Optional protocol-ledger settlement committed atomically inside `CandidateCommitBundle` (`Section 2.3`, `R05`).
+#[derive(Debug, Clone, Default)]
+pub struct LedgerSettlementCommit {
+    pub expected_revision: Option<u64>,
+    pub attempt_row: Option<EvaluationAttemptRow>,
+    pub evidence_hash: Option<String>,
+    pub measurement_id: Option<String>,
+    pub receipt_id_for_attempt: Option<String>,
+    pub event_type: Option<String>,
+    pub event_object_id: Option<String>,
+    pub event_payload: Option<serde_json::Value>,
+    pub request_receipt: Option<PendingReceiptCommit>,
+}
+
+/// Detailed transaction commit receipt returned by [`PersistenceHandle::commit_bundle_detailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleCommitReceipt {
+    pub ledger_seq: EventSeq,
+    pub committed_revision: u64,
+    pub run_event_seq: u64,
+}
 
 /// Event broadcast to live UI / SSE subscribers after atomic persistence.
 #[derive(Debug, Clone)]
@@ -113,6 +147,8 @@ pub struct CandidateCommitBundle {
     pub verified_primitives: Vec<(String, serde_json::Value)>,
     /// Optional full-table atomic sync snapshots pruning evicted rows.
     pub synthesis_sync: SynthesisTableSync,
+    /// Optional single-transaction protocol attempt/event/receipt settlement (`Plan 03 Section 2.3`, `R05`).
+    pub ledger_settlement: Option<LedgerSettlementCommit>,
 }
 
 impl CandidateCommitBundle {
@@ -142,6 +178,7 @@ impl CandidateCommitBundle {
             counterexamples: Vec::new(),
             verified_primitives: Vec::new(),
             synthesis_sync: SynthesisTableSync::default(),
+            ledger_settlement: None,
         }
     }
 }
@@ -166,11 +203,13 @@ enum WriteOp {
     SyncVerifiedPrimitives(RunId, Vec<(String, serde_json::Value)>),
 }
 
+type CustomTxOp = Box<dyn FnOnce(&SqliteStore, &Path) -> Result<Box<dyn Any + Send>> + Send>;
+
 enum PersistCommand {
     Write(WriteOp, oneshot::Sender<Result<LedgerEvent>>),
     CommitBundle(
         Box<CandidateCommitBundle>,
-        oneshot::Sender<Result<EventSeq>>,
+        oneshot::Sender<Result<BundleCommitReceipt>>,
     ),
     PersistMigrations(
         RunId,
@@ -186,6 +225,7 @@ enum PersistCommand {
         serde_json::Value,
         oneshot::Sender<Result<LedgerEvent>>,
     ),
+    CustomTx(CustomTxOp, oneshot::Sender<Result<Box<dyn Any + Send>>>),
     Checkpoint(RunId, oneshot::Sender<Result<()>>),
     Shutdown(oneshot::Sender<Result<()>>),
 }
@@ -232,6 +272,7 @@ pub struct PersistenceHandle {
     config: Arc<PersistenceConfig>,
     ledger: JsonlLedger,
     read_pool: Arc<ReadPool>,
+    simulate_write_failure: Arc<AtomicBool>,
 }
 
 macro_rules! read_methods {
@@ -253,6 +294,8 @@ impl PersistenceHandle {
         let (events_tx, _) = broadcast::channel(config.broadcast_capacity.max(16));
         let cfg = Arc::new(config);
         let (acfg, aledger, aevents) = (Arc::clone(&cfg), ledger.clone(), events_tx.clone());
+        let simulate_write_failure = Arc::new(AtomicBool::new(false));
+        let sim_writer = Arc::clone(&simulate_write_failure);
         thread::Builder::new()
             .name("evolve-persistence-writer".to_owned())
             .spawn(move || {
@@ -263,6 +306,7 @@ impl PersistenceHandle {
                     events_tx: aevents,
                     writers: HashMap::new(),
                     blobs: HashMap::new(),
+                    simulate_write_failure: sim_writer,
                 };
                 while let Some(cmd) = rx.blocking_recv() {
                     let stop = matches!(cmd, PersistCommand::Shutdown(_));
@@ -281,7 +325,38 @@ impl PersistenceHandle {
             config: cfg,
             ledger,
             read_pool,
+            simulate_write_failure,
         })
+    }
+
+    /// Toggles deterministic persistence write-failure fault injection (used by `E09` recovery tests).
+    pub fn set_simulate_write_failure(&self, fail: bool) {
+        self.simulate_write_failure.store(fail, Ordering::SeqCst);
+    }
+
+    /// Executes a read-only closure against the pooled WAL SQLite store.
+    pub async fn query_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&SqliteStore, &Path) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.read_only(f).await
+    }
+
+    /// Executes an arbitrary multi-table closure atomically inside `BEGIN IMMEDIATE .. COMMIT`
+    /// on the dedicated single-writer SQLite actor thread.
+    pub async fn execute_tx<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&SqliteStore, &Path) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let boxed: CustomTxOp = Box::new(move |store, state_dir| {
+            let val = f(store, state_dir)?;
+            Ok(Box::new(val) as Box<dyn Any + Send>)
+        });
+        let any_box = self.send(|r| PersistCommand::CustomTx(boxed, r)).await?;
+        any_box
+            .downcast::<T>()
+            .map(|b| *b)
+            .map_err(|_| EvolveError::Internal("custom_tx return type mismatch".to_owned()))
     }
 
     /// Returns the persistence configuration (state dir, SQLite path).
@@ -320,6 +395,14 @@ impl PersistenceHandle {
     }
     /// Commits candidate, optional measurement, optional MAP-Elite cell, and run update in one transaction.
     pub async fn commit_bundle(&self, bundle: CandidateCommitBundle) -> Result<EventSeq> {
+        Ok(self.commit_bundle_detailed(bundle).await?.ledger_seq)
+    }
+    /// Commits a [`CandidateCommitBundle`] (including optional attempt, run_event, and request_receipt)
+    /// in a single atomic SQLite transaction and returns `(ledger_seq, committed_revision, run_event_seq)`.
+    pub async fn commit_bundle_detailed(
+        &self,
+        bundle: CandidateCommitBundle,
+    ) -> Result<BundleCommitReceipt> {
         self.send(|r| PersistCommand::CommitBundle(Box::new(bundle), r))
             .await
     }
@@ -644,6 +727,7 @@ struct ActorWriterCtx {
     events_tx: broadcast::Sender<PersistenceEvent>,
     writers: HashMap<RunId, RunLedgerWriter>,
     blobs: HashMap<RunId, BlobStore>,
+    simulate_write_failure: Arc<AtomicBool>,
 }
 
 impl ActorWriterCtx {
@@ -715,6 +799,11 @@ impl ActorWriterCtx {
     }
 
     fn handle_write_op(&mut self, op: WriteOp) -> Result<LedgerEvent> {
+        if self.simulate_write_failure.load(Ordering::SeqCst) {
+            return Err(EvolveError::InvalidState(
+                "simulated persistence write failure".to_owned(),
+            ));
+        }
         let existed = if let WriteOp::Run(ref r) = op {
             self.store.get_run(&r.id)?.is_some()
         } else {
@@ -964,10 +1053,15 @@ impl ActorWriterCtx {
         }
     }
 
-    fn handle_commit_bundle(&mut self, b: CandidateCommitBundle) -> Result<EventSeq> {
+    fn handle_commit_bundle(&mut self, b: CandidateCommitBundle) -> Result<BundleCommitReceipt> {
+        if self.simulate_write_failure.load(Ordering::SeqCst) {
+            return Err(EvolveError::InvalidState(
+                "simulated persistence write failure".to_owned(),
+            ));
+        }
         let blob = self.blob_for(&b.run_id);
         self.store.begin_immediate()?;
-        let db = (|| -> Result<()> {
+        let db = (|| -> Result<(u64, u64)> {
             self.store.upsert_candidate(&b.program, Some(&blob))?;
             // Persist migrated clone rows BEFORE map_elites_cells / pareto_frontier so foreign keys
             // referencing migrated candidate IDs always resolve inside the same transaction.
@@ -1024,12 +1118,117 @@ impl ActorWriterCtx {
             if let Some(ref run) = b.run_update {
                 self.store.upsert_run(run)?;
             }
-            Ok(())
+            let exp_rev = b
+                .ledger_settlement
+                .as_ref()
+                .and_then(|ls| ls.expected_revision);
+            let (rev, _) = crate::storage::sqlite_ledger::check_and_advance_revision(
+                self.store.connection(),
+                &b.run_id,
+                exp_rev,
+            )?;
+
+            if let Some(ref ls) = b.ledger_settlement
+                && let Some(ref att) = ls.attempt_row
+            {
+                crate::storage::sqlite_ledger::upsert_evaluation_attempt(
+                    self.store.connection(),
+                    att,
+                )?;
+                if let (Some(ev_h), Some(rec_id)) = (
+                    ls.evidence_hash.as_deref(),
+                    ls.receipt_id_for_attempt.as_deref(),
+                ) {
+                    crate::storage::sqlite_external::update_attempt_settlement_refs(
+                        self.store.connection(),
+                        &b.run_id,
+                        &att.attempt_id,
+                        ev_h,
+                        ls.measurement_id.as_deref(),
+                        rec_id,
+                    )?;
+                }
+            }
+
+            let default_ev_payload = serde_json::json!({
+                "candidate_id": b.program.id,
+                "iteration": b.program.iteration_found,
+                "acceptance": b.program.acceptance,
+                "primary_score": b.measurement.as_ref().and_then(|m| m.primary_score),
+            });
+            let cid_str = b.program.id.to_string();
+            let op_label = b
+                .program
+                .variation_op
+                .map(|op| format!("{op:?}").to_ascii_lowercase());
+            let ev_type = b
+                .ledger_settlement
+                .as_ref()
+                .and_then(|ls| ls.event_type.as_deref())
+                .unwrap_or("candidate_committed");
+            let ev_obj = b
+                .ledger_settlement
+                .as_ref()
+                .and_then(|ls| ls.event_object_id.as_deref())
+                .unwrap_or(cid_str.as_str());
+            let ev_payload_ref = b
+                .ledger_settlement
+                .as_ref()
+                .and_then(|ls| ls.event_payload.as_ref())
+                .unwrap_or(&default_ev_payload);
+            let req_id_ref = b
+                .ledger_settlement
+                .as_ref()
+                .and_then(|ls| ls.request_receipt.as_ref())
+                .map(|r| r.request_id.as_str());
+            let run_ev = crate::storage::sqlite_ledger::append_run_event(
+                self.store.connection(),
+                rev,
+                crate::storage::sqlite_ledger::NewRunEvent {
+                    run_id: &b.run_id,
+                    event_type: ev_type,
+                    object_id: Some(ev_obj),
+                    request_id: req_id_ref,
+                    payload: ev_payload_ref,
+                    reason: b.program.changes_description.as_deref(),
+                    operator: op_label.as_deref(),
+                },
+            )?;
+
+            if let Some(ref ls) = b.ledger_settlement
+                && let Some(ref pending_rec) = ls.request_receipt
+            {
+                let mut resp = pending_rec.response_template.clone();
+                if let Some(obj) = resp.as_object_mut() {
+                    if obj.contains_key("committed_revision") {
+                        obj.insert("committed_revision".to_owned(), serde_json::json!(rev));
+                    }
+                    if obj.contains_key("event_seq") {
+                        obj.insert("event_seq".to_owned(), serde_json::json!(run_ev.event_seq));
+                    }
+                }
+                crate::storage::sqlite_ledger::insert_request_receipt(
+                    self.store.connection(),
+                    &RequestReceiptRow {
+                        run_id: b.run_id.clone(),
+                        request_id: pending_rec.request_id.clone(),
+                        caller_id: pending_rec.caller_id.clone(),
+                        request_hash: pending_rec.request_hash.clone(),
+                        response: resp,
+                        committed_revision: rev,
+                        created_at: Utc::now(),
+                    },
+                )?;
+            }
+            Ok((rev, run_ev.event_seq))
         })();
-        if let Err(e) = db {
-            self.store.rollback();
-            return Err(e);
-        }
+        let (committed_revision, run_event_seq) = match db {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.store.rollback();
+                return Err(e);
+            }
+        };
         let fsync = self.cfg.fsync_ledger;
         let seq = (|| -> Result<EventSeq> {
             let safe_prog = crate::storage::sqlite::sanitize_program_for_json(&b.program);
@@ -1172,7 +1371,11 @@ impl ActorWriterCtx {
         match seq {
             Ok(s) => {
                 self.store.commit()?;
-                Ok(s)
+                Ok(BundleCommitReceipt {
+                    ledger_seq: s,
+                    committed_revision,
+                    run_event_seq,
+                })
             }
             Err(e) => {
                 self.writers.remove(&b.run_id);
@@ -1293,6 +1496,32 @@ impl ActorWriterCtx {
                 })();
                 if reply.send(res).is_err() {
                     tracing::debug!("persistence append caller dropped reply channel");
+                }
+            }
+            PersistCommand::CustomTx(op, reply) => {
+                let res = if self.simulate_write_failure.load(Ordering::SeqCst) {
+                    Err(EvolveError::InvalidState(
+                        "simulated persistence write failure".to_owned(),
+                    ))
+                } else {
+                    self.store.begin_immediate().and_then(|()| {
+                        match op(&self.store, &self.cfg.state_dir) {
+                            Ok(val) => match self.store.commit() {
+                                Ok(()) => Ok(val),
+                                Err(e) => {
+                                    self.store.rollback();
+                                    Err(e)
+                                }
+                            },
+                            Err(e) => {
+                                self.store.rollback();
+                                Err(e)
+                            }
+                        }
+                    })
+                };
+                if reply.send(res).is_err() {
+                    tracing::debug!("persistence custom_tx caller dropped reply channel");
                 }
             }
             PersistCommand::Checkpoint(rid, reply) => {

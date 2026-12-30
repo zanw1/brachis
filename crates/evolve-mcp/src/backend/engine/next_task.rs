@@ -1,5 +1,6 @@
 //! Compact Reference-over-Value task ticketing (`evolve_next_task`).
 
+use evolve_core::governor::{NextTaskOptions, TpeSuggestOptions};
 use evolve_core::model::{IslandId, VariationOpKind};
 use evolve_core::storage::sqlite::{CandidateAcceptanceFilter, CandidateQuery};
 use evolve_core::tuner::TunerAlgorithm;
@@ -14,10 +15,19 @@ impl EngineMcpBackend {
         params: NextTaskParams,
     ) -> Result<NextTaskOutput, BackendError> {
         let run = self.get_run(&params.run_id).await?;
-        let ticket = run
+        let (ticket, idempotent_replay) = run
             .handle
-            .next_task_for_island(params.island_id.map(IslandId::new))
-            .await?;
+            .next_task_with_options(NextTaskOptions {
+                request_id: params.request_id.clone(),
+                client_id: params.client_id.clone(),
+                lease_epoch: params.lease_epoch,
+                expected_revision: params.expected_revision,
+                island_id: params.island_id.map(IslandId::new),
+                abandon_ticket_id: params.abandon_ticket_id,
+                abandon_reason: params.abandon_reason,
+            })
+            .await
+            .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
         let run_id = ticket.run_id.as_str().to_owned();
         let best_score = run.handle.status().await.ok().and_then(|s| s.best_score);
 
@@ -216,15 +226,24 @@ impl EngineMcpBackend {
                     .map(String::as_str)
             };
             if let Some(src) = param_src
-                && let Ok((trial, _)) = run
+                && let Ok(detail) = run
                     .handle
-                    .tpe_suggest(Some(src), None, TunerAlgorithm::MultivariateTpe)
+                    .tpe_suggest_with_options(
+                        Some(src),
+                        None,
+                        TunerAlgorithm::MultivariateTpe,
+                        TpeSuggestOptions {
+                            client_id: params.client_id,
+                            lease_epoch: params.lease_epoch,
+                            ..Default::default()
+                        },
+                    )
                     .await
             {
                 tpe_suggestion = Some(TpeSuggestion {
-                    trial_id: trial.trial_id,
-                    params: trial.params,
-                    algorithm: "multivariate_tpe".to_owned(),
+                    trial_id: detail.trial.trial_id,
+                    params: detail.trial.params,
+                    algorithm: detail.resolved_algorithm,
                 });
             }
         }
@@ -289,6 +308,7 @@ impl EngineMcpBackend {
                 .map(|r| compact_excerpt(r, 120)),
             island_role: Some(ticket.island_role.as_str().to_owned()),
             saturation_advice: Some(ticket.saturation_status.advice.as_str().to_owned()),
+            idempotent_replay,
             workspace_modified: false,
         })
     }

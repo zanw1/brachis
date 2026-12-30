@@ -11,13 +11,19 @@ use crate::code::diff_novelty::changed_hunk_signature;
 use crate::code::novelty::canonical_candidate_text;
 use crate::dream::{DirectionAttempt, OutcomeClass, TraceNode, normalize_direction_id};
 use crate::error::{EvolveError, Result};
+use crate::eval::manifest::{
+    ArtifactManifest, ManifestEntry, ManifestVerificationVerdict, verify_runtime_manifest,
+};
 use crate::eval::{MeasurementValidity, evaluate_measurement_validity, is_champion_eligible_tier};
 use crate::model::{
-    AcceptanceState, ArmOutcome, CandidateId, CommitMeta, EvalReport, EvalStatus, EvalTier,
-    GateDecision, GitOid, PreGateVerdict, Program, Proposal, SandboxHandle, SearchMode,
+    AcceptanceLayers, AcceptanceState, ArmOutcome, CandidateId, CommitMeta, EvalReport, EvalStatus,
+    EvalTier, GateDecision, GitOid, PreGateVerdict, Program, Proposal, SandboxHandle, SearchMode,
     SelectionPlan,
 };
-use crate::storage::actor::{CandidateCommitBundle, PersistedMigrant, SynthesisTableSync};
+use crate::storage::actor::{
+    BundleCommitReceipt, CandidateCommitBundle, LedgerSettlementCommit, PersistedMigrant,
+    SynthesisTableSync,
+};
 use crate::storage::sqlite::MapEliteCellRow;
 use crate::traits::{ArchiveIndex, ParentSelector, VariationOperator, WorkspaceStore};
 
@@ -47,6 +53,18 @@ struct PesSummaryContext<'a> {
     compile_tax_pct: Option<f64>,
     next_iter: u64,
 }
+
+/// Closure building an atomic [`LedgerSettlementCommit`] from the finalized candidate commit result (`Section 2.3`).
+pub type SettlementBuilder = Box<
+    dyn FnOnce(
+            &Program,
+            &EvalReport,
+            &GateDecision,
+            &AcceptanceLayers,
+            &CommitResult,
+        ) -> LedgerSettlementCommit
+        + Send,
+>;
 
 impl Governor {
     fn build_program_from_proposal(
@@ -115,6 +133,12 @@ impl Governor {
         metrics.entry("ast_tokens".to_owned()).or_insert(ast_tokens);
         let code_hash = code_sha256(&canonical_for_hash);
         let tpe_params = prop_tpe_trial.as_ref().map(|t| t.params.clone());
+        let mut prop_metadata = prop_metadata;
+        if let Some(tid) = auto_tpe_id {
+            prop_metadata
+                .entry("tpe_trial_id".to_owned())
+                .or_insert_with(|| serde_json::json!(tid));
+        }
         let changes_description = prop_rationale.clone().or_else(|| {
             prop_metadata
                 .get("changes_description")
@@ -249,11 +273,25 @@ impl Governor {
 
     pub(super) async fn commit_evaluated(
         &mut self,
+        proposal: Proposal,
+        pre_gate: PreGateVerdict,
+        sandbox: Option<SandboxHandle>,
+        report: EvalReport,
+    ) -> Result<CommitResult> {
+        let (res, _) = self
+            .commit_evaluated_with_settlement(proposal, pre_gate, sandbox, report, None)
+            .await?;
+        Ok(res)
+    }
+
+    pub(crate) async fn commit_evaluated_with_settlement(
+        &mut self,
         mut proposal: Proposal,
         pre_gate: PreGateVerdict,
         sandbox: Option<SandboxHandle>,
         mut report: EvalReport,
-    ) -> Result<CommitResult> {
+        settlement_builder: Option<SettlementBuilder>,
+    ) -> Result<(CommitResult, BundleCommitReceipt)> {
         if self.hard_stops.halted {
             if let Some(ref tid) = proposal.ticket_id {
                 self.release_ticket(tid, false);
@@ -295,6 +333,133 @@ impl Governor {
         let ref_prog_cloned = parent_prog_ref.or_else(|| self.best_program()).cloned();
         let prev_best = self.progress.best_score;
         let (mut program, meta) = self.build_program_from_proposal(proposal, &report, next_iter);
+        if is_pregate_rejected {
+            program
+                .metadata
+                .insert("pregate_rejected".to_owned(), serde_json::Value::Bool(true));
+        }
+
+        // Verify runtime execution manifest BEFORE any derived state updates (`Section 3.1–3.2`, `E02`, `E03`).
+        let (manifest_mismatch_reason, verified_exec_hash) =
+            verify_proposal_runtime_manifest(&program, &report, is_pregate_rejected);
+        if let Some((mismatch_msg, exp_h, act_h)) = manifest_mismatch_reason {
+            program.acceptance = AcceptanceState::Rejected;
+            program.metadata.insert(
+                "manifest_quarantined".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+            program.metadata.insert(
+                "expected_execution_hash".to_owned(),
+                serde_json::Value::String(exp_h),
+            );
+            program.metadata.insert(
+                "actual_execution_hash".to_owned(),
+                serde_json::Value::String(act_h),
+            );
+            report.status = EvalStatus::Rejected;
+            report.error_message = Some(mismatch_msg.clone());
+            program.eval_report = Some(report.clone());
+            if let (Some(ws), Some(handle)) = (&self.workspace, sandbox.as_ref())
+                && let Err(err) = ws.cleanup(handle).await
+            {
+                tracing::warn!(error = %err, sandbox = %handle.id, "failed cleaning up quarantined sandbox");
+            }
+            let cost = meta
+                .cost_usd
+                .or(report.measurements.cost_usd)
+                .unwrap_or(0.0);
+            if cost > 0.0 {
+                self.progress.total_cost_usd += cost;
+                self.hard_stops.total_usd =
+                    self.hard_stops.total_usd.max(self.progress.total_cost_usd);
+            }
+            if meta.tokens_used > 0 {
+                self.hard_stops.total_tokens = self
+                    .hard_stops
+                    .total_tokens
+                    .saturating_add(meta.tokens_used);
+            }
+            let run_update = self.to_run_record(if self.hard_stops.halted {
+                "halted"
+            } else {
+                "running"
+            });
+            let reject_decision = GateDecision::Reject {
+                reason: mismatch_msg,
+                hard_stop: false,
+            };
+            let reject_layers = AcceptanceLayers::default();
+            let island_role = AdaptiveArchController::island_role(
+                program.island_id,
+                self.archive.num_islands().max(1),
+                self.config.adaptive_arch.role_specialized_islands,
+            );
+            let quarantine_res = CommitResult {
+                candidate_id: program.id,
+                pre_gate,
+                report: report.clone(),
+                decision: reject_decision.clone(),
+                acceptance: reject_layers.clone(),
+                admit: None,
+                git_oid: None,
+                promoted: false,
+                migrations: Vec::new(),
+                progress: self.progress.clone(),
+                active_regime: self.adaptive_arch.active_regime,
+                island_role,
+                saturation_status: self.adaptive_arch.saturation.clone(),
+                pes_summary: None,
+            };
+            let mut quarantine_bundle = CandidateCommitBundle::minimal(
+                self.run_id.clone(),
+                program.clone(),
+                Some(report.clone()),
+                None,
+                Some(run_update),
+            );
+            quarantine_bundle.ledger_settlement = settlement_builder.map(|build| {
+                build(
+                    &program,
+                    &report,
+                    &reject_decision,
+                    &reject_layers,
+                    &quarantine_res,
+                )
+            });
+            let bundle_receipt = match self
+                .persistence
+                .commit_bundle_detailed(quarantine_bundle)
+                .await
+            {
+                Ok(rec) => rec,
+                Err(err) => {
+                    if let Err(reload_err) = self.reload_from_committed_db().await {
+                        tracing::warn!(error = %reload_err, "failed rehydrating governor after quarantine commit error");
+                    }
+                    return Err(err);
+                }
+            };
+            self.hard_stops.save(&self.run_dir())?;
+            return Ok((quarantine_res, bundle_receipt));
+        }
+
+        let is_artifact_retest = verified_exec_hash.as_ref().is_some_and(|eh| {
+            self.verified_execution_hashes
+                .get(eh)
+                .is_some_and(|&prior_id| prior_id != program.id)
+        });
+        if is_artifact_retest {
+            program.metadata.insert(
+                "is_artifact_retest".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        if let Some(ref eh) = verified_exec_hash {
+            program.metadata.insert(
+                "verified_execution_hash".to_owned(),
+                serde_json::Value::String(eh.clone()),
+            );
+        }
 
         // Keep Pareto relative margin aligned with live configuration before preview/admission.
         if let Some(p) = self.archive.pareto_mut() {
@@ -304,23 +469,40 @@ impl Governor {
         // Non-mutating Layer 1/2/3 decision BEFORE mutating live archive views so rejected
         // or failed candidates never pollute MAP-Elites, Pareto frontiers, or island pools.
         let validity = evaluate_measurement_validity(&report, true, self.null_ablation_max_delta);
-        let preview = if matches!(validity, MeasurementValidity::Valid { .. }) {
-            Some(self.archive.preview_admission_with_options(
-                &program,
-                ref_prog_cloned.as_ref(),
-                Some(self.config.dream.pareto_rel_margin),
-            )?)
-        } else {
-            None
-        };
+        let preview =
+            if matches!(validity, MeasurementValidity::Valid { .. }) && !is_artifact_retest {
+                Some(self.archive.preview_admission_with_options(
+                    &program,
+                    ref_prog_cloned.as_ref(),
+                    Some(self.config.dream.pareto_rel_margin),
+                )?)
+            } else {
+                None
+            };
 
-        let (decision, acceptance, hard_stop_reject) = self.evaluate_three_layer_acceptance(
-            &mut program,
-            &mut report,
-            parent_score,
-            preview,
-            prev_best,
-        );
+        let (mut decision, mut acceptance, hard_stop_reject) = self
+            .evaluate_three_layer_acceptance(
+                &mut program,
+                &mut report,
+                parent_score,
+                preview,
+                prev_best,
+            );
+        program.eval_report = Some(report.clone());
+        if is_artifact_retest && acceptance.valid_measurement {
+            // Same runtime artifact retest (`Section 3.1`, `E03`): record noise observation without
+            // minting a new Champion, structural novelty credit, or algorithmic win label.
+            acceptance.champion_promoted = false;
+            acceptance.stepping_stone_admitted = false;
+            acceptance.promotion_reason = None;
+            acceptance.stepping_stone_reason =
+                Some("artifact_retest_recorded_for_noise_estimation".to_owned());
+            program.acceptance = AcceptanceState::Rejected;
+            decision = GateDecision::Reject {
+                reason: "artifact_retest: identical execution_hash already evaluated; recorded as replicate noise observation without structural credit".to_owned(),
+                hard_stop: false,
+            };
+        }
         if self.profile.enable_yardstick
             && acceptance.valid_measurement
             && is_champion_eligible_tier(report.tier)
@@ -369,6 +551,11 @@ impl Governor {
             .await;
 
         let admit_detail = if accepted {
+            if let Some(ref eh) = verified_exec_hash {
+                self.verified_execution_hashes
+                    .entry(eh.clone())
+                    .or_insert(program.id);
+            }
             let novelty_text = canonical_candidate_text(
                 &program.code,
                 &program.candidate_files,
@@ -385,16 +572,21 @@ impl Governor {
         } else {
             None
         };
-        self.trace_history.push(slim_program_for_trace(&program));
+        if !is_pregate_rejected && !is_artifact_retest {
+            self.trace_history.push(slim_program_for_trace(&program));
+        }
         // Increment parent offspring_count in memory + atomic SQLite bundle.
-        let parent_offspring_increment = program
-            .parent_id
+        let parent_offspring_increment = (!is_pregate_rejected && !is_artifact_retest)
+            .then_some(program.parent_id)
+            .flatten()
             .filter(|&pid| self.archive.increment_offspring_count(pid));
 
         let cost = meta
             .cost_usd
             .or(report.measurements.cost_usd)
             .unwrap_or(0.0);
+        let saved_stagnation = self.progress.stagnation_steps;
+        let saved_hard_stagnation = self.hard_stops.stagnation_steps;
         self.update_progress_and_hard_stops(
             &program,
             &report,
@@ -408,6 +600,11 @@ impl Governor {
                 next_iter,
             },
         );
+        if is_pregate_rejected || is_artifact_retest {
+            // PreGate rejections and same-artifact retests must NEVER advance algorithmic stagnation (`E01`, `E03`, `Section 6.1`).
+            self.progress.stagnation_steps = saved_stagnation;
+            self.hard_stops.stagnation_steps = saved_hard_stagnation;
+        }
         // Keep archive best_program_id authoritative with champion progress after admit_detailed.
         self.archive
             .set_best_program_id(self.progress.best_candidate_id);
@@ -443,19 +640,22 @@ impl Governor {
             self.recent_failures.truncate(MAX_RECENT_FAILURES);
         }
 
-        // Layer 1 feeds bandits cleanly: valid measurements NEVER go to update_failed!
-        self.scheduler.update(
-            &program.island_id,
-            &ArmOutcome {
-                reward: report.primary_score.unwrap_or(0.0),
-                success: acceptance.valid_measurement,
-                parent_baseline: parent_score.or(self.progress.baseline_score),
-                cost,
-                latency_ms: report.duration_ms,
-                iteration: next_iter,
-                metadata: BTreeMap::new(),
-            },
-        );
+        // Layer 1 feeds bandits cleanly: valid measurements NEVER go to update_failed,
+        // and PreGate rejections / same-artifact retests do not distort bandit rewards (`E01`, `E03`).
+        if !is_pregate_rejected && !is_artifact_retest {
+            self.scheduler.update(
+                &program.island_id,
+                &ArmOutcome {
+                    reward: report.primary_score.unwrap_or(0.0),
+                    success: acceptance.valid_measurement,
+                    parent_baseline: parent_score.or(self.progress.baseline_score),
+                    cost,
+                    latency_ms: report.duration_ms,
+                    iteration: next_iter,
+                    metadata: BTreeMap::new(),
+                },
+            );
+        }
         if self.profile.enable_adaevolve
             && acceptance.valid_measurement
             && let Some(score) = report.primary_score.filter(|s| s.is_finite())
@@ -561,7 +761,7 @@ impl Governor {
                 champion_promoted || improved_parent,
             )
         };
-        if !is_pregate_rejected && !target_directions.is_empty() {
+        if !is_pregate_rejected && !is_artifact_retest && !target_directions.is_empty() {
             let branch_idx = program
                 .branch_index
                 .unwrap_or_else(|| program.island_id.index());
@@ -610,21 +810,23 @@ impl Governor {
             0.0
         };
         let live_outcome = outcome_class;
-        self.dream_engine.record_live_evaluation(TraceNode {
-            id: format!("b{live_branch}_a{live_attempt}"),
-            branch: live_branch,
-            seq: self.trace_history.len().saturating_sub(1),
-            attempt: live_attempt,
-            parent_id: live_parent,
-            score: live_score,
-            valid: live_passed,
-            evaluated: true,
-            outcome_class: live_outcome,
-            direction_id: program.paradigm.clone(),
-            mechanism: meta.rationale.clone().unwrap_or_default(),
-            tags: Vec::new(),
-            cost_usd: cost,
-        });
+        if !is_artifact_retest {
+            self.dream_engine.record_live_evaluation(TraceNode {
+                id: format!("b{live_branch}_a{live_attempt}"),
+                branch: live_branch,
+                seq: self.trace_history.len().saturating_sub(1),
+                attempt: live_attempt,
+                parent_id: live_parent,
+                score: live_score,
+                valid: live_passed && !is_pregate_rejected,
+                evaluated: !is_pregate_rejected,
+                outcome_class: live_outcome,
+                direction_id: program.paradigm.clone(),
+                mechanism: meta.rationale.clone().unwrap_or_default(),
+                tags: Vec::new(),
+                cost_usd: cost,
+            });
+        }
 
         let trace_cadence =
             (self.config.dream.branch_width * self.config.dream.refine_steps.max(1)).max(4) as u64;
@@ -725,7 +927,7 @@ impl Governor {
                     .unwrap_or(self.config.adaptive_arch.saturation_patience),
             });
 
-        let portfolio_specialists_sync = if acceptance.valid_measurement {
+        let portfolio_specialists_sync = if acceptance.valid_measurement && !is_artifact_retest {
             self.record_portfolio_member_if_gained(&program, &report, champion_promoted)
         } else {
             None
@@ -756,6 +958,38 @@ impl Governor {
         let eval_summary = self.portfolio.evaluate();
         let inst_costs = crate::governor::collect_instance_costs(&report).unwrap_or_default();
         let bitwise_density = estimate_bitwise_density(&program.code);
+        // Count valid parameter observations within the recent rolling window sharing compatible
+        // parameter keys (`Section 6.1`, `E16`) instead of collapsing `auto_tpe_id.is_some()` to 0/1.
+        let active_param_keys: Option<Vec<&String>> = program
+            .tpe_params
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .map(|m| m.keys().collect());
+        let window_floor = next_iter.saturating_sub(12);
+        let window_valid_param_trials = self
+            .archive
+            .all_programs()
+            .filter(|p| {
+                !p.migrant
+                    && p.iteration_found >= window_floor
+                    && p.eval_report
+                        .as_ref()
+                        .is_some_and(|r| r.status == EvalStatus::Passed)
+                    && (p.tpe_params.as_ref().is_some_and(|tp| {
+                        !tp.is_empty()
+                            && active_param_keys
+                                .as_ref()
+                                .is_none_or(|ak| &tp.keys().collect::<Vec<_>>() == ak)
+                    }) || p.metadata.contains_key("tpe_trial_id"))
+            })
+            .count()
+            + usize::from(
+                !accepted
+                    && acceptance.valid_measurement
+                    && (meta.auto_tpe_id.is_some()
+                        || program.tpe_params.as_ref().is_some_and(|m| !m.is_empty())),
+            );
+
         let regime_signals = RegimeSignals {
             iteration: next_iter,
             compile_tax_pct: live_compile_tax_pct,
@@ -769,7 +1003,7 @@ impl Governor {
                 },
             ),
             bitwise_op_density: bitwise_density,
-            active_tpe_trials: usize::from(meta.auto_tpe_id.is_some()),
+            active_tpe_trials: window_valid_param_trials,
             stagnation_steps: self.progress.stagnation_steps,
         };
         if let Some(transition) = self.adaptive_arch.reconcile(&regime_signals) {
@@ -918,10 +1152,28 @@ impl Governor {
         });
 
         let verified_primitives_sync = self.maybe_extract_primitives_on_commit(accepted);
+        let commit_res = CommitResult {
+            candidate_id: program.id,
+            pre_gate,
+            report: report.clone(),
+            decision: decision.clone(),
+            acceptance: acceptance.clone(),
+            admit,
+            git_oid,
+            promoted,
+            migrations,
+            progress: self.progress.clone(),
+            active_regime: self.adaptive_arch.active_regime,
+            island_role,
+            saturation_status: self.adaptive_arch.saturation.clone(),
+            pes_summary: Some(pes_summary),
+        };
+        let ledger_settlement = settlement_builder
+            .map(|build| build(&program, &report, &decision, &acceptance, &commit_res));
 
-        let _seq = self
+        let bundle_receipt = match self
             .persistence
-            .commit_bundle(CandidateCommitBundle {
+            .commit_bundle_detailed(CandidateCommitBundle {
                 run_id: self.run_id.clone(),
                 program: program.clone(),
                 measurement: Some(report.clone()),
@@ -942,8 +1194,18 @@ impl Governor {
                     counterexamples: None,
                     verified_primitives: verified_primitives_sync,
                 },
+                ledger_settlement,
             })
-            .await?;
+            .await
+        {
+            Ok(rec) => rec,
+            Err(err) => {
+                if let Err(reload_err) = self.reload_from_committed_db().await {
+                    tracing::warn!(error = %reload_err, "failed rehydrating governor after commit_bundle error");
+                }
+                return Err(err);
+            }
+        };
 
         self.hard_stops.save(&self.run_dir())?;
         if self.config.checkpoint_interval > 0
@@ -952,22 +1214,7 @@ impl Governor {
         {
             tracing::warn!(error = %err, "periodic persistence checkpoint failed");
         }
-        Ok(CommitResult {
-            candidate_id: program.id,
-            pre_gate,
-            report,
-            decision,
-            acceptance,
-            admit,
-            git_oid,
-            promoted,
-            migrations,
-            progress: self.progress.clone(),
-            active_regime: self.adaptive_arch.active_regime,
-            island_role,
-            saturation_status: self.adaptive_arch.saturation.clone(),
-            pes_summary: Some(pes_summary),
-        })
+        Ok((commit_res, bundle_receipt))
     }
 
     fn build_pes_summary(&self, ctx: &PesSummaryContext<'_>) -> PesSummaryDto {
@@ -1202,4 +1449,80 @@ impl Governor {
         self.evaluate_and_commit_with_tier(proposal, None, Some(ticket.recommended_tier))
             .await
     }
+}
+
+fn verify_proposal_runtime_manifest(
+    program: &Program,
+    report: &EvalReport,
+    is_pregate_rejected: bool,
+) -> (Option<(String, String, String)>, Option<String>) {
+    if is_pregate_rejected || report.status != EvalStatus::Passed {
+        return (None, None);
+    }
+    let raw_obj = report.evidence.raw_json.as_ref();
+    let reported_hash = raw_obj
+        .and_then(|v| v.get("actual_execution_hash"))
+        .and_then(serde_json::Value::as_str);
+    let reported_entries: Option<Vec<ManifestEntry>> = raw_obj
+        .and_then(|v| {
+            v.get("actual_execution_entries")
+                .or_else(|| v.get("runtime_entries"))
+        })
+        .and_then(|v| serde_json::from_value::<Vec<ManifestEntry>>(v.clone()).ok())
+        .filter(|es| !es.is_empty());
+
+    let expected_opt: Option<ArtifactManifest> = program
+        .metadata
+        .get("expected_execution_manifest")
+        .and_then(|v| serde_json::from_value::<ArtifactManifest>(v.clone()).ok());
+
+    if let Some(ref expected) = expected_opt {
+        match verify_runtime_manifest(expected, reported_hash, reported_entries.as_deref()) {
+            ManifestVerificationVerdict::VerifiedMatch { execution_hash } => {
+                return (None, Some(execution_hash));
+            }
+            ManifestVerificationVerdict::Mismatch {
+                expected_hash,
+                actual_hash,
+                diff_paths,
+            } => {
+                let msg = format!(
+                    "execution_manifest_mismatch: expected={expected_hash}, actual={actual_hash}, diff_paths={diff_paths:?}"
+                );
+                return (Some((msg, expected_hash, actual_hash)), None);
+            }
+            ManifestVerificationVerdict::UnverifiedEcho {
+                expected_hash,
+                echoed_hash,
+                reason,
+            } => {
+                if program
+                    .metadata
+                    .get("require_verified_execution_manifest")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    let act = echoed_hash.unwrap_or_else(|| "unverified_echo".to_owned());
+                    let msg = format!(
+                        "execution_manifest_unverified: expected={expected_hash}, echoed={act} ({reason})"
+                    );
+                    return (Some((msg, expected_hash, act)), None);
+                }
+                return (None, None);
+            }
+        }
+    }
+
+    if let Some(ref entries) = reported_entries {
+        let computed = crate::eval::manifest::compute_manifest_hash(
+            entries,
+            program.entrypoint_path.as_deref(),
+        );
+        if reported_hash.is_none_or(|rh| {
+            rh == computed || rh == crate::eval::manifest::compute_manifest_hash(entries, None)
+        }) {
+            return (None, Some(computed));
+        }
+    }
+    (None, None)
 }

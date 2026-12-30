@@ -70,21 +70,113 @@ impl Governor {
 
         // Mark missing null-model ablation explicitly instead of treating it as verified.
         report.integrity.ablation_unverified = report.integrity.null_model_delta.is_none();
+        if report.integrity.ablation_unverified
+            && !report
+                .integrity
+                .notes
+                .iter()
+                .any(|n| n == "ablation_unverified")
+        {
+            report
+                .integrity
+                .notes
+                .push("ablation_unverified".to_owned());
+        }
 
-        // Layer 3: ChampionPromote — strictly requires Full/Holdout/Final tier + statistical check.
+        // Hydrate paired sample vectors from `evidence.raw_json` if a custom evaluator populated
+        // raw JSON telemetry without copying into `measurements.sample_stats` / `paired_baseline_samples`.
+        if let Some(ref raw) = report.evidence.raw_json {
+            if !report
+                .measurements
+                .sample_stats
+                .contains_key("paired_candidate_samples")
+                && let Some(arr) = raw
+                    .get("paired_candidate_samples")
+                    .and_then(serde_json::Value::as_array)
+            {
+                let vals: Vec<f64> = arr
+                    .iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .collect();
+                if vals.len() == arr.len() && !vals.is_empty() {
+                    let st = crate::eval::compute_sample_stats(&vals);
+                    report
+                        .measurements
+                        .sample_stats
+                        .entry("samples".to_owned())
+                        .or_insert_with(|| st.clone());
+                    report
+                        .measurements
+                        .sample_stats
+                        .insert("paired_candidate_samples".to_owned(), st);
+                }
+            }
+            if report.measurements.paired_baseline_samples.is_empty()
+                && let Some(arr) = raw
+                    .get("paired_baseline_samples")
+                    .and_then(serde_json::Value::as_array)
+            {
+                let vals: Vec<f64> = arr
+                    .iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .collect();
+                if vals.len() == arr.len() {
+                    report.measurements.paired_baseline_samples = vals;
+                }
+            }
+        }
+
+        // Layer 3: ChampionPromote — strictly requires Full/Holdout/Final EFFECTIVE tier + statistical check.
         let mut eproc_deferred_decision = None;
-        if is_champion_eligible_tier(report.tier) {
+        let effective_tier = report.effective_eval_tier();
+        let suspect_block = !self.trust_state.suspect_candidates.is_empty();
+        if is_champion_eligible_tier(effective_tier) && !suspect_block {
+            if let Err(req_err) = crate::eval::paired_gates::check_required_metrics(
+                &report.measurements.scalar_scores,
+                &self.config.evaluator.required_metrics,
+            ) {
+                program.acceptance = AcceptanceState::Rejected;
+                if report.error_message.is_none() {
+                    report.error_message = Some(req_err.clone());
+                }
+                return (
+                    GateDecision::Reject {
+                        reason: req_err,
+                        hard_stop: false,
+                    },
+                    AcceptanceLayers {
+                        valid_measurement: true,
+                        stepping_stone_admitted: false,
+                        champion_promoted: false,
+                        stepping_stone_reason: None,
+                        promotion_reason: None,
+                    },
+                    false,
+                );
+            }
+            if self.config.evaluator.require_external_pairing
+                && prev_best.is_some()
+                && report.measurements.paired_baseline_samples.is_empty()
+            {
+                eproc_deferred_decision = Some(GateDecision::Defer {
+                    reason: "needs_retest: external paired baseline samples required for champion promotion"
+                        .to_owned(),
+                    next_tier: EvalTier::Full,
+                });
+            }
             let incumbent_prog = self
-                .progress
-                .best_candidate_id
-                .and_then(|id| self.archive.get(id));
+                .trusted_comparison_baseline()
+                .and_then(|(id, _)| self.archive.get(id));
             let incumbent_stats = incumbent_prog
                 .and_then(|p| p.eval_report.as_ref())
                 .map(|r| &r.measurements.sample_stats);
             let incumbent_scalars = incumbent_prog
                 .and_then(|p| p.eval_report.as_ref())
                 .map(|r| &r.measurements.scalar_scores);
-            if !self.config.evaluator.guard_metrics.is_empty()
+            if eproc_deferred_decision.is_none()
+                && !self.config.evaluator.guard_metrics.is_empty()
                 && let Some(inc_sc) = incumbent_scalars
                 && let Err(guard_err) = check_guard_metrics(
                     &report.measurements.scalar_scores,
@@ -92,6 +184,37 @@ impl Governor {
                     &self.config.evaluator.guard_metrics,
                 )
             {
+                program.metadata.insert(
+                    "promotion_blocked_by_regression".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+                report
+                    .integrity
+                    .notes
+                    .push(format!("guard_regression:{guard_err}"));
+                let is_specialist = preview.is_some_and(|d| d.pareto_instance_entered)
+                    || self.check_hydra_vbs_gain(program, report).is_some();
+                if is_specialist {
+                    program.acceptance = AcceptanceState::SteppingStone;
+                    let spec_reason = format!(
+                        "archived as distribution specialist; global promotion blocked: {guard_err}"
+                    );
+                    return (
+                        GateDecision::Accept {
+                            reason: spec_reason.clone(),
+                            score,
+                            is_new_best: false,
+                        },
+                        AcceptanceLayers {
+                            valid_measurement: true,
+                            stepping_stone_admitted: true,
+                            champion_promoted: false,
+                            stepping_stone_reason: Some(spec_reason),
+                            promotion_reason: None,
+                        },
+                        false,
+                    );
+                }
                 program.acceptance = AcceptanceState::Rejected;
                 if report.error_message.is_none() {
                     report.error_message = Some(guard_err.clone());
@@ -111,85 +234,105 @@ impl Governor {
                     false,
                 );
             }
-            let mut progress_for_champ = self.progress.clone();
-            if prev_best.is_none() {
-                progress_for_champ.baseline_score = None;
-            }
-            let mut champ_decision = self.champion_gate.decide_with_champion_samples(
-                program,
-                report,
-                &progress_for_champ,
-                incumbent_stats,
-            );
-            let mut eproc_deferred = false;
-            if let Some(ref mut eproc) = self.eprocess
-                && let Some(best) = prev_best
-                && matches!(
-                    champ_decision,
-                    GateDecision::Accept {
-                        is_new_best: true,
-                        ..
-                    }
-                )
-            {
-                // Drive InfoClockEProcess over orientation-aligned paired sample deltas (or
-                // sequential scalar deltas), accumulating across deferred evaluations until
-                // Ville's threshold holds and resetting strictly upon Champion promotion.
-                let deltas = extract_eprocess_deltas(report, incumbent_stats, score, best);
-                let mut step = None;
-                for delta in deltas {
-                    step = Some(eproc.observe(delta));
+            if eproc_deferred_decision.is_none() {
+                let mut progress_for_champ = self.progress.clone();
+                if prev_best.is_none() {
+                    progress_for_champ.baseline_score = None;
+                } else if let Some((_, trusted_best)) = self.trusted_comparison_baseline() {
+                    progress_for_champ.best_score = Some(trusted_best);
                 }
-                let step = step.unwrap_or_else(|| eproc.observe(score - best));
-                report
-                    .measurements
-                    .scalar_scores
-                    .insert("e_value".to_owned(), step.e_value);
-                if !step.rejected_null {
-                    eproc_deferred = true;
-                    champ_decision = GateDecision::Defer {
-                        reason: format!(
-                            "InfoClockEProcess e={:.3} below Ville threshold {:.1} at t={}",
-                            step.e_value, step.threshold, step.t
-                        ),
-                        next_tier: EvalTier::Full,
-                    };
-                }
-            }
-            if self.progress.baseline_score.is_none() {
-                self.progress.baseline_score = Some(score);
-                self.scheduler.set_baseline(score);
-                self.dream_engine.catalog_mut().set_baseline_score(score);
-            }
-            if eproc_deferred {
-                eproc_deferred_decision = Some(champ_decision);
-            } else if let GateDecision::Accept {
-                reason,
-                score: acc_score,
-                is_new_best: true,
-            } = champ_decision
-            {
-                if let Some(ref mut eproc) = self.eprocess {
-                    eproc.reset();
-                }
-                program.acceptance = AcceptanceState::Champion;
-                return (
-                    GateDecision::Accept {
-                        reason: reason.clone(),
-                        score: acc_score,
-                        is_new_best: true,
-                    },
-                    AcceptanceLayers {
-                        valid_measurement: true,
-                        stepping_stone_admitted: true,
-                        champion_promoted: true,
-                        stepping_stone_reason: Some("promoted to global champion".to_owned()),
-                        promotion_reason: Some(reason),
-                    },
-                    false,
+                let mut champ_decision = self.champion_gate.decide_with_champion_samples(
+                    program,
+                    report,
+                    &progress_for_champ,
+                    incumbent_stats,
                 );
+                let mut eproc_deferred = false;
+                if let Some(ref mut eproc) = self.eprocess
+                    && let Some(best) = progress_for_champ.best_score
+                    && matches!(
+                        champ_decision,
+                        GateDecision::Accept {
+                            is_new_best: true,
+                            ..
+                        }
+                    )
+                {
+                    let deltas = extract_eprocess_deltas(report, incumbent_stats, score, best);
+                    let mut step = None;
+                    for delta in deltas {
+                        step = Some(eproc.observe(delta));
+                    }
+                    let step = step.unwrap_or_else(|| eproc.observe(score - best));
+                    report
+                        .measurements
+                        .scalar_scores
+                        .insert("e_value".to_owned(), step.e_value);
+                    if !step.rejected_null {
+                        eproc_deferred = true;
+                        champ_decision = GateDecision::Defer {
+                            reason: format!(
+                                "InfoClockEProcess e={:.3} below Ville threshold {:.1} at t={}",
+                                step.e_value, step.threshold, step.t
+                            ),
+                            next_tier: EvalTier::Full,
+                        };
+                    }
+                }
+                if self.progress.baseline_score.is_none() {
+                    self.progress.baseline_score = Some(score);
+                    self.scheduler.set_baseline(score);
+                    self.dream_engine.catalog_mut().set_baseline_score(score);
+                }
+                if eproc_deferred {
+                    eproc_deferred_decision = Some(champ_decision);
+                } else if let GateDecision::Accept {
+                    reason,
+                    score: acc_score,
+                    is_new_best: true,
+                } = champ_decision
+                {
+                    if let Some(ref mut eproc) = self.eprocess {
+                        eproc.reset();
+                    }
+                    program.acceptance = AcceptanceState::Champion;
+                    return (
+                        GateDecision::Accept {
+                            reason: reason.clone(),
+                            score: acc_score,
+                            is_new_best: true,
+                        },
+                        AcceptanceLayers {
+                            valid_measurement: true,
+                            stepping_stone_admitted: true,
+                            champion_promoted: true,
+                            stepping_stone_reason: Some("promoted to global champion".to_owned()),
+                            promotion_reason: Some(reason),
+                        },
+                        false,
+                    );
+                } else if let GateDecision::Reject { ref reason, .. } = champ_decision
+                    && (reason.starts_with("invalid_pairing:")
+                        || reason.starts_with("insufficient_evidence:"))
+                {
+                    program.acceptance = AcceptanceState::Rejected;
+                    if report.error_message.is_none() {
+                        report.error_message = Some(reason.clone());
+                    }
+                    return (
+                        champ_decision,
+                        AcceptanceLayers {
+                            valid_measurement: true,
+                            stepping_stone_admitted: false,
+                            champion_promoted: false,
+                            stepping_stone_reason: None,
+                            promotion_reason: None,
+                        },
+                        false,
+                    );
+                }
             }
-        } else if self.progress.baseline_score.is_none() {
+        } else if self.progress.baseline_score.is_none() && !suspect_block {
             self.progress.baseline_score = Some(score);
             self.scheduler.set_baseline(score);
             self.dream_engine.catalog_mut().set_baseline_score(score);
@@ -277,8 +420,8 @@ impl Governor {
             && score >= parent_floor;
         let hydra_niche_win = (meets_quality_floor || pareto_instance_win)
             && self.check_hydra_vbs_gain(program, report).is_some();
-        let fast_candidate_exceeds_best =
-            !is_champion_eligible_tier(report.tier) && prev_best.is_none_or(|b| score > b);
+        let fast_candidate_exceeds_best = !is_champion_eligible_tier(report.effective_eval_tier())
+            && prev_best.is_none_or(|b| score > b);
 
         // Parsimony / AST-bloat guard: reject stepping stones that bloat AST tokens beyond
         // `max_ast_bloat_ratio` without >= 0.5% score gain or genuine per-instance specialization.

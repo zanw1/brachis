@@ -155,8 +155,10 @@ impl ServerHandler for EvolveMcpServer {
             .enable_prompts()
             .enable_tasks()
             .build();
-        let mut instructions = String::from(
-            "Workspace-First evolutionary optimization server exposing 29 tools and 7 evolve:// resources (including evolve://docs/evaluator-contract). Supports sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\", W×R physical branch worktrees, Dream-RSI offline policy replay, Hydra portfolio dispatcher synthesis (evolve_portfolio_dispatch), dual-oracle adversarial CEGIS (evolve_adversarial_cegis), MDL primitive/morphism extraction (evolve_extract_primitives), bounded egg equality-saturation kernel optimization (evolve_eqsat_optimize), and verified champion export (evolve_export_champion). Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Follow Diagnose -> Multi-Branch Architectural Search -> Specialist Synthesis / CEGIS / EqSat / Dream Replay -> Late-Stage Tune -> Verified Export; never overwrite client files outside explicit export or return API keys.",
+        let tool_total = tools::list_tools().len();
+        let build_id = evolve_core::eval::manifest::engine_build_id();
+        let mut instructions = format!(
+            "Workspace-First evolutionary optimization server ({build_id}) exposing {tool_total} tools (incl. evolve_capabilities, evolve_freeze_proposal, evolve_commit_external_result, evolve_get_receipt, evolve_events_since) and 7 evolve:// resources (including evolve://docs/evaluator-contract). Supports execution_mode: \"internal\" or \"external\" (external_evidence_v1), sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\", W×R physical branch worktrees, Dream-RSI offline policy replay, Hydra portfolio dispatcher synthesis (evolve_portfolio_dispatch), dual-oracle adversarial CEGIS (evolve_adversarial_cegis), MDL primitive/morphism extraction (evolve_extract_primitives), bounded egg equality-saturation kernel optimization (evolve_eqsat_optimize), and verified champion export (evolve_export_champion). Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Follow Diagnose -> Multi-Branch Architectural Search -> Specialist Synthesis / CEGIS / EqSat / Dream Replay -> Late-Stage Tune -> Verified Export; never overwrite client files outside explicit export or return API keys.",
         );
         if let Some(warning) = check_binary_staleness() {
             instructions.push_str(" WARNING: ");

@@ -29,7 +29,8 @@ _TELEMETRY_KEYS = (
     "hotspots", "samples", "null_model_delta", "slowest_synth", "dev_per_file", "syn_per_file",
     "dev_passes", "proxy_score", "paired_baseline_samples", "baseline_samples",
     "paired_candidate_samples", "per_instance_cost_ms", "instance_features",
-    "instance_feature_names", "authored_code_ratio",
+    "instance_feature_names", "authored_code_ratio", "paired_round_ids",
+    "paired_baseline_round_ids", "actual_execution_hash", "actual_execution_entries",
 )
 def _install_openevolve_shim():
     if "openevolve.evaluation_result" in sys.modules: return
@@ -234,7 +235,8 @@ def _main():
     eargs = req.get("evaluator_args") or {}
     enable_artifacts = bool(req.get("enable_artifacts", os.environ.get("ENABLE_ARTIFACTS", "true").lower() == "true"))
     so, se, m, rm, art = io.StringIO(), io.StringIO(), {}, {}, {}
-    err = tb = tmp = stage_dir = None; stg = 0; failed = False; exc_raised = False
+    err = tb = tmp = stage_dir = None; stg = 0; total_stages = 1; cascade_stopped = False; stop_reason = None
+    failed = False; exc_raised = False; eval_invocations = 0; runtime_entries = []
     saved_env = {k: os.environ.get(k) for k in ("EVOLVE_CANDIDATE_DIR", "EVOLVE_CANDIDATE_FILES", "EVOLVE_WORKSPACE_DIR", "EVOLVE_BASELINE_DIR")}
     if paired_baseline_dir:
         os.environ["EVOLVE_BASELINE_DIR"] = str(paired_baseline_dir)
@@ -285,10 +287,11 @@ def _main():
             spec.loader.exec_module(mod)
             if cascade and callable(getattr(mod, "evaluate_stage1", None)):
                 stages = [n for n in ("evaluate_stage1", "evaluate_stage2", "evaluate_stage3") if callable(getattr(mod, n, None))]
+                total_stages = len(stages)
                 max_stages = int(req_max_stages) if _is_finite_num(req_max_stages) and int(req_max_stages) > 0 else (1 if fast_tier else len(stages))
                 max_stages = min(max_stages, len(stages))
                 for i, name in enumerate(stages[:max_stages]):
-                    stg = i + 1
+                    stg = i + 1; eval_invocations += 1
                     fn = getattr(mod, name)
                     kw = _resolve_kwargs(fn, eargs)
                     try: res = fn(target_path, **kw)
@@ -312,11 +315,16 @@ def _main():
                     art.update(sa)
                     if i < len(stages) - 1:
                         if i + 1 >= max_stages or stg_failed or i >= len(thrs) or not _passes_threshold(m, rm, float(thrs[i]), fdims, baseline_score):
-                            art["cascade_stopped_at"] = name; break
+                            art["cascade_stopped_at"] = name
+                            cascade_stopped = True
+                            stop_reason = f"cascade_stopped_at_{name}"
+                            break
                     elif stg_failed:
-                        art["cascade_stopped_at"] = name; break
+                        art["cascade_stopped_at"] = name
+                        stop_reason = f"stage_failed_at_{name}"
+                        break
             elif callable(getattr(mod, "evaluate", None)):
-                stg = 1; fn = mod.evaluate; kw = _resolve_kwargs(fn, eargs)
+                stg = 1; total_stages = 1; eval_invocations += 1; fn = mod.evaluate; kw = _resolve_kwargs(fn, eargs)
                 sm, sa, r0 = _unpack_result(fn(target_path, **kw)); m.update(sm); rm.update(r0); art.update(sa)
             else: raise AttributeError("evaluator module defines neither evaluate() nor evaluate_stage1()")
             # Engine-managed interleaved ABBA pairing on Full tier when evaluator did not return its own paired baseline samples.
@@ -347,10 +355,30 @@ def _main():
                             if None in (b1, c1, c2, b2):
                                 abba_ok = False; break
                             c_samps.extend([c1, c2]); b_samps.extend([b1, b2])
+                            eval_invocations += 4
                         if abba_ok and len(c_samps) >= 2 and len(c_samps) == len(b_samps):
                             rm["paired_candidate_samples"] = c_samps
                             rm["paired_baseline_samples"] = b_samps
                             art["engine_paired_abba"] = f"blocks={len(c_samps)//2},pairs={len(c_samps)}"
+            if cand_dir_active and os.path.isdir(cand_dir_active):
+                import hashlib
+                for r_dp, r_dirs, r_fns in os.walk(cand_dir_active):
+                    r_dirs[:] = [d for d in r_dirs if d not in (".git", "__pycache__", ".evolve")]
+                    for r_fn in sorted(r_fns):
+                        if r_fn.endswith(".pyc") or r_fn.startswith(".evolve_tmp_"): continue
+                        r_fp = os.path.join(r_dp, r_fn)
+                        if os.path.islink(r_fp) or not os.path.isfile(r_fp): continue
+                        r_rel = os.path.relpath(r_fp, cand_dir_active).replace("\\", "/")
+                        with open(r_fp, "rb") as rf: r_raw = rf.read()
+                        r_exec = bool(os.stat(r_fp).st_mode & 0o111)
+                        runtime_entries.append({
+                            "relative_path": r_rel,
+                            "file_kind": "executable" if r_exec else "regular",
+                            "executable": r_exec,
+                            "byte_len": len(r_raw),
+                            "sha256": hashlib.sha256(r_raw).hexdigest(),
+                        })
+                runtime_entries.sort(key=lambda x: x["relative_path"])
     except Exception as exc:
         exc_raised = True; err, tb = f"{type(exc).__name__}: {exc}", traceback.format_exc()
     finally:
@@ -385,6 +413,8 @@ def _main():
         "ok": err is None and not bad_cs and not efail and not failed, "primary_score": primary, "metrics": m, "artifacts": art,
         "extra_telemetry": extra, "wall_time_us": wall_time_us, "child_cpu_us": child_cpu_us, "child_max_rss_bytes": child_max_rss_bytes,
         "captured_stdout": so.getvalue(), "captured_stderr": se.getvalue(), "traceback": tb, "stage_reached": stg,
+        "total_stages": total_stages, "cascade_stopped": cascade_stopped, "stop_reason": stop_reason,
+        "evaluator_invocations": eval_invocations, "runtime_entries": runtime_entries,
         "exception_raised": exc_raised,
         "error_message": err or ("non-finite primary score" if bad_cs else ((raw_err_msg or "evaluation reported failure flag") if efail else None)),
     }))
@@ -438,6 +468,16 @@ pub(crate) struct BridgeResponse {
     pub error_message: Option<String>,
     #[serde(default)]
     pub stage_reached: usize,
+    #[serde(default)]
+    pub total_stages: usize,
+    #[serde(default)]
+    pub cascade_stopped: bool,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub evaluator_invocations: usize,
+    #[serde(default)]
+    pub runtime_entries: Vec<crate::eval::manifest::ManifestEntry>,
     #[serde(default)]
     pub exception_raised: bool,
 }
@@ -861,13 +901,54 @@ pub(crate) fn build_bridge_report(
         timed.max_rss_bytes
     };
 
+    let effective_tier = if resp.cascade_stopped
+        || (resp.total_stages > 1
+            && resp.stage_reached > 0
+            && resp.stage_reached < resp.total_stages)
+    {
+        if resp.stage_reached <= 1 {
+            EvalTier::Smoke
+        } else {
+            EvalTier::Fast
+        }
+    } else {
+        tier
+    };
+
     let mut raw_json = serde_json::json!({
+        "requested_tier": tier,
+        "effective_tier": effective_tier,
         "stage_reached": resp.stage_reached,
+        "total_stages": resp.total_stages,
+        "cascade_stopped": resp.cascade_stopped,
+        "stop_reason": resp.stop_reason,
+        "evaluator_invocations": resp.evaluator_invocations,
+        "runtime_entries": resp.runtime_entries,
         "total_cpu_us": effective_cpu_us,
         "max_rss_bytes": effective_rss_bytes,
         "sandbox_warning": timed.sandbox_warning,
         "sandbox_mode": sandbox_mode_label,
     });
+    if let Some(rids) = extra.get("paired_round_ids")
+        && let serde_json::Value::Object(ref mut map) = raw_json
+    {
+        map.insert("paired_round_ids".to_owned(), rids.clone());
+    }
+    if let Some(brids) = extra.get("paired_baseline_round_ids")
+        && let serde_json::Value::Object(ref mut map) = raw_json
+    {
+        map.insert("paired_baseline_round_ids".to_owned(), brids.clone());
+    }
+    if let Some(aeh) = extra.get("actual_execution_hash")
+        && let serde_json::Value::Object(ref mut map) = raw_json
+    {
+        map.insert("actual_execution_hash".to_owned(), aeh.clone());
+    }
+    if let Some(aee) = extra.get("actual_execution_entries")
+        && let serde_json::Value::Object(ref mut map) = raw_json
+    {
+        map.insert("actual_execution_entries".to_owned(), aee.clone());
+    }
     if let Some(hotspots) = synthesize_hotspots(&phase_breakdown_ms, extra, &artifacts)
         && let serde_json::Value::Object(ref mut map) = raw_json
     {
@@ -914,7 +995,7 @@ pub(crate) fn build_bridge_report(
     EvalReport {
         candidate_id,
         status,
-        tier,
+        tier: effective_tier,
         primary_score: resp.primary_score,
         measurements: MeasurementTensor {
             scalar_scores: resp.metrics,

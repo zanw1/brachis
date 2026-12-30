@@ -296,7 +296,7 @@ impl AdaptiveArchController {
         }
         let (candidate_regime, reason) = classify_regime(signals);
         let since_switch = signals.iteration.saturating_sub(self.last_switch_iter);
-        if self.calibrated && since_switch < SWITCH_HYSTERESIS_ITERS {
+        if self.calibrated && self.last_switch_iter > 0 && since_switch < SWITCH_HYSTERESIS_ITERS {
             self.regime_reason = if candidate_regime != self.active_regime {
                 format!(
                     "held {} (hysteresis {since_switch}/{SWITCH_HYSTERESIS_ITERS}; pending={}: {reason})",

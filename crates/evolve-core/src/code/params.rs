@@ -73,6 +73,46 @@ fn step_quote(b: u8, quote: &mut Option<u8>, esc: &mut bool) -> bool {
     }
 }
 
+/// Returns `true` when `name` is a valid ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+#[must_use]
+pub fn is_valid_param_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Computes a parameter-value-invariant skeleton SHA-256 digest over `code` by substituting
+/// canonical zero/first-choice placeholders for all `EVOLVE-PARAM(...)` bindings (`Section 6.2`).
+#[must_use]
+pub fn compute_param_skeleton_hash(code: &str) -> String {
+    if let Ok(schema) = parse_evolve_params(code) {
+        let mut canonical_vals = std::collections::BTreeMap::new();
+        for spec in &schema.space.params {
+            match spec {
+                TpeParamSpec::Int { name, low, .. } => {
+                    canonical_vals.insert(name.clone(), serde_json::json!(*low));
+                }
+                TpeParamSpec::Float { name, low, .. } => {
+                    canonical_vals.insert(name.clone(), serde_json::json!(*low));
+                }
+                TpeParamSpec::Categorical { name, choices } => {
+                    if let Some(first) = choices.first() {
+                        canonical_vals
+                            .insert(name.clone(), serde_json::Value::String(first.clone()));
+                    }
+                }
+            }
+        }
+        if let Ok(norm) = substitute_evolve_params(code, &canonical_vals) {
+            return crate::eval::manifest::sha256_hex(norm.as_bytes());
+        }
+    }
+    crate::eval::manifest::sha256_hex(code.as_bytes())
+}
+
 /// Parses all `EVOLVE-PARAM(...)` annotations from `code`, jumping straight between markers.
 pub fn parse_evolve_params(code: &str) -> Result<ParamSchema> {
     let (mut specs, mut bindings, mut conditions) = (Vec::new(), Vec::new(), Vec::new());
@@ -226,15 +266,25 @@ fn split_top_level(input: &str) -> Vec<&str> {
 
 fn parse_param_spec(args: &str) -> Result<(TpeParamSpec, Vec<ParamCondition>)> {
     let parts = split_top_level(args);
-    let name = parts
+    let raw_first = parts
         .first()
         .ok_or_else(|| EvolveError::Validation("empty EVOLVE-PARAM()".to_owned()))?
-        .trim_matches(['"', '\''])
         .trim();
-    if name.is_empty() {
-        return Err(EvolveError::Validation(
-            "EVOLVE-PARAM requires a non-empty parameter name".to_owned(),
-        ));
+    let unwrapped_first = if let Some((k, v)) = raw_first.split_once('=') {
+        if k.trim() != "name" {
+            return Err(EvolveError::Validation(format!(
+                "first EVOLVE-PARAM argument must be parameter name or name=..., got '{raw_first}'"
+            )));
+        }
+        v.trim()
+    } else {
+        raw_first
+    };
+    let name = unwrapped_first.trim_matches(['"', '\'']).trim();
+    if !is_valid_param_identifier(name) {
+        return Err(EvolveError::Validation(format!(
+            "EVOLVE-PARAM requires a valid identifier name, got '{raw_first}'"
+        )));
     }
     let (mut kind, mut low, mut high, mut step, mut log_scale, mut choices, mut conds) =
         (None, None, None, None, false, None, Vec::new());

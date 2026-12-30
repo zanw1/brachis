@@ -419,13 +419,14 @@ fn no_internal_versioned_identifiers_in_workspace() {
     collect_rs_files(&root.join("crates"), &mut files);
     assert!(!files.is_empty(), "expected Rust files under crates/");
 
-    // External OS/RFC/vendor identifiers that cannot be renamed.
+    // External OS/RFC/vendor/wire-contract identifiers that cannot be renamed.
     let allowlist_tokens = [
         "now_v7",
         "rusage_info_v2",
         "RusageInfoV2",
         "v1beta",
         "deepseek-v4",
+        "external_evidence_v1",
     ];
     // Narrow, line-level allowlist for intentional anti-version-guard messages/tests only.
     // Whole-file exemptions are strictly forbidden so accidental `_v2`/`V16` symbols in large

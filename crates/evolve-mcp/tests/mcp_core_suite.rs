@@ -87,15 +87,20 @@ impl EvalPipeline for TestEvaluator {
 }
 
 #[test]
-fn tool_catalog_has_all_29_tools_schemas_and_annotations() {
+fn tool_catalog_has_all_37_tools_schemas_and_annotations() {
     let catalog = tools::list_tools();
     assert_eq!(
         catalog.len(),
-        29,
-        "expected 18 core (incl. synthesis/export) + 11 compat tools"
+        37,
+        "expected 26 core (incl. capabilities/external-evidence/synthesis/export/recovery/review/usage) + 11 compat tools"
     );
     let expected = [
-        // 18 Core (including Dream-RSI, physical branch, synthesis & export tools)
+        // 26 Core (including external_evidence_v1, Dream-RSI, physical branch, synthesis, export & recovery/usage tools)
+        "evolve_capabilities",
+        "evolve_freeze_proposal",
+        "evolve_commit_external_result",
+        "evolve_get_receipt",
+        "evolve_events_since",
         "evolve_run_init",
         "evolve_next_task",
         "evolve_evaluate",
@@ -114,6 +119,9 @@ fn tool_catalog_has_all_29_tools_schemas_and_annotations() {
         "evolve_status",
         "evolve_search_archive",
         "evolve_handoff_brief",
+        "evolve_recovery_state",
+        "evolve_review_measurement",
+        "evolve_record_usage",
         // 11 stateful session & checkpoint primitives (plus shared evolve_status)
         "evolve_init",
         "evolve_propose",

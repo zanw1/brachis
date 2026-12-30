@@ -32,6 +32,7 @@ use super::Governor;
 use super::adaptive_arch::AdaptiveArchController;
 use super::branches::build_workspace_if_git;
 use super::eval_plan::default_evaluator_from_config;
+use super::invalidation::{MEASUREMENT_TRUST_KEY, MeasurementTrustState};
 use super::presets::{build_scheduler, parse_parent_strategy, preset_profile};
 use super::synthesis::{
     DEFAULT_COUNTEREXAMPLE_CAPACITY, inspect_evaluator_file, restore_counterexamples,
@@ -121,11 +122,35 @@ impl Governor {
         let mut earliest_key: Option<(u64, DateTime<Utc>)> = None;
         let mut recent_failures = Vec::new();
         let mut trace_history = Vec::with_capacity(candidates.len());
+        let trust_state: MeasurementTrustState = bandit_states
+            .get(MEASUREMENT_TRUST_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let mut verified_execution_hashes = BTreeMap::new();
         for prog in candidates {
-            if !prog.migrant {
+            let is_inv = trust_state.invalidated_candidates.contains(&prog.id);
+            let is_pregate_rej = prog
+                .metadata
+                .get("pregate_rejected")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let is_retest = prog
+                .metadata
+                .get("is_artifact_retest")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            if !prog.migrant && !is_inv && !is_pregate_rej && !is_retest {
                 trace_history.push(slim_program_for_trace(&prog));
             }
-            if !prog.is_accepted() {
+            if let Some(exec_h) = prog
+                .metadata
+                .get("verified_execution_hash")
+                .and_then(serde_json::Value::as_str)
+                .filter(|_| !is_inv && prog.is_accepted())
+            {
+                verified_execution_hashes.insert(exec_h.to_owned(), prog.id);
+            }
+            if !prog.is_accepted() || is_inv {
                 if !prog.migrant {
                     recent_failures.push(FailedAttemptSummary {
                         candidate_id: prog.id,
@@ -424,6 +449,8 @@ impl Governor {
             active_tickets,
             active_phase_breakdown_ms,
             active_compile_tax_ms,
+            trust_state,
+            verified_execution_hashes,
             hard_stops,
             strategy,
             latest_insight,
@@ -500,6 +527,14 @@ impl Governor {
         let mut pcfg = PersistenceConfig::from_state_dir(&state_dir);
         pcfg.db_path = db_path.as_ref().to_path_buf();
         let persistence = PersistenceHandle::spawn(pcfg)?;
+        Self::load_with_persistence(state_dir, persistence, run_id).await
+    }
+
+    pub(super) async fn load_with_persistence(
+        state_dir: std::path::PathBuf,
+        persistence: PersistenceHandle,
+        run_id: RunId,
+    ) -> Result<Self> {
         let mut record = persistence
             .get_run(run_id.clone())
             .await?
@@ -586,6 +621,23 @@ impl Governor {
         Ok(gov)
     }
 
+    /// Rehydrates in-memory [`Governor`] state directly from committed SQLite tables on the
+    /// existing [`PersistenceHandle`] when a transaction rolls back (`Plan 03 Section 2.3 item 4`).
+    pub(super) async fn reload_from_committed_db(&mut self) -> Result<()> {
+        let saved_eval = self.evaluator.clone();
+        let saved_uses_default = self.uses_default_evaluator;
+        let mut reloaded = Self::load_with_persistence(
+            self.config.state_dir.clone(),
+            self.persistence.clone(),
+            self.run_id.clone(),
+        )
+        .await?;
+        reloaded.evaluator = saved_eval;
+        reloaded.uses_default_evaluator = saved_uses_default;
+        *self = reloaded;
+        Ok(())
+    }
+
     pub(super) fn collect_persisted_states(&self) -> Vec<(String, serde_json::Value)> {
         let mut states = Vec::new();
         match self.scheduler.export_state() {
@@ -664,6 +716,10 @@ impl Governor {
         match serde_json::to_value(&self.active_tickets) {
             Ok(v) => states.push((ACTIVE_TICKETS_KEY.to_owned(), v)),
             Err(err) => tracing::warn!(error = %err, "failed serializing active_tickets"),
+        }
+        match serde_json::to_value(&self.trust_state) {
+            Ok(v) => states.push((MEASUREMENT_TRUST_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing measurement_trust_state"),
         }
         states
     }

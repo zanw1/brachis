@@ -1,9 +1,11 @@
 //! Evaluation infrastructure: timing, sandboxing, JSON stdio, Python bridge, LLM-as-Judge, `make.fun`, Docker, profiler, gates, and yardstick.
 pub(crate) mod bridge_telemetry;
+pub mod contract;
 pub mod docker;
 pub mod gates;
 pub mod llm_judge;
 pub mod makefun;
+pub mod manifest;
 pub mod paired_gates;
 pub mod profiler;
 pub mod protocol;

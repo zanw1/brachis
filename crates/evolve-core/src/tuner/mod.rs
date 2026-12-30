@@ -34,6 +34,42 @@ pub enum TunerAlgorithm {
     GpEgo,
 }
 
+impl TunerAlgorithm {
+    /// Canonical lowercase snake_case identifier returned in telemetry (`Section 6.2`, `E14`).
+    #[must_use]
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Sobol => "sobol",
+            Self::MultivariateTpe => "multivariate_tpe",
+            Self::CmaEs => "cmaes",
+            Self::Nsga2 => "nsga2",
+            #[cfg(feature = "gp-ego")]
+            Self::GpEgo => "gp_ego",
+        }
+    }
+
+    /// Parses an explicit algorithm name strictly, accepting documented aliases (`gp-ego` / `gp_ego`)
+    /// and rejecting unknown names or uncompiled optional features instead of silently degrading (`E14`).
+    pub fn parse_strict(raw: &str) -> Result<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "tpe" | "multivariate_tpe" | "multivariatetpe" => Ok(Self::MultivariateTpe),
+            "sobol" => Ok(Self::Sobol),
+            "cmaes" | "cma_es" | "cma-es" => Ok(Self::CmaEs),
+            "nsga2" | "nsga_2" | "nsga-2" | "nsga-ii" => Ok(Self::Nsga2),
+            #[cfg(feature = "gp-ego")]
+            "gp-ego" | "gp_ego" | "gpego" | "ego" => Ok(Self::GpEgo),
+            #[cfg(not(feature = "gp-ego"))]
+            "gp-ego" | "gp_ego" | "gpego" | "ego" => Err(EvolveError::Validation(format!(
+                "algorithm '{raw}' requires building evolve-core/evolve-mcp with --features gp-ego"
+            ))),
+            _ => Err(EvolveError::Validation(format!(
+                "unrecognized tuner algorithm '{raw}'; supported: tpe, sobol, cmaes, nsga2, gp-ego (gp_ego)"
+            ))),
+        }
+    }
+}
+
 /// Configuration for [`ConstantTuner`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunerConfig {
@@ -80,6 +116,7 @@ pub struct ConstantTuner {
     history: Vec<TpeTrial>,
     objective_history: Vec<(TpeTrial, Vec<f64>)>,
     bound_template: Option<String>,
+    valid_observations: usize,
 }
 
 impl ConstantTuner {
@@ -111,6 +148,22 @@ impl ConstantTuner {
     #[must_use]
     pub fn objective_history(&self) -> &[(TpeTrial, Vec<f64>)] {
         &self.objective_history
+    }
+
+    /// Number of validated, finite-scored observations used to train the surrogate (`Section 6.2`, `E15`).
+    #[must_use]
+    pub const fn valid_observations(&self) -> usize {
+        self.valid_observations
+    }
+
+    /// Reports the active sampling phase (`quasi_random`, `sobol_warmup`, or `model_guided`) (`Section 6.2`, `E14`, `E15`).
+    #[must_use]
+    pub fn sampling_phase(&self) -> &'static str {
+        match self.config.algorithm {
+            TunerAlgorithm::Sobol => "quasi_random",
+            _ if self.valid_observations < self.config.n_startup_trials => "sobol_warmup",
+            _ => "model_guided",
+        }
     }
     /// Creates a tuner directly from a [`TpeSpace`] and [`TunerConfig`].
     pub fn new(space: TpeSpace, config: TunerConfig) -> Result<Self> {
@@ -174,15 +227,21 @@ impl ConstantTuner {
             history: Vec::new(),
             objective_history: Vec::new(),
             bound_template,
+            valid_observations: 0,
         })
     }
 
-    /// Warm-starts the tuner from persisted [`TpeTrial`] history, advancing startup/generation
-    /// cursors for every historical trial (including `Pending` and `Failed`) so concurrent or
-    /// sequential suggestions never repeat previously suggested points.
+    /// Warm-starts the tuner from persisted [`TpeTrial`] history.
+    ///
+    /// Advances trial IDs and quasi-random cursors for in-space trials, while strictly excluding
+    /// invalid, out-of-bounds, mismatched, or unpassed trials from surrogate training (`Section 6.2`, `E15`).
     pub fn warm_start(&mut self, trials: &[TpeTrial]) {
         for trial in trials {
             self.next_trial_id = self.next_trial_id.max(trial.trial_id + 1);
+            let params_valid = self.space.validate_trial_params(&trial.params).is_ok();
+            if !params_valid {
+                continue;
+            }
             match &mut self.backend {
                 TunerBackend::Sobol(sobol) => sobol.advance(1),
                 TunerBackend::Tpe(tpe) => tpe.advance_sobol(1),
@@ -191,19 +250,26 @@ impl ConstantTuner {
                 #[cfg(feature = "gp-ego")]
                 TunerBackend::GpEgo(gp) => gp.advance_sobol(1),
             }
-            self.tell(trial.clone());
+            if trial.state == EvalStatus::Passed && trial.score.is_some_and(f64::is_finite) {
+                self.tell(trial.clone());
+            }
         }
     }
 
-    /// Warm-starts from evaluated [`Program`] records carrying `tpe_params` or `EVOLVE-PARAM`,
-    /// advancing startup/generation cursors and skipping programs already present in trial history.
+    /// Warm-starts from evaluated [`Program`] records carrying compatible in-bounds `tpe_params`
+    /// or `EVOLVE-PARAM`, ignoring out-of-bounds or mismatched parameter spaces (`E15`).
     pub fn warm_start_from_programs(&mut self, programs: &[Program]) {
         for (idx, prog) in programs.iter().enumerate() {
             let Some(score) = prog
                 .eval_report
                 .as_ref()
+                .filter(|r| r.status == EvalStatus::Passed)
                 .and_then(|r| r.primary_score)
-                .or_else(|| prog.metrics.get("combined_score").copied())
+                .or_else(|| {
+                    prog.is_accepted()
+                        .then(|| prog.metrics.get("combined_score").copied())
+                        .flatten()
+                })
                 .filter(|s| s.is_finite())
             else {
                 continue;
@@ -218,6 +284,9 @@ impl ConstantTuner {
             } else {
                 continue;
             };
+            if self.space.validate_trial_params(&params).is_err() {
+                continue;
+            }
             let already_seen = self.history.iter().any(|t| t.params == params);
             if already_seen {
                 continue;
@@ -230,8 +299,6 @@ impl ConstantTuner {
                 #[cfg(feature = "gp-ego")]
                 TunerBackend::GpEgo(gp) => gp.advance_sobol(1),
             }
-            // Use synthetic warm-start IDs without advancing `self.next_trial_id` so persisted
-            // trial IDs remain contiguous (`0, 1, 2, ...`) across `tpe` and `gp_ego`.
             let trial = TpeTrial {
                 trial_id: u64::MAX.saturating_sub(idx as u64),
                 params,
@@ -266,18 +333,27 @@ impl ConstantTuner {
     }
 
     /// Reports a scalar maximization evaluation outcome for `trial`.
+    ///
+    /// Invalid, unpassed, or out-of-bounds trials are recorded for audit without training the
+    /// surrogate (`Section 6.2`, `E15`).
     pub fn tell(&mut self, trial: TpeTrial) {
-        match &mut self.backend {
-            TunerBackend::Sobol(_) => {}
-            TunerBackend::Tpe(tpe) => tpe.tell(&trial),
-            TunerBackend::CmaEs(cma) => cma.tell(&trial),
-            TunerBackend::Nsga2(nsga) => {
-                if let Some(s) = trial.score {
-                    nsga.tell(&trial, &[s]);
+        let valid = trial.state == EvalStatus::Passed
+            && trial.score.is_some_and(f64::is_finite)
+            && self.space.validate_trial_params(&trial.params).is_ok();
+        if valid {
+            match &mut self.backend {
+                TunerBackend::Sobol(_) => {}
+                TunerBackend::Tpe(tpe) => tpe.tell(&trial),
+                TunerBackend::CmaEs(cma) => cma.tell(&trial),
+                TunerBackend::Nsga2(nsga) => {
+                    if let Some(s) = trial.score {
+                        nsga.tell(&trial, &[s]);
+                    }
                 }
+                #[cfg(feature = "gp-ego")]
+                TunerBackend::GpEgo(gp) => gp.tell(&trial),
             }
-            #[cfg(feature = "gp-ego")]
-            TunerBackend::GpEgo(gp) => gp.tell(&trial),
+            self.valid_observations += 1;
         }
         self.history.push(trial);
     }

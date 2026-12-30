@@ -1,4 +1,4 @@
-//! Tool registry (18 core Workspace-First tools + 11 stateful session/checkpoint primitives = 29),
+//! Tool registry (26 core Workspace-First/external-evidence tools + 11 stateful session/checkpoint primitives = 37),
 //! JSON Schema 2020-12 definitions, annotations, S14 zero-secret guard, and dispatch.
 
 use std::sync::Arc;
@@ -32,10 +32,50 @@ fn build_tool<In: schemars::JsonSchema, Out: schemars::JsonSchema>(
         )
 }
 
-/// Returns all 29 registered MCP tools (18 core incl. synthesis/export + 11 compat; `evolve_status` serves both).
+/// Returns all 37 registered MCP tools (26 core incl. capabilities/external-evidence/recovery/review/usage + 11 compat; `evolve_status` serves both).
 #[must_use]
 pub fn list_tools() -> Vec<Tool> {
     vec![
+        build_tool::<CapabilitiesParams, CapabilitiesOutput>(
+            "evolve_capabilities",
+            "Return authoritative runtime build/process provenance (`engine_build_id`, `git_head`, `git_dirty`, `source_tree_sha256`, `compiled_features`, `executable_sha256`, `process_pid`, `process_instance_id`, `tool_count`, `tools_schema_sha256`, `binary_stale_warning`) and negotiate required capabilities/optimizers (`external_evidence_v1`, `gp_ego`, etc.).",
+            "Engine Capabilities & Build Handshake",
+            true,
+            false,
+            true,
+        ),
+        build_tool::<FreezeProposalParams, FreezeProposalOutput>(
+            "evolve_freeze_proposal",
+            "Validate and freeze an immutable candidate proposal (ticket/branch/parent lineage, clean-room source + generated runtime manifests, and TPE trial parameter consistency) without executing any internal evaluator. Required prior to `prepare_attempt` and external KVM evaluation.",
+            "Freeze External Candidate Proposal",
+            false,
+            false,
+            true,
+        ),
+        build_tool::<CommitExternalResultParams, CommitExternalResultOutput>(
+            "evolve_commit_external_result",
+            "Verify and settle external executor evidence in a single atomic SQLite transaction through the 3-layer acceptance core (runtime manifest check, paired-round t-test + Wilcoxon, guard_metrics specialist archiving, effective_tier promotion gate, TPE feedback, and persisted receipt).",
+            "Commit Verified External Evaluation Result",
+            false,
+            false,
+            true,
+        ),
+        build_tool::<GetReceiptParams, GetReceiptOutput>(
+            "evolve_get_receipt",
+            "Read-only lookup of a committed write/settlement receipt by `request_id`, `attempt_id`, or `evaluation_id` without mutating run state or triggering duplicate settlement.",
+            "Read Committed Request Receipt",
+            true,
+            false,
+            true,
+        ),
+        build_tool::<EventsSinceParams, EventsSinceOutput>(
+            "evolve_events_since",
+            "Read-only paginated stream of append-only `run_events` strictly after `after_event_seq` for cross-process reconciliation and forensic audit.",
+            "Read Ordered Run Events",
+            true,
+            false,
+            true,
+        ),
         build_tool::<RunInitParams, RunInitOutput>(
             "evolve_run_init",
             "Initialize a Workspace-First evolution run without modifying workspace files. Automatically loads `<workspace_dir>/evolve.toml` (or explicit `config_path`), overlays MCP parameters (`paired_interleaved_eval`, `paired_abba_repeats` — use `3` for n=6 dual paired-t + Wilcoxon promotion, `guard_metrics` — map of metric name to max allowed relative regression ratio vs champion e.g. `0.25` = max +25% latency regression, `migration_interval`, `cascade_*`, `novelty_threshold`, `disable_novelty_gate`, `compliance_mode`, `adaptive_arch_enabled`, etc.), handles existing run_id collisions via `if_exists` (`fresh_slug`|`resume`|`reset`|`error`), and echoes `effective_config`.",
@@ -177,6 +217,30 @@ pub fn list_tools() -> Vec<Tool> {
             "Generate a stateless <=2.5 KB Fork-and-Flush Markdown brief (incl. Next SearchMode, Amdahl bottlenecks, dead-ends, and specialist pair) for continuing in a fresh agent context.",
             "Fork-and-Flush Handoff Brief",
             true,
+            false,
+            true,
+        ),
+        build_tool::<RecoveryStateParams, RecoveryStateOutput>(
+            "evolve_recovery_state",
+            "Return a strictly read-only, paginated machine-readable recovery snapshot (identity, in_flight, unprocessed, judgment incl. mechanism-matched failures, resources, next_step prescription, and cursors) across context compactions, MCP restarts, and model switches.",
+            "Read-Only Recovery State Snapshot",
+            true,
+            false,
+            true,
+        ),
+        build_tool::<ReviewMeasurementParams, ReviewMeasurementOutput>(
+            "evolve_review_measurement",
+            "Execute transactional run recovery and measurement governance: mark_suspect / confirm_invalidated (zero-LLM shadow-verified state rebuild) / restore_valid, claim_lease (exclusive write-lease arbitration), prepare_attempt, reconcile_job (stale-lease archive & unknown job recovery), or close_invalid_trial.",
+            "Review Measurement & Reconcile Run",
+            false,
+            false,
+            true,
+        ),
+        build_tool::<RecordUsageParams, RecordUsageOutput>(
+            "evolve_record_usage",
+            "Idempotently register external or internal model/compute resource usage by usage_id, keeping unknown costs explicitly separated from verified $0.00 and accruing failed-attempt costs.",
+            "Record External Resource Usage",
+            false,
             false,
             true,
         ),
@@ -364,6 +428,8 @@ pub async fn call_tool(
     if matches!(
         name,
         "evolve_run_init"
+            | "evolve_freeze_proposal"
+            | "evolve_commit_external_result"
             | "evolve_evaluate"
             | "evolve_record_insight"
             | "evolve_probe"
@@ -376,6 +442,8 @@ pub async fn call_tool(
             | "evolve_extract_primitives"
             | "evolve_eqsat_optimize"
             | "evolve_export_champion"
+            | "evolve_review_measurement"
+            | "evolve_record_usage"
             | "evolve_commit"
             | "evolve_init"
     ) && let Some(ref map) = request.arguments
@@ -386,6 +454,26 @@ pub async fn call_tool(
         )));
     }
     let res = match name {
+        "evolve_capabilities" => finish(
+            backend.capabilities(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_freeze_proposal" => {
+            finish(backend.freeze_proposal(parse_args(&request)?).await, |o| {
+                link_src(&o.source_uri, &o.candidate_id, "Frozen candidate source")
+            })?
+        }
+        "evolve_commit_external_result" => finish(
+            backend.commit_external_result(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_get_receipt" => {
+            finish(backend.get_receipt(parse_args(&request)?).await, |_| vec![])?
+        }
+        "evolve_events_since" => finish(
+            backend.events_since(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
         "evolve_run_init" => finish(backend.run_init(parse_args(&request)?).await, |o| {
             vec![make_resource_link(
                 &o.summary_uri,
@@ -448,6 +536,7 @@ pub async fn call_tool(
                         .await
                         .map_err(|e| e.to_string())
                 });
+                backend.register_async_job(&run_id, &job_id).await;
                 structured_ok(
                     &EvaluateQueuedOutput {
                         run_id,
@@ -461,13 +550,13 @@ pub async fn call_tool(
         }
         "evolve_eval_poll" => {
             let a: EvalPollParams = parse_args(&request)?;
-            finish(
-                tasks
-                    .poll_or_cancel_async(&a.job_id, a.cancel)
-                    .await
-                    .map_err(BackendError::NotFound),
-                |o| o.result.as_ref().map(eval_links).unwrap_or_default(),
-            )?
+            let polled = match tasks.poll_or_cancel_async(&a.job_id, a.cancel).await {
+                Ok(out) => Ok(out),
+                Err(_) => backend.poll_persisted_job(a).await,
+            };
+            finish(polled, |o| {
+                o.result.as_ref().map(eval_links).unwrap_or_default()
+            })?
         }
         "evolve_record_insight" => {
             finish(backend.record_insight(parse_args(&request)?).await, |o| {
@@ -543,6 +632,18 @@ pub async fn call_tool(
                 )]
             })?
         }
+        "evolve_recovery_state" => finish(
+            backend.recovery_state(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_review_measurement" => finish(
+            backend.review_measurement(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_record_usage" => finish(
+            backend.record_usage(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
         "evolve_init" => finish(backend.compat_init(parse_args(&request)?).await, |_| vec![])?,
         "evolve_propose" => finish(backend.compat_propose(parse_args(&request)?).await, |o| {
             link_src(

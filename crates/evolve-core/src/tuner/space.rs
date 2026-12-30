@@ -67,6 +67,82 @@ impl SearchSpace {
     pub fn dim(&self) -> usize {
         self.raw.params.len()
     }
+
+    /// Canonical SHA-256 digest of the parameter search space and conditional activation graph (`Section 6.2`).
+    #[must_use]
+    pub fn space_hash(&self) -> String {
+        let json = serde_json::to_string(&(&self.raw, &self.conditions)).unwrap_or_default();
+        crate::eval::manifest::sha256_hex(json.as_bytes())
+    }
+
+    /// Validates that `params` strictly matches all active parameter names, types, bounds, and choices (`E15`).
+    pub fn validate_trial_params(&self, params: &BTreeMap<String, Value>) -> Result<()> {
+        for key in params.keys() {
+            if !crate::code::params::is_valid_param_identifier(key) {
+                return Err(EvolveError::Validation(format!(
+                    "malformed parameter identifier '{key}'"
+                )));
+            }
+            if !self.raw.params.iter().any(|s| spec_name(s) == key) {
+                return Err(EvolveError::Validation(format!(
+                    "unknown parameter '{key}' not in bound search space"
+                )));
+            }
+        }
+        for spec in &self.raw.params {
+            let name = spec_name(spec);
+            if !self.conditions.is_empty() && !self.is_active(name, params) {
+                continue;
+            }
+            let val = params.get(name).ok_or_else(|| {
+                EvolveError::Validation(format!("missing active parameter '{name}'"))
+            })?;
+            match spec {
+                TpeParamSpec::Int {
+                    low, high, step, ..
+                } => {
+                    let Some(n) = val.as_i64() else {
+                        return Err(EvolveError::Validation(format!(
+                            "parameter '{name}' expects integer, got {val}"
+                        )));
+                    };
+                    if n < *low || n > *high {
+                        return Err(EvolveError::Validation(format!(
+                            "parameter '{name}' value {n} is out of bounds [{low}, {high}]"
+                        )));
+                    }
+                    if let Some(st) = step
+                        && *st > 1
+                        && (n - *low) % *st != 0
+                    {
+                        return Err(EvolveError::Validation(format!(
+                            "parameter '{name}' value {n} violates step {st} from low {low}"
+                        )));
+                    }
+                }
+                TpeParamSpec::Float { low, high, .. } => {
+                    let Some(f) = val.as_f64().filter(|x| x.is_finite()) else {
+                        return Err(EvolveError::Validation(format!(
+                            "parameter '{name}' expects finite float, got {val}"
+                        )));
+                    };
+                    if f < *low - 1e-12 || f > *high + 1e-12 {
+                        return Err(EvolveError::Validation(format!(
+                            "parameter '{name}' value {f} is out of bounds [{low}, {high}]"
+                        )));
+                    }
+                }
+                TpeParamSpec::Categorical { choices, .. } => {
+                    if !choices.iter().any(|c| c == val) {
+                        return Err(EvolveError::Validation(format!(
+                            "parameter '{name}' value {val} is not among allowed choices {choices:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     /// Returns whether dimension `idx` is categorical.
     pub fn is_categorical(&self, idx: usize) -> bool {
         matches!(

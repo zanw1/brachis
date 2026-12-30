@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use evolve_core::config::{EvolutionConfig, Preset};
 use evolve_core::governor::{EngineHandle, TaskTicket};
 use evolve_core::model::*;
+use evolve_core::storage::WriteAccessCategory;
 use evolve_core::storage::sqlite::{CandidateQuery, SqliteStore};
 use serde_json::Value;
 
@@ -279,6 +280,15 @@ impl EngineMcpBackend {
         params: CompatProposeParams,
     ) -> Result<CompatProposeOutput, BackendError> {
         let run = self.get_run(&params.session_id).await?;
+        Self::ensure_not_strict_external(&run, "evolve_propose").await?;
+        let _guard = Self::verify_mcp_write_guard(
+            &run,
+            WriteAccessCategory::NewTicketOrTrial,
+            None,
+            None,
+            None,
+        )
+        .await?;
         let ticket = run
             .handle
             .next_task_for_island(params.island_idx.map(IslandId::new))
@@ -349,6 +359,15 @@ impl EngineMcpBackend {
             Self::reject_ser(arts)?;
         }
         let run = self.get_run(&params.session_id).await?;
+        Self::ensure_not_strict_external(&run, "evolve_commit").await?;
+        let _guard = Self::verify_mcp_write_guard(
+            &run,
+            WriteAccessCategory::ResearchMutation,
+            None,
+            None,
+            None,
+        )
+        .await?;
         let parent_id = Self::parse_cid(&params.parent_id)?;
         let parent = run
             .handle
@@ -449,7 +468,16 @@ impl EngineMcpBackend {
         &self,
         params: CompatMigrateParams,
     ) -> Result<CompatMigrateOutput, BackendError> {
-        let handle = self.get_run(&params.session_id).await?.handle;
+        let run = self.get_run(&params.session_id).await?;
+        let _guard = Self::verify_mcp_write_guard(
+            &run,
+            WriteAccessCategory::ResearchMutation,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let handle = run.handle;
         let before = handle.status().await?;
         let moves = handle.migrate(Some(0)).await?;
         let after = handle.status().await?;

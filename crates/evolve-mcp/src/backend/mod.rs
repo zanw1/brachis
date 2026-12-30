@@ -42,10 +42,28 @@ impl BackendError {
     }
 }
 
-/// Async service contract backing all 29 MCP tools and 7 `evolve://` resource templates.
+/// Async service contract backing all 37 MCP tools and 7 `evolve://` resource templates.
 #[async_trait]
 pub trait McpBackend: Send + Sync + 'static {
     async fn list_run_ids(&self) -> Vec<String>;
+    async fn capabilities(
+        &self,
+        params: CapabilitiesParams,
+    ) -> Result<CapabilitiesOutput, BackendError>;
+    async fn freeze_proposal(
+        &self,
+        params: FreezeProposalParams,
+    ) -> Result<FreezeProposalOutput, BackendError>;
+    async fn commit_external_result(
+        &self,
+        params: CommitExternalResultParams,
+    ) -> Result<CommitExternalResultOutput, BackendError>;
+    async fn get_receipt(&self, params: GetReceiptParams)
+    -> Result<GetReceiptOutput, BackendError>;
+    async fn events_since(
+        &self,
+        params: EventsSinceParams,
+    ) -> Result<EventsSinceOutput, BackendError>;
     async fn run_init(&self, params: RunInitParams) -> Result<RunInitOutput, BackendError>;
     async fn next_task(&self, params: NextTaskParams) -> Result<NextTaskOutput, BackendError>;
     async fn evaluate_files(&self, params: EvaluateParams) -> Result<EvaluateOutput, BackendError>;
@@ -56,6 +74,28 @@ pub trait McpBackend: Send + Sync + 'static {
     ) -> Result<EvaluateOutput, BackendError> {
         self.evaluate_files(params).await
     }
+    async fn register_async_job(&self, _run_id: &str, _job_id: &str) {}
+    async fn poll_persisted_job(
+        &self,
+        params: EvalPollParams,
+    ) -> Result<EvalPollOutput, BackendError> {
+        Err(BackendError::NotFound(format!(
+            "unknown job_id or task_id {:?}",
+            params.job_id
+        )))
+    }
+    async fn recovery_state(
+        &self,
+        params: RecoveryStateParams,
+    ) -> Result<RecoveryStateOutput, BackendError>;
+    async fn review_measurement(
+        &self,
+        params: ReviewMeasurementParams,
+    ) -> Result<ReviewMeasurementOutput, BackendError>;
+    async fn record_usage(
+        &self,
+        params: RecordUsageParams,
+    ) -> Result<RecordUsageOutput, BackendError>;
     async fn record_insight(
         &self,
         params: RecordInsightParams,

@@ -345,6 +345,7 @@ impl SqliteStore {
         self.conn.execute_batch(WRITE_PRAGMAS)?;
         self.conn.execute_batch(SCHEMA_SQL)?;
         crate::storage::sqlite_synthesis::ensure_synthesis_schema(&self.conn)?;
+        crate::storage::sqlite_ledger::ensure_ledger_protocol_schema(&self.conn)?;
         let (has_accepted, has_payload_json, has_payload_blob) =
             inspect_candidate_col_flags(&self.conn)?;
         if !has_accepted {

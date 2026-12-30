@@ -4,10 +4,12 @@
 mod compat;
 mod dream;
 mod evaluate;
+mod external_ops;
 mod init_status;
 mod next_task;
 mod probe_docker;
 mod probe_tpe;
+mod recovery_ops;
 mod synthesis;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -394,11 +396,13 @@ impl EngineMcpBackend {
     }
 
     pub(super) fn program_meta(run_id: &str, p: &Program, dims: &[String]) -> ProgramMeta {
-        let score = p
-            .eval_report
-            .as_ref()
-            .and_then(|r| r.primary_score)
-            .or_else(|| (!p.metrics.is_empty()).then(|| fitness_score(&p.metrics, dims)));
+        let score = match p.eval_report.as_ref() {
+            Some(r) => r.primary_score.or_else(|| {
+                (r.status == EvalStatus::Passed && !p.metrics.is_empty())
+                    .then(|| fitness_score(&p.metrics, dims))
+            }),
+            None => (!p.metrics.is_empty()).then(|| fitness_score(&p.metrics, dims)),
+        };
         let status = p.eval_report.as_ref().map_or_else(
             || "pending".to_owned(),
             |r| format!("{:?}", r.status).to_ascii_lowercase(),
@@ -480,6 +484,73 @@ impl McpBackend for EngineMcpBackend {
     ) -> Result<EvaluateOutput, BackendError> {
         self.evaluate_files_cancellable_impl(params, cancel_flag)
             .await
+    }
+
+    async fn register_async_job(&self, run_id: &str, job_id: &str) {
+        self.register_async_job_impl(run_id, job_id).await;
+    }
+
+    async fn poll_persisted_job(
+        &self,
+        params: EvalPollParams,
+    ) -> Result<EvalPollOutput, BackendError> {
+        self.poll_persisted_job_impl(params).await
+    }
+
+    async fn recovery_state(
+        &self,
+        params: RecoveryStateParams,
+    ) -> Result<RecoveryStateOutput, BackendError> {
+        self.recovery_state_impl(params).await
+    }
+
+    async fn capabilities(
+        &self,
+        params: CapabilitiesParams,
+    ) -> Result<CapabilitiesOutput, BackendError> {
+        self.capabilities_impl(params).await
+    }
+
+    async fn freeze_proposal(
+        &self,
+        params: FreezeProposalParams,
+    ) -> Result<FreezeProposalOutput, BackendError> {
+        self.freeze_proposal_impl(params).await
+    }
+
+    async fn commit_external_result(
+        &self,
+        params: CommitExternalResultParams,
+    ) -> Result<CommitExternalResultOutput, BackendError> {
+        self.commit_external_result_impl(params).await
+    }
+
+    async fn get_receipt(
+        &self,
+        params: GetReceiptParams,
+    ) -> Result<GetReceiptOutput, BackendError> {
+        self.get_receipt_impl(params).await
+    }
+
+    async fn events_since(
+        &self,
+        params: EventsSinceParams,
+    ) -> Result<EventsSinceOutput, BackendError> {
+        self.events_since_impl(params).await
+    }
+
+    async fn review_measurement(
+        &self,
+        params: ReviewMeasurementParams,
+    ) -> Result<ReviewMeasurementOutput, BackendError> {
+        self.review_measurement_impl(params).await
+    }
+
+    async fn record_usage(
+        &self,
+        params: RecordUsageParams,
+    ) -> Result<RecordUsageOutput, BackendError> {
+        self.record_usage_impl(params).await
     }
 
     async fn record_insight(

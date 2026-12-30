@@ -5,6 +5,7 @@ use crate::providers::process::force_kill_pgid;
 use crate::providers::{
     budget::BudgetGuard,
     http::{parse_usage, resolve_model, truncate_error},
+    pricing::PricingTable,
     process::{
         check_cli_exit, configure_isolated_command, run_cli_streaming, terminate_process_group,
     },
@@ -69,6 +70,7 @@ pub struct CodexConfig {
     pub timeout_secs: u64,
     pub require_chatgpt_auth: bool,
     pub auto_approve_in_workspace_write: bool,
+    pub isolate_mcp_servers: bool,
     pub budget: BudgetGuard,
 }
 
@@ -78,12 +80,13 @@ impl Default for CodexConfig {
             binary: "codex".to_owned(),
             mode: CodexMode::ExecJson,
             default_model: "gpt-5.3-codex".to_owned(),
-            sandbox: CodexSandboxMode::WorkspaceWrite,
+            sandbox: CodexSandboxMode::ReadOnly,
             reasoning_effort: None,
             worktree_dir: None,
             timeout_secs: 300,
             require_chatgpt_auth: false,
             auto_approve_in_workspace_write: false,
+            isolate_mcp_servers: true,
             budget: BudgetGuard::unlimited(),
         }
     }
@@ -123,6 +126,10 @@ impl CodexProvider {
         ]
         .map(str::to_owned)
         .to_vec();
+        if self.config.isolate_mcp_servers {
+            args.push("-c".to_owned());
+            args.push("mcp_servers={}".to_owned());
+        }
         if let Some(effort) = request
             .reasoning_effort
             .as_deref()
@@ -161,15 +168,19 @@ impl CodexProvider {
                 truncate_error(stderr.trim(), 300)
             ))
         })?;
+        let (cost_usd, cost_basis) = estimate_codex_cost(model, &acc.usage);
         Ok(LlmResponse {
             text,
             usage: acc.usage,
-            cost_usd: 0.0,
+            cost_usd,
             model: model.to_owned(),
             finish_reason: Some("stop".to_owned()),
             latency_ms: started.elapsed().as_millis() as u64,
             thought: (!acc.thoughts.is_empty()).then(|| acc.thoughts.join("\n")),
-            raw_metadata: BTreeMap::new(),
+            raw_metadata: BTreeMap::from([(
+                "cost_basis".to_owned(),
+                Value::String(cost_basis.to_owned()),
+            )]),
         })
     }
 
@@ -197,16 +208,25 @@ impl CodexProvider {
             .run_turn(&self.config, request, model, timeout_dur)
             .await
         {
-            Ok((text, usage, thread_id)) => Ok(LlmResponse {
-                text,
-                usage,
-                cost_usd: 0.0,
-                model: model.to_owned(),
-                finish_reason: Some("stop".to_owned()),
-                latency_ms: started.elapsed().as_millis() as u64,
-                thought: None,
-                raw_metadata: BTreeMap::from([("thread_id".to_owned(), Value::String(thread_id))]),
-            }),
+            Ok((text, usage, thread_id)) => {
+                let (cost_usd, cost_basis) = estimate_codex_cost(model, &usage);
+                Ok(LlmResponse {
+                    text,
+                    usage,
+                    cost_usd,
+                    model: model.to_owned(),
+                    finish_reason: Some("stop".to_owned()),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    thought: None,
+                    raw_metadata: BTreeMap::from([
+                        ("thread_id".to_owned(), Value::String(thread_id)),
+                        (
+                            "cost_basis".to_owned(),
+                            Value::String(cost_basis.to_owned()),
+                        ),
+                    ]),
+                })
+            }
             Err(e) => {
                 if let Some(mut broken) = guard.take() {
                     broken.close().await;
@@ -576,6 +596,26 @@ impl AppServerSession {
     }
 }
 
+/// Estimates list-price USD cost from `PricingTable::built_in()`, returning `("unknown")`
+/// rather than a misleading `$0.00` when token counts are missing or the model is unpriced (`E13`).
+fn estimate_codex_cost(model: &str, usage: &LlmUsage) -> (f64, &'static str) {
+    let total = usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens)
+        .saturating_add(usage.thinking_tokens);
+    if total == 0 {
+        return (0.0, "unknown");
+    }
+    let cost = PricingTable::built_in().calculate_cost(model, usage);
+    if cost > 0.0 {
+        (cost, "estimated")
+    } else {
+        (0.0, "unknown")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,6 +637,23 @@ mod tests {
                 acc.usage.output_tokens
             ),
             (50, 10, 15)
+        );
+    }
+
+    #[test]
+    fn codex_cost_distinguishes_estimated_from_unknown() {
+        let empty = LlmUsage::default();
+        assert_eq!(
+            estimate_codex_cost("gpt-5.3-codex", &empty),
+            (0.0, "unknown")
+        );
+        let used = LlmUsage::new(1_000, 500, 0);
+        let (est, basis) = estimate_codex_cost("gpt-5.3-codex", &used);
+        assert!(est > 0.0);
+        assert_eq!(basis, "estimated");
+        assert_eq!(
+            estimate_codex_cost("unlisted-custom-model", &used),
+            (0.0, "unknown")
         );
     }
 }

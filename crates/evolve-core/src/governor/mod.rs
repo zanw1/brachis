@@ -7,11 +7,15 @@ pub mod adaptive_arch;
 mod branches;
 mod commit;
 mod eval_plan;
+pub mod external_eval;
+pub mod external_freeze;
 mod handle;
 mod handoff;
+pub mod invalidation;
 mod pregate;
 mod presets;
 mod recovery;
+pub mod recovery_machine;
 mod schedule;
 mod synthesis;
 mod types;
@@ -50,12 +54,28 @@ pub use self::adaptive_arch::{
     ArchTransition, IslandRole, PesSummaryDto, ProblemRegime, RegimeSignals, SaturationAdvice,
     SaturationStatus,
 };
+pub use self::commit::SettlementBuilder;
 pub use self::eval_plan::build_default_evaluator;
-pub use self::handle::EngineHandle;
+pub use self::external_eval::{
+    CommitExternalResultRequest, ExternalPairedRoundSample, ExternalResultReceipt,
+};
+pub use self::external_freeze::{FreezeProposalReceipt, FreezeProposalRequest};
+pub use self::handle::{EngineHandle, NextTaskOptions, TpeSuggestOptions, TpeSuggestionDetail};
+pub use self::invalidation::{
+    MEASUREMENT_TRUST_KEY, MeasurementReviewReceipt, MeasurementReviewRequest,
+    MeasurementTrustState, ReviewAction,
+};
 pub use self::presets::{BanditKind, PresetProfile, preset_profile};
+pub use self::recovery_machine::{
+    ClaimLeaseReceipt, ClaimLeaseRequest, MatchedHistoricalFailure, NextRecoveryAction,
+    PrepareAttemptRequest, ReconcileJobOutcome, ReconcileJobRequest, RecordUsageReceipt,
+    RecordUsageRequest, RecoveryCursors, RecoveryIdentityGroup, RecoveryInFlightGroup,
+    RecoveryJudgmentGroup, RecoveryNextStepGroup, RecoveryResourceGroup, RecoveryStateQuery,
+    RecoveryStateSnapshot, RecoveryUnprocessedGroup, SetLifecycleReceipt, SetLifecycleRequest,
+};
 pub use self::synthesis::{
-    ExportChampionOutput, ExportChampionRequest, ExportedFileEntry, ExtractPrimitivesBundle,
-    collect_instance_costs, extract_instance_features,
+    ExportChampionOutput, ExportChampionRequest, ExportKind, ExportedFileEntry,
+    ExtractPrimitivesBundle, collect_instance_costs, extract_instance_features,
 };
 pub use self::types::{
     BranchCheckoutRequest, BranchCheckoutResult, CommitResult, FailedAttemptSummary,
@@ -93,6 +113,8 @@ pub struct Governor {
     active_tickets: BTreeMap<String, IssuedTicket>,
     active_phase_breakdown_ms: BTreeMap<String, f64>,
     active_compile_tax_ms: Option<f64>,
+    trust_state: MeasurementTrustState,
+    verified_execution_hashes: BTreeMap<String, CandidateId>,
     hard_stops: HardStopState,
     strategy: StrategyPolicy,
     latest_insight: Option<InsightSnapshot>,
