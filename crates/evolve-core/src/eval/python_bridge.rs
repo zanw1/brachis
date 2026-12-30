@@ -360,8 +360,21 @@ def _main():
                             rm["paired_candidate_samples"] = c_samps
                             rm["paired_baseline_samples"] = b_samps
                             art["engine_paired_abba"] = f"blocks={len(c_samps)//2},pairs={len(c_samps)}"
-            if cand_dir_active and os.path.isdir(cand_dir_active):
-                import hashlib
+            import hashlib
+            if tmp and os.path.isfile(tmp):
+                try:
+                    with open(tmp, "rb") as rf: r_raw = rf.read()
+                    r_exec = bool(os.stat(tmp).st_mode & 0o111)
+                    runtime_entries.append({
+                        "relative_path": os.path.basename(tmp),
+                        "file_kind": "executable" if r_exec else "regular",
+                        "executable": r_exec,
+                        "byte_len": len(r_raw),
+                        "sha256": hashlib.sha256(r_raw).hexdigest(),
+                    })
+                except OSError:
+                    pass
+            elif (cdir_in or stage_dir) and cand_dir_active and os.path.isdir(cand_dir_active):
                 for r_dp, r_dirs, r_fns in os.walk(cand_dir_active):
                     r_dirs[:] = [d for d in r_dirs if d not in (".git", "__pycache__", ".evolve")]
                     for r_fn in sorted(r_fns):
@@ -369,8 +382,11 @@ def _main():
                         r_fp = os.path.join(r_dp, r_fn)
                         if os.path.islink(r_fp) or not os.path.isfile(r_fp): continue
                         r_rel = os.path.relpath(r_fp, cand_dir_active).replace("\\", "/")
-                        with open(r_fp, "rb") as rf: r_raw = rf.read()
-                        r_exec = bool(os.stat(r_fp).st_mode & 0o111)
+                        try:
+                            with open(r_fp, "rb") as rf: r_raw = rf.read()
+                            r_exec = bool(os.stat(r_fp).st_mode & 0o111)
+                        except OSError:
+                            continue
                         runtime_entries.append({
                             "relative_path": r_rel,
                             "file_kind": "executable" if r_exec else "regular",

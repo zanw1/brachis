@@ -10,15 +10,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use evolve_core::eval::manifest::sha256_hex;
 use evolve_mcp::EngineMcpBackend;
 use evolve_mcp::backend::McpBackend;
 use evolve_mcp::types::{
-    AdversarialCegisParams, BaselineModeArg, BranchOriginArg, CheckoutBranchParams, CostTargetArg,
-    DreamPolicyInput, DreamReplayParams, EqSatOptimizeParams, EvaluateParams,
-    ExtraCandidateSourceInput, ExtractPrimitivesParams, IfExistsPolicyArg, NextTaskParams,
-    PortfolioDispatchParams, PortfolioMemberInput, PresetArg, ProbeIoProtocolArg, ProbeModeArg,
-    ProbeParams, RunInitParams, SandboxModeArg, SourceLangArg, StatusParams, TpeSuggestParams,
+    AdversarialCegisParams, BaselineModeArg, BranchOriginArg, CheckoutBranchParams,
+    CommitExternalResultParams, CostTargetArg, DreamPolicyInput, DreamReplayParams,
+    EqSatOptimizeParams, EvaluateParams, ExecutionModeArg, ExternalJobStateArg,
+    ExternalManifestEntryDto, ExternalTierArg, ExtraCandidateSourceInput, ExtractPrimitivesParams,
+    FreezeProposalParams, IfExistsPolicyArg, NextTaskParams, PortfolioDispatchParams,
+    PortfolioMemberInput, PresetArg, ProbeIoProtocolArg, ProbeModeArg, ProbeParams,
+    ProtocolContractDto, ReviewMeasurementParams, ReviewOperationArg, RunInitParams,
+    SandboxModeArg, SourceLangArg, StatusParams, TpeSuggestParams,
 };
+use serde_json::json;
 use uuid::Uuid;
 
 struct TempGuard(PathBuf);
@@ -1328,4 +1333,314 @@ os._exit(0)
         .await
         .expect("probe absolute target_path");
     assert!(probe_abs.decompose.is_some());
+}
+
+#[tokio::test]
+async fn cross_dataset_re_evaluation_mints_distinct_measurement_ids_and_preserves_search_trial_score()
+ {
+    let (ws, _wg) = temp_dir("xds-ws");
+    let (st, _sg) = temp_dir("xds-st");
+    let seed_code = "# EVOLVE-PARAM(alpha, type=int, low=1, high=10)\nALPHA = 1\ndef solve(x):\n    return x + ALPHA\n";
+    fs::write(ws.join("main.py"), seed_code).unwrap();
+    init_git_repo(&ws);
+
+    let backend = EngineMcpBackend::new(&st);
+    let protocol_spec = ProtocolContractDto {
+        contract_version: 1,
+        dataset_splits: BTreeMap::from([
+            ("dev".to_owned(), format!("sha256:{}", "a".repeat(64))),
+            ("val".to_owned(), format!("sha256:{}", "b".repeat(64))),
+        ]),
+        environment_id: "xds-test-env".to_owned(),
+        timing_config: BTreeMap::from([("rounds".to_owned(), json!(6))]),
+        primary_metric: "combined_score".to_owned(),
+        maximize: true,
+        metric_unit: "score".to_owned(),
+        required_metrics: vec!["combined_score".to_owned()],
+        statistical_method: "paired_t_and_wilcoxon".to_owned(),
+        require_verified_manifest: true,
+        require_null_ablation: false,
+    };
+    let init = backend
+        .run_init(RunInitParams {
+            workspace_dir: ws.to_string_lossy().into_owned(),
+            run_name: Some("cross-dataset-isolation".to_owned()),
+            preset: Some(PresetArg::Hybrid),
+            feature_dimensions: vec!["complexity".to_owned()],
+            execution_mode: Some(ExecutionModeArg::External),
+            external_run_id: Some("ops-xds".to_owned()),
+            competition_id: Some("xds-comp".to_owned()),
+            protocol_spec: Some(protocol_spec),
+            paired_interleaved_eval: Some(true),
+            paired_abba_repeats: Some(3),
+            disable_novelty_gate: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("external run_init");
+    let proto_hash = init.protocol_hash.clone().expect("protocol_hash");
+    let client_id = "xds-worker";
+    let claim = backend
+        .review_measurement(ReviewMeasurementParams {
+            run_id: init.run_id.clone(),
+            operation: ReviewOperationArg::ClaimLease,
+            request_id: Some("xds-claim".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            ttl_secs: 300,
+            ..Default::default()
+        })
+        .await
+        .expect("claim_lease");
+    let epoch = claim.lease_epoch.expect("lease_epoch");
+
+    let mk_manifest = |content: &str| ExternalManifestEntryDto {
+        relative_path: "main.py".to_owned(),
+        file_kind: Some("file".to_owned()),
+        executable: Some(json!(0)),
+        byte_len: content.len() as u64,
+        sha256: sha256_hex(content.as_bytes()),
+    };
+
+    // 1. Seed baseline.
+    let seed_frozen = backend
+        .freeze_proposal(FreezeProposalParams {
+            run_id: init.run_id.clone(),
+            request_id: Some("xds-freeze-seed".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            entrypoint_path: Some("main.py".to_owned()),
+            candidate_files: BTreeMap::from([("main.py".to_owned(), seed_code.to_owned())]),
+            protocol_hash: Some(proto_hash.clone()),
+            hypothesis: "seed baseline".to_owned(),
+            is_seed: true,
+            ..Default::default()
+        })
+        .await
+        .expect("freeze seed");
+    let seed_prep = backend
+        .review_measurement(ReviewMeasurementParams {
+            run_id: init.run_id.clone(),
+            operation: ReviewOperationArg::PrepareAttempt,
+            request_id: Some("xds-prep-seed".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            evaluation_id: Some("eval-seed".to_owned()),
+            candidate_id: Some(seed_frozen.candidate_id.clone()),
+            source_hash: Some(seed_frozen.source_hash.clone()),
+            expected_execution_hash: Some(seed_frozen.expected_execution_hash.clone()),
+            protocol_hash: Some(proto_hash.clone()),
+            requested_external_tier: Some(ExternalTierArg::Full),
+            ..Default::default()
+        })
+        .await
+        .expect("prepare seed");
+    backend
+        .commit_external_result(CommitExternalResultParams {
+            run_id: init.run_id.clone(),
+            request_id: Some("xds-commit-seed".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            attempt_id: seed_prep.attempt.unwrap().attempt_id,
+            job_id: Some("job-seed".to_owned()),
+            job_status: ExternalJobStateArg::Succeeded,
+            requested_tier: Some(ExternalTierArg::Full),
+            effective_tier: Some(ExternalTierArg::Full),
+            protocol_hash: proto_hash.clone(),
+            primary_score: Some(50.0),
+            score_unit: Some("score".to_owned()),
+            scalar_scores: BTreeMap::from([
+                ("combined_score".to_owned(), 50.0),
+                ("complexity".to_owned(), 10.0),
+            ]),
+            duration_ms: 100,
+            correctness_passed: Some(true),
+            determinism_passed: Some(true),
+            resource_limits_passed: Some(true),
+            candidate_runtime_hash: Some(seed_frozen.expected_execution_hash.clone()),
+            candidate_runtime_entries: Some(vec![mk_manifest(seed_code)]),
+            candidate_samples: vec![49.9, 50.0, 50.1, 49.95, 50.05, 50.0],
+            ..Default::default()
+        })
+        .await
+        .expect("commit seed");
+
+    // 2. Ask a TPE trial and freeze one candidate bound to it.
+    let suggestion = backend
+        .tpe_suggest(TpeSuggestParams {
+            run_id: init.run_id.clone(),
+            candidate_id: Some(seed_frozen.candidate_id.clone()),
+            source_path: None,
+            branch_index: None,
+            algorithm: Some("sobol".to_owned()),
+            params: None,
+            request_id: Some("xds-tpe-ask".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            expected_revision: None,
+            protocol_hash: Some(proto_hash.clone()),
+            baseline_id: Some(seed_frozen.candidate_id.clone()),
+            dataset_version: None,
+            n_startup_trials: Some(1),
+        })
+        .await
+        .expect("tpe_suggest");
+    let trial_id = suggestion.trial_id;
+    let alpha_val = suggestion
+        .params
+        .get("alpha")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(5);
+    let cand_code = format!(
+        "# EVOLVE-PARAM(alpha, type=int, low=1, high=10)\nALPHA = {alpha_val}\ndef solve(x):\n    return x + ALPHA\n"
+    );
+    let cand_frozen = backend
+        .freeze_proposal(FreezeProposalParams {
+            run_id: init.run_id.clone(),
+            request_id: Some("xds-freeze-cand".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            parent_id: Some(seed_frozen.candidate_id.clone()),
+            tpe_trial_id: Some(trial_id),
+            entrypoint_path: Some("main.py".to_owned()),
+            candidate_files: BTreeMap::from([("main.py".to_owned(), cand_code.clone())]),
+            protocol_hash: Some(proto_hash.clone()),
+            hypothesis: "search trial candidate".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("freeze candidate");
+
+    // 3. First attempt (search split, score = 100.0) binds and settles the TPE trial.
+    let prep_search = backend
+        .review_measurement(ReviewMeasurementParams {
+            run_id: init.run_id.clone(),
+            operation: ReviewOperationArg::PrepareAttempt,
+            request_id: Some("xds-prep-search".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            evaluation_id: Some("eval-search-ds".to_owned()),
+            candidate_id: Some(cand_frozen.candidate_id.clone()),
+            baseline_id: Some(seed_frozen.candidate_id.clone()),
+            trial_id: Some(trial_id),
+            source_hash: Some(cand_frozen.source_hash.clone()),
+            expected_execution_hash: Some(cand_frozen.expected_execution_hash.clone()),
+            protocol_hash: Some(proto_hash.clone()),
+            requested_external_tier: Some(ExternalTierArg::Full),
+            ..Default::default()
+        })
+        .await
+        .expect("prepare search attempt");
+    let receipt_search = backend
+        .commit_external_result(CommitExternalResultParams {
+            run_id: init.run_id.clone(),
+            request_id: Some("xds-commit-search".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            attempt_id: prep_search.attempt.unwrap().attempt_id,
+            job_id: Some("job-search".to_owned()),
+            job_status: ExternalJobStateArg::Succeeded,
+            requested_tier: Some(ExternalTierArg::Full),
+            effective_tier: Some(ExternalTierArg::Full),
+            protocol_hash: proto_hash.clone(),
+            baseline_id: Some(seed_frozen.candidate_id.clone()),
+            primary_score: Some(100.0),
+            score_unit: Some("score".to_owned()),
+            scalar_scores: BTreeMap::from([
+                ("combined_score".to_owned(), 100.0),
+                ("complexity".to_owned(), 10.0),
+            ]),
+            duration_ms: 110,
+            correctness_passed: Some(true),
+            determinism_passed: Some(true),
+            resource_limits_passed: Some(true),
+            candidate_runtime_hash: Some(cand_frozen.expected_execution_hash.clone()),
+            candidate_runtime_entries: Some(vec![mk_manifest(&cand_code)]),
+            baseline_runtime_hash: Some(seed_frozen.expected_execution_hash.clone()),
+            baseline_runtime_entries: Some(vec![mk_manifest(seed_code)]),
+            candidate_samples: vec![99.8, 100.0, 100.2, 99.9, 100.1, 100.0],
+            baseline_samples: vec![49.9, 50.0, 50.1, 49.95, 50.05, 50.0],
+            ..Default::default()
+        })
+        .await
+        .expect("commit search attempt");
+
+    // 4. Second attempt (validation split reusing candidate, protocol_hash, and trial_id, score = 42.0).
+    let prep_val = backend
+        .review_measurement(ReviewMeasurementParams {
+            run_id: init.run_id.clone(),
+            operation: ReviewOperationArg::PrepareAttempt,
+            request_id: Some("xds-prep-val".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            evaluation_id: Some("eval-val-ds".to_owned()),
+            candidate_id: Some(cand_frozen.candidate_id.clone()),
+            baseline_id: Some(seed_frozen.candidate_id.clone()),
+            trial_id: Some(trial_id),
+            source_hash: Some(cand_frozen.source_hash.clone()),
+            expected_execution_hash: Some(cand_frozen.expected_execution_hash.clone()),
+            protocol_hash: Some(proto_hash.clone()),
+            requested_external_tier: Some(ExternalTierArg::Full),
+            ..Default::default()
+        })
+        .await
+        .expect("prepare validation attempt");
+    let receipt_val = backend
+        .commit_external_result(CommitExternalResultParams {
+            run_id: init.run_id.clone(),
+            request_id: Some("xds-commit-val".to_owned()),
+            client_id: Some(client_id.to_owned()),
+            lease_epoch: Some(epoch),
+            attempt_id: prep_val.attempt.unwrap().attempt_id,
+            job_id: Some("job-val".to_owned()),
+            job_status: ExternalJobStateArg::Succeeded,
+            requested_tier: Some(ExternalTierArg::Full),
+            effective_tier: Some(ExternalTierArg::Full),
+            protocol_hash: proto_hash,
+            baseline_id: Some(seed_frozen.candidate_id.clone()),
+            primary_score: Some(42.0),
+            score_unit: Some("score".to_owned()),
+            scalar_scores: BTreeMap::from([
+                ("combined_score".to_owned(), 42.0),
+                ("complexity".to_owned(), 10.0),
+            ]),
+            duration_ms: 115,
+            correctness_passed: Some(true),
+            determinism_passed: Some(true),
+            resource_limits_passed: Some(true),
+            candidate_runtime_hash: Some(cand_frozen.expected_execution_hash),
+            candidate_runtime_entries: Some(vec![mk_manifest(&cand_code)]),
+            baseline_runtime_hash: Some(seed_frozen.expected_execution_hash),
+            baseline_runtime_entries: Some(vec![mk_manifest(seed_code)]),
+            candidate_samples: vec![41.8, 42.0, 42.2, 41.9, 42.1, 42.0],
+            baseline_samples: vec![49.9, 50.0, 50.1, 49.95, 50.05, 50.0],
+            ..Default::default()
+        })
+        .await
+        .expect("commit validation attempt");
+
+    // Distinct per-attempt measurement IDs must be minted even for the same frozen candidate.
+    assert!(receipt_search.measurement_id.is_some());
+    assert!(receipt_val.measurement_id.is_some());
+    assert_ne!(
+        receipt_search.measurement_id, receipt_val.measurement_id,
+        "multiple evaluation attempts of one candidate must not collide on measurement_id"
+    );
+    // Validation receipt retains trial_id for audit lineage...
+    assert_eq!(receipt_val.trial_id, Some(trial_id));
+
+    // ...while the persisted TPE trial retains its original search score (100.0, NOT 42.0).
+    let store = evolve_core::storage::SqliteStore::open_read_only(st.join("evolve.db"))
+        .expect("open evolve.db");
+    let trials = store
+        .list_tpe_trials(&evolve_core::RunId::from(init.run_id))
+        .expect("list_tpe_trials");
+    let saved = trials
+        .iter()
+        .find(|t| t.trial_id == trial_id)
+        .expect("saved trial");
+    assert_eq!(
+        saved.score,
+        Some(100.0),
+        "secondary validation attempt must not overwrite the search trial's original score"
+    );
 }

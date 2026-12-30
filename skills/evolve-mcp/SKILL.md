@@ -1,7 +1,7 @@
 ---
 name: evolve-mcp
 description: >-
-  Drive the 29-tool evolve-mcp evolutionary optimization server (7 evolve:// resources, 3 prompts)
+  Drive the 37-tool evolve-mcp evolutionary optimization server (7 evolve:// resources, 3 prompts)
   with Adaptive Problem-Regime Routing, PES Cognitive Loop + Adaptive Boltzmann selection, role-differentiated
   multi-island migration, W×R physical branch worktrees, engine-managed ABBA paired interleaving,
   Hydra portfolio/dispatcher synthesis, adversarial CEGIS, verified MDL primitives, Python-infix EqSat,
@@ -101,11 +101,12 @@ Define `evaluate(program_path)` (or `evaluate_stage1..3(program_path)`).
 - **`EVOLVE-PARAM` syntax**: annotate tunable constants with `# EVOLVE-PARAM(name, type=int, low=4, high=32)` (use `low=` / `high=`, NOT `min=` / `max=`).
 - **Rich return keys**: `combined_score`, `per_instance_cost_ms` (`{inst: ms}`), `instance_features` (nested `{inst: {feat: val}}` OR `{inst: [v0, v1]}` + `instance_feature_names`), `per_task_scores`, `phase_breakdown_ms`, `compile_load_ms`, `hotspots`, `samples`, `paired_baseline_samples`, `paired_candidate_samples`, `authored_code_ratio`, `null_model_delta`, `error`, `artifacts`. Full spec: `evolve://docs/evaluator-contract`.
 
-## All 29 MCP Tools, 7 Resources & 3 Prompts
+## All 37 MCP Tools, 7 Resources & 3 Prompts
 
 - **Core Loop (8)**: `evolve_run_init`, `evolve_next_task`, `evolve_evaluate`, `evolve_eval_poll`, `evolve_tpe_suggest`, `evolve_status`, `evolve_search_archive`, `evolve_handoff_brief`.
 - **Diagnostics, Branching & Replay (5)**: `evolve_probe`, `evolve_record_insight`, `evolve_checkout_branch`, `evolve_dream_replay`, `evolve_promote_policy`.
 - **Breakthrough Synthesis & Export (5)**: `evolve_portfolio_dispatch`, `evolve_adversarial_cegis`, `evolve_extract_primitives`, `evolve_eqsat_optimize`, `evolve_export_champion`.
+- **External Evaluation, Provenance & Transactional Recovery (8)**: `evolve_capabilities`, `evolve_freeze_proposal`, `evolve_commit_external_result`, `evolve_get_receipt`, `evolve_events_since`, `evolve_recovery_state`, `evolve_review_measurement`, `evolve_record_usage`.
 - **Session & Compat Tools (11)**: `evolve_init`, `evolve_resume`, `evolve_propose`, `evolve_commit`, `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_best`, `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`.
 - **Resources (7)**: `evolve://runs/{run_id}/summary`, `.../programs/{id}/source{?lines}`, `.../diff`, `.../profile`, `.../log`, `.../artifacts`, `evolve://docs/evaluator-contract`.
 - **Prompts (3)**: `evolve_loop`, `evolve_postmortem`, `evolve_flush_restart`.

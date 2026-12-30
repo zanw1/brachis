@@ -1096,7 +1096,14 @@ impl Governor {
         };
 
         // Resolve optional TPE trial update so it commits inside the SAME atomic transaction.
-        let tpe_trial_update = if let Some(tid) = meta.auto_tpe_id {
+        // Never overwrite an already-settled search trial score on secondary/retest/holdout/final runs.
+        let tpe_trial_update = if is_artifact_retest
+            || matches!(
+                report.effective_eval_tier(),
+                EvalTier::Holdout | EvalTier::Final
+            ) {
+            None
+        } else if let Some(tid) = meta.auto_tpe_id {
             let valid_tpe_score = acceptance
                 .valid_measurement
                 .then_some(report.primary_score)
@@ -1107,6 +1114,7 @@ impl Governor {
                 .await?
                 .into_iter()
                 .find(|t| t.trial_id == tid)
+                .filter(|trial| !(trial.state == EvalStatus::Passed && trial.score.is_some()))
                 .map(|mut trial| {
                     trial.score = valid_tpe_score;
                     trial.state = if valid_tpe_score.is_some() {

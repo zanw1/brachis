@@ -1135,7 +1135,19 @@ impl EngineHandle {
         } else {
             None
         };
+        let is_secondary_eval = ctx.candidate_prog.eval_report.is_some()
+            || matches!(
+                ctx.report.effective_eval_tier(),
+                EvalTier::Holdout | EvalTier::Final
+            );
+        let trial_already_settled = bound_tpe_trial
+            .as_ref()
+            .is_some_and(|t| t.state == EvalStatus::Passed && t.score.is_some());
+        let bind_tpe_to_proposal = !is_secondary_eval && !trial_already_settled;
         let mut metadata = ctx.candidate_prog.metadata.clone();
+        if !bind_tpe_to_proposal {
+            metadata.remove("tpe_trial_id");
+        }
         if let Some(bid) = ctx.effective_baseline_id {
             metadata.insert(
                 "paired_baseline_id".to_owned(),
@@ -1161,7 +1173,11 @@ impl EngineHandle {
             model: None,
             cost_usd: None,
             latency_ms: Some(ctx.req.duration_ms),
-            tpe_trial: bound_tpe_trial,
+            tpe_trial: if bind_tpe_to_proposal {
+                bound_tpe_trial
+            } else {
+                None
+            },
             candidate_files: ctx.candidate_prog.candidate_files.clone(),
             entrypoint_path: ctx.candidate_prog.entrypoint_path.clone(),
             paradigm: ctx.candidate_prog.paradigm.clone(),
@@ -1172,7 +1188,11 @@ impl EngineHandle {
                 .get("mcts_node_id")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize),
-            tpe_trial_id: ctx.attempt.trial_id,
+            tpe_trial_id: if bind_tpe_to_proposal {
+                ctx.attempt.trial_id
+            } else {
+                None
+            },
             tokens_used: ctx.candidate_prog.tokens_used,
             require_structural_change: false,
             metadata,
@@ -1273,7 +1293,11 @@ impl EngineHandle {
                         "rejected".to_owned()
                     }
                 });
-                let measurement_id = Some(format!("meas_{}", prog.id));
+                let att_suffix = att_base
+                    .attempt_id
+                    .strip_prefix("att_")
+                    .unwrap_or(&att_base.attempt_id);
+                let measurement_id = Some(format!("meas_{att_suffix}"));
 
                 let mut settled_att = att_base;
                 settled_att.job_id = job_id_opt;

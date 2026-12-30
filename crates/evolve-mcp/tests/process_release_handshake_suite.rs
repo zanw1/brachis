@@ -65,18 +65,25 @@ fn locate_evolve_binary() -> (PathBuf, bool) {
     }
     let root = workspace_root();
     let release_bin = root.join("target").join("release").join("evolve");
-    if release_bin.is_file() {
-        return (release_bin, true);
-    }
     let debug_bin = root.join("target").join("debug").join("evolve");
-    if debug_bin.is_file() {
-        return (debug_bin, false);
+    match (release_bin.is_file(), debug_bin.is_file()) {
+        (true, true) => {
+            let rel_m = fs::metadata(&release_bin).and_then(|m| m.modified()).ok();
+            let dbg_m = fs::metadata(&debug_bin).and_then(|m| m.modified()).ok();
+            if dbg_m > rel_m {
+                (debug_bin, false)
+            } else {
+                (release_bin, true)
+            }
+        }
+        (true, false) => (release_bin, true),
+        (false, true) => (debug_bin, false),
+        (false, false) => panic!(
+            "no compiled `evolve` binary found at {} or {}; build `cargo build --release --bin evolve` first",
+            release_bin.display(),
+            debug_bin.display()
+        ),
     }
-    panic!(
-        "no compiled `evolve` binary found at {} or {}; build `cargo build --release --bin evolve` first",
-        release_bin.display(),
-        debug_bin.display()
-    );
 }
 
 fn locate_legacy_backup_binary() -> Option<PathBuf> {

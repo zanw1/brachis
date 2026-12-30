@@ -4,7 +4,7 @@
 
 **Autonomous algorithm discovery and statistically verified code optimization in Rust.**
 
-*Problem-adaptive multi-island evolution · Physical Git branch worktrees · Paired ABBA statistical gates · Four native synthesis engines · 29-tool MCP server · Embedded zero-Node Web UI*
+*Problem-adaptive multi-island evolution · Physical Git branch worktrees · Paired ABBA statistical gates · Four native synthesis engines · 37-tool MCP server · Embedded zero-Node Web UI*
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_%28%E2%89%A51.90%29-0F766E?logo=rust&logoColor=white)](./Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-1E40AF)](./Cargo.toml)
@@ -24,7 +24,7 @@
 One deterministic Rust kernel powers **three first-class workflows**:
 
 - **Autonomous CLI runner (`evolve run`)** driving 13 LLM providers with budget ceilings, reflective multi-file diffs, and automated hyperparameter sweeps.
-- **Low-context MCP server (`evolve mcp`)** exposing 29 tools, 7 line-sliced `evolve://` resources, and 3 prompts so coding agents edit files directly in isolated Git worktrees at `<400` tokens per turn.
+- **Low-context MCP server (`evolve mcp`)** exposing 37 tools, 7 line-sliced `evolve://` resources, and 3 prompts so coding agents edit files directly in isolated Git worktrees at `<400` tokens per turn.
 - **Embedded live Web UI (`evolve ui`)** streaming real-time telemetry from crash-safe WAL SQLite and SHA-256 hash-chained lineage storage with zero Node or external frontend dependencies.
 
 ```bash
@@ -115,7 +115,7 @@ evolve tune ./src/kernel.py \
   --eval-cmd 'python3 eval.py "$EVOLVE_CANDIDATE_PATH"' \
   --algo tpe --trials 40 --write-best ./src/kernel.best.py
 
-# 6. Serve the 29-tool MCP server + live dashboard over loopback HTTP
+# 6. Serve the 37-tool MCP server + live dashboard over loopback HTTP
 evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui
 ```
 
@@ -130,7 +130,7 @@ flowchart TB
   CLI["evolve-cli\nSingle Binary · 11 Commands"]
   CORE["evolve-core\nDeterministic Evolutionary & Synthesis Kernel"]
   LLM["evolve-llm\n13 Backends · AutonomousRunner · Judge"]
-  MCP["evolve-mcp\nrmcp 3.17 · 29 Tools · 7 Resources · 3 Prompts"]
+  MCP["evolve-mcp\nrmcp 3.17 · 37 Tools · 7 Resources · 3 Prompts"]
   UI["evolve-ui\nAxum · 12 REST Endpoints · SSE · Embedded Assets"]
 
   CLI --> CORE
@@ -151,7 +151,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | **`evolve-core`** | `governor/` (14 modules incl. `adaptive_arch.rs`), `portfolio/`, `cegis/`, `reformulate/` (incl. `primitive_verifier.rs`, `procedural_norm.rs`), `eqsat/` (incl. `parser.rs`), `archive/` (MAP-Elites, directional Pareto, MCTS, islands, Lexicase), `selection/` (bandits, `boltzmann.rs`, paradigm scheduler, Rhai sandbox), `dream/` (`BranchGrid`, 9-state `DirectionCatalog`, `TraceEnv`), `eval/` (`bridge_telemetry.rs`, timing, Amdahl, statistical gates, Seatbelt/rlimit/Docker), `tuner/`, `code/`, `storage/` | Pure-Rust deterministic kernel, adaptive regime router, 4 synthesis engines, Git branch worktrees, paired statistical gates, offline replay evaluator, and atomic persistence. | Zero Python runtime dependency; zero LLM network dependency; single-transaction atomic commits. |
 | **`evolve-llm`** | `providers/` (13 backends + weighted ensemble + atomic `BudgetGuard`), `prompt/` (sampler, contrastive/3-stage reflector, templates), `judge.rs`, `runner.rs` | Autonomous multi-branch evolution loop, Reflexion retries, multi-file diff/rewrite synthesis, and LLM-as-Judge cascade blending. | Depends only on `evolve-core`. |
-| **`evolve-mcp`** | `backend/engine/` (9 modules incl. `probe_docker.rs`), `tools.rs`, `resources.rs`, `prompts.rs`, `types.rs`, `types_adaptive.rs`, `types_synthesis.rs`, `server.rs`, `tasks.rs`, `skills_install.rs` | Workspace-first 29-tool MCP server (`stdio` and Streamable HTTP `/mcp`), transparent SQLite auto-resume, binary staleness checks, secret-argument guard, DNS-rebinding checks, and skill installer. | **Never** depends on `evolve-llm`; `stdio` writes JSON-RPC strictly to `stdout` and all logs strictly to `stderr`. |
+| **`evolve-mcp`** | `backend/engine/` (11 modules incl. `external_ops.rs`, `recovery_ops.rs`, `probe_docker.rs`), `tools.rs`, `resources.rs`, `prompts.rs`, `types.rs`, `types_adaptive.rs`, `types_external.rs`, `types_recovery.rs`, `types_synthesis.rs`, `server.rs`, `tasks.rs`, `skills_install.rs` | Workspace-first 37-tool MCP server (`stdio` and Streamable HTTP `/mcp`), recoverable external evaluations, lease/receipt recovery, transparent SQLite auto-resume, binary staleness checks, secret-argument guard, DNS-rebinding checks, and skill installer. | **Never** depends on `evolve-llm`; `stdio` writes JSON-RPC strictly to `stdout` and all logs strictly to `stderr`. |
 | **`evolve-ui`** | `state/` (7 modules incl. `architecture.rs`), `api.rs`, `sse.rs`, `lib.rs`, `assets/` (`index.html`, `styles.css`, `i18n.js`, `charts.js`, `arch_views.js`, `app.js`) | Read-only WAL SQLite observer, cross-process `PRAGMA data_version` SSE stream, Architecture & Synthesis diagnostics, interactive SVG island migration ring, and embedded dashboard. | **Never** depends on `evolve-llm` or `evolve-mcp`; zero `.innerHTML`, `eval(`, `document.write(`, or external asset URLs. |
 | **`evolve-cli`** | `commands/` (`init`, `run`, `shell_eval`, `tune`, `bench`, `status`, `inspect`, `migrate`, `replay`, `ui`, `init_skills`) | Unified user-facing binary assembling CLI workflows, MCP transport, and co-hosted live UI. | Thin imperative shell over the four library crates. |
 
@@ -252,6 +252,7 @@ env = { EVOLVE_LOG = "warn" }
 - **Core Evolution Loop (8)**: `evolve_run_init`, `evolve_next_task`, `evolve_evaluate`, `evolve_eval_poll`, `evolve_tpe_suggest`, `evolve_status`, `evolve_search_archive`, `evolve_handoff_brief`.
 - **Diagnostics, Branching & Policy Replay (5)**: `evolve_probe`, `evolve_record_insight`, `evolve_checkout_branch`, `evolve_dream_replay`, `evolve_promote_policy`.
 - **Program Synthesis & Verified Export (5)**: `evolve_portfolio_dispatch`, `evolve_adversarial_cegis`, `evolve_extract_primitives`, `evolve_eqsat_optimize`, `evolve_export_champion`.
+- **External Evaluation, Provenance & Transactional Recovery (8)**: `evolve_capabilities`, `evolve_freeze_proposal`, `evolve_commit_external_result`, `evolve_get_receipt`, `evolve_events_since`, `evolve_recovery_state`, `evolve_review_measurement`, `evolve_record_usage`.
 - **Stateful Session & Checkpoint Primitives (11)**: `evolve_init`, `evolve_resume`, `evolve_propose`, `evolve_commit`, `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_best`, `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`.
 - **7 Line-Sliced `evolve://` Resources**: `summary`, `programs/{id}/source{?lines}`, `programs/{id}/diff`, `programs/{id}/profile`, `programs/{id}/log`, `programs/{id}/artifacts`, and `evolve://docs/evaluator-contract` (1-indexed `?lines=start-end` keeps context under `<400` tokens per turn).
 - **3 Built-in Prompts**: `evolve_loop`, `evolve_postmortem`, `evolve_flush_restart`.

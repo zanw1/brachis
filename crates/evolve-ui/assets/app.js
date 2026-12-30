@@ -42,6 +42,7 @@
       diff: null,
     },
     sse: null,
+    sseUrl: null,
     sseStatus: "connecting",
     sseLabelKey: "sse_connecting",
     lastError: null,
@@ -158,6 +159,7 @@
         select.appendChild(el("option", { value: "" }, t("no_runs_found")));
         state.runId = null;
         state.cache.snapshot = null;
+        connectSse();
         renderHeaderBadges(null, null);
         renderKpis(null);
         renderActiveTab();
@@ -266,13 +268,18 @@
   }
 
   function connectSse() {
+    const url = state.runId ? "/events?run_id=" + encodeURIComponent(state.runId) : "/events";
+    if (state.sse && state.sseUrl === url && state.sse.readyState !== EventSource.CLOSED) {
+      return;
+    }
     if (state.sse) {
       state.sse.close();
       state.sse = null;
+      state.sseUrl = null;
     }
-    const url = state.runId ? "/events?run_id=" + encodeURIComponent(state.runId) : "/events";
     const es = new EventSource(url);
     state.sse = es;
+    state.sseUrl = url;
     setSseBadge("warn", "sse_connecting");
 
     es.addEventListener("connected", (ev) => {
@@ -308,7 +315,8 @@
     if (state.refreshTimer) window.clearTimeout(state.refreshTimer);
     state.refreshTimer = window.setTimeout(() => {
       state.refreshTimer = null;
-      refreshRunData(forceAll);
+      if (!state.runId) loadRuns();
+      else refreshRunData(forceAll);
     }, 120);
   }
 
@@ -941,8 +949,7 @@
     });
 
     document.getElementById("refreshBtn").addEventListener("click", () => {
-      if (state.runId) refreshRunData(true);
-      else loadRuns();
+      loadRuns();
     });
 
     document.getElementById("runSelect").addEventListener("change", (ev) => {
