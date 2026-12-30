@@ -14,7 +14,9 @@ use evolve_core::eval::{
     DecomposeOptions, ProcessSpec, SandboxProfile, decompose_python_script_with_options,
     mann_whitney_u, measure_null_entry_us, run_timed_process_blocking, welch_ttest,
 };
+use evolve_core::governor::TpeSuggestOptions;
 use evolve_core::model::{ParadigmAttempt, ParadigmStatus, Program, TpeParamSpec, TpeSpace};
+use evolve_core::storage::WriteAccessCategory;
 use evolve_core::tuner::TunerAlgorithm;
 use uuid::Uuid;
 
@@ -542,9 +544,25 @@ impl EngineMcpBackend {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
         match params.mode {
-            ProbeModeArg::RecordOnly => self.probe_record_only(&run, params).await,
-            ProbeModeArg::Decompose => self.probe_decompose(&run, params).await,
-            ProbeModeArg::AbBench => self.probe_ab_bench(&run, params).await,
+            ProbeModeArg::RecordOnly => {
+                let _guard = Self::verify_mcp_write_guard(
+                    &run,
+                    WriteAccessCategory::FactReconciliation,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                self.probe_record_only(&run, params).await
+            }
+            ProbeModeArg::Decompose => {
+                Self::ensure_not_strict_external(&run, "evolve_probe(decompose)").await?;
+                self.probe_decompose(&run, params).await
+            }
+            ProbeModeArg::AbBench => {
+                Self::ensure_not_strict_external(&run, "evolve_probe(ab_bench)").await?;
+                self.probe_ab_bench(&run, params).await
+            }
         }
     }
 
@@ -1241,35 +1259,56 @@ impl EngineMcpBackend {
                 .transpose()?
         };
         let space = params.params.map(validate_tpe_space).transpose()?;
-        let algo = match params
-            .algorithm
-            .as_deref()
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("sobol") => TunerAlgorithm::Sobol,
-            Some("cmaes" | "cma_es") => TunerAlgorithm::CmaEs,
-            Some("nsga2") => TunerAlgorithm::Nsga2,
-            #[cfg(feature = "gp-ego")]
-            Some("gp_ego" | "gpego" | "ego") => TunerAlgorithm::GpEgo,
-            #[cfg(not(feature = "gp-ego"))]
-            Some("gp_ego" | "gpego" | "ego") => {
-                return Err(BackendError::InvalidInput(
-                    "algorithm 'gp_ego' requires building evolve-mcp/evolve-core with --features gp-ego"
-                        .to_owned(),
-                ));
-            }
-            _ => TunerAlgorithm::MultivariateTpe,
+        let requested_algorithm = params.algorithm.clone();
+        let algo = match params.algorithm.as_deref() {
+            Some(raw) => TunerAlgorithm::parse_strict(raw)
+                .map_err(|e| BackendError::InvalidInput(e.to_string()))?,
+            None => TunerAlgorithm::MultivariateTpe,
         };
-        let (trial, _) = run.handle.tpe_suggest(src.as_deref(), space, algo).await?;
+        let baseline_id = params
+            .baseline_id
+            .as_deref()
+            .map(Self::parse_cid)
+            .transpose()?;
+        let detail = run
+            .handle
+            .tpe_suggest_with_options(
+                src.as_deref(),
+                space,
+                algo,
+                TpeSuggestOptions {
+                    request_id: params.request_id,
+                    client_id: params.client_id,
+                    lease_epoch: params.lease_epoch,
+                    expected_revision: params.expected_revision,
+                    requested_algorithm: requested_algorithm.clone(),
+                    protocol_hash: params.protocol_hash,
+                    baseline_id,
+                    dataset_version: params.dataset_version,
+                    n_startup_trials: params.n_startup_trials,
+                },
+            )
+            .await
+            .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
         Ok(TpeSuggestOutput {
             run_id: params.run_id,
-            trial_id: trial.trial_id,
-            algorithm: format!("{algo:?}").to_ascii_lowercase(),
-            params: trial.params,
+            trial_id: detail.trial.trial_id,
+            algorithm: detail.resolved_algorithm.clone(),
+            params: detail.trial.params,
             note:
-                "apply values natively and pass tpe_trial_id to evolve_evaluate to close the loop"
+                "apply values natively and pass tpe_trial_id to evolve_freeze_proposal or evolve_evaluate to close the loop"
                     .to_owned(),
+            requested_algorithm,
+            resolved_algorithm: Some(detail.resolved_algorithm),
+            sampling_phase: Some(detail.sampling_phase),
+            valid_observations: Some(detail.valid_observations),
+            space_hash: Some(detail.space_hash),
+            skeleton_hash: detail.skeleton_hash,
+            rng_state_digest: (!detail.rng_state_digest.is_empty())
+                .then_some(detail.rng_state_digest),
+            committed_revision: (detail.committed_revision > 0)
+                .then_some(detail.committed_revision),
+            idempotent_replay: detail.idempotent_replay,
         })
     }
 }

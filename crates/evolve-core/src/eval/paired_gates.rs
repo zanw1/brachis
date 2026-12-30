@@ -37,7 +37,9 @@ pub struct WilcoxonResult {
 
 /// Runs a paired Student's t-test over same-invocation differences `d_i = c_i - b_i`.
 ///
-/// Requires equal sample lengths `>= 2` with all finite observations.
+/// Requires equal sample lengths `>= 2` with all finite observations. Cloned zero-variance
+/// constant vectors are rejected (`None`) unless `verified_multi_invocation` confirms at least
+/// `2 * n` distinct evaluator executions of a deterministic objective (`Section 7.4`, `E11`).
 #[must_use]
 pub fn paired_ttest(
     candidate: &[f64],
@@ -45,6 +47,26 @@ pub fn paired_ttest(
     alpha: f64,
     one_sided: bool,
     higher_is_better: bool,
+) -> Option<PairedTestResult> {
+    paired_ttest_with_invocations(
+        candidate,
+        baseline,
+        alpha,
+        one_sided,
+        higher_is_better,
+        false,
+    )
+}
+
+/// Variant of [`paired_ttest`] accepting bridge-verified multi-invocation proof for deterministic objectives.
+#[must_use]
+pub fn paired_ttest_with_invocations(
+    candidate: &[f64],
+    baseline: &[f64],
+    alpha: f64,
+    one_sided: bool,
+    higher_is_better: bool,
+    verified_multi_invocation: bool,
 ) -> Option<PairedTestResult> {
     let n = candidate.len();
     if n < 2 || baseline.len() != n || candidate.iter().chain(baseline).any(|x| !x.is_finite()) {
@@ -63,17 +85,22 @@ pub fn paired_ttest(
     let df = nf - 1.0;
 
     if std_diff <= 0.0 {
-        let significant = if one_sided {
-            mean_diff > 0.0
+        let cand_const = candidate.windows(2).all(|w| (w[0] - w[1]).abs() == 0.0);
+        let base_const = baseline.windows(2).all(|w| (w[0] - w[1]).abs() == 0.0);
+        if cand_const && base_const && !verified_multi_invocation {
+            // Cloned constant scalar arrays carry zero replicate variance (`Section 7.4`, `E11`).
+            return None;
+        }
+        let (t_stat, p_value, significant) = if mean_diff.abs() <= 1e-15 {
+            (0.0, 1.0, false)
+        } else if mean_diff > 0.0 {
+            (f64::INFINITY, 0.0, true)
         } else {
-            mean_diff != 0.0
-        };
-        let t_stat = if mean_diff > 0.0 {
-            f64::INFINITY
-        } else if mean_diff < 0.0 {
-            f64::NEG_INFINITY
-        } else {
-            0.0
+            (
+                f64::NEG_INFINITY,
+                if one_sided { 1.0 } else { 0.0 },
+                !one_sided,
+            )
         };
         return Some(PairedTestResult {
             n,
@@ -81,7 +108,7 @@ pub fn paired_ttest(
             std_diff: 0.0,
             t_stat,
             df,
-            p_value: if significant { 0.0 } else { 1.0 },
+            p_value,
             ci_low: mean_diff,
             ci_high: mean_diff,
             significant,
@@ -262,10 +289,15 @@ pub fn check_guard_metrics(
         if !tol.is_finite() || tol < 0.0 {
             continue;
         }
-        let (Some(&cand_raw), Some(&inc_raw)) =
-            (candidate_scalars.get(metric), incumbent_scalars.get(metric))
-        else {
-            continue;
+        let Some(&cand_raw) = candidate_scalars.get(metric) else {
+            return Err(format!(
+                "missing required guard metric '{metric}' in candidate scalar_scores"
+            ));
+        };
+        let Some(&inc_raw) = incumbent_scalars.get(metric) else {
+            return Err(format!(
+                "missing guard metric '{metric}' on comparison baseline"
+            ));
         };
         if !cand_raw.is_finite() || !inc_raw.is_finite() {
             return Err(format!(
@@ -284,6 +316,140 @@ pub fn check_guard_metrics(
                 "guard metric '{metric}' regressed: candidate={cand_raw:.6} vs incumbent={inc_raw:.6} (max_regression_tol={tol:.4})"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validates that all contract `required_metrics` are present and finite (`Section 7.2`, `E10`).
+pub fn check_required_metrics(
+    candidate_scalars: &BTreeMap<String, f64>,
+    required_metrics: &[String],
+) -> Result<(), String> {
+    for metric in required_metrics {
+        let name = metric.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match candidate_scalars.get(name) {
+            None => {
+                return Err(format!(
+                    "missing required contract metric '{name}' in evaluation report"
+                ));
+            }
+            Some(val) if !val.is_finite() => {
+                return Err(format!(
+                    "required contract metric '{name}' has non-finite value {val}"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Structured 3-way statistical comparison outcome (`Section 7.5`, `E11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairedComparisonClass {
+    /// Statistically verified improvement over baseline.
+    RealImprovement,
+    /// Insufficient or invalid paired evidence (never reported as equivalent/TIE).
+    InsufficientEvidence,
+    /// Statistically verified or directional regression against baseline.
+    ClearRegression,
+}
+
+impl PairedComparisonClass {
+    /// Canonical snake_case outcome tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RealImprovement => "real_improvement",
+            Self::InsufficientEvidence => "insufficient_evidence",
+            Self::ClearRegression => "clear_regression",
+        }
+    }
+}
+
+/// Validates paired sample integrity: round alignment, minimum sample count, finite values,
+/// and non-cloned variance (`Section 7.3–7.5`, `E11`, `E12`).
+pub fn verify_paired_sample_integrity(
+    candidate: &[f64],
+    baseline: &[f64],
+    candidate_rounds: Option<&[String]>,
+    baseline_rounds: Option<&[String]>,
+    min_samples: usize,
+) -> Result<(), String> {
+    verify_paired_sample_integrity_with_invocations(
+        candidate,
+        baseline,
+        candidate_rounds,
+        baseline_rounds,
+        min_samples,
+        None,
+    )
+}
+
+/// Validates paired sample integrity, incorporating optional recorded `evaluator_invocations`
+/// to distinguish genuinely repeated deterministic objective calls (`>= 2 * n`) from cloned single scalars (`Section 7.4`).
+pub fn verify_paired_sample_integrity_with_invocations(
+    candidate: &[f64],
+    baseline: &[f64],
+    candidate_rounds: Option<&[String]>,
+    baseline_rounds: Option<&[String]>,
+    min_samples: usize,
+    evaluator_invocations: Option<usize>,
+) -> Result<(), String> {
+    let eff_min = min_samples.max(2);
+    if candidate.len() != baseline.len() {
+        return Err(format!(
+            "invalid_pairing: sample length mismatch (candidate={}, baseline={})",
+            candidate.len(),
+            baseline.len()
+        ));
+    }
+    if candidate.len() < eff_min {
+        return Err(format!(
+            "insufficient_evidence: paired sample count {} is below minimum required {eff_min}",
+            candidate.len()
+        ));
+    }
+    if candidate.iter().chain(baseline).any(|v| !v.is_finite()) {
+        return Err("invalid_pairing: non-finite values in paired samples".to_owned());
+    }
+    match (candidate_rounds, baseline_rounds) {
+        (Some(cr), Some(br)) => {
+            if cr.len() != candidate.len() || br.len() != baseline.len() {
+                return Err(format!(
+                    "invalid_pairing: round_ids length ({}, {}) does not match sample count {}",
+                    cr.len(),
+                    br.len(),
+                    candidate.len()
+                ));
+            }
+            if cr != br {
+                return Err(format!(
+                    "invalid_pairing: misaligned paired round order (candidate={cr:?} vs baseline={br:?})"
+                ));
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "invalid_pairing: round_ids provided for only one side of paired comparison"
+                    .to_owned(),
+            );
+        }
+        (None, None) => {}
+    }
+
+    let verified_multi = evaluator_invocations.is_some_and(|inv| inv >= 2 * candidate.len());
+    let cand_const = candidate.windows(2).all(|w| (w[0] - w[1]).abs() == 0.0);
+    let base_const = baseline.windows(2).all(|w| (w[0] - w[1]).abs() == 0.0);
+    if cand_const && base_const && !verified_multi {
+        return Err(
+            "insufficient_evidence: degenerate constant/cloned paired samples with zero variance"
+                .to_owned(),
+        );
     }
     Ok(())
 }

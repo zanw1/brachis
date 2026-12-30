@@ -1,0 +1,99 @@
+{
+  "contract_version": 1,
+  "capability": "external_evidence_v1",
+  "encoding_rules": {
+    "json_key_order": "utf8_byte_ascending",
+    "json_separators": [
+      ",",
+      ":"
+    ],
+    "explicit_null_fields": true,
+    "manifest_prefix": "evolve-artifact-manifest\\u0000",
+    "manifest_entry_order": "relative_path_utf8_ascending",
+    "forbid_source_generated_overwrite": true,
+    "forbid_machine_absolute_paths_in_protocol": true
+  },
+  "manifest_vector": {
+    "entrypoint": "main.py",
+    "canonical_entries": [
+      {
+        "relative_path": "main.py",
+        "file_kind": "regular",
+        "executable": false,
+        "byte_len": 33,
+        "sha256": "d5ac4a21cc83a8a454331241df250220aacf1706bf73ad7695c7242fd262bec7"
+      },
+      {
+        "relative_path": "tables/lookup.txt",
+        "file_kind": "regular",
+        "executable": false,
+        "byte_len": 20,
+        "sha256": "51809392dd6adeb876df3cf6c85d6d6647c43ac897efb4c73f33fe44c15f70d1"
+      }
+    ],
+    "ops_wire_entries": [
+      {
+        "path": "tables/lookup.txt",
+        "type": "file",
+        "exec": 0,
+        "bytes": 20,
+        "sha256": "51809392dd6adeb876df3cf6c85d6d6647c43ac897efb4c73f33fe44c15f70d1"
+      },
+      {
+        "path": "main.py",
+        "type": "file",
+        "exec": 0,
+        "bytes": 33,
+        "sha256": "d5ac4a21cc83a8a454331241df250220aacf1706bf73ad7695c7242fd262bec7"
+      }
+    ],
+    "expected_manifest_hash_with_entrypoint": "cdc8db67ada18454b649916a66aca16c1fc402ddc845c609c1aaed58d261b1f0",
+    "expected_manifest_hash_without_entrypoint": "7c4a3021e6cc72c217f13448331e7e7057d183e55e082d7f2fc859220747c2f1"
+  },
+  "protocol_vector": {
+    "spec": {
+      "contract_version": 1,
+      "dataset_splits": {
+        "dev": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "hard": "sha256:4fc82b26aecb47d2868c4efbe3581732a3e7cbcc6c2efb32062c08170a05eeb8"
+      },
+      "environment_id": "gvisor-runsc-20261214.0-kvm-x86_64-py3.13.17",
+      "maximize": true,
+      "metric_unit": "score",
+      "primary_metric": "combined_score",
+      "require_null_ablation": false,
+      "require_verified_manifest": true,
+      "required_metrics": [
+        "combined_score",
+        "dev_gv_ms",
+        "hard_gv_ms"
+      ],
+      "statistical_method": "paired_t_and_wilcoxon",
+      "timing_config": {
+        "amplify": 1,
+        "pairing": "interleaved_same_heat",
+        "rounds": 5,
+        "trim_each_side": 1,
+        "warmup": 1
+      }
+    },
+    "canonical_json": "{\"contract_version\":1,\"dataset_splits\":{\"dev\":\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"hard\":\"sha256:4fc82b26aecb47d2868c4efbe3581732a3e7cbcc6c2efb32062c08170a05eeb8\"},\"environment_id\":\"gvisor-runsc-20261214.0-kvm-x86_64-py3.13.17\",\"maximize\":true,\"metric_unit\":\"score\",\"primary_metric\":\"combined_score\",\"require_null_ablation\":false,\"require_verified_manifest\":true,\"required_metrics\":[\"combined_score\",\"dev_gv_ms\",\"hard_gv_ms\"],\"statistical_method\":\"paired_t_and_wilcoxon\",\"timing_config\":{\"amplify\":1,\"pairing\":\"interleaved_same_heat\",\"rounds\":5,\"trim_each_side\":1,\"warmup\":1}}",
+    "expected_protocol_hash": "6bc32b4632c681bf7c7542b8d0e8c95a968414895987ea34c08e1a48160c198d"
+  },
+  "request_payload_vector": {
+    "payload": {
+      "attempt_id": "att_sudoku_0001",
+      "baseline_id": "01a2c1eb-0000-7000-8000-000000000001",
+      "candidate_id": "01a2c23e-0000-7000-8000-000000000002",
+      "effective_tier": "full",
+      "evaluation_id": "eval_sudoku_0001",
+      "operation": "commit_external_result",
+      "protocol_hash": "6bc32b4632c681bf7c7542b8d0e8c95a968414895987ea34c08e1a48160c198d",
+      "requested_tier": "full",
+      "run_id": "sudoku-dryrun",
+      "trial_id": null
+    },
+    "canonical_json": "{\"attempt_id\":\"att_sudoku_0001\",\"baseline_id\":\"01a2c1eb-0000-7000-8000-000000000001\",\"candidate_id\":\"01a2c23e-0000-7000-8000-000000000002\",\"effective_tier\":\"full\",\"evaluation_id\":\"eval_sudoku_0001\",\"operation\":\"commit_external_result\",\"protocol_hash\":\"6bc32b4632c681bf7c7542b8d0e8c95a968414895987ea34c08e1a48160c198d\",\"requested_tier\":\"full\",\"run_id\":\"sudoku-dryrun\",\"trial_id\":null}",
+    "expected_payload_hash": "69e6ae6ca2c038851ce33ea27c79fcf6276a419f2ecfb6876bc9187da181e291"
+  }
+}

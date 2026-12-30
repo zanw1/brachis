@@ -85,8 +85,8 @@ impl EvalPipeline for FileCountScoreEval {
 }
 
 #[tokio::test]
-async fn list_tools_reports_29_and_status_exposes_binary_staleness_field() {
-    assert_eq!(tools::list_tools().len(), 29);
+async fn list_tools_reports_37_and_status_exposes_binary_staleness_field() {
+    assert_eq!(tools::list_tools().len(), 37);
     let (ws, _wg) = temp_dir("stale-ws");
     let (st, _sg) = temp_dir("stale-st");
     let backend = EngineMcpBackend::new(&st);
@@ -554,6 +554,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
                 clean_unlisted_modules: false,
                 clean_extensions: Vec::new(),
                 preserve_files: Vec::new(),
+                ..Default::default()
             })
             .await
             .is_err()
@@ -609,6 +610,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
             clean_unlisted_modules: true,
             clean_extensions: vec!["py".to_owned()],
             preserve_files: Vec::new(),
+            ..Default::default()
         })
         .await
         .expect("export_champion");
@@ -692,6 +694,7 @@ print(int(text) * 3)
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: Some(seed_id.clone()),
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout_branch");
@@ -824,6 +827,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: init.seed_id.clone(),
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout_branch");
@@ -859,6 +863,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
             mcts_node_id: None,
             thought: None,
             tpe_trial_id: None,
+            ..Default::default()
         })
         .await
         .expect("evaluate 3 files");
@@ -886,6 +891,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
             mcts_node_id: None,
             thought: None,
             tpe_trial_id: None,
+            ..Default::default()
         })
         .await
         .expect("evaluate pregate reject");
@@ -921,6 +927,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: init.seed_id.clone(),
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout_branch 1");
@@ -929,6 +936,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
             run_id: init.run_id,
             island_id: Some(0),
             include_tpe: false,
+            ..Default::default()
         })
         .await
         .expect("next_task");

@@ -169,6 +169,8 @@ impl EvalTaskCoordinator {
                     message: d.task.status_message,
                     result: None,
                     error_excerpt: None,
+                    attempt_id: None,
+                    reconcile_required: false,
                 });
             }
         };
@@ -209,6 +211,8 @@ impl EvalTaskCoordinator {
             message,
             result,
             error_excerpt,
+            attempt_id: None,
+            reconcile_required: false,
         })
     }
 

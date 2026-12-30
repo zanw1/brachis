@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[command(
     name = "evolve",
     version,
-    about = "Native Rust evolutionary algorithm discovery and synthesis engine with CLI, 29-tool MCP server, and live Web UI"
+    about = "Native Rust evolutionary algorithm discovery and synthesis engine with CLI, 37-tool MCP server, and live Web UI"
 )]
 struct Cli {
     /// Tracing verbosity level (written strictly to stderr).

@@ -159,6 +159,7 @@ paired_abba_repeats = 0
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: None,
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout b0");
@@ -182,6 +183,7 @@ paired_abba_repeats = 0
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: None,
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("self-heal b0");
@@ -209,6 +211,7 @@ paired_abba_repeats = 0
             run_id: "toml-run".to_owned(),
             island_id: Some(0),
             include_tpe: false,
+            ..Default::default()
         })
         .await
         .expect("next_task");
@@ -237,6 +240,7 @@ paired_abba_repeats = 0
             mcts_node_id: None,
             thought: None,
             tpe_trial_id: Some(tpe.trial_id),
+            ..Default::default()
         })
         .await
         .expect("evaluate b0");
@@ -579,6 +583,7 @@ paired_abba_repeats = 0
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: None,
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout b0");
@@ -608,6 +613,7 @@ paired_abba_repeats = 0
             mcts_node_id: None,
             thought: None,
             tpe_trial_id: None,
+            ..Default::default()
         })
         .await
         .expect("fail eval");
@@ -638,6 +644,7 @@ paired_abba_repeats = 0
                 mcts_node_id: None,
                 thought: None,
                 tpe_trial_id: None,
+                ..Default::default()
             })
             .await
             .expect("promote eval");
@@ -683,6 +690,7 @@ paired_abba_repeats = 0
             run_id: init.run_id.clone(),
             island_id: Some(0),
             include_tpe: false,
+            ..Default::default()
         })
         .await
         .expect("next_task after promote");
@@ -747,6 +755,7 @@ async fn tpe_branch_scope_ignores_sibling_seed_and_keeps_contiguous_ids() {
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: None,
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout b0");
@@ -996,6 +1005,7 @@ def evaluate(path):
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: None,
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout b0");
@@ -1020,6 +1030,7 @@ def evaluate(path):
             mcts_node_id: None,
             thought: None,
             tpe_trial_id: None,
+            ..Default::default()
         })
         .await
         .expect("unticketed exact dup eval");
@@ -1052,6 +1063,7 @@ def evaluate(path):
             mcts_node_id: None,
             thought: None,
             tpe_trial_id: None,
+            ..Default::default()
         })
         .await
         .expect("unticketed surgical edit");
@@ -1069,6 +1081,7 @@ def evaluate(path):
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: init.seed_id.clone(),
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout b1");
@@ -1077,6 +1090,7 @@ def evaluate(path):
             run_id: init.run_id.clone(),
             island_id: Some(1),
             include_tpe: false,
+            ..Default::default()
         })
         .await
         .expect("next_task b1");
@@ -1214,6 +1228,7 @@ os._exit(0)
             baseline_mode: Some(BaselineModeArg::CleanWithChampionHistory),
             parent_candidate_id: None,
             reset_to_base: true,
+            ..Default::default()
         })
         .await
         .expect("checkout b0");

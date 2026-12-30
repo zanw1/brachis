@@ -37,5 +37,8 @@ toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[build-dependencies]
+sha2.workspace = true
+
 [dev-dependencies]
 proptest = { workspace = true }

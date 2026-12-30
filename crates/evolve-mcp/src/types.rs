@@ -12,6 +12,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use crate::types_adaptive::*;
+pub use crate::types_external::*;
+pub use crate::types_recovery::*;
 pub use crate::types_synthesis::*;
 
 /// Maximum serialized size in bytes accepted for `evolve_commit` artifacts.
@@ -600,6 +602,14 @@ dto! {
         #[serde(default)] pub max_ast_bloat_ratio: Option<f64>,
         #[serde(default)] pub adaptive_arch_enabled: Option<bool>,
         #[serde(default)] pub saturation_patience: Option<u64>,
+        #[serde(default)] pub execution_mode: Option<ExecutionModeArg>,
+        #[serde(default)] pub external_run_id: Option<String>,
+        #[serde(default)] pub competition_id: Option<String>,
+        #[serde(default)] pub protocol_hash: Option<String>,
+        #[serde(default)] pub protocol_spec: Option<ProtocolContractDto>,
+        #[serde(default)] pub max_authorized_trials: Option<u64>,
+        #[serde(default)] pub max_authorized_tickets: Option<u64>,
+        #[serde(default)] pub request_id: Option<String>,
     }
     /// Output returned by `evolve_run_init` summarizing the initialized run and optional seed.
     pub struct RunInitOutput {
@@ -610,12 +620,25 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub collision_action: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub effective_config: Option<EffectiveRunConfigSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub binary_stale_warning: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub execution_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub external_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub competition_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub protocol_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub engine_build_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
     }
     /// Input parameters for `evolve_next_task`.
+    #[derive(Default)]
     pub struct NextTaskParams {
         #[serde(alias = "session_id")] pub run_id: String,
         #[serde(default)] pub island_id: Option<usize>,
         #[serde(default)] pub include_tpe: bool,
+        #[serde(default)] pub request_id: Option<String>,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
+        #[serde(default)] pub expected_revision: Option<u64>,
+        #[serde(default)] pub abandon_ticket_id: Option<String>,
+        #[serde(default)] pub abandon_reason: Option<String>,
     }
     /// Compact Reference-over-Value task ticket returned by `evolve_next_task`.
     pub struct NextTaskOutput {
@@ -650,9 +673,11 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub regime_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub island_role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub saturation_advice: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
         pub workspace_modified: bool,
     }
     /// Input parameters for `evolve_evaluate`.
+    #[derive(Default)]
     pub struct EvaluateParams {
         #[serde(alias = "session_id")] pub run_id: String,
         pub candidate_paths: Vec<String>,
@@ -670,6 +695,13 @@ dto! {
         #[serde(default, deserialize_with = "deserialize_opt_id")] pub mcts_node_id: Option<String>,
         #[serde(default)] pub thought: Option<String>,
         #[serde(default, deserialize_with = "deserialize_opt_u64")] pub tpe_trial_id: Option<u64>,
+        #[serde(default)] pub request_id: Option<String>,
+        #[serde(default)] pub expected_revision: Option<u64>,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
+        #[serde(default)] pub entrypoint_path: Option<String>,
+        #[serde(default)] pub external_runtime_dir: Option<String>,
+        #[serde(default)] pub require_verified_manifest: bool,
     }
     /// Structured 3-layer acceptance, score, and resource-URI summary returned by `evolve_evaluate`.
     pub struct EvaluateOutput {
@@ -700,6 +732,19 @@ dto! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compliance_warnings: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub bloat_warning: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub source_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub requested_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub stage_reached: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub effective_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub source_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub expected_execution_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub actual_execution_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub is_artifact_retest: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub stale_lease_archived: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub committed_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub resolved_tpe_trial_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub tpe_param_rebound: bool,
         pub diff_uri: String, pub profile_uri: String, pub log_uri: String, pub artifacts_uri: String,
     }
     /// Immediate receipt returned when `evolve_evaluate` is invoked with `async_mode = true`.
@@ -712,8 +757,11 @@ dto! {
         #[serde(skip_serializing_if = "Option::is_none")] pub message: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")] pub result: Option<EvaluateOutput>,
         #[serde(skip_serializing_if = "Option::is_none")] pub error_excerpt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub attempt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub reconcile_required: bool,
     }
     /// Input parameters for `evolve_record_insight`.
+    #[derive(Default)]
     pub struct RecordInsightParams {
         #[serde(alias = "session_id")] pub run_id: String,
         #[serde(default)] pub summary: Option<String>,
@@ -732,6 +780,8 @@ dto! {
         #[serde(default)] pub bottleneck_delta: Option<String>,
         #[serde(default)] pub failure_reason: Option<String>,
         #[serde(default)] pub evidence_summary: Option<String>,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
     }
     /// Output returned by `evolve_record_insight` confirming insight and dead-end persistence.
     pub struct RecordInsightOutput {
@@ -822,6 +872,14 @@ dto! {
         #[serde(default)] pub candidate_id: Option<String>,
         #[serde(default)] pub algorithm: Option<String>,
         #[serde(default)] pub params: Option<Vec<TpeParamInput>>,
+        #[serde(default)] pub request_id: Option<String>,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
+        #[serde(default)] pub expected_revision: Option<u64>,
+        #[serde(default)] pub protocol_hash: Option<String>,
+        #[serde(default)] pub baseline_id: Option<String>,
+        #[serde(default)] pub dataset_version: Option<String>,
+        #[serde(default)] pub n_startup_trials: Option<usize>,
     }
     /// Inline hyperparameter dimension specification passed to `evolve_tpe_suggest`.
     pub struct TpeParamInput {
@@ -835,6 +893,15 @@ dto! {
     pub struct TpeSuggestOutput {
         pub run_id: String, pub trial_id: u64, pub algorithm: String,
         pub params: BTreeMap<String, Value>, pub note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub requested_algorithm: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub resolved_algorithm: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub sampling_phase: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub valid_observations: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub space_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub skeleton_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub rng_state_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub committed_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
     }
     /// Input parameters for `evolve_status` and `evolve_handoff_brief`.
     pub struct StatusParams { #[serde(alias = "session_id")] pub run_id: String }
@@ -882,6 +949,7 @@ dto! {
 
     // --- Dream-RSI & Multi-Branch Worktree DTOs ---
     /// Input parameters for `evolve_checkout_branch`.
+    #[derive(Default)]
     pub struct CheckoutBranchParams {
         #[serde(alias = "session_id")] pub run_id: String,
         pub branch_index: usize,
@@ -891,6 +959,8 @@ dto! {
         #[serde(default)] pub baseline_mode: Option<BaselineModeArg>,
         #[serde(default)] pub parent_candidate_id: Option<String>,
         #[serde(default)] pub reset_to_base: bool,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
     }
     /// Materialized branch worktree path and incubation state returned by `evolve_checkout_branch`.
     pub struct CheckoutBranchOutput {
@@ -942,6 +1012,8 @@ dto! {
         pub policy: DreamPolicyInput,
         #[serde(default)] pub include_shared_pool: bool,
         #[serde(default)] pub force: bool,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
     }
     /// Promotion decision and replay delta returned by `evolve_promote_policy`.
     pub struct PromotePolicyOutput {

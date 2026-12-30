@@ -156,8 +156,16 @@ impl EngineHandle {
         })
     }
 
-    /// Generates a compact <=2.5 KB Fork-and-Flush Markdown handoff brief for fresh agent contexts.
+    /// Generates a compact <=2.5 KB Fork-and-Flush Markdown handoff brief for fresh agent contexts,
+    /// pinning anomalies, in-flight objects, next_action, and forbidden_actions in the non-truncated
+    /// first screen (`Section 5.1`, `E09`).
     pub async fn handoff_brief(&self) -> Result<String> {
+        let rec = self
+            .recovery_state(super::RecoveryStateQuery {
+                page_limit: 4,
+                ..Default::default()
+            })
+            .await?;
         let gov = self.inner.lock().await;
         let p = &gov.progress;
         let top = gov.archive.top_k(&IslandScope::Global, 3);
@@ -172,25 +180,62 @@ impl EngineHandle {
             None,
         );
         let fmt_opt = |v: Option<f64>| v.map_or_else(|| "none".to_owned(), |x| format!("{x:.6}"));
-        let mut out = format!(
-            "# evolve-rs handoff: {}\n- Preset: `{}` | Iter: `{}/{}` | Evals: `{}` (acc `{}`, rej `{}`)\n- Baseline: `{}` | Best: `{}` ({})\n- Stagnation: `{}` | Cost: `${:.4}` | Accepted Ref: `{}`\n\n## Next SearchMode\n- Mode: `{}` (since_pivot=`{}`, since_gain=`{}`)\n- Reason: {}\n",
+        let mut head = format!(
+            "# evolve-rs handoff: {}\n- Rev: `{}` | Build: `{}` | Preset: `{}` | Iter: `{}/{}` | Evals: `{}` (acc `{}`, rej `{}`)\n- Trusted Baseline: `{}` ({}) | Verified Best: `{}` ({})\n- Stagnation: `{}` | Known Cost: `${:.4}` (unknown=`{}`) | Accepted Ref: `{}`\n- **Next Action**: `{}` (target=`{}`) — {}\n",
             p.run_id,
+            rec.identity.revision,
+            rec.identity.engine_build_id,
             gov.config.preset,
             p.iteration,
             p.max_iterations,
             p.total_evaluations,
             p.accepted_count,
             p.rejected_count,
-            fmt_opt(p.baseline_score),
-            fmt_opt(p.best_score),
-            p.best_candidate_id
+            fmt_opt(rec.judgment.comparison_baseline_score.or(p.baseline_score)),
+            rec.judgment
+                .comparison_baseline_id
+                .map_or_else(|| "none".to_owned(), |id| id.to_string()),
+            fmt_opt(rec.judgment.verified_champion_score),
+            rec.judgment
+                .verified_champion_id
                 .map_or_else(|| "none".to_owned(), |id| id.to_string()),
             p.stagnation_steps,
-            p.total_cost_usd,
+            rec.resources
+                .usage
+                .known_total_cost_usd
+                .max(p.total_cost_usd),
+            rec.resources.usage.unknown_cost_events,
             gov.git_accepted_oid.as_ref().map_or_else(
                 || "none".to_owned(),
                 |o| o.as_str().chars().take(12).collect()
             ),
+            rec.next_step.next_action.as_str(),
+            rec.next_step.target_object_id.as_deref().unwrap_or("none"),
+            rec.next_step.reason,
+        );
+        if !rec.next_step.forbidden_actions.is_empty() {
+            head.push_str(&format!(
+                "- **Forbidden**: `{}`\n",
+                rec.next_step.forbidden_actions.join("`, `")
+            ));
+        }
+        if !rec.unprocessed.suspect_candidates.is_empty() {
+            head.push_str(&format!(
+                "- **ANOMALY (Suspect)**: `{:?}`\n",
+                rec.unprocessed.suspect_candidates
+            ));
+        }
+        if gov.hard_stops.halted {
+            head.push_str(&format!(
+                "- **HALTED**: {}\n",
+                gov.hard_stops
+                    .halt_reason
+                    .as_deref()
+                    .unwrap_or("limit reached")
+            ));
+        }
+        let mut out = format!(
+            "\n## Next SearchMode\n- Mode: `{}` (since_pivot=`{}`, since_gain=`{}`)\n- Reason: {}\n",
             directive.mode.as_str(),
             directive.evals_since_pivot,
             directive.evals_since_meaningful_gain,
@@ -349,23 +394,22 @@ impl EngineHandle {
                 out.push_str(&format!("- Avoid: {av}\n"));
             }
         }
-        if gov.hard_stops.halted {
-            out.push_str(&format!(
-                "\n## Halted\n{}\n",
-                gov.hard_stops
-                    .halt_reason
-                    .as_deref()
-                    .unwrap_or("limit reached")
-            ));
-        }
-        if out.len() > MAX_HANDOFF_BRIEF_BYTES {
-            let mut cut = MAX_HANDOFF_BRIEF_BYTES - 16;
+        let footer = format!(
+            "\n- Detail URI: `evolve://runs/{}/summary` (next_event_seq=`{}`)\n",
+            p.run_id, rec.cursors.next_event_seq
+        );
+        let mut combined = head;
+        let budget = MAX_HANDOFF_BRIEF_BYTES.saturating_sub(combined.len() + footer.len() + 20);
+        if out.len() > budget {
+            let mut cut = budget;
             while !out.is_char_boundary(cut) && cut > 0 {
                 cut -= 1;
             }
             out.truncate(cut);
-            out.push_str("\n…[truncated]\n");
+            out.push_str("\n…[truncated]");
         }
-        Ok(out)
+        combined.push_str(&out);
+        combined.push_str(&footer);
+        Ok(combined)
     }
 }

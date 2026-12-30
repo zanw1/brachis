@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use evolve_core::governor::BranchCheckoutRequest;
 use evolve_core::model::{IslandId, StrategyPolicy, VariationOpKind};
+use evolve_core::storage::WriteAccessCategory;
 use serde_json::Value;
 
 use super::{EngineMcpBackend, round_dp};
@@ -61,6 +62,14 @@ impl EngineMcpBackend {
     ) -> Result<CheckoutBranchOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
+        let _guard = Self::verify_mcp_write_guard(
+            &run,
+            WriteAccessCategory::ResearchMutation,
+            params.client_id.as_deref(),
+            params.lease_epoch,
+            None,
+        )
+        .await?;
         let parent_cid = params
             .parent_candidate_id
             .as_deref()
@@ -100,6 +109,14 @@ impl EngineMcpBackend {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
         if params.archive_current_trace {
+            let _guard = Self::verify_mcp_write_guard(
+                &run,
+                WriteAccessCategory::FactReconciliation,
+                None,
+                None,
+                None,
+            )
+            .await?;
             let _archived = run
                 .handle
                 .archive_dream_trace(params.include_shared_pool)
@@ -131,6 +148,14 @@ impl EngineMcpBackend {
     ) -> Result<PromotePolicyOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
+        let _guard = Self::verify_mcp_write_guard(
+            &run,
+            WriteAccessCategory::ResearchMutation,
+            params.client_id.as_deref(),
+            params.lease_epoch,
+            None,
+        )
+        .await?;
         let candidate = dream_policy_from_input(params.policy);
         let policy_id = candidate.id.clone();
         let (promoted, cmp) = run

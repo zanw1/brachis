@@ -424,7 +424,7 @@ pub struct EqSatOptimizeOutput {
 }
 
 /// Input parameters for `evolve_export_champion`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ExportChampionParams {
     #[serde(alias = "session_id")]
     pub run_id: String,
@@ -436,6 +436,20 @@ pub struct ExportChampionParams {
     pub clean_extensions: Vec<String>,
     #[serde(default)]
     pub preserve_files: Vec<String>,
+    #[serde(default)]
+    pub export_kind: Option<crate::types_recovery::ExportKindArg>,
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    #[serde(default)]
+    pub external_artifact_dir: Option<String>,
+    #[serde(default)]
+    pub required_runtime_files: Vec<String>,
+    #[serde(default)]
+    pub require_isolated_target_dir: bool,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub lease_epoch: Option<u64>,
 }
 
 /// SHA-256 checksum entry for one exported champion file.
@@ -456,4 +470,12 @@ pub struct ExportChampionOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_files: Vec<String>,
     pub manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_status: Option<String>,
 }

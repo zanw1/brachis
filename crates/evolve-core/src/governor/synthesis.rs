@@ -45,6 +45,19 @@ const MAX_SLOWEST_INSTANCES: usize = 3;
 /// Maximum accepted elite candidates scanned during automatic primitive extraction.
 const AUTO_EXTRACT_LIMIT: usize = 24;
 
+/// Export mode separating verified deployment artifacts from arbitrary research snapshots
+/// (`Section 3.2`, `Section 7.6`, `E12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportKind {
+    /// Strict production release requiring verified Full-tier Champion, passing required/guard
+    /// metrics, non-suspect trust status, and complete runtime manifest verification.
+    #[default]
+    VerifiedDeployment,
+    /// Research source snapshot for a specific candidate; never marked as verified deployment.
+    ResearchSnapshot,
+}
+
 /// Request payload for [`EngineHandle::export_champion`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExportChampionRequest {
@@ -56,6 +69,24 @@ pub struct ExportChampionRequest {
     pub clean_extensions: Vec<String>,
     /// Relative paths or basenames explicitly protected from stale-module cleanup.
     pub preserve_files: Vec<String>,
+    /// Export mode (`VerifiedDeployment` vs `ResearchSnapshot`).
+    #[serde(default)]
+    pub export_kind: ExportKind,
+    /// Optional explicit candidate ID (allowed ONLY for `ExportKind::ResearchSnapshot`).
+    #[serde(default)]
+    pub candidate_id: Option<CandidateId>,
+    /// Optional directory holding built external runtime artifacts (e.g. `pdb.txt`) to bundle
+    /// and verify against the champion's expected runtime execution manifest (`E12`).
+    #[serde(default)]
+    pub external_artifact_dir: Option<PathBuf>,
+    /// Required external runtime relative files (e.g. `["pdb.txt"]`) that must exist and verify
+    /// before a `VerifiedDeployment` export succeeds (`E12`).
+    #[serde(default)]
+    pub required_runtime_files: Vec<String>,
+    /// Require `target_dir` to be a newly created or empty isolated directory so failed exports
+    /// can never overwrite an existing deployment (`Section 7.6`).
+    #[serde(default)]
+    pub require_isolated_target_dir: bool,
 }
 
 /// SHA-256 verification summary for one exported champion file.
@@ -74,6 +105,14 @@ pub struct ExportChampionOutput {
     pub files: Vec<ExportedFileEntry>,
     pub removed_files: Vec<String>,
     pub manifest_sha256: String,
+    #[serde(default)]
+    pub export_kind: ExportKind,
+    #[serde(default)]
+    pub deployment_verified: bool,
+    #[serde(default)]
+    pub export_receipt_id: Option<String>,
+    #[serde(default)]
+    pub receipt_status: Option<String>,
 }
 
 /// Combined digest, ranked reformulation blueprints, and MDL primitive extraction output.
@@ -762,11 +801,29 @@ impl EngineHandle {
         &self,
         req: ExportChampionRequest,
     ) -> Result<ExportChampionOutput> {
-        let (best_id, workspace_dir, guard_metrics, eval_basename, default_ext) = {
+        let is_research = req.export_kind == ExportKind::ResearchSnapshot;
+        if !is_research && req.candidate_id.is_some() {
+            return Err(EvolveError::Validation(
+                "explicit candidate_id export is only allowed for ExportKind::ResearchSnapshot; cannot bypass VerifiedDeployment champion gate"
+                    .to_owned(),
+            ));
+        }
+        let (
+            target_cid,
+            workspace_dir,
+            guard_metrics,
+            required_metrics,
+            eval_basename,
+            default_ext,
+            is_untrusted,
+        ) = {
             let gov = self.inner.lock().await;
-            let bid = gov.progress.best_candidate_id.ok_or_else(|| {
-                EvolveError::NotFound("no promoted champion exists for this run".to_owned())
-            })?;
+            let cid = match req.candidate_id {
+                Some(explicit) if is_research => explicit,
+                _ => gov.progress.best_candidate_id.ok_or_else(|| {
+                    EvolveError::NotFound("no promoted champion exists for this run".to_owned())
+                })?,
+            };
             let eval_base = gov
                 .config
                 .evaluator_file
@@ -788,47 +845,150 @@ impl EngineHandle {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| "py".to_owned());
+            let untrusted = gov.is_candidate_untrusted(cid);
             (
-                bid,
+                cid,
                 gov.config.workspace_dir.clone(),
                 gov.config.evaluator.guard_metrics.clone(),
+                gov.config.evaluator.required_metrics.clone(),
                 eval_base,
                 ext,
+                untrusted,
             )
         };
+        if !is_research && is_untrusted {
+            return Err(EvolveError::InvalidState(format!(
+                "candidate {target_cid} is marked suspect or invalidated; verified deployment export blocked"
+            )));
+        }
         let prog = self
-            .inspect_program(best_id)
+            .inspect_program(target_cid)
             .await?
-            .ok_or_else(|| EvolveError::NotFound(format!("champion {best_id} not found")))?;
-        if prog.acceptance != AcceptanceState::Champion {
-            return Err(EvolveError::InvalidState(format!(
-                "candidate {best_id} has acceptance {:?}; only promoted Champion candidates may be exported",
-                prog.acceptance
-            )));
-        }
-        let report = prog.eval_report.as_ref().ok_or_else(|| {
-            EvolveError::InvalidState(format!("champion {best_id} is missing its EvalReport"))
-        })?;
-        if report.status != EvalStatus::Passed || !is_champion_eligible_tier(report.tier) {
-            return Err(EvolveError::InvalidState(format!(
-                "champion {best_id} requires Passed Full-tier verification (got status={:?}, tier={:?})",
-                report.status, report.tier
-            )));
-        }
-        if !guard_metrics.is_empty()
-            && let Some(parent_id) = prog.parent_id
-            && let Some(parent_prog) = self.inspect_program(parent_id).await?
-            && let Some(parent_rep) = parent_prog.eval_report.as_ref()
-        {
-            check_guard_metrics(
+            .ok_or_else(|| EvolveError::NotFound(format!("candidate {target_cid} not found")))?;
+        if !is_research {
+            if prog.acceptance != AcceptanceState::Champion {
+                return Err(EvolveError::InvalidState(format!(
+                    "candidate {target_cid} has acceptance {:?}; only promoted Champion candidates may be exported",
+                    prog.acceptance
+                )));
+            }
+            let report = prog.eval_report.as_ref().ok_or_else(|| {
+                EvolveError::InvalidState(format!(
+                    "champion {target_cid} is missing its EvalReport"
+                ))
+            })?;
+            let eff_tier = report.effective_eval_tier();
+            if report.status != EvalStatus::Passed || !is_champion_eligible_tier(eff_tier) {
+                return Err(EvolveError::InvalidState(format!(
+                    "champion {target_cid} requires Passed Full effective-tier verification (got status={:?}, effective_tier={:?}, stage_reached={:?})",
+                    report.status,
+                    eff_tier,
+                    report.stage_reached()
+                )));
+            }
+            crate::eval::paired_gates::check_required_metrics(
                 &report.measurements.scalar_scores,
-                &parent_rep.measurements.scalar_scores,
-                &guard_metrics,
+                &required_metrics,
             )
             .map_err(EvolveError::InvalidState)?;
+            if !guard_metrics.is_empty()
+                && let Some(parent_id) = prog.parent_id
+                && let Some(parent_prog) = self.inspect_program(parent_id).await?
+                && let Some(parent_rep) = parent_prog.eval_report.as_ref()
+            {
+                check_guard_metrics(
+                    &report.measurements.scalar_scores,
+                    &parent_rep.measurements.scalar_scores,
+                    &guard_metrics,
+                )
+                .map_err(EvolveError::InvalidState)?;
+            }
         }
 
-        let target_dir = req.target_dir.unwrap_or(workspace_dir);
+        let target_dir = req.target_dir.unwrap_or(workspace_dir.clone());
+        if req.require_isolated_target_dir
+            && target_dir.exists()
+            && fs::read_dir(&target_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false)
+        {
+            return Err(EvolveError::InvalidState(format!(
+                "target_dir '{}' already exists and is non-empty; require_isolated_target_dir mandates a clean isolated directory",
+                target_dir.display()
+            )));
+        }
+
+        // Pre-validate required external runtime files (e.g. built `pdb.txt`) BEFORE writing anything to `target_dir` (`E12`, `Section 7.6`).
+        let expected_runtime_entries: Option<Vec<crate::eval::manifest::ManifestEntry>> = prog
+            .metadata
+            .get("expected_execution_manifest")
+            .and_then(|v| {
+                serde_json::from_value::<crate::eval::manifest::ArtifactManifest>(v.clone()).ok()
+            })
+            .map(|m| m.entries)
+            .or_else(|| {
+                prog.eval_report
+                    .as_ref()
+                    .and_then(|r| r.evidence.raw_json.as_ref())
+                    .and_then(|v| {
+                        v.get("actual_execution_entries")
+                            .or_else(|| v.get("runtime_entries"))
+                    })
+                    .and_then(|v| {
+                        serde_json::from_value::<Vec<crate::eval::manifest::ManifestEntry>>(
+                            v.clone(),
+                        )
+                        .ok()
+                    })
+                    .filter(|e| !e.is_empty())
+            });
+        let ext_root = req
+            .external_artifact_dir
+            .clone()
+            .unwrap_or_else(|| workspace_dir.clone());
+        let mut staged_external_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        if !is_research {
+            let mut needed_externals: BTreeSet<String> = req
+                .required_runtime_files
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(ref entries) = expected_runtime_entries {
+                for ent in entries {
+                    if !prog.candidate_files.contains_key(&ent.relative_path)
+                        && prog.entrypoint_path.as_deref() != Some(ent.relative_path.as_str())
+                    {
+                        needed_externals.insert(ent.relative_path.clone());
+                    }
+                }
+            }
+            for ext_rel in needed_externals {
+                let safe_rel = validate_candidate_rel_path(&ext_rel)?;
+                let src_path = ext_root.join(&safe_rel);
+                if !src_path.is_file() {
+                    return Err(EvolveError::InvalidState(format!(
+                        "missing required runtime artifact '{safe_rel}' in '{}'; release blocked",
+                        ext_root.display()
+                    )));
+                }
+                let raw = fs::read(&src_path).map_err(|e| EvolveError::io_path(&src_path, e))?;
+                if let Some(exp_ent) = expected_runtime_entries
+                    .as_ref()
+                    .and_then(|es| es.iter().find(|e| e.relative_path == safe_rel))
+                {
+                    let got_sha = sha256_bytes_hex(&raw);
+                    if got_sha != exp_ent.sha256 {
+                        return Err(EvolveError::InvalidState(format!(
+                            "runtime artifact '{safe_rel}' SHA-256 mismatch against verified execution manifest: expected {}, got {got_sha}",
+                            exp_ent.sha256
+                        )));
+                    }
+                }
+                staged_external_bytes.insert(safe_rel, raw);
+            }
+        }
+
         fs::create_dir_all(&target_dir).map_err(|e| EvolveError::io_path(&target_dir, e))?;
 
         let mut export_map: BTreeMap<String, String> = BTreeMap::new();
@@ -885,6 +1045,34 @@ impl EngineHandle {
             });
         }
 
+        for (ext_rel, raw_bytes) in &staged_external_bytes {
+            let dest = target_dir.join(ext_rel);
+            let parent = dest.parent().unwrap_or(&target_dir);
+            fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+            touched_dirs.insert(parent.to_path_buf());
+            let tmp = parent.join(format!(
+                ".{}.evolve_tmp_{}",
+                dest.file_name().and_then(|n| n.to_str()).unwrap_or("blob"),
+                Uuid::now_v7().simple()
+            ));
+            fs::write(&tmp, raw_bytes).map_err(|e| EvolveError::io_path(&tmp, e))?;
+            fs::rename(&tmp, &dest).map_err(|e| EvolveError::io_path(&dest, e))?;
+            let on_disk = fs::read(&dest).map_err(|e| EvolveError::io_path(&dest, e))?;
+            let disk_sha = sha256_bytes_hex(&on_disk);
+            manifest_buf.push_str(ext_rel);
+            manifest_buf.push('\0');
+            manifest_buf.push_str(&on_disk.len().to_string());
+            manifest_buf.push('\0');
+            manifest_buf.push_str(&disk_sha);
+            manifest_buf.push('\n');
+            written_entries.push(ExportedFileEntry {
+                relative_path: ext_rel.clone(),
+                bytes: on_disk.len(),
+                sha256: disk_sha,
+            });
+        }
+        written_entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
         let mut removed_files = Vec::new();
         if req.clean_unlisted_modules {
             let clean_exts: BTreeSet<String> = if req.clean_extensions.is_empty() {
@@ -901,7 +1089,8 @@ impl EngineHandle {
                 .iter()
                 .map(|p| p.replace('\\', "/").trim_start_matches("./").to_owned())
                 .collect();
-            let listed: BTreeSet<String> = export_map.keys().cloned().collect();
+            let mut listed: BTreeSet<String> = export_map.keys().cloned().collect();
+            listed.extend(staged_external_bytes.keys().cloned());
             for dir in touched_dirs {
                 let Ok(read_dir) = fs::read_dir(&dir) else {
                     continue;
@@ -937,13 +1126,100 @@ impl EngineHandle {
             removed_files.sort();
         }
 
+        let deployment_verified = !is_research
+            && (!staged_external_bytes.is_empty()
+                || expected_runtime_entries.is_some()
+                || req.required_runtime_files.is_empty());
+        if !is_research {
+            let rid_chk = self.run_id.clone();
+            let is_ext_run = self
+                .persistence
+                .query_store(move |s, _| {
+                    Ok(crate::storage::sqlite_external::get_run_external_binding(
+                        s.connection(),
+                        &rid_chk,
+                    )?
+                    .execution_mode
+                    .is_external())
+                })
+                .await?;
+            if is_ext_run {
+                let has_verified_mf = prog.metadata.contains_key("verified_execution_hash")
+                    || expected_runtime_entries.is_some();
+                if !has_verified_mf {
+                    return Err(EvolveError::InvalidState(format!(
+                        "champion {target_cid} lacks a verified runtime manifest; external deployment export blocked"
+                    )));
+                }
+                let scanned = crate::eval::manifest::ArtifactManifest::scan_runtime_directory(
+                    &target_dir,
+                    prog.entrypoint_path.as_deref(),
+                )?;
+                if let Some(exp_mf) =
+                    prog.metadata
+                        .get("expected_execution_manifest")
+                        .and_then(|v| {
+                            serde_json::from_value::<crate::eval::manifest::ArtifactManifest>(
+                                v.clone(),
+                            )
+                            .ok()
+                        })
+                    && scanned.entries != exp_mf.entries
+                {
+                    return Err(EvolveError::InvalidState(format!(
+                        "exported directory '{}' failed post-write runtime manifest verification against expected_execution_manifest",
+                        target_dir.display()
+                    )));
+                }
+            }
+        }
+
         let manifest_sha256 = sha256_bytes_hex(manifest_buf.as_bytes());
+        let export_receipt_id = format!("exprec_{}", Uuid::now_v7().simple());
+        let export_kind_str = match req.export_kind {
+            ExportKind::VerifiedDeployment => "verified_deployment",
+            ExportKind::ResearchSnapshot => "research_snapshot",
+        }
+        .to_owned();
+        let rid_rec = self.run_id.clone();
+        let rec_id_cl = export_receipt_id.clone();
+        let tdir_str = target_dir.to_string_lossy().into_owned();
+        let mf_sha_cl = manifest_sha256.clone();
+        self.persistence
+            .execute_tx(move |store, _| {
+                let conn = store.connection();
+                let ctrl = crate::storage::sqlite_ledger::ensure_run_control(conn, &rid_rec)?;
+                let now = chrono::Utc::now();
+                crate::storage::sqlite_external::insert_export_receipt(
+                    conn,
+                    &crate::storage::sqlite_external::ExportReceiptRow {
+                        export_receipt_id: rec_id_cl,
+                        run_id: rid_rec,
+                        candidate_id: target_cid,
+                        export_kind: export_kind_str,
+                        target_dir: tdir_str,
+                        manifest_sha256: mf_sha_cl,
+                        exported_at_revision: ctrl.revision,
+                        status: "valid".to_owned(),
+                        invalidated_by_review_id: None,
+                        invalidated_reason: None,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                )
+            })
+            .await?;
+
         Ok(ExportChampionOutput {
-            candidate_id: best_id,
+            candidate_id: target_cid,
             target_dir,
             files: written_entries,
             removed_files,
             manifest_sha256,
+            export_kind: req.export_kind,
+            deployment_verified,
+            export_receipt_id: Some(export_receipt_id),
+            receipt_status: Some("valid".to_owned()),
         })
     }
 }

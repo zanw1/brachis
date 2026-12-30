@@ -595,6 +595,12 @@ impl StatisticalPromoteGate {
         if let Some(rej) = check_preconditions(&self.fallback, report) {
             return rej;
         }
+        if let Some(paired_err) = inspect_explicit_paired_violation(report) {
+            return GateDecision::Reject {
+                reason: paired_err,
+                hard_stop: false,
+            };
+        }
         if let Some((key, cand, base, hib)) =
             extract_paired_samples_with_champion(report, champion_stats, self.higher_is_better)
         {
@@ -669,8 +675,30 @@ impl StatisticalPromoteGate {
         if !has_explicit_paired || cand.len() != base.len() || cand.len() < 2 {
             return None;
         }
-        let pt =
-            crate::eval::paired_gates::paired_ttest(cand, base, self.alpha, self.one_sided, hib)?;
+        let (cand_rounds, base_rounds) = extract_paired_round_ids(report);
+        let invocations = extract_evaluator_invocations(report);
+        if let Err(err) = crate::eval::paired_gates::verify_paired_sample_integrity_with_invocations(
+            cand,
+            base,
+            cand_rounds.as_deref(),
+            base_rounds.as_deref(),
+            2,
+            invocations,
+        ) {
+            return Some(GateDecision::Reject {
+                reason: err,
+                hard_stop: false,
+            });
+        }
+        let verified_multi = invocations.is_some_and(|inv| inv >= 2 * cand.len());
+        let pt = crate::eval::paired_gates::paired_ttest_with_invocations(
+            cand,
+            base,
+            self.alpha,
+            self.one_sided,
+            hib,
+            verified_multi,
+        )?;
         let wx = crate::eval::paired_gates::wilcoxon_signed_rank(
             cand,
             base,
@@ -713,6 +741,129 @@ impl StatisticalPromoteGate {
             ),
         ))
     }
+}
+
+fn extract_paired_round_ids(report: &EvalReport) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let parse_str_vec = |v: &serde_json::Value| -> Option<Vec<String>> {
+        let arr = v.as_array()?;
+        let out: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect();
+        (out.len() == arr.len() && !out.is_empty()).then_some(out)
+    };
+    let lookup = |key: &str| -> Option<Vec<String>> {
+        report
+            .evidence
+            .raw_json
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(parse_str_vec)
+            .or_else(|| {
+                report
+                    .measurements
+                    .artifacts
+                    .get(key)
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .and_then(|v| parse_str_vec(&v))
+            })
+    };
+    (
+        lookup("paired_round_ids"),
+        lookup("paired_baseline_round_ids"),
+    )
+}
+
+fn extract_evaluator_invocations(report: &EvalReport) -> Option<usize> {
+    report
+        .evidence
+        .raw_json
+        .as_ref()
+        .and_then(|v| v.get("evaluator_invocations"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n as usize)
+}
+
+fn inspect_explicit_paired_violation(report: &EvalReport) -> Option<String> {
+    let explicit_base_stat = [
+        "baseline",
+        "combined_score_baseline",
+        "primary_score_baseline",
+        "score_baseline",
+        "baseline_net_cpu_us",
+        "net_cpu_us_baseline",
+    ]
+    .into_iter()
+    .find_map(|k| {
+        report
+            .measurements
+            .sample_stats
+            .get(k)
+            .map(|s| s.samples.clone())
+    });
+    let has_explicit_paired_cand = report
+        .measurements
+        .sample_stats
+        .contains_key("paired_candidate_samples");
+    let base_vec = if !report.measurements.paired_baseline_samples.is_empty() {
+        Some(report.measurements.paired_baseline_samples.clone())
+    } else {
+        explicit_base_stat
+    };
+    let (cand_rounds, base_rounds) = extract_paired_round_ids(report);
+    if base_vec.is_none()
+        && !has_explicit_paired_cand
+        && cand_rounds.is_none()
+        && base_rounds.is_none()
+    {
+        return None;
+    }
+    let cand_opt = [
+        "paired_candidate_samples",
+        "candidate",
+        "combined_score",
+        "primary_score",
+        "score",
+        "samples",
+        "net_cpu_us",
+    ]
+    .into_iter()
+    .find_map(|k| {
+        report
+            .measurements
+            .sample_stats
+            .get(k)
+            .map(|s| s.samples.clone())
+    });
+
+    if let Some(ref base) = base_vec {
+        let cand = cand_opt.unwrap_or_default();
+        let invocations = extract_evaluator_invocations(report);
+        if let Err(err) = crate::eval::paired_gates::verify_paired_sample_integrity_with_invocations(
+            &cand,
+            base,
+            cand_rounds.as_deref(),
+            base_rounds.as_deref(),
+            2,
+            invocations,
+        ) {
+            return Some(err);
+        }
+    } else if has_explicit_paired_cand {
+        let cand_len = cand_opt.as_ref().map_or(0, Vec::len);
+        if cand_len < 2 {
+            return Some(format!(
+                "insufficient_evidence: paired sample count {cand_len} is below minimum required 2"
+            ));
+        }
+    } else if let (Some(cr), Some(br)) = (cand_rounds, base_rounds)
+        && cr != br
+    {
+        return Some(format!(
+            "invalid_pairing: misaligned paired round order (candidate={cr:?} vs baseline={br:?})"
+        ));
+    }
+    None
 }
 
 fn extract_paired_samples_with_champion(

@@ -43,8 +43,12 @@ pub use eval::{
 };
 pub use governor::{
     BranchCheckoutRequest, BranchCheckoutResult, CommitResult, EngineHandle, ExportChampionOutput,
-    ExportChampionRequest, ExportedFileEntry, ExtractPrimitivesBundle, FailedAttemptSummary,
-    Governor, HardStopState, IssuedTicket, PresetProfile, TaskTicket, preset_profile,
+    ExportChampionRequest, ExportKind, ExportedFileEntry, ExtractPrimitivesBundle,
+    FailedAttemptSummary, Governor, HardStopState, IssuedTicket, MeasurementReviewReceipt,
+    MeasurementReviewRequest, MeasurementTrustState, NextRecoveryAction, PrepareAttemptRequest,
+    PresetProfile, ReconcileJobOutcome, ReconcileJobRequest, RecordUsageReceipt,
+    RecordUsageRequest, RecoveryStateQuery, RecoveryStateSnapshot, ReviewAction, TaskTicket,
+    TpeSuggestionDetail, preset_profile,
 };
 pub use model::{
     AcceptanceLayers, AcceptanceState, AdaptiveSignal, AdmitOutcome, ArmOutcome, CandidateId,

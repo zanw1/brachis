@@ -395,6 +395,16 @@ pub struct EvaluatorConfig {
     /// regression tolerance (oriented automatically for minimize vs. maximize metrics).
     #[serde(default)]
     pub guard_metrics: BTreeMap<String, f64>,
+    /// Mandatory finite scalar metrics required before any candidate can promote to Champion (`E10`).
+    #[serde(default)]
+    pub required_metrics: Vec<String>,
+    /// Require externally supplied same-round paired baseline samples for Champion promotion
+    /// (forbidding silent fallback to unpaired scalar promotion; `Section 7.3`, `E12`).
+    #[serde(default)]
+    pub require_external_pairing: bool,
+    /// Minimum paired replicate observations required for statistical promotion (`default = 2`).
+    #[serde(default = "default_min_paired_samples")]
+    pub min_paired_samples: usize,
 }
 
 const fn default_docker_pids_limit() -> Option<u32> {
@@ -406,6 +416,10 @@ const fn default_true() -> bool {
 }
 
 const fn default_paired_abba_repeats() -> usize {
+    2
+}
+
+const fn default_min_paired_samples() -> usize {
     2
 }
 
@@ -459,6 +473,9 @@ impl Default for EvaluatorConfig {
             compliance_mode: ComplianceMode::Auto,
             max_ast_bloat_ratio: default_max_ast_bloat_ratio(),
             guard_metrics: BTreeMap::new(),
+            required_metrics: Vec::new(),
+            require_external_pairing: false,
+            min_paired_samples: default_min_paired_samples(),
         }
     }
 }

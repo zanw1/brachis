@@ -415,6 +415,105 @@ pub struct EvalReport {
     pub error_message: Option<String>,
 }
 
+impl EvalReport {
+    /// Requested evaluation tier before any cascade early stop (`Section 7.1`, `E10`).
+    #[must_use]
+    pub fn requested_eval_tier(&self) -> EvalTier {
+        self.evidence
+            .raw_json
+            .as_ref()
+            .and_then(|v| v.get("requested_tier"))
+            .and_then(|v| serde_json::from_value::<EvalTier>(v.clone()).ok())
+            .unwrap_or(self.tier)
+    }
+
+    /// Highest cascade stage actually executed (`1`-indexed), if reported.
+    #[must_use]
+    pub fn stage_reached(&self) -> Option<u32> {
+        self.evidence
+            .raw_json
+            .as_ref()
+            .and_then(|v| v.get("stage_reached"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&s| s > 0)
+            .map(|s| s as u32)
+    }
+
+    /// Actual effective evaluation tier earned after accounting for cascade early stops (`E10`).
+    #[must_use]
+    pub fn effective_eval_tier(&self) -> EvalTier {
+        if let Some(eff) = self
+            .evidence
+            .raw_json
+            .as_ref()
+            .and_then(|v| v.get("effective_tier"))
+            .and_then(|v| serde_json::from_value::<EvalTier>(v.clone()).ok())
+        {
+            return eff;
+        }
+        if self
+            .measurements
+            .artifacts
+            .contains_key("cascade_stopped_at")
+            && matches!(
+                self.tier,
+                EvalTier::Full | EvalTier::Holdout | EvalTier::Final
+            )
+        {
+            return match self.stage_reached() {
+                Some(0 | 1) => EvalTier::Smoke,
+                _ => EvalTier::Fast,
+            };
+        }
+        self.tier
+    }
+
+    /// Early-stop or cascade termination reason, if evaluation halted before completing `requested_tier`.
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<String> {
+        self.evidence
+            .raw_json
+            .as_ref()
+            .and_then(|v| v.get("stop_reason"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                self.measurements
+                    .artifacts
+                    .get("cascade_stopped_at")
+                    .cloned()
+            })
+    }
+
+    /// Records explicit `(requested_tier, stage_reached, effective_tier, stop_reason)` metadata.
+    pub fn set_tier_execution_metadata(
+        &mut self,
+        requested: EvalTier,
+        stage_reached: Option<u32>,
+        effective: EvalTier,
+        stop_reason: Option<String>,
+    ) {
+        self.tier = effective;
+        let mut obj = match self.evidence.raw_json.take() {
+            Some(serde_json::Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        if let Ok(req_v) = serde_json::to_value(requested) {
+            obj.insert("requested_tier".to_owned(), req_v);
+        }
+        if let Some(stg) = stage_reached {
+            obj.insert("stage_reached".to_owned(), serde_json::json!(stg));
+        }
+        if let Ok(eff_v) = serde_json::to_value(effective) {
+            obj.insert("effective_tier".to_owned(), eff_v);
+        }
+        if let Some(reason) = stop_reason {
+            obj.insert("stop_reason".to_owned(), serde_json::Value::String(reason));
+        }
+        self.evidence.raw_json = Some(serde_json::Value::Object(obj));
+    }
+}
+
 /// Outcome returned by a pre-evaluation gate before running expensive evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

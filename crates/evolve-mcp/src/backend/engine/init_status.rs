@@ -9,10 +9,17 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use evolve_core::config::{EvolutionConfig, SandboxMode};
+use evolve_core::eval::contract::{ExecutionMode, canonical_payload_hash};
+use evolve_core::eval::manifest::engine_build_id;
 use evolve_core::governor::EngineHandle;
 use evolve_core::model::*;
 use evolve_core::storage::blobs::sanitize_segment;
 use evolve_core::storage::sqlite::{CandidateAcceptanceFilter, CandidateQuery, SqliteStore};
+use evolve_core::storage::{
+    NewRunEvent, RequestReceiptRow, RunExternalBinding, WriteAccessCategory, append_run_event,
+    ensure_run_control, get_run_external_binding, insert_request_receipt, lookup_or_verify_receipt,
+    set_run_external_binding,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -73,6 +80,70 @@ impl EngineMcpBackend {
         params: RunInitParams,
     ) -> Result<RunInitOutput, BackendError> {
         Self::reject_ser(&params)?;
+        let explicit_exec_mode = params.execution_mode.is_some();
+        let exec_mode = params
+            .execution_mode
+            .map_or(ExecutionMode::Internal, ExecutionModeArg::into_core);
+        let resolved_protocol_hash = match (&params.protocol_spec, &params.protocol_hash) {
+            (Some(spec_dto), Some(explicit_h)) => {
+                let computed = spec_dto
+                    .clone()
+                    .into_core()
+                    .compute_protocol_hash()
+                    .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+                if &computed != explicit_h {
+                    return Err(BackendError::InvalidInput(format!(
+                        "protocol_hash_mismatch: protocol_spec hashed to '{computed}', but protocol_hash was '{explicit_h}'"
+                    )));
+                }
+                Some(computed)
+            }
+            (Some(spec_dto), None) => Some(
+                spec_dto
+                    .clone()
+                    .into_core()
+                    .compute_protocol_hash()
+                    .map_err(|e| BackendError::InvalidInput(e.to_string()))?,
+            ),
+            (None, Some(explicit_h)) => {
+                if explicit_h.trim().is_empty()
+                    || explicit_h.contains('/')
+                    || explicit_h.contains('\\')
+                {
+                    return Err(BackendError::InvalidInput(
+                        "invalid protocol_hash: must be a portable non-empty hash digest without filesystem paths"
+                            .to_owned(),
+                    ));
+                }
+                Some(explicit_h.clone())
+            }
+            (None, None) => None,
+        };
+        if exec_mode.is_external() {
+            if params.evaluate_seed == Some(true) {
+                return Err(BackendError::InvalidInput(
+                    "strict_external_mode: evaluate_seed=true is forbidden when execution_mode=external; freeze seed via evolve_freeze_proposal and commit verified external evidence via evolve_commit_external_result"
+                        .to_owned(),
+                ));
+            }
+            if params.seed_metrics.is_some() {
+                return Err(BackendError::InvalidInput(
+                    "strict_external_mode: unverified seed_metrics are forbidden when execution_mode=external; commit verified external baseline via evolve_commit_external_result"
+                        .to_owned(),
+                ));
+            }
+        }
+        let init_req_hash = canonical_payload_hash(&serde_json::json!({
+            "competition_id": params.competition_id,
+            "execution_mode": exec_mode.as_str(),
+            "external_run_id": params.external_run_id,
+            "feature_dimensions": params.feature_dimensions,
+            "guard_metrics": params.guard_metrics,
+            "preset": params.preset,
+            "protocol_hash": resolved_protocol_hash,
+            "run_name": params.run_name,
+            "workspace_dir": params.workspace_dir,
+        }));
         let ws = PathBuf::from(&params.workspace_dir);
         let config_file = resolve_config_file(&ws, params.config_path.as_deref())?;
         let loaded_config_file = config_file.as_ref().map(|p| p.display().to_string());
@@ -322,7 +393,75 @@ impl EngineMcpBackend {
                     IfExistsPolicyArg::Resume => {
                         let handle =
                             EngineHandle::open_run(&self.state_dir, target_id.clone()).await?;
-                        if let Some(ref eval) = self.default_evaluator {
+                        if let Some(ref req_id) = params.request_id {
+                            let rid_q = target_id.clone();
+                            let req_id_cl = req_id.clone();
+                            let req_h_cl = init_req_hash.clone();
+                            let rec_opt = handle
+                                .persistence()
+                                .query_store(move |s, _| {
+                                    lookup_or_verify_receipt(
+                                        s.connection(),
+                                        &rid_q,
+                                        &req_id_cl,
+                                        &req_h_cl,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+                            if let Some(rec) = rec_opt {
+                                let mut replayed: RunInitOutput =
+                                    serde_json::from_value(rec.response)
+                                        .map_err(|e| BackendError::Internal(e.to_string()))?;
+                                replayed.idempotent_replay = true;
+                                return Ok(replayed);
+                            }
+                        }
+                        let rid_bind = target_id.clone();
+                        let ext_run_id_cl = params.external_run_id.clone();
+                        let comp_id_cl = params.competition_id.clone();
+                        let proto_cl = resolved_protocol_hash.clone();
+                        let max_tr = params.max_authorized_trials;
+                        let max_tk = params.max_authorized_tickets;
+                        let updated_bind = handle
+                            .persistence()
+                            .execute_tx(move |store, _| {
+                                let conn = store.connection();
+                                let cur = get_run_external_binding(conn, &rid_bind)?;
+                                if explicit_exec_mode && cur.execution_mode != exec_mode {
+                                    return Err(evolve_core::EvolveError::Validation(format!(
+                                        "REQUEST_CONFLICT: run '{}' has execution_mode='{}', cannot resume as '{}'",
+                                        rid_bind.as_str(),
+                                        cur.execution_mode.as_str(),
+                                        exec_mode.as_str()
+                                    )));
+                                }
+                                if let (Some(ex_p), Some(new_p)) =
+                                    (cur.protocol_hash.as_deref(), proto_cl.as_deref())
+                                    && ex_p != new_p
+                                {
+                                    return Err(evolve_core::EvolveError::Validation(format!(
+                                        "REQUEST_CONFLICT: run '{}' is bound to protocol_hash='{ex_p}', got '{new_p}'",
+                                        rid_bind.as_str()
+                                    )));
+                                }
+                                let merged = RunExternalBinding {
+                                    execution_mode: cur.execution_mode,
+                                    external_run_id: ext_run_id_cl.or(cur.external_run_id),
+                                    competition_id: comp_id_cl.or(cur.competition_id),
+                                    protocol_hash: proto_cl.or(cur.protocol_hash),
+                                    max_authorized_trials: max_tr.or(cur.max_authorized_trials),
+                                    max_authorized_tickets: max_tk.or(cur.max_authorized_tickets),
+                                };
+                                set_run_external_binding(conn, &rid_bind, &merged)?;
+                                get_run_external_binding(conn, &rid_bind)
+                            })
+                            .await
+                            .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+
+                        if let Some(ref eval) = self.default_evaluator
+                            && !updated_bind.execution_mode.is_external()
+                        {
                             handle.set_evaluator(Arc::clone(eval)).await;
                         }
                         let run_rec = handle.persistence().get_run(target_id.clone()).await?;
@@ -333,26 +472,15 @@ impl EngineMcpBackend {
                         let preset_str = eff_cfg.preset.to_string();
                         let sb_str = eff_cfg.evaluator.sandbox_mode.as_str().to_owned();
                         let eff_summary = build_effective_config_summary(&eff_cfg);
-                        self.attach_with_config(
-                            handle,
-                            AttachedRunMeta {
-                                workspace_dir: ws,
-                                output_dir: self.state_dir.join("runs").join(&run_id),
-                                feature_dimensions: dims.clone(),
-                                num_islands,
-                                name: raw_name,
-                            },
-                            eff_cfg,
-                            false,
-                        )
-                        .await;
-                        return Ok(RunInitOutput {
+                        let show_ext =
+                            explicit_exec_mode || updated_bind.execution_mode.is_external();
+                        let out = RunInitOutput {
                             summary_uri: format!("evolve://runs/{run_id}/summary"),
-                            run_id,
+                            run_id: run_id.clone(),
                             preset: preset_str,
                             sandbox_mode: sb_str,
                             num_islands,
-                            feature_dimensions: dims,
+                            feature_dimensions: dims.clone(),
                             seed_id: None,
                             seed_evaluated: false,
                             workspace_modified: false,
@@ -360,7 +488,53 @@ impl EngineMcpBackend {
                             collision_action: Some("resumed_existing".to_owned()),
                             effective_config: Some(eff_summary),
                             binary_stale_warning: crate::server::check_binary_staleness(),
-                        });
+                            execution_mode: show_ext
+                                .then(|| updated_bind.execution_mode.as_str().to_owned()),
+                            external_run_id: updated_bind.external_run_id,
+                            competition_id: updated_bind.competition_id,
+                            protocol_hash: updated_bind.protocol_hash,
+                            engine_build_id: show_ext.then(|| engine_build_id().to_owned()),
+                            idempotent_replay: false,
+                        };
+                        if let Some(req_id) = params.request_id {
+                            let rid_rec = target_id.clone();
+                            let out_json = serde_json::to_value(&out)
+                                .map_err(|e| BackendError::Internal(e.to_string()))?;
+                            let req_h_cl = init_req_hash;
+                            handle
+                                .persistence()
+                                .execute_tx(move |store, _| {
+                                    let conn = store.connection();
+                                    let ctrl = ensure_run_control(conn, &rid_rec)?;
+                                    insert_request_receipt(
+                                        conn,
+                                        &RequestReceiptRow {
+                                            run_id: rid_rec,
+                                            request_id: req_id,
+                                            caller_id: None,
+                                            request_hash: req_h_cl,
+                                            response: out_json,
+                                            committed_revision: ctrl.revision,
+                                            created_at: Utc::now(),
+                                        },
+                                    )
+                                })
+                                .await?;
+                        }
+                        self.attach_with_config(
+                            handle,
+                            AttachedRunMeta {
+                                workspace_dir: ws,
+                                output_dir: self.state_dir.join("runs").join(&run_id),
+                                feature_dimensions: dims,
+                                num_islands,
+                                name: raw_name,
+                            },
+                            eff_cfg,
+                            false,
+                        )
+                        .await;
+                        return Ok(out);
                     }
                     IfExistsPolicyArg::Reset => {
                         self.runs.write().await.remove(target_id.as_str());
@@ -407,17 +581,21 @@ impl EngineMcpBackend {
         if let Some(cadence) = params.pivot_cadence {
             handle.set_pivot_cadence(cadence).await;
         }
-        // Attach evaluator FIRST before any seed auto-evaluation runs.
-        if let Some(ref eval) = self.default_evaluator {
+        // Attach evaluator FIRST before any seed auto-evaluation runs (internal mode only).
+        if !exec_mode.is_external()
+            && let Some(ref eval) = self.default_evaluator
+        {
             handle.set_evaluator(Arc::clone(eval)).await;
         }
         let run_id = handle.run_id().as_str().to_owned();
-        let should_eval_seed = params
-            .evaluate_seed
-            .unwrap_or(has_evaluator_path && params.seed_metrics.is_none());
+        let should_eval_seed = !exec_mode.is_external()
+            && params
+                .evaluate_seed
+                .unwrap_or(has_evaluator_path && params.seed_metrics.is_none());
         let mut seed_evaluated = false;
 
-        let seed_id = if !seed_paths.is_empty() {
+        // In strict `external` mode, never admit unverified workspace seed candidates silently (`Section 2.2`, `R02`).
+        let seed_id = if !exec_mode.is_external() && !seed_paths.is_empty() {
             let files = read_workspace_files(&ws, &seed_paths)?;
             let ep = seed_paths[0].clone();
             let entry_code = files.get(&ep).cloned().unwrap_or_default();
@@ -490,26 +668,14 @@ impl EngineMcpBackend {
 
         let num_islands = handle.island_count().await;
         let name = cfg.run_name.clone().unwrap_or_else(|| run_id.clone());
-        self.attach_with_config(
-            handle,
-            AttachedRunMeta {
-                workspace_dir: ws,
-                output_dir: self.state_dir.join("runs").join(&run_id),
-                feature_dimensions: dims.clone(),
-                num_islands,
-                name,
-            },
-            cfg,
-            false,
-        )
-        .await;
-        Ok(RunInitOutput {
+        let show_ext = explicit_exec_mode || exec_mode.is_external();
+        let output = RunInitOutput {
             summary_uri: format!("evolve://runs/{run_id}/summary"),
-            run_id,
+            run_id: run_id.clone(),
             preset,
             sandbox_mode: sandbox_mode_str,
             num_islands,
-            feature_dimensions: dims,
+            feature_dimensions: dims.clone(),
             seed_id,
             seed_evaluated,
             workspace_modified: false,
@@ -517,7 +683,86 @@ impl EngineMcpBackend {
             collision_action,
             effective_config: Some(effective_config),
             binary_stale_warning: crate::server::check_binary_staleness(),
-        })
+            execution_mode: show_ext.then(|| exec_mode.as_str().to_owned()),
+            external_run_id: params.external_run_id.clone(),
+            competition_id: params.competition_id.clone(),
+            protocol_hash: resolved_protocol_hash.clone(),
+            engine_build_id: show_ext.then(|| engine_build_id().to_owned()),
+            idempotent_replay: false,
+        };
+        {
+            let rid_obj = handle.run_id().clone();
+            let bind_row = RunExternalBinding {
+                execution_mode: exec_mode,
+                external_run_id: params.external_run_id,
+                competition_id: params.competition_id,
+                protocol_hash: resolved_protocol_hash,
+                max_authorized_trials: params.max_authorized_trials,
+                max_authorized_tickets: params.max_authorized_tickets,
+            };
+            let req_id_opt = params.request_id;
+            let req_h_cl = init_req_hash;
+            let out_json =
+                serde_json::to_value(&output).map_err(|e| BackendError::Internal(e.to_string()))?;
+            handle
+                .persistence()
+                .execute_tx(move |store, _| {
+                    let conn = store.connection();
+                    set_run_external_binding(conn, &rid_obj, &bind_row)?;
+                    let ctrl = ensure_run_control(conn, &rid_obj)?;
+                    let ev_payload = serde_json::json!({
+                        "execution_mode": bind_row.execution_mode.as_str(),
+                        "external_run_id": bind_row.external_run_id,
+                        "competition_id": bind_row.competition_id,
+                        "protocol_hash": bind_row.protocol_hash,
+                        "max_authorized_trials": bind_row.max_authorized_trials,
+                    });
+                    let _ev = append_run_event(
+                        conn,
+                        ctrl.revision,
+                        NewRunEvent {
+                            run_id: &rid_obj,
+                            event_type: "run_initialized",
+                            object_id: Some(rid_obj.as_str()),
+                            request_id: req_id_opt.as_deref(),
+                            payload: &ev_payload,
+                            reason: None,
+                            operator: None,
+                        },
+                    )?;
+                    if let Some(req_id) = req_id_opt {
+                        insert_request_receipt(
+                            conn,
+                            &RequestReceiptRow {
+                                run_id: rid_obj,
+                                request_id: req_id,
+                                caller_id: None,
+                                request_hash: req_h_cl,
+                                response: out_json,
+                                committed_revision: ctrl.revision,
+                                created_at: Utc::now(),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+        }
+        self.attach_with_config(
+            handle,
+            AttachedRunMeta {
+                workspace_dir: ws,
+                output_dir: self.state_dir.join("runs").join(&run_id),
+                feature_dimensions: dims,
+                num_islands,
+                name,
+            },
+            cfg,
+            false,
+        )
+        .await;
+        Ok(output)
     }
 
     pub(super) async fn record_insight_impl(
@@ -526,6 +771,14 @@ impl EngineMcpBackend {
     ) -> Result<RecordInsightOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
+        let _guard = Self::verify_mcp_write_guard(
+            &run,
+            WriteAccessCategory::FactReconciliation,
+            params.client_id.as_deref(),
+            params.lease_epoch,
+            None,
+        )
+        .await?;
         let has_insight = params
             .summary
             .as_deref()

@@ -22,6 +22,7 @@ use evolve_core::portfolio::{
     PortfolioMember, ResidualCartAnalyzer, costs_from_task_scores,
 };
 use evolve_core::reformulate::{CandidateSource, SourceLang};
+use evolve_core::storage::WriteAccessCategory;
 use evolve_core::storage::sqlite::CandidateQuery;
 use uuid::Uuid;
 
@@ -566,6 +567,7 @@ impl EngineMcpBackend {
     ) -> Result<AdversarialCegisOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
+        Self::ensure_not_strict_external(&run, "evolve_adversarial_cegis").await?;
         let py_bin = params.python_bin.unwrap_or_else(|| run.python_bin.clone());
         let makefun_mode = params.io_protocol == Some(ProbeIoProtocolArg::MakefunDir);
         let extra_env: Vec<(String, String)> = params.env.into_iter().collect();
@@ -922,6 +924,20 @@ impl EngineMcpBackend {
     ) -> Result<ExportChampionOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
+        let _guard = Self::verify_mcp_write_guard(
+            &run,
+            WriteAccessCategory::FactReconciliation,
+            params.client_id.as_deref(),
+            params.lease_epoch,
+            None,
+        )
+        .await?;
+        let export_kind = params.export_kind.unwrap_or_default().into_core();
+        let candidate_id = params
+            .candidate_id
+            .as_deref()
+            .map(Self::parse_cid)
+            .transpose()?;
         let out = run
             .handle
             .export_champion(ExportChampionRequest {
@@ -929,6 +945,11 @@ impl EngineMcpBackend {
                 clean_unlisted_modules: params.clean_unlisted_modules,
                 clean_extensions: params.clean_extensions,
                 preserve_files: params.preserve_files,
+                export_kind,
+                candidate_id,
+                external_artifact_dir: params.external_artifact_dir.map(PathBuf::from),
+                required_runtime_files: params.required_runtime_files,
+                require_isolated_target_dir: params.require_isolated_target_dir,
             })
             .await?;
         Ok(ExportChampionOutput {
@@ -946,6 +967,10 @@ impl EngineMcpBackend {
                 .collect(),
             removed_files: out.removed_files,
             manifest_sha256: out.manifest_sha256,
+            export_kind: Some(format!("{:?}", out.export_kind).to_ascii_lowercase()),
+            deployment_verified: Some(out.deployment_verified),
+            export_receipt_id: out.export_receipt_id,
+            receipt_status: out.receipt_status,
         })
     }
 }

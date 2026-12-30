@@ -125,14 +125,21 @@ async fn streamable_http_validates_origin_and_host_headers() {
 
 #[test]
 fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
-    let example_exe = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join("stdio_server");
+    let cur = std::env::current_exe().unwrap();
+    let example_exe = cur
+        .ancestors()
+        .skip(1)
+        .take(6)
+        .map(|anc| anc.join("examples").join("stdio_server"))
+        .find(|cand| cand.is_file())
+        .unwrap_or_else(|| {
+            cur.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("examples")
+                .join("stdio_server")
+        });
     assert!(
         example_exe.is_file(),
         "expected compiled example binary at {} (cargo test compiles examples)",
@@ -217,7 +224,7 @@ fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
         );
         if parsed.get("id") == Some(&json!(2)) {
             let tools_arr = parsed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools_arr.len(), 29);
+            assert_eq!(tools_arr.len(), 37);
             saw_list_tools = true;
         }
         if parsed.get("id") == Some(&json!(3)) {
