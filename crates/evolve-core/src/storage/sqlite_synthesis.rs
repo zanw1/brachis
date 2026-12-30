@@ -72,6 +72,23 @@ pub(crate) fn save_synthesis_item(
     Ok(())
 }
 
+/// Replaces all persisted rows for `run_id` in `table` with `items` inside the caller's transaction,
+/// ensuring evicted portfolio members, counterexamples, or primitives never leak in SQLite.
+pub(crate) fn sync_synthesis_table(
+    conn: &Connection,
+    table: &str,
+    run_id: &RunId,
+    items: &[(String, serde_json::Value)],
+) -> Result<()> {
+    let delete_sql = format!("DELETE FROM {table} WHERE run_id = ?1");
+    conn.prepare_cached(&delete_sql)?
+        .execute(params![run_id.as_str()])?;
+    for (item_id, payload) in items {
+        save_synthesis_item(conn, table, run_id, item_id, payload)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn load_synthesis_items(
     conn: &Connection,
     table: &str,

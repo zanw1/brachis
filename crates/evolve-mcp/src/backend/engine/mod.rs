@@ -6,10 +6,11 @@ mod dream;
 mod evaluate;
 mod init_status;
 mod next_task;
+mod probe_docker;
 mod probe_tpe;
 mod synthesis;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,7 +101,6 @@ pub(super) struct ManagedRun {
     pub(super) allow_unix_sockets: Vec<PathBuf>,
     pub(super) sandbox_writable_dirs: Vec<PathBuf>,
     pub(super) base_config: EvolutionConfig,
-    pub(super) uses_default_config_evaluator: bool,
     pub(super) exclusive_eval_lock: Arc<Mutex<()>>,
 }
 
@@ -111,6 +111,7 @@ pub struct EngineMcpBackend {
     pub(super) state_dir: PathBuf,
     _temp_guard: Option<Arc<TempStateGuard>>,
     pub(super) runs: Arc<RwLock<BTreeMap<String, ManagedRun>>>,
+    pub(super) closed_runs: Arc<RwLock<BTreeSet<String>>>,
     pub(super) default_evaluator: Option<Arc<dyn EvalPipeline>>,
 }
 
@@ -171,6 +172,7 @@ impl EngineMcpBackend {
             state_dir: state_dir.into(),
             _temp_guard: None,
             runs: Arc::new(RwLock::new(BTreeMap::new())),
+            closed_runs: Arc::new(RwLock::new(BTreeSet::new())),
             default_evaluator: None,
         }
     }
@@ -190,6 +192,7 @@ impl EngineMcpBackend {
             state_dir: dir.clone(),
             _temp_guard: Some(Arc::new(TempStateGuard(dir))),
             runs: Arc::new(RwLock::new(BTreeMap::new())),
+            closed_runs: Arc::new(RwLock::new(BTreeSet::new())),
             default_evaluator: None,
         }
     }
@@ -225,13 +228,9 @@ impl EngineMcpBackend {
         base_config: EvolutionConfig,
         attach_default_eval: bool,
     ) {
-        let uses_default_config_evaluator =
-            if attach_default_eval && let Some(ref eval) = self.default_evaluator {
-                handle.set_evaluator(Arc::clone(eval)).await;
-                false
-            } else {
-                self.default_evaluator.is_none() && base_config.evaluator_file.is_some()
-            };
+        if attach_default_eval && let Some(ref eval) = self.default_evaluator {
+            handle.set_evaluator(Arc::clone(eval)).await;
+        }
         let key = handle.run_id().as_str().to_owned();
         let entry = ManagedRun {
             handle,
@@ -250,19 +249,70 @@ impl EngineMcpBackend {
             allow_unix_sockets: base_config.evaluator.allow_unix_sockets.clone(),
             sandbox_writable_dirs: base_config.evaluator.sandbox_writable_dirs.clone(),
             base_config,
-            uses_default_config_evaluator,
             exclusive_eval_lock: Arc::new(Mutex::new(())),
         };
+        self.closed_runs.write().await.remove(&key);
         self.runs.write().await.insert(key, entry);
     }
 
+    /// Resolves an active run from memory, or transparently auto-resumes it from
+    /// `<state_dir>/evolve.db` across MCP server restarts (unless explicitly closed).
     pub(super) async fn get_run(&self, id: &str) -> Result<ManagedRun, BackendError> {
-        self.runs
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| BackendError::NotFound(format!("run/session {id:?} not found")))
+        if let Some(existing) = self.runs.read().await.get(id).cloned() {
+            return Ok(existing);
+        }
+        if self.closed_runs.read().await.contains(id) {
+            return Err(BackendError::NotFound(format!(
+                "run/session {id:?} was closed"
+            )));
+        }
+        let db_path = self.state_dir.join("evolve.db");
+        if db_path.is_file()
+            && let Ok(handle) = EngineHandle::open_run(&self.state_dir, RunId(id.to_owned())).await
+        {
+            let record = handle
+                .persistence()
+                .get_run(handle.run_id().clone())
+                .await
+                .ok()
+                .flatten();
+            let cfg = record
+                .as_ref()
+                .map(|r| r.config.clone())
+                .unwrap_or_else(|| EvolutionConfig {
+                    state_dir: self.state_dir.clone(),
+                    ..Default::default()
+                });
+            let name = record
+                .as_ref()
+                .and_then(|r| r.name.clone())
+                .unwrap_or_else(|| id.to_owned());
+            let ws = record
+                .as_ref()
+                .map(|r| PathBuf::from(&r.workspace_dir))
+                .unwrap_or_else(|| cfg.workspace_dir.clone());
+            let dims = cfg.database.feature_dimensions.clone();
+            let num_islands = handle.island_count().await;
+            self.attach_with_config(
+                handle,
+                AttachedRunMeta {
+                    workspace_dir: ws,
+                    output_dir: self.state_dir.join("runs").join(id),
+                    feature_dimensions: dims,
+                    num_islands,
+                    name,
+                },
+                cfg,
+                true,
+            )
+            .await;
+            if let Some(resumed) = self.runs.read().await.get(id).cloned() {
+                return Ok(resumed);
+            }
+        }
+        Err(BackendError::NotFound(format!(
+            "run/session {id:?} not found"
+        )))
     }
 
     pub(super) async fn stored_count(handle: &EngineHandle, fallback: u64) -> usize {
@@ -394,7 +444,21 @@ impl EngineMcpBackend {
 #[async_trait]
 impl McpBackend for EngineMcpBackend {
     async fn list_run_ids(&self) -> Vec<String> {
-        self.runs.read().await.keys().cloned().collect()
+        let mut ids: BTreeSet<String> = self.runs.read().await.keys().cloned().collect();
+        let closed = self.closed_runs.read().await.clone();
+        let db_path = self.state_dir.join("evolve.db");
+        if db_path.is_file()
+            && let Ok(store) = evolve_core::storage::sqlite::SqliteStore::open_read_only(&db_path)
+            && let Ok(rows) = store.list_runs(200)
+        {
+            for r in rows {
+                let rid = r.id.as_str().to_owned();
+                if !closed.contains(&rid) {
+                    ids.insert(rid);
+                }
+            }
+        }
+        ids.into_iter().collect()
     }
 
     async fn run_init(&self, params: RunInitParams) -> Result<RunInitOutput, BackendError> {

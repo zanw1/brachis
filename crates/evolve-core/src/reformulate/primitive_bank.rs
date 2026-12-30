@@ -33,6 +33,28 @@ pub struct CandidateSource {
     pub language: SourceLang,
 }
 
+/// Default upper bound on normalized S-expression nodes per extracted primitive.
+pub const DEFAULT_MAX_PRIMITIVE_BODY_SIZE: usize = 240;
+/// Maximum non-empty lines allowed inside a candidate helper before rejecting it as a monolith.
+const MAX_HELPER_BODY_LINES: usize = 45;
+
+/// Diagnostic counters recorded during [`VerifiedPrimitiveBank::extract_from_candidates`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimitiveExtractionStats {
+    pub helpers_seen: usize,
+    pub helpers_kept: usize,
+    pub rejected_impure: usize,
+    pub rejected_too_long: usize,
+    pub rejected_parse: usize,
+    pub rejected_size_bounds: usize,
+    pub verified_count: usize,
+    pub verification_rejected: usize,
+}
+
+fn default_max_body_size() -> usize {
+    DEFAULT_MAX_PRIMITIVE_BODY_SIZE
+}
+
 /// Reusable stateless primitive extracted by MDL anti-unification (SQLite-serializable).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedPrimitive {
@@ -49,6 +71,9 @@ pub struct ExtractedPrimitive {
     pub mdl_utility: i64,
     pub verified: bool,
     pub verification_note: Option<String>,
+    /// Compact original helper definition retained for static AST verification.
+    #[serde(default)]
+    pub raw_source_snippet: Option<String>,
 }
 
 /// Configuration thresholds for [`VerifiedPrimitiveBank`].
@@ -56,6 +81,8 @@ pub struct ExtractedPrimitive {
 pub struct PrimitiveBankConfig {
     pub min_candidates: usize,
     pub min_body_size: usize,
+    #[serde(default = "default_max_body_size")]
+    pub max_body_size: usize,
     pub min_utility: i64,
     pub max_primitives: usize,
     pub top_archive_limit: usize,
@@ -66,6 +93,7 @@ impl Default for PrimitiveBankConfig {
         Self {
             min_candidates: 2,
             min_body_size: 4,
+            max_body_size: DEFAULT_MAX_PRIMITIVE_BODY_SIZE,
             min_utility: 1,
             max_primitives: 32,
             top_archive_limit: 24,
@@ -78,6 +106,8 @@ impl Default for PrimitiveBankConfig {
 pub struct VerifiedPrimitiveBank {
     config: PrimitiveBankConfig,
     primitives: Vec<ExtractedPrimitive>,
+    #[serde(default)]
+    last_stats: PrimitiveExtractionStats,
 }
 
 impl Default for VerifiedPrimitiveBank {
@@ -93,6 +123,7 @@ impl VerifiedPrimitiveBank {
         Self {
             config,
             primitives: Vec::new(),
+            last_stats: PrimitiveExtractionStats::default(),
         }
     }
 
@@ -100,6 +131,24 @@ impl VerifiedPrimitiveBank {
     #[must_use]
     pub const fn config(&self) -> &PrimitiveBankConfig {
         &self.config
+    }
+
+    /// Updates `max_body_size` within safe bounds `[max(8, min_body_size), 1024]`.
+    pub fn set_max_body_size(&mut self, max_body_size: usize) {
+        let lower = self.config.min_body_size.max(8);
+        self.config.max_body_size = max_body_size.clamp(lower, 1024);
+    }
+
+    /// Returns extraction and verification diagnostic counters from the latest extraction run.
+    #[must_use]
+    pub const fn last_stats(&self) -> &PrimitiveExtractionStats {
+        &self.last_stats
+    }
+
+    /// Records verification pass/reject counts produced by `verify_primitives`.
+    pub fn record_verification_counts(&mut self, verified: usize, rejected: usize) {
+        self.last_stats.verified_count = verified;
+        self.last_stats.verification_rejected = rejected;
     }
 
     /// Returns all currently stored primitives ordered by descending MDL utility.
@@ -124,6 +173,14 @@ impl VerifiedPrimitiveBank {
         false
     }
 
+    /// Retains only primitives satisfying `predicate` (used to prune unverified syntax debris).
+    pub fn retain_primitives<F>(&mut self, predicate: F)
+    where
+        F: FnMut(&ExtractedPrimitive) -> bool,
+    {
+        self.primitives.retain(predicate);
+    }
+
     /// Parses helper functions from the highest-scoring candidates and extracts MDL primitives.
     pub fn extract_from_candidates(
         &mut self,
@@ -137,27 +194,47 @@ impl VerifiedPrimitiveBank {
         });
         sorted.truncate(self.config.top_archive_limit);
 
+        let mut stats = PrimitiveExtractionStats::default();
         let mut parsed_fns = Vec::new();
         for cand in sorted {
             let helpers = match cand.language {
-                SourceLang::Python => parse_python_helpers(&cand.code),
-                SourceLang::Rust => parse_rust_helpers(&cand.code),
+                SourceLang::Python => parse_python_helpers_with_stats(&cand.code, &mut stats),
+                SourceLang::Rust => parse_rust_helpers_with_stats(&cand.code, &mut stats),
             };
             for helper in helpers {
-                let normalized = normalize_sexpr_tree(&helper.body_expr, &helper.params);
+                let normalized =
+                    normalize_sexpr_tree(&helper.body_expr, &helper.params).or_else(|| {
+                        (cand.language == SourceLang::Python)
+                            .then(|| {
+                                super::procedural_norm::normalize_procedural_sexpr(
+                                    &helper.body_lines,
+                                    &helper.params,
+                                )
+                            })
+                            .flatten()
+                    });
+                let Some(normalized) = normalized else {
+                    stats.rejected_parse += 1;
+                    continue;
+                };
                 let size = normalized.size();
-                if size >= self.config.min_body_size {
+                if size >= self.config.min_body_size && size <= self.config.max_body_size {
+                    stats.helpers_kept += 1;
                     parsed_fns.push(ParsedHelper {
                         candidate_id: cand.candidate_id.clone(),
                         language: cand.language,
                         name: helper.name,
                         param_types: helper.param_types,
                         return_type: helper.return_type,
+                        raw_source_snippet: helper.raw_source_snippet,
                         tree: normalized,
                     });
+                } else {
+                    stats.rejected_size_bounds += 1;
                 }
             }
         }
+        self.last_stats = stats;
 
         let mut discovered: BTreeMap<String, ExtractedPrimitive> = BTreeMap::new();
 
@@ -199,6 +276,7 @@ impl VerifiedPrimitiveBank {
                     mdl_utility: utility,
                     verified: false,
                     verification_note: None,
+                    raw_source_snippet: Some(first.raw_source_snippet.clone()),
                 },
             );
         }
@@ -217,7 +295,10 @@ impl VerifiedPrimitiveBank {
                 let au = anti_unify(&a.tree, &b.tree, &mut hole_map, &mut next_hole);
                 let size = au.size();
                 // Skip degenerate single-hole templates or tiny fragments.
-                if size < self.config.min_body_size || matches!(au, SExpr::Hole(_)) {
+                if size < self.config.min_body_size
+                    || size > self.config.max_body_size
+                    || matches!(au, SExpr::Hole(_))
+                {
                     continue;
                 }
                 let sexpr = au.to_sexpr();
@@ -234,6 +315,7 @@ impl VerifiedPrimitiveBank {
                         sample_name: a.name.clone(),
                         param_types: ptypes,
                         return_type: a.return_type.clone(),
+                        raw_source_snippet: a.raw_source_snippet.clone(),
                     });
             }
         }
@@ -277,6 +359,7 @@ impl VerifiedPrimitiveBank {
                 mdl_utility: utility,
                 verified: false,
                 verification_note: None,
+                raw_source_snippet: Some(pat_info.raw_source_snippet),
             };
             discovered
                 .entry(id)
@@ -359,6 +442,8 @@ struct RawHelper {
     param_types: Vec<String>,
     return_type: String,
     body_expr: String,
+    body_lines: Vec<String>,
+    raw_source_snippet: String,
 }
 
 #[derive(Debug, Clone)]
@@ -368,6 +453,7 @@ struct AntiUnifiedPattern {
     sample_name: String,
     param_types: Vec<String>,
     return_type: String,
+    raw_source_snippet: String,
 }
 
 #[derive(Debug, Clone)]
@@ -377,11 +463,12 @@ struct ParsedHelper {
     name: String,
     param_types: Vec<String>,
     return_type: String,
+    raw_source_snippet: String,
     tree: SExpr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum SExpr {
+pub(super) enum SExpr {
     Atom(String),
     Hole(usize),
     List(String, Vec<SExpr>),
@@ -466,7 +553,17 @@ fn matches_pattern(pat: &SExpr, target: &SExpr, bindings: &mut BTreeMap<usize, S
     }
 }
 
-fn parse_python_helpers(code: &str) -> Vec<RawHelper> {
+fn is_excluded_entrypoint_name(name: &str) -> bool {
+    matches!(
+        name,
+        "main" | "_run_cli" | "run_cli" | "evaluate" | "solve_all" | "cli"
+    )
+}
+
+fn parse_python_helpers_with_stats(
+    code: &str,
+    stats: &mut PrimitiveExtractionStats,
+) -> Vec<RawHelper> {
     let lines: Vec<&str> = code.lines().collect();
     let mut helpers = Vec::new();
     let mut i = 0;
@@ -478,6 +575,7 @@ fn parse_python_helpers(code: &str) -> Vec<RawHelper> {
             && let Some(open) = after_def.find('(')
             && let Some(close) = after_def[open..].find(')')
         {
+            stats.helpers_seen += 1;
             let name = after_def[..open].trim().to_owned();
             let params_raw = &after_def[open + 1..open + close];
             let tail = &after_def[open + close + 1..];
@@ -488,7 +586,7 @@ fn parse_python_helpers(code: &str) -> Vec<RawHelper> {
                 .unwrap_or_else(|| "any".to_owned());
             let (params, param_types) = parse_param_list(params_raw, SourceLang::Python);
 
-            let mut body_lines = Vec::new();
+            let mut indented_body: Vec<(usize, &str)> = Vec::new();
             let mut j = i + 1;
             while j < lines.len() {
                 let bl = lines[j];
@@ -501,17 +599,43 @@ fn parse_python_helpers(code: &str) -> Vec<RawHelper> {
                 if indent <= base_indent {
                     break;
                 }
-                body_lines.push(bt.to_owned());
+                indented_body.push((indent, bl));
                 j += 1;
             }
-            if !name.is_empty() && !body_lines.is_empty() {
-                helpers.push(RawHelper {
-                    name,
-                    params,
-                    param_types,
-                    return_type,
-                    body_expr: body_lines.join(" ; "),
-                });
+            if !name.is_empty() && !indented_body.is_empty() {
+                if is_excluded_entrypoint_name(&name) || params.is_empty() {
+                    stats.rejected_impure += 1;
+                } else if indented_body.len() > MAX_HELPER_BODY_LINES {
+                    stats.rejected_too_long += 1;
+                } else {
+                    let min_body_indent = indented_body
+                        .iter()
+                        .map(|(ind, _)| *ind)
+                        .min()
+                        .unwrap_or(base_indent + 4);
+                    let mut snippet_lines = Vec::with_capacity(indented_body.len() + 1);
+                    snippet_lines.push(trimmed.to_owned());
+                    let mut trimmed_body_lines = Vec::with_capacity(indented_body.len());
+                    for &(ind, bl) in &indented_body {
+                        let rel = ind.saturating_sub(min_body_indent);
+                        snippet_lines.push(format!("    {}{}", " ".repeat(rel), bl.trim_start()));
+                        trimmed_body_lines.push(bl.trim().to_owned());
+                    }
+                    let body_expr = trimmed_body_lines.join(" ; ");
+                    if is_impure_or_unsupported_helper(&body_expr, SourceLang::Python) {
+                        stats.rejected_impure += 1;
+                    } else {
+                        helpers.push(RawHelper {
+                            name,
+                            params,
+                            param_types,
+                            return_type,
+                            body_expr,
+                            body_lines: trimmed_body_lines,
+                            raw_source_snippet: snippet_lines.join("\n"),
+                        });
+                    }
+                }
             }
             i = j;
             continue;
@@ -521,7 +645,10 @@ fn parse_python_helpers(code: &str) -> Vec<RawHelper> {
     helpers
 }
 
-fn parse_rust_helpers(code: &str) -> Vec<RawHelper> {
+fn parse_rust_helpers_with_stats(
+    code: &str,
+    stats: &mut PrimitiveExtractionStats,
+) -> Vec<RawHelper> {
     let mut helpers = Vec::new();
     let bytes = code.as_bytes();
     let mut pos = 0;
@@ -563,22 +690,39 @@ fn parse_rust_helpers(code: &str) -> Vec<RawHelper> {
         let Some(brace_end) = find_matching_delim(brace_slice, '{', '}') else {
             break;
         };
+        stats.helpers_seen += 1;
         let body_raw = brace_slice[1..brace_end].trim();
         let (params, param_types) = parse_param_list(params_raw, SourceLang::Rust);
         if !body_raw.is_empty() {
-            let compact = body_raw
+            let body_lines: Vec<String> = body_raw
                 .lines()
-                .map(|l| strip_rust_comment(l).trim())
+                .map(|l| strip_rust_comment(l).trim().to_owned())
                 .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            helpers.push(RawHelper {
-                name,
-                params,
-                param_types,
-                return_type,
-                body_expr: compact,
-            });
+                .collect();
+            if is_excluded_entrypoint_name(&name) || params.is_empty() {
+                stats.rejected_impure += 1;
+            } else if body_lines.len() > MAX_HELPER_BODY_LINES {
+                stats.rejected_too_long += 1;
+            } else if !body_lines.is_empty() {
+                let compact = body_lines.join(" ");
+                if is_impure_or_unsupported_helper(&compact, SourceLang::Rust) {
+                    stats.rejected_impure += 1;
+                } else {
+                    let raw_source_snippet = format!(
+                        "fn {name}({params_raw}) -> {return_type} {{\n    {}\n}}",
+                        body_lines.join("\n    ")
+                    );
+                    helpers.push(RawHelper {
+                        name,
+                        params,
+                        param_types,
+                        return_type,
+                        body_expr: compact,
+                        body_lines,
+                        raw_source_snippet,
+                    });
+                }
+            }
         }
         pos = abs + 3 + open + close + 1 + brace_rel + brace_end + 1;
     }
@@ -619,7 +763,77 @@ fn parse_param_list(raw: &str, lang: SourceLang) -> (Vec<String>, Vec<String>) {
     (names, types)
 }
 
-fn normalize_sexpr_tree(body: &str, params: &[String]) -> SExpr {
+fn is_impure_or_unsupported_helper(body: &str, lang: SourceLang) -> bool {
+    let common_impure = [
+        "sys.stdin",
+        "sys.stdout",
+        "sys.stderr",
+        "os._exit",
+        "posix._exit",
+        "subprocess",
+        "open(",
+        "print(",
+        "eval(",
+        "exec(",
+        "compile(",
+        "import ",
+        "from ",
+        "std::io",
+        "std::fs",
+        "std::process",
+        "Command::new",
+    ];
+    if common_impure.iter().any(|needle| body.contains(needle)) {
+        return true;
+    }
+    if lang == SourceLang::Rust
+        && (body.contains('"') || body.contains('\'') || body.contains('[') || body.contains(']'))
+    {
+        return true;
+    }
+    let tokens = tokenize_code(body);
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut brace_depth = 0i32;
+    for tok in &tokens {
+        match tok.as_str() {
+            "(" => paren_depth += 1,
+            ")" => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return true;
+                }
+            }
+            "[" => bracket_depth += 1,
+            "]" => {
+                bracket_depth -= 1;
+                if bracket_depth < 0 {
+                    return true;
+                }
+            }
+            "{" => brace_depth += 1,
+            "}" => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return true;
+                }
+            }
+            "try" | "except" | "with" | "class" | "def" | "yield" | "raise" | "async" | "await"
+            | "unsafe" => {
+                return true;
+            }
+            "if" | "elif" | "else" | "for" | "while" | "match" | "loop" | "lambda"
+                if lang == SourceLang::Rust =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    paren_depth != 0 || bracket_depth != 0 || brace_depth != 0
+}
+
+fn normalize_sexpr_tree(body: &str, params: &[String]) -> Option<SExpr> {
     let tokens = tokenize_code(body);
     let mut locals: BTreeMap<String, String> = BTreeMap::new();
     let mut next_var = 0usize;
@@ -633,13 +847,13 @@ fn normalize_sexpr_tree(body: &str, params: &[String]) -> SExpr {
     let mut nodes = Vec::new();
     for stmt in stmts {
         if !stmt.is_empty() {
-            nodes.push(parse_stmt_tokens(stmt, &mut locals, &mut next_var));
+            nodes.push(parse_stmt_tokens(stmt, &mut locals, &mut next_var)?);
         }
     }
     match nodes.len() {
-        0 => SExpr::Atom("empty".to_owned()),
-        1 => nodes.remove(0),
-        _ => SExpr::List("seq".to_owned(), nodes),
+        0 => None,
+        1 => Some(nodes.remove(0)),
+        _ => Some(SExpr::List("seq".to_owned(), nodes)),
     }
 }
 
@@ -647,11 +861,11 @@ fn parse_stmt_tokens(
     tokens: &[String],
     locals: &mut BTreeMap<String, String>,
     next_var: &mut usize,
-) -> SExpr {
+) -> Option<SExpr> {
     if tokens.first().map(String::as_str) == Some("return") {
         let rest = &tokens[1..];
-        let inner = parse_expr_tokens(rest, locals, next_var);
-        return SExpr::List("return".to_owned(), vec![inner]);
+        let inner = parse_expr_tokens(rest, locals, next_var)?;
+        return Some(SExpr::List("return".to_owned(), vec![inner]));
     }
     if tokens.first().map(String::as_str) == Some("let") {
         let offset = if tokens.get(1).map(String::as_str) == Some("mut") {
@@ -661,20 +875,22 @@ fn parse_stmt_tokens(
         };
         if let Some(eq_pos) = tokens.iter().position(|t| t == "=")
             && eq_pos > offset
+            && is_ident(&tokens[offset])
         {
             let name = &tokens[offset];
             let slot = assign_local(name, locals, next_var);
-            let rhs = parse_expr_tokens(&tokens[eq_pos + 1..], locals, next_var);
-            return SExpr::List("bind".to_owned(), vec![SExpr::Atom(slot), rhs]);
+            let rhs = parse_expr_tokens(&tokens[eq_pos + 1..], locals, next_var)?;
+            return Some(SExpr::List("bind".to_owned(), vec![SExpr::Atom(slot), rhs]));
         }
+        return None;
     }
-    if let Some(eq_pos) = tokens.iter().position(|t| t == "=")
-        && eq_pos == 1
-        && is_ident(&tokens[0])
-    {
-        let slot = assign_local(&tokens[0], locals, next_var);
-        let rhs = parse_expr_tokens(&tokens[2..], locals, next_var);
-        return SExpr::List("bind".to_owned(), vec![SExpr::Atom(slot), rhs]);
+    if let Some(eq_pos) = tokens.iter().position(|t| t == "=") {
+        if eq_pos == 1 && is_ident(&tokens[0]) {
+            let slot = assign_local(&tokens[0], locals, next_var);
+            let rhs = parse_expr_tokens(&tokens[2..], locals, next_var)?;
+            return Some(SExpr::List("bind".to_owned(), vec![SExpr::Atom(slot), rhs]));
+        }
+        return None;
     }
     parse_expr_tokens(tokens, locals, next_var)
 }
@@ -683,14 +899,22 @@ fn parse_expr_tokens(
     tokens: &[String],
     locals: &mut BTreeMap<String, String>,
     next_var: &mut usize,
-) -> SExpr {
+) -> Option<SExpr> {
+    if tokens.is_empty() {
+        return None;
+    }
     let mut parser = ExprParser {
         tokens,
         pos: 0,
         locals,
         next_var,
+        invalid: false,
     };
-    parser.parse_bin(0)
+    let expr = parser.parse_bin(0);
+    if parser.invalid || parser.pos != tokens.len() {
+        return None;
+    }
+    Some(expr)
 }
 
 struct ExprParser<'a> {
@@ -698,6 +922,7 @@ struct ExprParser<'a> {
     pos: usize,
     locals: &'a mut BTreeMap<String, String>,
     next_var: &'a mut usize,
+    invalid: bool,
 }
 
 impl ExprParser<'_> {
@@ -783,6 +1008,7 @@ impl ExprParser<'_> {
 
     fn parse_primary(&mut self) -> SExpr {
         let Some(tok) = self.peek().map(str::to_owned) else {
+            self.invalid = true;
             return SExpr::Atom("empty".to_owned());
         };
         self.pos += 1;
@@ -790,6 +1016,8 @@ impl ExprParser<'_> {
             let inner = self.parse_bin(0);
             if self.peek() == Some(")") {
                 self.pos += 1;
+            } else {
+                self.invalid = true;
             }
             return inner;
         }
@@ -803,11 +1031,16 @@ impl ExprParser<'_> {
             let slot = assign_local(&tok, self.locals, self.next_var);
             return SExpr::Atom(slot);
         }
+        self.invalid = true;
         SExpr::Atom(tok)
     }
 }
 
-fn assign_local(name: &str, locals: &mut BTreeMap<String, String>, next_var: &mut usize) -> String {
+pub(super) fn assign_local(
+    name: &str,
+    locals: &mut BTreeMap<String, String>,
+    next_var: &mut usize,
+) -> String {
     if let Some(existing) = locals.get(name) {
         return existing.clone();
     }
@@ -915,7 +1148,7 @@ fn strip_rust_comment(line: &str) -> &str {
     line.split_once("//").map_or(line, |(head, _)| head)
 }
 
-fn is_ident(s: &str) -> bool {
+pub(super) fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -924,11 +1157,11 @@ fn is_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_numeric_literal(s: &str) -> bool {
+pub(super) fn is_numeric_literal(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
-fn is_reserved_or_builtin(tok: &str) -> bool {
+pub(super) fn is_reserved_or_builtin(tok: &str) -> bool {
     matches!(
         tok,
         "return"

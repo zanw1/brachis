@@ -376,14 +376,20 @@ impl Governor {
             (branch_dir, None)
         };
 
+        let inherit_direction = !req.reset_to_base
+            && matches!(
+                req.origin,
+                BranchOrigin::Repair | BranchOrigin::Underexplored
+            );
         let slot = BranchSlot {
             branch_index: req.branch_index,
             island_id,
             origin: req.origin,
-            direction_id: req
-                .direction_id
-                .clone()
-                .or_else(|| existing.as_ref().and_then(|e| e.direction_id.clone())),
+            direction_id: req.direction_id.clone().or_else(|| {
+                inherit_direction
+                    .then(|| existing.as_ref().and_then(|e| e.direction_id.clone()))
+                    .flatten()
+            }),
             baseline_mode,
             root_candidate_id: base_candidate_id,
             head_candidate_id: base_candidate_id,

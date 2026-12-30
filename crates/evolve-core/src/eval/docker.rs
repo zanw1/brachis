@@ -58,6 +58,10 @@ pub struct DockerEvalConfig {
     pub enable_artifacts: bool,
     pub program_suffix: String,
     pub python_bin: String,
+    pub baseline_score: Option<f64>,
+    pub paired_baseline_dir: Option<PathBuf>,
+    pub paired_abba_repeats: usize,
+    pub paired_baseline_entrypoint: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -91,6 +95,10 @@ impl DockerEvalConfig {
             enable_artifacts: true,
             program_suffix: ".py".to_owned(),
             python_bin: "python3".to_owned(),
+            baseline_score: None,
+            paired_baseline_dir: None,
+            paired_abba_repeats: 0,
+            paired_baseline_entrypoint: None,
             cancel_flag: None,
         }
     }
@@ -276,6 +284,9 @@ impl DockerEvaluator {
             if container_path == "/candidate" {
                 args.push("-e".into());
                 args.push("EVOLVE_CANDIDATE_DIR=/candidate".into());
+            } else if container_path == "/baseline" {
+                args.push("-e".into());
+                args.push("EVOLVE_BASELINE_DIR=/baseline".into());
             }
         }
         args.push("-w".into());
@@ -325,11 +336,20 @@ impl EvalPipeline for DockerEvaluator {
             )?;
             let _stage_guard = StageDirGuard(stage_dir.clone());
             // Mount the real workspace at `/workspace:ro`, candidate staging dir at `/candidate:ro`,
-            // and evaluator script at `/eval/<name>:ro` matching `evolve://docs/evaluator-contract`.
-            let extra_ro = vec![
+            // evaluator script at `/eval/<name>:ro`, and optional baseline champion at `/baseline:ro`.
+            let mut extra_ro = vec![
                 (stage_dir.clone(), "/candidate".to_owned()),
                 (eval_abs, container_eval_path.clone()),
             ];
+            let container_baseline_dir = if let Some(ref bdir) = self.config.paired_baseline_dir
+                && bdir.is_dir()
+            {
+                let babs = fs::canonicalize(bdir).unwrap_or_else(|_| bdir.clone());
+                extra_ro.push((babs, "/baseline".to_owned()));
+                Some("/baseline")
+            } else {
+                None
+            };
             let cmd = vec![
                 self.config.python_bin.clone(),
                 "-c".into(),
@@ -356,8 +376,10 @@ impl EvalPipeline for DockerEvaluator {
                 fast_tier,
                 max_stages,
                 cascade_thresholds: &self.config.cascade_thresholds,
-                baseline_score: None,
-                paired_baseline_dir: None,
+                baseline_score: self.config.baseline_score,
+                paired_baseline_dir: container_baseline_dir,
+                paired_abba_repeats: self.config.paired_abba_repeats,
+                paired_baseline_entrypoint: self.config.paired_baseline_entrypoint.as_deref(),
                 feature_dimensions: &self.config.feature_dimensions,
                 worktree_path: Some(&self.config.workdir_in_container),
                 workspace_dir: Some(&self.config.workdir_in_container),

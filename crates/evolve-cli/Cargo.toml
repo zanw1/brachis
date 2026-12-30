@@ -4,13 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Unified command-line interface, benchmark profiler, constant tuner, MCP server, and live Web UI for evolve-rs"
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
 name = "evolve"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["gp-ego"]
 gp-ego = ["evolve-core/gp-ego", "evolve-mcp/gp-ego"]
 
 [dependencies]

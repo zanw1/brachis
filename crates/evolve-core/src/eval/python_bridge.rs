@@ -28,6 +28,8 @@ _TELEMETRY_KEYS = (
     "compile_load_ms", "compile_tax_ms", "null_entry_ms", "imports_only_ms", "full_solve_ms",
     "hotspots", "samples", "null_model_delta", "slowest_synth", "dev_per_file", "syn_per_file",
     "dev_passes", "proxy_score", "paired_baseline_samples", "baseline_samples",
+    "paired_candidate_samples", "per_instance_cost_ms", "instance_features",
+    "instance_feature_names", "authored_code_ratio",
 )
 def _install_openevolve_shim():
     if "openevolve.evaluation_result" in sys.modules: return
@@ -166,6 +168,55 @@ def _child_rusage():
     rss = int(ru.ru_maxrss)
     if sys.platform != "darwin": rss *= 1024
     return ((ru.ru_utime + ru.ru_stime) * 1_000_000.0, rss)
+def _extract_primary_score(m, rm, fdims, failed):
+    if "combined_score" in rm:
+        return (float(rm["combined_score"]), False) if _is_finite_num(rm["combined_score"]) else (None, True)
+    if not failed:
+        if "score" in rm:
+            return (float(rm["score"]), False) if _is_finite_num(rm["score"]) else (None, True)
+        if m:
+            ex = set(fdims or ()) | {"error"}; nums = [v for k, v in m.items() if k not in ex and _is_finite_num(v)]
+            if nums: return (sum(nums) / len(nums), False)
+    return (None, False)
+def _resolve_baseline_target(base_dir, preferred_ep, suffix):
+    if preferred_ep:
+        cand = os.path.join(base_dir, preferred_ep)
+        if os.path.isfile(cand): return cand
+    for name in ("main.py", "solution.py", f"candidate{suffix}"):
+        cand = os.path.join(base_dir, name)
+        if os.path.isfile(cand): return cand
+    found = []
+    for root, _, files in os.walk(base_dir):
+        for fn in sorted(files):
+            if fn.endswith(suffix) or fn.endswith(".py"):
+                found.append(os.path.join(root, fn))
+    return sorted(found)[0] if found else None
+def _eval_once_for_abba(mod, target_p, target_dir, cascade, thrs, fdims, eargs, baseline_score):
+    prev_dir = os.environ.get("EVOLVE_CANDIDATE_DIR")
+    os.environ["EVOLVE_CANDIDATE_DIR"] = target_dir
+    try:
+        lm, lrm, lfailed = {}, {}, False
+        if cascade and callable(getattr(mod, "evaluate_stage1", None)):
+            stages = [n for n in ("evaluate_stage1", "evaluate_stage2", "evaluate_stage3") if callable(getattr(mod, n, None))]
+            for i, name in enumerate(stages):
+                fn = getattr(mod, name); kw = _resolve_kwargs(fn, eargs)
+                sm, _, r0 = _unpack_result(fn(target_p, **kw))
+                if i == 0: lm.update(sm); lrm.update(r0); sf = _is_failed_evaluation(r0)
+                else: lm, lrm, sf = _merge_stage_metrics(lm, lrm, sm, r0, fdims)
+                if sf: lfailed = True; break
+                if i < len(stages) - 1 and (i >= len(thrs) or not _passes_threshold(lm, lrm, float(thrs[i]), fdims, baseline_score)):
+                    break
+        elif callable(getattr(mod, "evaluate", None)):
+            fn = mod.evaluate; kw = _resolve_kwargs(fn, eargs)
+            sm, _, r0 = _unpack_result(fn(target_p, **kw)); lm.update(sm); lrm.update(r0)
+            lfailed = _is_failed_evaluation(r0)
+        sc, bad = _extract_primary_score(lm, lrm, fdims, lfailed)
+        return sc if (not lfailed and not bad and not _is_failed_evaluation(lrm) and sc is not None) else None
+    except Exception:
+        return None
+    finally:
+        if prev_dir is None: os.environ.pop("EVOLVE_CANDIDATE_DIR", None)
+        else: os.environ["EVOLVE_CANDIDATE_DIR"] = prev_dir
 def _main():
     req = json.loads(sys.stdin.read())
     ef, code, suffix, wt = req["evaluator_file"], req.get("code", ""), req.get("suffix", ".py"), req.get("worktree_path")
@@ -178,6 +229,8 @@ def _main():
     req_max_stages = req.get("max_stages")
     baseline_score = req.get("baseline_score")
     paired_baseline_dir = req.get("paired_baseline_dir")
+    paired_abba_repeats = int(req.get("paired_abba_repeats") or 0)
+    paired_baseline_ep = req.get("paired_baseline_entrypoint")
     eargs = req.get("evaluator_args") or {}
     enable_artifacts = bool(req.get("enable_artifacts", os.environ.get("ENABLE_ARTIFACTS", "true").lower() == "true"))
     so, se, m, rm, art = io.StringIO(), io.StringIO(), {}, {}, {}
@@ -266,6 +319,38 @@ def _main():
                 stg = 1; fn = mod.evaluate; kw = _resolve_kwargs(fn, eargs)
                 sm, sa, r0 = _unpack_result(fn(target_path, **kw)); m.update(sm); rm.update(r0); art.update(sa)
             else: raise AttributeError("evaluator module defines neither evaluate() nor evaluate_stage1()")
+            # Engine-managed interleaved ABBA pairing on Full tier when evaluator did not return its own paired baseline samples.
+            cand_dir_active = os.environ.get("EVOLVE_CANDIDATE_DIR") or os.path.dirname(target_path)
+            if (not fast_tier and paired_abba_repeats > 0 and paired_baseline_dir and os.path.isdir(paired_baseline_dir)
+                and not failed and not _is_failed_evaluation(rm)
+                and "paired_baseline_samples" not in rm and "baseline_samples" not in rm
+                and "paired_baseline_samples" not in art and "baseline_samples" not in art):
+                init_primary, init_bad = _extract_primary_score(m, rm, fdims, failed)
+                in_contention = False
+                if not init_bad and init_primary is not None:
+                    if not _is_finite_num(baseline_score):
+                        in_contention = True
+                    else:
+                        bs = float(baseline_score)
+                        in_contention = (init_primary >= bs * 0.96) if bs > 0.0 else (init_primary >= bs - abs(bs) * 0.04 - 1e-9)
+                if in_contention:
+                    base_target = _resolve_baseline_target(paired_baseline_dir, paired_baseline_ep or ep_req, suffix)
+                    if base_target:
+                        c_samps, b_samps = [], []
+                        abba_ok = True
+                        for _ in range(min(paired_abba_repeats, 6)):
+                            # One ABBA block yields 2 paired (cand, base) measurements: (B1, C1) and (C2, B2).
+                            b1 = _eval_once_for_abba(mod, base_target, paired_baseline_dir, cascade, thrs, fdims, eargs, baseline_score)
+                            c1 = _eval_once_for_abba(mod, target_path, cand_dir_active, cascade, thrs, fdims, eargs, baseline_score)
+                            c2 = _eval_once_for_abba(mod, target_path, cand_dir_active, cascade, thrs, fdims, eargs, baseline_score)
+                            b2 = _eval_once_for_abba(mod, base_target, paired_baseline_dir, cascade, thrs, fdims, eargs, baseline_score)
+                            if None in (b1, c1, c2, b2):
+                                abba_ok = False; break
+                            c_samps.extend([c1, c2]); b_samps.extend([b1, b2])
+                        if abba_ok and len(c_samps) >= 2 and len(c_samps) == len(b_samps):
+                            rm["paired_candidate_samples"] = c_samps
+                            rm["paired_baseline_samples"] = b_samps
+                            art["engine_paired_abba"] = f"blocks={len(c_samps)//2},pairs={len(c_samps)}"
     except Exception as exc:
         exc_raised = True; err, tb = f"{type(exc).__name__}: {exc}", traceback.format_exc()
     finally:
@@ -316,6 +401,8 @@ pub(crate) struct BridgeRequest<'a> {
     pub cascade_thresholds: &'a [f64],
     pub baseline_score: Option<f64>,
     pub paired_baseline_dir: Option<&'a str>,
+    pub paired_abba_repeats: usize,
+    pub paired_baseline_entrypoint: Option<&'a str>,
     pub feature_dimensions: &'a [String],
     pub worktree_path: Option<&'a str>,
     pub workspace_dir: Option<&'a str>,
@@ -738,12 +825,17 @@ pub(crate) fn build_bridge_report(
         .filter(|x| x.is_finite() && *x >= 0.0);
 
     let mut sample_stats = BTreeMap::new();
-    for key in ["samples", "dev_passes"] {
+    for key in ["samples", "dev_passes", "paired_candidate_samples"] {
         if let Some(val) = lookup_telemetry_value(extra, &artifacts, key)
             && let Some(nums) = value_as_f64_vec(&val)
         {
             sample_stats.insert(key.to_owned(), compute_sample_stats(&nums));
         }
+    }
+    if !sample_stats.contains_key("samples")
+        && let Some(paired_cand) = sample_stats.get("paired_candidate_samples").cloned()
+    {
+        sample_stats.insert("samples".to_owned(), paired_cand);
     }
 
     let null_model_delta = extra
@@ -816,6 +908,9 @@ pub(crate) fn build_bridge_report(
             .and_then(|v| value_as_f64_vec(&v))
             .unwrap_or_default();
 
+    let inst_telemetry =
+        crate::eval::bridge_telemetry::extract_instance_telemetry(extra, &artifacts);
+
     EvalReport {
         candidate_id,
         status,
@@ -832,7 +927,9 @@ pub(crate) fn build_bridge_report(
             compile_tax_ms,
             proxy_stage_score,
             paired_baseline_samples,
-            ..MeasurementTensor::default()
+            per_instance_cost_ms: inst_telemetry.per_instance_cost_ms,
+            instance_features: inst_telemetry.instance_features,
+            instance_feature_names: inst_telemetry.instance_feature_names,
         },
         evidence: EvalEvidence {
             stdout: resp.captured_stdout,
@@ -899,6 +996,8 @@ pub struct PythonBridgeEvaluator {
     pub sandbox_mode_label: String,
     pub baseline_score: Option<f64>,
     pub paired_baseline_dir: Option<PathBuf>,
+    pub paired_abba_repeats: usize,
+    pub paired_baseline_entrypoint: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     runner: BoundedTimingRunner,
 }
@@ -925,6 +1024,8 @@ impl PythonBridgeEvaluator {
             sandbox_mode_label: "trusted_host".into(),
             baseline_score: None,
             paired_baseline_dir: None,
+            paired_abba_repeats: 0,
+            paired_baseline_entrypoint: None,
             cancel_flag: None,
             runner: BoundedTimingRunner::new(2),
         }
@@ -1019,6 +1120,18 @@ impl PythonBridgeEvaluator {
         self.paired_baseline_dir = dir;
         self
     }
+    /// Sets the number of engine-managed ABBA paired interleaving blocks (`0` = disabled).
+    #[must_use]
+    pub fn with_paired_abba_repeats(mut self, blocks: usize) -> Self {
+        self.paired_abba_repeats = blocks;
+        self
+    }
+    /// Sets the relative entrypoint file name inside `paired_baseline_dir`.
+    #[must_use]
+    pub fn with_paired_baseline_entrypoint(mut self, ep: Option<String>) -> Self {
+        self.paired_baseline_entrypoint = ep;
+        self
+    }
 
     fn python_args(&self) -> Vec<String> {
         let use_isolated = match self.python_isolated_flags {
@@ -1092,6 +1205,8 @@ impl PythonBridgeEvaluator {
             cascade_thresholds: &self.cascade_thresholds,
             baseline_score: self.baseline_score,
             paired_baseline_dir: baseline_dir_str.as_deref(),
+            paired_abba_repeats: self.paired_abba_repeats,
+            paired_baseline_entrypoint: self.paired_baseline_entrypoint.as_deref(),
             feature_dimensions: &self.feature_dimensions,
             worktree_path: wt_str.as_deref(),
             workspace_dir: wt_str.as_deref(),

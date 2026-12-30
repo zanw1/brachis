@@ -6,7 +6,10 @@ pub mod ledger;
 pub mod sqlite;
 pub mod sqlite_synthesis;
 
-pub use actor::{CandidateCommitBundle, PersistenceConfig, PersistenceEvent, PersistenceHandle};
+pub use actor::{
+    CandidateCommitBundle, PersistenceConfig, PersistenceEvent, PersistenceHandle,
+    SynthesisTableSync,
+};
 pub use blobs::{BlobStore, EXTERNALIZE_THRESHOLD_BYTES, sanitize_segment};
 pub use ledger::{JsonlLedger, ReplayState};
 pub use sqlite::{

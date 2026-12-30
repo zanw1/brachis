@@ -12,7 +12,9 @@ use crate::selection::{SpecialistPair, compute_amdahl_attribution, find_disjoint
 use crate::traits::{ArchiveIndex, ParentSelector};
 
 use super::Governor;
+use super::adaptive_arch::{AdaptiveArchController, IslandRole};
 use super::presets::parse_operator_weights;
+use super::recovery::program_primary_score;
 use super::types::{
     FailedAttemptSummary, IssuedTicket, MAX_ACTIVE_TICKETS, MAX_RECENT_FAILURES, TaskTicket,
 };
@@ -78,6 +80,11 @@ impl Governor {
             }
         };
         let mut island_signal = self.current_signal(Some(island_id));
+        let island_role = AdaptiveArchController::island_role(
+            island_id,
+            num_islands,
+            self.config.adaptive_arch.role_specialized_islands,
+        );
         let mut policy_copy = self.strategy.clone();
         let mut effective_weights = self.strategy.operator_weights.clone();
 
@@ -100,6 +107,33 @@ impl Governor {
                 }
                 Err(err) => tracing::warn!("rhai policy fallback after error: {err}"),
             }
+        } else if self.strategy.exploration_coeff.is_finite()
+            && self.strategy.exploration_coeff > 0.0
+            && (self.strategy.exploration_coeff - 1.0).abs() > 1e-6
+        {
+            // Honor promoted exploration_coeff even when no custom Rhai script is attached.
+            island_signal.exploration_temperature = (island_signal.exploration_temperature
+                * self.strategy.exploration_coeff)
+                .clamp(0.01, 5.0);
+        }
+
+        // Apply island role temperature & operator specialization when no explicit strategy weights override.
+        if self.config.adaptive_arch.enabled {
+            let role_temp_mult = match island_role {
+                IslandRole::ChampionRefinement => 0.75,
+                IslandRole::OrthogonalExploration => 1.35,
+                IslandRole::SynergisticFusion => 1.05,
+            };
+            island_signal.exploration_temperature =
+                (island_signal.exploration_temperature * role_temp_mult).clamp(0.05, 5.0);
+            if effective_weights.is_empty() {
+                effective_weights =
+                    if self.config.adaptive_arch.role_specialized_islands && num_islands >= 2 {
+                        island_role.role_operator_weights(self.adaptive_arch.active_regime)
+                    } else {
+                        self.adaptive_arch.active_regime.default_operator_weights()
+                    };
+            }
         }
 
         // Apply live operator weights BEFORE calling selector.select().
@@ -119,19 +153,19 @@ impl Governor {
                 .insert("operator_weights".to_owned(), v);
         }
 
-        // Bind to an active incubating branch on this island when available.
+        // Bind to an active branch worktree on this island (including promoted worktrees).
         let active_branch = self
             .dream_engine
             .branch_grid()
             .active_branch()
             .and_then(|idx| self.dream_engine.branch_grid().get(idx))
-            .filter(|slot| slot.island_id == island_id && slot.is_incubating())
+            .filter(|slot| slot.island_id == island_id && slot.is_active_worktree())
             .or_else(|| {
                 self.dream_engine
                     .branch_grid()
                     .branches()
                     .values()
-                    .find(|slot| slot.island_id == island_id && slot.is_incubating())
+                    .find(|slot| slot.island_id == island_id && slot.is_active_worktree())
             })
             .cloned();
         if let Some(ref slot) = active_branch {
@@ -139,7 +173,27 @@ impl Governor {
             if let Some(head_id) = slot.head_candidate_id
                 && self.archive.get(head_id).is_some()
             {
-                selection.parent_id = Some(head_id);
+                // Preserve migrated elites on SynergisticFusion islands or when a migrant beats
+                // the branch head instead of silently clobbering selection.parent_id.
+                let selected_migrant = selection
+                    .parent_id
+                    .and_then(|pid| self.archive.get(pid))
+                    .filter(|p| p.migrant);
+                let migrant_wins = selected_migrant.is_some_and(|m| {
+                    island_role == IslandRole::SynergisticFusion
+                        || program_primary_score(m)
+                            .zip(slot.head_score)
+                            .is_some_and(|(ms, hs)| ms > hs)
+                });
+                if migrant_wins {
+                    if !selection.secondary_parents.contains(&head_id)
+                        && selection.parent_id != Some(head_id)
+                    {
+                        selection.secondary_parents.push(head_id);
+                    }
+                } else {
+                    selection.parent_id = Some(head_id);
+                }
             }
         }
 
@@ -153,12 +207,25 @@ impl Governor {
             .collect();
         let recommended_tier = self.recommended_tier();
         let specialist_pair = self.find_specialist_pair();
+        let (phase_src, compile_src) = parent
+            .as_ref()
+            .and_then(|p| p.eval_report.as_ref())
+            .filter(|r| !r.measurements.phase_breakdown_ms.is_empty())
+            .map_or(
+                (&self.active_phase_breakdown_ms, self.active_compile_tax_ms),
+                |r| {
+                    (
+                        &r.measurements.phase_breakdown_ms,
+                        r.measurements.compile_tax_ms,
+                    )
+                },
+            );
         let (bottleneck_attribution, compile_tax_pct) =
-            compute_amdahl_attribution(&self.active_phase_breakdown_ms, self.active_compile_tax_ms);
+            compute_amdahl_attribution(phase_src, compile_src);
         let search_mode_directive = self.paradigm_scheduler.select_mode(
             self.progress.best_score,
-            !self.active_phase_breakdown_ms.is_empty(),
-            &self.active_phase_breakdown_ms,
+            !phase_src.is_empty(),
+            phase_src,
             specialist_pair.clone(),
             None,
         );
@@ -181,16 +248,22 @@ impl Governor {
         }
         let sibling_tabu = self.compute_sibling_tabu(selection.parent_id);
         let top_residual_cluster = self.compute_top_residual_cluster();
-        let recommended_morphism = self
-            .rank_reformulation_blueprints(
-                &bottleneck_attribution,
-                compile_tax_pct,
-                top_residual_cluster.as_ref(),
-                &sibling_tabu,
-                &[],
-            )
-            .into_iter()
-            .next();
+        let ranked_morphisms = self.rank_reformulation_blueprints(
+            &bottleneck_attribution,
+            compile_tax_pct,
+            top_residual_cluster.as_ref(),
+            &sibling_tabu,
+            &[],
+        );
+        // Rotate among top untried blueprints strictly on TaskTicket so next_task never
+        // locks onto one morphism across repeated iterations while extract_primitives stays sorted.
+        let top_n = ranked_morphisms.len().min(4);
+        let pick_idx = if top_n > 1 && self.progress.iteration >= 2 {
+            ((self.progress.iteration + self.progress.stagnation_steps) as usize) % top_n
+        } else {
+            0
+        };
+        let recommended_morphism = ranked_morphisms.into_iter().nth(pick_idx);
         let slowest_instances = self.compute_slowest_instances(top_residual_cluster.as_ref());
         let evaluator_contract_digest = self.evaluator_digest.clone();
         let evox_needs_strategy_evolution = self.needs_strategy_evolution();
@@ -263,6 +336,11 @@ impl Governor {
             evox_needs_strategy_evolution,
             ada_needs_meta_guidance,
             ada_exploration_intensity,
+            active_regime: self.adaptive_arch.active_regime,
+            regime_reason: (!self.adaptive_arch.regime_reason.is_empty())
+                .then(|| self.adaptive_arch.regime_reason.clone()),
+            island_role,
+            saturation_status: self.adaptive_arch.saturation.clone(),
         })
     }
 

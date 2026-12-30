@@ -243,36 +243,58 @@ impl DispatcherSynthesizer {
         }
 
         let dataset = Dataset::build(members, instance_features, &self.config.feature_cost_ms)?;
-        let min_support = self.min_leaf_support(dataset.n_instances);
         let full_indices: Vec<usize> = (0..dataset.n_instances).collect();
+        let vbs_cost_ms = dataset.vbs_sum(&full_indices);
+        let best_single_solver_cost_ms = dataset.best_single_solver_cost(&full_indices);
+        let member_slugs: Vec<String> = members.iter().map(|m| m.slug.clone()).collect();
+
+        // Single-specialist portfolio: return a clean 1-leaf dispatcher without claiming CV pass.
+        if members.len() == 1 {
+            let tree = dataset.make_leaf(0, dataset.n_instances);
+            let training_objective_ms = best_single_solver_cost_ms + self.config.lambda_leaf;
+            let emitted_code = emit_code(&tree, &member_slugs, target_lang);
+            return Ok(SynthesizedDispatcher {
+                tree,
+                used_features: Vec::new(),
+                training_objective_ms,
+                training_dispatched_cost_ms: best_single_solver_cost_ms.max(0.0),
+                vbs_cost_ms,
+                best_single_solver_cost_ms,
+                cv_folds: 0,
+                cv_dispatched_cost_ms: best_single_solver_cost_ms.max(0.0),
+                passes_anti_overfit_cv: false,
+                target_lang,
+                emitted_code,
+            });
+        }
+
+        let min_support = self.min_leaf_support(dataset.n_instances);
 
         let (tree, training_objective_ms) =
             solve_exact_tree(&dataset, &full_indices, &self.config, min_support);
 
         let used_features: Vec<String> = tree.used_features().into_iter().collect();
         let feature_overhead = dataset.feature_overhead(&used_features, dataset.n_instances);
-        let training_dispatched_cost_ms = training_objective_ms
+        let training_dispatched_cost_ms = (training_objective_ms
             - self.config.lambda_leaf * (tree.leaf_count() as f64)
-            - feature_overhead;
-        let vbs_cost_ms = dataset.vbs_sum(&full_indices);
-        let best_single_solver_cost_ms = dataset.best_single_solver_cost(&full_indices);
+            - feature_overhead)
+            .max(0.0);
 
         let (cv_folds, cv_dispatched_cost_ms) = self.evaluate_cv(&dataset);
         let passes_anti_overfit_cv = cv_folds > 0
             && cv_dispatched_cost_ms < best_single_solver_cost_ms * ANTI_OVERFIT_CV_FACTOR;
 
-        let member_slugs: Vec<String> = members.iter().map(|m| m.slug.clone()).collect();
         let emitted_code = emit_code(&tree, &member_slugs, target_lang);
 
         Ok(SynthesizedDispatcher {
             tree,
             used_features,
             training_objective_ms,
-            training_dispatched_cost_ms: training_dispatched_cost_ms.max(0.0),
+            training_dispatched_cost_ms,
             vbs_cost_ms,
             best_single_solver_cost_ms,
             cv_folds,
-            cv_dispatched_cost_ms,
+            cv_dispatched_cost_ms: cv_dispatched_cost_ms.max(0.0),
             passes_anti_overfit_cv,
             target_lang,
             emitted_code,
@@ -338,16 +360,46 @@ impl Dataset {
     ) -> Result<Self> {
         let mut instance_ids = Vec::new();
         let mut feature_maps = Vec::new();
-        for (inst_id, feats) in instance_features {
-            if members.iter().any(|m| m.cost_on(inst_id).is_some()) {
-                instance_ids.push(inst_id.clone());
-                feature_maps.push(feats.clone());
+        if instance_features.is_empty() {
+            let mut union_instances = BTreeSet::new();
+            for member in members {
+                for (inst_id, &cost) in &member.per_instance_cost_ms {
+                    if cost.is_finite() && cost > 0.0 {
+                        union_instances.insert(inst_id.clone());
+                    }
+                }
+            }
+            for inst_id in union_instances {
+                instance_ids.push(inst_id);
+                feature_maps.push(BTreeMap::new());
+            }
+        } else {
+            for (inst_id, feats) in instance_features {
+                if members.iter().any(|m| m.cost_on(inst_id).is_some()) {
+                    instance_ids.push(inst_id.clone());
+                    feature_maps.push(feats.clone());
+                }
             }
         }
         if instance_ids.is_empty() {
-            return Err(EvolveError::Validation(
-                "no overlapping instances between features and portfolio members".to_owned(),
-            ));
+            let feat_sample: Vec<&str> = instance_features
+                .keys()
+                .take(5)
+                .map(String::as_str)
+                .collect();
+            let member_keys: BTreeSet<&str> = members
+                .iter()
+                .flat_map(|m| {
+                    m.per_instance_cost_ms
+                        .iter()
+                        .filter(|(_, c)| c.is_finite() && **c > 0.0)
+                        .map(|(k, _)| k.as_str())
+                })
+                .collect();
+            let member_sample: Vec<&str> = member_keys.into_iter().take(5).collect();
+            return Err(EvolveError::Validation(format!(
+                "no overlapping instances between features (sample={feat_sample:?}) and portfolio members (sample={member_sample:?})"
+            )));
         }
 
         let n_instances = instance_ids.len();

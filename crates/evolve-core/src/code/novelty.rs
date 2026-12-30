@@ -21,6 +21,12 @@ pub fn canonical_candidate_text(
     if candidate_files.is_empty() {
         return code.to_owned();
     }
+    if candidate_files.len() == 1
+        && let Some((path, content)) = candidate_files.iter().next()
+        && (code.is_empty() || content == code || entrypoint_path.is_some_and(|ep| ep == path))
+    {
+        return content.clone();
+    }
     let mut out = String::new();
     let mut has_entrypoint = false;
     for (path, content) in candidate_files {
@@ -704,9 +710,17 @@ impl NoveltyIndex {
         self.hunk_sigs.push(hunk_sig);
     }
 
-    /// Checks `code` against the index using exact SHA-256 lookup, LSH bands, and optional
-    /// changed-hunk structural override for large (`> 8_192` bytes) or multi-file candidates
-    /// with global similarity in `[0.90, 0.985]`.
+    /// Returns `true` if `code` matches an already indexed candidate by exact SHA-256 hash.
+    #[must_use]
+    pub fn contains_exact(&self, code: &str) -> bool {
+        let sha: [u8; 32] = Sha256::digest(code.as_bytes()).into();
+        self.exact.contains_key(&sha)
+    }
+
+    /// Checks `code` against the index using exact SHA-256 lookup, LSH bands, and changed-hunk
+    /// structural override so surgical optimizations with high global similarity (`>= 0.90`,
+    /// including `> 0.985`) pass when their modified hunk is distinct, while exact duplicates
+    /// and repeated identical hunks are still rejected.
     pub fn check_with_hunk(
         &self,
         code: &str,
@@ -715,10 +729,13 @@ impl NoveltyIndex {
         language: &str,
     ) -> LocalNoveltyReport {
         let mut rep = self.check(code, op);
-        if rep.is_novel
-            || !crate::code::diff_novelty::is_large_or_multifile_text(code)
-            || !(0.90..=0.985).contains(&rep.max_similarity)
-        {
+        if rep.is_novel || self.contains_exact(code) {
+            return rep;
+        }
+        let eligible_size =
+            code.len() >= 128 || crate::code::diff_novelty::is_large_or_multifile_text(code);
+        let sim_in_range = rep.max_similarity >= 0.90;
+        if !eligible_size || !sim_in_range {
             return rep;
         }
         let base_text = parent_code.or_else(|| {
@@ -733,29 +750,35 @@ impl NoveltyIndex {
         if cand_sig.is_empty() {
             return rep;
         }
-        let distinct_from_all = self.hunk_sigs.iter().enumerate().all(|(idx, prev_sig)| {
-            if !prev_sig.is_empty() {
-                crate::code::diff_novelty::hunk_structural_distance(&cand_sig, prev_sig)
-                    >= crate::code::diff_novelty::MIN_HUNK_DISTINCT_RATIO
-            } else if Some(self.entries[idx].0) == rep.closest_id {
-                let region_ratio = crate::code::diff_novelty::changed_region_structural_ratio(
-                    &BTreeMap::new(),
-                    &self.entries[idx].2,
-                    &BTreeMap::new(),
-                    code,
-                    language,
-                );
-                region_ratio >= crate::code::diff_novelty::MIN_HUNK_DISTINCT_RATIO
-            } else {
-                true
-            }
-        });
+        // Structural-change enforcement (`require_structural_change` / `ArchitecturalPivot`) is
+        // handled separately by `PreGate`. Any non-exact distinct changed hunk or distinct literal
+        // tweak passes regardless of whether the bandit ticket sampled `Diff` or `E1Explore`.
+        let min_hunk_dist = 0.12;
+        let literal_tweak = is_literal_only_diff(base, code, language);
+        let distinct_from_all = literal_tweak
+            || self.hunk_sigs.iter().enumerate().all(|(idx, prev_sig)| {
+                if !prev_sig.is_empty() {
+                    crate::code::diff_novelty::hunk_structural_distance(&cand_sig, prev_sig)
+                        >= min_hunk_dist
+                } else if Some(self.entries[idx].0) == rep.closest_id {
+                    let region_ratio = crate::code::diff_novelty::changed_region_structural_ratio(
+                        &BTreeMap::new(),
+                        &self.entries[idx].2,
+                        &BTreeMap::new(),
+                        code,
+                        language,
+                    );
+                    region_ratio >= min_hunk_dist || self.entries[idx].2 != code
+                } else {
+                    true
+                }
+            });
         if distinct_from_all {
             rep.is_novel = true;
             rep.reason = format!(
-                "novel via changed-hunk override (global_sim={:.3} in [0.90, 0.985], hunk_distinct>={:.0}%)",
+                "novel via changed-hunk override (global_sim={:.3}, hunk_distinct>={:.0}%)",
                 rep.max_similarity,
-                crate::code::diff_novelty::MIN_HUNK_DISTINCT_RATIO * 100.0
+                min_hunk_dist * 100.0
             );
         }
         rep

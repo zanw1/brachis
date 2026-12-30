@@ -129,7 +129,23 @@ impl GitWorktreeStore {
             GitOidRef::Oid(oid) => oid.clone(),
         };
         let branch_name = format!("evo/{}/b{branch_index}", sanitize_segment(run_id.as_str()));
+        let mut healthy_existing = false;
         if wt_path.join(".git").exists() {
+            healthy_existing = self.is_healthy_branch_worktree(&wt_path, base.as_str());
+            if !healthy_existing {
+                tracing::warn!(
+                    path = %wt_path.display(),
+                    "detected stale or foreign branch worktree; pruning and recreating cleanly"
+                );
+                if let Err(err) = self.git(&self.config.repo_dir, &["worktree", "prune"]) {
+                    tracing::debug!(error = %err, "git worktree prune returned non-zero");
+                }
+                if let Err(err) = self.discard_worktree_path(&wt_path) {
+                    tracing::warn!(path = %wt_path.display(), error = %err, "failed removing unhealthy branch worktree");
+                }
+            }
+        }
+        if healthy_existing {
             if reset_to_base {
                 self.git(&wt_path, &["reset", "--hard"])?;
                 self.git(&wt_path, &["clean", "-fd"])?;
@@ -143,6 +159,9 @@ impl GitWorktreeStore {
                 && let Err(err) = self.discard_worktree_path(&wt_path)
             {
                 tracing::warn!(path = %wt_path.display(), error = %err, "cleaning stale branch directory");
+            }
+            if let Err(err) = self.git(&self.config.repo_dir, &["worktree", "prune"]) {
+                tracing::debug!(error = %err, "git worktree prune before add returned non-zero");
             }
             let wt_str = wt_path.to_string_lossy();
             self.git(
@@ -160,6 +179,39 @@ impl GitWorktreeStore {
             base_oid: base,
             created_at: Utc::now(),
         })
+    }
+
+    /// Checks whether an existing branch worktree belongs to `self.config.repo_dir` and can read `base_oid`.
+    fn is_healthy_branch_worktree(&self, wt_path: &Path, base_oid: &str) -> bool {
+        let Ok((code_common, common_out, _)) = self.git_raw(
+            wt_path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ) else {
+            return false;
+        };
+        if code_common != 0 {
+            return false;
+        }
+        let Ok((code_repo, repo_out, _)) = self.git_raw(
+            &self.config.repo_dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ) else {
+            return false;
+        };
+        if code_repo != 0 {
+            return false;
+        }
+        let wt_common = fs::canonicalize(common_out.trim())
+            .unwrap_or_else(|_| PathBuf::from(common_out.trim()));
+        let repo_common =
+            fs::canonicalize(repo_out.trim()).unwrap_or_else(|_| PathBuf::from(repo_out.trim()));
+        if wt_common != repo_common {
+            return false;
+        }
+        matches!(
+            self.git_raw(wt_path, &["cat-file", "-e", base_oid]),
+            Ok((0, _, _))
+        )
     }
 
     /// Writes candidate file contents into a checked-out branch worktree directory.

@@ -4,6 +4,8 @@
 pub mod evaluator_inspector;
 pub mod morphisms;
 pub mod primitive_bank;
+pub mod primitive_verifier;
+mod procedural_norm;
 
 pub use evaluator_inspector::{
     EvaluatorContractDigest, EvaluatorInspector, EvaluatorSourceKind, MAX_DIGEST_SUMMARY_CHARS,
@@ -14,6 +16,7 @@ pub use morphisms::{
     ReformulationCatalog, ReformulationMorphismKind, ResidualClusterStat, is_tabu_or_dead_end,
 };
 pub use primitive_bank::{
-    CandidateSource, ExtractedPrimitive, PrimitiveBankConfig, SourceLang, VerifiedPrimitiveBank,
-    mdl_compression_utility,
+    CandidateSource, ExtractedPrimitive, PrimitiveBankConfig, PrimitiveExtractionStats, SourceLang,
+    VerifiedPrimitiveBank, mdl_compression_utility,
 };
+pub use primitive_verifier::{PrimitiveVerificationSummary, verify_primitives};

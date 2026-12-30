@@ -18,12 +18,14 @@ use tokio::net::TcpListener;
 
 pub use evolve_core;
 pub use state::{
-    BanditArmDto, BanditDto, BanditStateDto, BudgetDto, CandidateSummaryDto, CurvePointDto,
-    DiffLineDto, DiffResponseDto, FeatureBoundDto, HotspotDto, InsightRowDto, InsightsDto,
-    IslandDto, LineageTreeDto, MapEliteCellDto, MapElitesDto, MeasurementRowDto, MigrationEventDto,
-    MigrationsDto, ParadigmAttemptDto, ParetoCandidateDto, ParetoDto, ParetoEntryDto,
-    ProgramDetailDto, RunSnapshotDto, RunSummaryDto, SqliteUiDataSource, TreeEdgeDto, TreeNodeDto,
-    UiDataSource, UiError, UiSseEvent, UiState,
+    ArchTransitionViewDto, ArchitectureViewDto, BanditArmDto, BanditDto, BanditStateDto,
+    BranchSlotViewDto, BudgetDto, CandidateSummaryDto, CurvePointDto, DiffLineDto, DiffResponseDto,
+    DirectionSummaryViewDto, FeatureBoundDto, HotspotDto, InsightRowDto, InsightsDto, IslandDto,
+    IslandRoleViewDto, LineageTreeDto, MapEliteCellDto, MapElitesDto, MeasurementRowDto,
+    MigrationEventDto, MigrationsDto, ParadigmAttemptDto, ParetoCandidateDto, ParetoDto,
+    ParetoEntryDto, PesSummaryViewDto, PortfolioMemberViewDto, PortfolioSummaryViewDto,
+    PrimitiveSummaryViewDto, ProgramDetailDto, RunSnapshotDto, RunSummaryDto, SaturationViewDto,
+    SqliteUiDataSource, TreeEdgeDto, TreeNodeDto, UiDataSource, UiError, UiSseEvent, UiState,
 };
 
 /// Default loopback bind address for the dashboard server.

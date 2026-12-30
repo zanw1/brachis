@@ -12,8 +12,13 @@ use crate::code::novelty::{
     weighted_structural_change_ratio,
 };
 use crate::code::{has_evolve_blocks, immutable_regions_identical};
-use crate::eval::{parse_staged_json_hotspots, profile_python_script, py_spy_available};
+use crate::config::ComplianceMode;
+use crate::eval::{
+    AuthorshipAudit, audit_code_authorship_and_blobs, parse_staged_json_hotspots,
+    profile_python_script, py_spy_available,
+};
 use crate::model::{EvalReport, PreGateVerdict, Program, Proposal, SandboxHandle, VariationOpKind};
+use crate::traits::ArchiveIndex;
 use crate::workspace::check_scope_violations;
 
 use super::Governor;
@@ -193,27 +198,80 @@ impl Governor {
                 reasons.push(format!("scope violation: {}", violations.join(", ")));
             }
         }
-        if self.profile.use_local_novelty && !is_tpe_trial && parent.is_some() {
+        if self.profile.use_local_novelty
+            && !is_tpe_trial
+            && proposal.variation_op != VariationOpKind::Seed
+        {
             let novelty_text = canonical_candidate_text(
                 &proposal.proposed_code,
                 &proposal.candidate_files,
                 proposal.entrypoint_path.as_deref(),
             );
-            let parent_text = parent.map(|p| {
-                canonical_candidate_text(&p.code, &p.candidate_files, p.entrypoint_path.as_deref())
-            });
-            let lang = parent
-                .map(|p| p.language.as_str())
-                .or(self.config.language.as_deref())
-                .unwrap_or("python");
-            let report = self.novelty_index.check_with_hunk(
-                &novelty_text,
-                parent_text.as_deref(),
-                proposal.variation_op,
-                lang,
-            );
-            if !report.is_novel {
-                reasons.push(format!("novelty gate rejected: {}", report.reason));
+            if self.novelty_index.contains_exact(&novelty_text) {
+                reasons.push("novelty gate rejected: exact SHA-256 duplicate".to_owned());
+            } else if !self.config.database.disable_novelty_gate {
+                let effective_parent = parent
+                    .or_else(|| {
+                        proposal
+                            .branch_index
+                            .and_then(|b| self.dream_engine.branch_grid().get(b))
+                            .and_then(|s| s.head_candidate_id.or(s.root_candidate_id))
+                            .and_then(|cid| self.archive.get(cid))
+                    })
+                    .or_else(|| self.best_program());
+                if let Some(p) = effective_parent {
+                    let parent_text = canonical_candidate_text(
+                        &p.code,
+                        &p.candidate_files,
+                        p.entrypoint_path.as_deref(),
+                    );
+                    let lang = if !p.language.is_empty() {
+                        p.language.as_str()
+                    } else {
+                        self.config.language.as_deref().unwrap_or("python")
+                    };
+                    let report = self.novelty_index.check_with_hunk(
+                        &novelty_text,
+                        Some(&parent_text),
+                        proposal.variation_op,
+                        lang,
+                    );
+                    if !report.is_novel {
+                        reasons.push(format!("novelty gate rejected: {}", report.reason));
+                    }
+                }
+            }
+        }
+        // Make.fun authorship & packed-blob compliance pre-gate.
+        if self.config.evaluator.compliance_mode != ComplianceMode::Off {
+            let audit = self.audit_proposal_compliance(proposal);
+            let strict_enforce = match self.config.evaluator.compliance_mode {
+                ComplianceMode::MakefunStrict => true,
+                ComplianceMode::Auto => {
+                    self.config.evaluator.makefun_manifest.is_some()
+                        || self
+                            .config
+                            .workspace_dir
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains("make.fun")
+                        || self.config.evaluator_file.as_ref().is_some_and(|p| {
+                            p.to_string_lossy()
+                                .to_ascii_lowercase()
+                                .contains("make.fun")
+                        })
+                }
+                ComplianceMode::Off => false,
+            };
+            if strict_enforce
+                && audit.has_marshal_or_blob_loader
+                && audit.estimated_authorship_ratio < 0.35
+            {
+                reasons.push(format!(
+                    "compliance gate rejected: packed/marshal loader drops estimated_authorship_ratio to {:.1}% (< 35.0% Make.fun threshold): {}",
+                    audit.estimated_authorship_ratio * 100.0,
+                    audit.findings.join("; ")
+                ));
             }
         }
         if reasons.is_empty() {
@@ -221,6 +279,12 @@ impl Governor {
         } else {
             PreGateVerdict::Reject { reasons }
         }
+    }
+
+    /// Runs static authorship & packed-blob compliance audit on `proposal`.
+    #[must_use]
+    pub fn audit_proposal_compliance(&self, proposal: &Proposal) -> AuthorshipAudit {
+        audit_code_authorship_and_blobs(&proposal.candidate_files, &proposal.proposed_code)
     }
 
     pub(super) fn attach_profiler_hotspots(

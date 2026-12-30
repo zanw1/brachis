@@ -231,20 +231,20 @@ fn score_blueprint(bp: &ReformulationBlueprint, query: &MorphismQuery<'_>) -> (f
     let mut score = 1.0_f64;
     let mut triggers = Vec::new();
 
-    if query.compile_tax_pct > 0.0 {
-        let tax_factor = (query.compile_tax_pct / 25.0).clamp(0.0, 2.5);
+    if query.compile_tax_pct >= 12.0 {
+        let tax_factor = ((query.compile_tax_pct - 10.0) / 25.0).clamp(0.1, 2.0);
         match bp.kind {
             ReformulationMorphismKind::TieredFastPathShortCircuit => {
-                score += 4.5 * tax_factor;
+                score += 2.6 * tax_factor;
                 if query.compile_tax_pct >= 15.0 {
                     triggers.push(format!("compile_tax={:.1}%", query.compile_tax_pct));
                 }
             }
             ReformulationMorphismKind::WordBitsetPacking => {
-                score += 1.2 * tax_factor;
+                score += 1.4 * tax_factor;
             }
             ReformulationMorphismKind::IncrementalDeltaLocalSearch => {
-                score += 0.8 * tax_factor;
+                score += 1.0 * tax_factor;
             }
             _ => {}
         }

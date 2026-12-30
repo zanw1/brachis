@@ -49,6 +49,50 @@ pub fn dag_cost(expr: &RecExpr<KernelLang>, target: CostTarget) -> f64 {
     total
 }
 
+/// Computes the un-CSE'd syntactic tree cost of `expr` under `target` by adding duplicate
+/// evaluation cost for compound subexpressions evaluated `>= 2` times unconditionally.
+#[must_use]
+pub fn tree_cost(expr: &RecExpr<KernelLang>, target: CostTarget) -> f64 {
+    let nodes = expr.as_ref();
+    if nodes.is_empty() {
+        return 0.0;
+    }
+    let mut memo: BTreeMap<String, f64> = BTreeMap::new();
+    let mut keys: Vec<String> = Vec::with_capacity(nodes.len());
+    let mut dag_total = 0.0_f64;
+
+    for node in nodes {
+        let key = node_canonical_key(node, &keys);
+        if memo.contains_key(&key) {
+            keys.push(key);
+            continue;
+        }
+        let step_cost = local_pattern_cost(node, nodes, &keys, target);
+        memo.insert(key.clone(), step_cost);
+        dag_total += step_cost;
+        keys.push(key);
+    }
+
+    let mut uncond_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_counts: BTreeMap<String, usize> = BTreeMap::new();
+    count_python_eval_uses(
+        nodes,
+        &keys,
+        nodes.len() - 1,
+        true,
+        &mut uncond_counts,
+        &mut total_counts,
+    );
+
+    let mut extra = 0.0_f64;
+    for (key, total) in total_counts {
+        if total >= 2 && uncond_counts.get(&key).copied().unwrap_or(0) >= 1 {
+            extra += ((total - 1) as f64) * memo.get(&key).copied().unwrap_or(0.0);
+        }
+    }
+    dag_total + extra
+}
+
 /// Extracts the lowest-cost expression from `root` in `egraph` using pattern-aware costs.
 #[must_use]
 pub fn extract_best_dag(
@@ -236,16 +280,16 @@ fn class_is_negation_of(
     neg_cid: Id,
     x_cid: Id,
 ) -> bool {
-    egraph[neg_cid].nodes.iter().any(|n| {
-        if let KernelLang::Sub([z, y]) = n {
+    egraph[neg_cid].nodes.iter().any(|n| match n {
+        KernelLang::Neg(y) => egraph.find(*y) == x_cid,
+        KernelLang::Sub([z, y]) => {
             egraph.find(*y) == x_cid
                 && egraph[egraph.find(*z)]
                     .nodes
                     .iter()
                     .any(|zn| matches!(zn, KernelLang::Const(0)))
-        } else {
-            false
         }
+        _ => false,
     })
 }
 
@@ -369,6 +413,9 @@ fn local_pattern_cost(
 fn is_expr_negation_of(node: &KernelLang, x: Id, nodes: &[KernelLang], keys: &[String]) -> bool {
     matches!(
         node,
+        KernelLang::Neg(y) if keys[usize::from(*y)] == keys[usize::from(x)]
+    ) || matches!(
+        node,
         KernelLang::Sub([z, y])
             if matches!(nodes[usize::from(*z)], KernelLang::Const(0))
                 && keys[usize::from(*y)] == keys[usize::from(x)]
@@ -399,6 +446,7 @@ fn base_op_cost(op: &KernelLang, target: CostTarget) -> f64 {
             KernelLang::Const(_) | KernelLang::Var(_) => 0.0,
             KernelLang::And(_) | KernelLang::Or(_) | KernelLang::Xor(_) => 1.6,
             KernelLang::Not(_) => 14.0,
+            KernelLang::Neg(_) => 1.2,
             KernelLang::Shl(_) | KernelLang::Shr(_) => 2.0,
             KernelLang::Add(_) | KernelLang::Sub(_) => 1.2,
             KernelLang::BitLen(_) => 0.2,
@@ -419,6 +467,7 @@ fn base_op_cost(op: &KernelLang, target: CostTarget) -> f64 {
             | KernelLang::Or(_)
             | KernelLang::Xor(_)
             | KernelLang::Not(_)
+            | KernelLang::Neg(_)
             | KernelLang::Shl(_)
             | KernelLang::Shr(_)
             | KernelLang::Add(_)
@@ -524,6 +573,7 @@ pub fn render_python(expr: &RecExpr<KernelLang>) -> String {
                 rendered[usize::from(*b)]
             ),
             KernelLang::Not(a) => format!("(~{})", rendered[usize::from(*a)]),
+            KernelLang::Neg(a) => format!("(-{})", rendered[usize::from(*a)]),
             KernelLang::Shl([a, b]) => format!(
                 "({} << {})",
                 rendered[usize::from(*a)],
@@ -614,6 +664,281 @@ pub fn render_python(expr: &RecExpr<KernelLang>) -> String {
     rendered.pop().unwrap_or_default()
 }
 
+/// Lowers `expr` to Python 3.8+ walrus-CSE code when any compound subexpression repeats `>= 2`
+/// times unconditionally; returns `None` when no shared compound subexpression exists.
+#[must_use]
+pub fn render_python_cse(expr: &RecExpr<KernelLang>) -> Option<String> {
+    let nodes = expr.as_ref();
+    if nodes.is_empty() {
+        return None;
+    }
+    // Compute canonical key per node so structurally identical subexpressions are counted together.
+    let mut keys: Vec<String> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        keys.push(node_canonical_key(node, &keys));
+    }
+
+    // Count unconditional evaluations of each compound canonical key from the root.
+    let mut unconditional_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let root = nodes.len() - 1;
+    count_python_eval_uses(
+        nodes,
+        &keys,
+        root,
+        true,
+        &mut unconditional_counts,
+        &mut total_counts,
+    );
+
+    let cse_keys: BTreeSet<String> = total_counts
+        .into_iter()
+        .filter(|(k, total)| *total >= 2 && unconditional_counts.get(k).copied().unwrap_or(0) >= 1)
+        .map(|(k, _)| k)
+        .collect();
+    if cse_keys.is_empty() {
+        return None;
+    }
+
+    let mut assigned: BTreeMap<String, String> = BTreeMap::new();
+    let mut next_idx = 0usize;
+    let out = render_python_node_cse(
+        nodes,
+        &keys,
+        root,
+        true,
+        &cse_keys,
+        &mut assigned,
+        &mut next_idx,
+    );
+    (!assigned.is_empty()).then_some(out)
+}
+
+fn is_compound_kernel_node(node: &KernelLang) -> bool {
+    !matches!(node, KernelLang::Const(_) | KernelLang::Var(_))
+}
+
+fn count_python_eval_uses(
+    nodes: &[KernelLang],
+    keys: &[String],
+    idx: usize,
+    unconditional: bool,
+    unconditional_counts: &mut BTreeMap<String, usize>,
+    total_counts: &mut BTreeMap<String, usize>,
+) {
+    let node = &nodes[idx];
+    if is_compound_kernel_node(node) {
+        let key = &keys[idx];
+        *total_counts.entry(key.clone()).or_insert(0) += 1;
+        if unconditional {
+            *unconditional_counts.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    match node {
+        KernelLang::Select([c, t, f]) => {
+            count_python_eval_uses(
+                nodes,
+                keys,
+                usize::from(*c),
+                unconditional,
+                unconditional_counts,
+                total_counts,
+            );
+            count_python_eval_uses(
+                nodes,
+                keys,
+                usize::from(*t),
+                false,
+                unconditional_counts,
+                total_counts,
+            );
+            count_python_eval_uses(
+                nodes,
+                keys,
+                usize::from(*f),
+                false,
+                unconditional_counts,
+                total_counts,
+            );
+        }
+        KernelLang::ClearLsb(a)
+        | KernelLang::IsolateLsb(a)
+        | KernelLang::LsbIndexPlus1(a)
+        | KernelLang::Tzcnt(a) => {
+            // These Python templates evaluate child `a` multiple times inline.
+            let ai = usize::from(*a);
+            count_python_eval_uses(
+                nodes,
+                keys,
+                ai,
+                unconditional,
+                unconditional_counts,
+                total_counts,
+            );
+            count_python_eval_uses(
+                nodes,
+                keys,
+                ai,
+                unconditional,
+                unconditional_counts,
+                total_counts,
+            );
+        }
+        _ => {
+            for child in node.children() {
+                count_python_eval_uses(
+                    nodes,
+                    keys,
+                    usize::from(*child),
+                    unconditional,
+                    unconditional_counts,
+                    total_counts,
+                );
+            }
+        }
+    }
+}
+
+fn render_python_node_cse(
+    nodes: &[KernelLang],
+    keys: &[String],
+    idx: usize,
+    unconditional: bool,
+    cse_keys: &BTreeSet<String>,
+    assigned: &mut BTreeMap<String, String>,
+    next_idx: &mut usize,
+) -> String {
+    let key = &keys[idx];
+    if let Some(var) = assigned.get(key) {
+        return var.clone();
+    }
+    let node = &nodes[idx];
+    let mut rec = |child: Id, child_uncond: bool| -> String {
+        render_python_node_cse(
+            nodes,
+            keys,
+            usize::from(child),
+            child_uncond,
+            cse_keys,
+            assigned,
+            next_idx,
+        )
+    };
+    let expr_str = match node {
+        KernelLang::Const(c) => c.to_string(),
+        KernelLang::Var(sym) => sym.to_string(),
+        KernelLang::And([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} & {rhs})")
+        }
+        KernelLang::Or([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} | {rhs})")
+        }
+        KernelLang::Xor([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} ^ {rhs})")
+        }
+        KernelLang::Not(a) => format!("(~{})", rec(*a, unconditional)),
+        KernelLang::Neg(a) => format!("(-{})", rec(*a, unconditional)),
+        KernelLang::Shl([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} << {rhs})")
+        }
+        KernelLang::Shr([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} >> {rhs})")
+        }
+        KernelLang::Popcnt(a) => {
+            format!("{}.bit_count()", wrap_for_method(&rec(*a, unconditional)))
+        }
+        KernelLang::Tzcnt(a) => {
+            // Python evaluates the ternary condition before the true-branch body.
+            let cond_x = wrap_for_method(&rec(*a, unconditional));
+            let body_x = wrap_for_method(&rec(*a, unconditional));
+            format!("(({body_x} & -{body_x}).bit_length() - 1 if {cond_x} else 64)")
+        }
+        KernelLang::BitLen(a) => {
+            format!("{}.bit_length()", wrap_for_method(&rec(*a, unconditional)))
+        }
+        KernelLang::ClearLsb(a) => {
+            let x1 = rec(*a, unconditional);
+            let x2 = rec(*a, unconditional);
+            format!("({x1} & ({x2} - 1))")
+        }
+        KernelLang::IsolateLsb(a) => {
+            let x1 = rec(*a, unconditional);
+            let x2 = rec(*a, unconditional);
+            format!("({x1} & (-{x2}))")
+        }
+        KernelLang::LsbIndexPlus1(a) => {
+            let x1 = rec(*a, unconditional);
+            let x2 = rec(*a, unconditional);
+            format!("(({x1} & (-{x2})).bit_length())")
+        }
+        KernelLang::Add([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} + {rhs})")
+        }
+        KernelLang::Sub([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} - {rhs})")
+        }
+        KernelLang::Mul([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} * {rhs})")
+        }
+        KernelLang::Div([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} // {rhs})")
+        }
+        KernelLang::Rem([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("({lhs} % {rhs})")
+        }
+        KernelLang::Min([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("min({lhs}, {rhs})")
+        }
+        KernelLang::Max([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("max({lhs}, {rhs})")
+        }
+        KernelLang::AbsDiff([a, b]) => {
+            let lhs = rec(*a, unconditional);
+            let rhs = rec(*b, unconditional);
+            format!("abs({lhs} - {rhs})")
+        }
+        KernelLang::Select([c, t, f]) => {
+            // Evaluate condition first (Python evaluates `c` before `t` or `f`).
+            let cond = rec(*c, unconditional);
+            let then_v = rec(*t, false);
+            let else_v = rec(*f, false);
+            format!("({then_v} if {cond} else {else_v})")
+        }
+    };
+    if unconditional && cse_keys.contains(key) {
+        let var = format!("_cse{}", *next_idx);
+        *next_idx += 1;
+        assigned.insert(key.clone(), var.clone());
+        format!("({var} := {expr_str})")
+    } else {
+        expr_str
+    }
+}
+
 /// Lowers `expr` to clean, idiomatic Rust code operating on `u64`/`i64` values.
 #[must_use]
 pub fn render_rust(expr: &RecExpr<KernelLang>) -> String {
@@ -639,6 +964,10 @@ pub fn render_rust(expr: &RecExpr<KernelLang>) -> String {
                 rendered[usize::from(*b)]
             ),
             KernelLang::Not(a) => format!("(!{})", rendered[usize::from(*a)]),
+            KernelLang::Neg(a) => format!(
+                "({}.wrapping_neg())",
+                wrap_for_method(&rendered[usize::from(*a)])
+            ),
             KernelLang::Shl([a, b]) => format!(
                 "({} << {})",
                 rendered[usize::from(*a)],

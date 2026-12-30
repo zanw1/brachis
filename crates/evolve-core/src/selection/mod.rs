@@ -3,6 +3,7 @@
 
 pub mod adaevolve;
 pub mod bandit;
+pub mod boltzmann;
 pub mod evox;
 pub mod paradigm;
 pub mod parent;
@@ -12,6 +13,7 @@ pub use bandit::{
     AsymmetricUcb, BanditCore, BanditStateCodec, DecayedMagnitudeUcb, FixedWeighted,
     ReliabilityTracker, ThompsonSampler, logadd, logdiffexp, logexpm1,
 };
+pub use boltzmann::BoltzmannSelectorState;
 pub use evox::{
     PolicyEvalResult, RhaiPolicySandbox, StrategyPolicyIr, WindowMonitor,
     frontier_weighted_fitness, policy_script_hash, validate_policy_ir,

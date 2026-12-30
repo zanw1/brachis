@@ -5,8 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::Utc;
 use evolve_core::code::code_sha256;
@@ -19,6 +18,9 @@ use evolve_core::model::{ParadigmAttempt, ParadigmStatus, Program, TpeParamSpec,
 use evolve_core::tuner::TunerAlgorithm;
 use uuid::Uuid;
 
+use super::probe_docker::{
+    DockerAbRequest, DockerDecomposeRequest, run_docker_ab_on_platform, run_docker_decompose,
+};
 use super::{EngineMcpBackend, ManagedRun, round_dp};
 use crate::backend::BackendError;
 use crate::types::*;
@@ -31,19 +33,6 @@ impl Drop for TempProbeDirGuard {
                 path = %self.0.display(),
                 error = %err,
                 "failed removing temporary probe directory"
-            );
-        }
-    }
-}
-
-struct DockerProbeReaper(String);
-impl Drop for DockerProbeReaper {
-    fn drop(&mut self) {
-        if let Err(err) = Command::new("docker").args(["rm", "-f", &self.0]).output() {
-            tracing::debug!(
-                container = %self.0,
-                error = %err,
-                "failed removing temporary Docker probe container"
             );
         }
     }
@@ -68,24 +57,6 @@ struct ProbeExecContext {
     env: Vec<(String, String)>,
     py_bin: String,
     ws: PathBuf,
-    timeout: Duration,
-}
-
-struct DockerAbRequest {
-    image: String,
-    platforms: Vec<String>,
-    target: PathBuf,
-    target_root: PathBuf,
-    compare: PathBuf,
-    compare_root: PathBuf,
-    input_file: Option<PathBuf>,
-    input_dir: Option<PathBuf>,
-    makefun_mode: bool,
-    env: Vec<(String, String)>,
-    py_bin: String,
-    warmup: usize,
-    repeats: usize,
-    alpha: f64,
     timeout: Duration,
 }
 
@@ -158,8 +129,53 @@ fn stage_program_to_temp(program: &Program, label: &str) -> Result<ResolvedTarge
     })
 }
 
-fn find_default_script(dir: &Path) -> Result<String, BackendError> {
-    for candidate in ["solve.py", "solution.py", "main.py", "program.py"] {
+fn is_auxiliary_probe_script(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "build_datasets",
+        "evaluator",
+        "eval_",
+        "verify_",
+        "gen_",
+        "test_",
+        "seed_baseline",
+        "bench",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn find_default_script(run: &ManagedRun, dir: &Path) -> Result<String, BackendError> {
+    for raw in &run.base_config.candidate_paths {
+        let p = Path::new(raw);
+        let rel = p
+            .strip_prefix(&run.workspace_dir)
+            .unwrap_or(p)
+            .to_string_lossy();
+        let trimmed = rel.trim_start_matches("./");
+        if !trimmed.is_empty() && dir.join(trimmed).is_file() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    if let Some(ref init_prog) = run.base_config.initial_program {
+        let rel = init_prog
+            .strip_prefix(&run.workspace_dir)
+            .ok()
+            .or_else(|| init_prog.file_name().map(Path::new));
+        if let Some(r) = rel
+            && dir.join(r).is_file()
+        {
+            return Ok(r.to_string_lossy().into_owned());
+        }
+    }
+    for candidate in [
+        "solver.py",
+        "solve.py",
+        "solution.py",
+        "main.py",
+        "program.py",
+        "entry/main.py",
+    ] {
         if dir.join(candidate).is_file() {
             return Ok(candidate.to_owned());
         }
@@ -177,12 +193,17 @@ fn find_default_script(dir: &Path) -> Result<String, BackendError> {
         }
     }
     py_files.sort();
-    py_files.into_iter().next().ok_or_else(|| {
-        BackendError::InvalidInput(format!(
-            "no target_path supplied and no Python script found in {}",
-            dir.display()
-        ))
-    })
+    py_files
+        .iter()
+        .find(|name| !is_auxiliary_probe_script(name))
+        .cloned()
+        .or_else(|| py_files.into_iter().next())
+        .ok_or_else(|| {
+            BackendError::InvalidInput(format!(
+                "no target_path supplied and no Python script found in {}",
+                dir.display()
+            ))
+        })
 }
 
 async fn resolve_probe_target(
@@ -217,7 +238,7 @@ async fn resolve_probe_target(
         }
         let rel = match raw_path {
             Some(p) => sanitize_relative_path(p).map_err(BackendError::InvalidInput)?,
-            None => find_default_script(&wt)?,
+            None => find_default_script(run, &wt)?,
         };
         let abs = wt.join(&rel);
         if !abs.is_file() {
@@ -239,8 +260,30 @@ async fn resolve_probe_target(
             "probe {label} requires {label}_path, {label}_branch_index, or {label}_candidate_id"
         ))
     })?;
-    let rel = sanitize_relative_path(raw).map_err(BackendError::InvalidInput)?;
-    let abs = run.workspace_dir.join(&rel);
+    if raw.contains('\0') {
+        return Err(BackendError::InvalidInput(format!(
+            "NUL byte rejected in {label}_path"
+        )));
+    }
+    let raw_p = PathBuf::from(raw);
+    let (abs, root_dir) = if raw_p.is_absolute() {
+        if raw_p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(BackendError::InvalidInput(format!(
+                "path traversal '..' rejected in {label}_path"
+            )));
+        }
+        let parent = raw_p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| run.workspace_dir.clone());
+        (raw_p, parent)
+    } else {
+        let rel = sanitize_relative_path(raw).map_err(BackendError::InvalidInput)?;
+        (run.workspace_dir.join(&rel), run.workspace_dir.clone())
+    };
     if !abs.is_file() {
         return Err(BackendError::InvalidInput(format!(
             "{label}_path not found: {}",
@@ -250,7 +293,7 @@ async fn resolve_probe_target(
     let source_text = fs::read_to_string(&abs).unwrap_or_default();
     Ok(ResolvedTarget {
         script_path: abs,
-        root_dir: run.workspace_dir.clone(),
+        root_dir,
         source_text,
         _guard: None,
     })
@@ -418,174 +461,6 @@ fn probe_exec_context(
         ws: run.workspace_dir.clone(),
         timeout: Duration::from_secs(timeout_override.unwrap_or(run.timeout_secs).max(1)),
     }
-}
-
-fn run_docker_ab_on_platform(
-    req: &DockerAbRequest,
-    platform: Option<&str>,
-) -> Result<(PlatformAbResult, AbBenchStats), BackendError> {
-    let cname = format!("evolve-probe-{}", Uuid::now_v7().simple());
-    let mut args = vec![
-        "run".to_owned(),
-        "-d".to_owned(),
-        "--init".to_owned(),
-        "--network=none".to_owned(),
-        "--name".to_owned(),
-        cname.clone(),
-    ];
-    if let Some(plat) = platform {
-        args.push("--platform".to_owned());
-        args.push(plat.to_owned());
-    }
-    args.extend([
-        "-v".to_owned(),
-        format!("{}:/evo/target:ro", req.target_root.display()),
-        "-v".to_owned(),
-        format!("{}:/evo/compare:ro", req.compare_root.display()),
-    ]);
-    let in_mount = req
-        .input_dir
-        .as_deref()
-        .or_else(|| req.input_file.as_ref().and_then(|f| f.parent()));
-    if let Some(dir) = in_mount {
-        args.push("-v".to_owned());
-        args.push(format!("{}:/input:ro", dir.display()));
-    }
-    for (k, v) in &req.env {
-        args.push("-e".to_owned());
-        args.push(format!("{k}={v}"));
-    }
-    args.push(req.image.clone());
-    args.extend(["sleep".to_owned(), "300".to_owned()]);
-
-    let start_out = Command::new("docker").args(&args).output().map_err(|e| {
-        BackendError::Internal(format!("failed launching docker probe container: {e}"))
-    })?;
-    if !start_out.status.success() {
-        return Err(BackendError::InvalidInput(format!(
-            "docker run failed for image {:?}: {}",
-            req.image,
-            compact_excerpt(&String::from_utf8_lossy(&start_out.stderr), 240)
-        )));
-    }
-    let _reaper = DockerProbeReaper(cname.clone());
-
-    let t_rel = req
-        .target
-        .strip_prefix(&req.target_root)
-        .unwrap_or(&req.target)
-        .to_string_lossy()
-        .into_owned();
-    let c_rel = req
-        .compare
-        .strip_prefix(&req.compare_root)
-        .unwrap_or(&req.compare)
-        .to_string_lossy()
-        .into_owned();
-    let input_arg = req.input_file.as_ref().and_then(|f| {
-        let name = f.file_name()?.to_str()?;
-        Some(format!("/input/{name}"))
-    });
-
-    let exec_one =
-        |script_container_path: &str, out_subdir: &str| -> Result<(f64, String), BackendError> {
-            let mut cmd = Command::new("docker");
-            cmd.args(["exec"]);
-            if req.makefun_mode {
-                cmd.args(["-e", "MAKEFUN_INPUT_DIR=/input"]);
-                cmd.args(["-e", &format!("MAKEFUN_OUTPUT_DIR=/tmp/{out_subdir}")]);
-            }
-            cmd.arg(&cname);
-            cmd.arg(&req.py_bin);
-            cmd.arg(script_container_path);
-            if !req.makefun_mode
-                && let Some(ref inp) = input_arg
-            {
-                cmd.arg(inp);
-            }
-            let started = Instant::now();
-            let out = cmd.output().map_err(|e| {
-                BackendError::Internal(format!("docker exec failed in {cname}: {e}"))
-            })?;
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            if started.elapsed() > req.timeout {
-                return Err(BackendError::InvalidInput(format!(
-                    "docker probe exceeded timeout {}s",
-                    req.timeout.as_secs()
-                )));
-            }
-            if !out.status.success() {
-                return Err(BackendError::InvalidInput(format!(
-                    "docker probe script failed (exit={:?}): {}",
-                    out.status.code(),
-                    compact_excerpt(&String::from_utf8_lossy(&out.stderr), 200)
-                )));
-            }
-            Ok((elapsed_ms, sha256_hex(&out.stdout)))
-        };
-
-    for _ in 0..req.warmup {
-        exec_one(&format!("/evo/target/{t_rel}"), "out_t")?;
-        exec_one(&format!("/evo/compare/{c_rel}"), "out_c")?;
-    }
-
-    let mut target_ms = Vec::with_capacity(req.repeats);
-    let mut compare_ms = Vec::with_capacity(req.repeats);
-    let mut parity_ok = true;
-    for r in 0..req.repeats {
-        let ((t_t, t_sha), (c_t, c_sha)) = if r.is_multiple_of(2) {
-            (
-                exec_one(&format!("/evo/target/{t_rel}"), "out_t")?,
-                exec_one(&format!("/evo/compare/{c_rel}"), "out_c")?,
-            )
-        } else {
-            let c = exec_one(&format!("/evo/compare/{c_rel}"), "out_c")?;
-            let t = exec_one(&format!("/evo/target/{t_rel}"), "out_t")?;
-            (t, c)
-        };
-        if t_sha != c_sha {
-            parity_ok = false;
-        }
-        target_ms.push(round_dp(t_t, 3));
-        compare_ms.push(round_dp(c_t, 3));
-    }
-
-    let t_mean = target_ms.iter().sum::<f64>() / req.repeats as f64;
-    let c_mean = compare_ms.iter().sum::<f64>() / req.repeats as f64;
-    let speedup = if t_mean > 0.0 { c_mean / t_mean } else { 1.0 };
-    let welch = welch_ttest(&target_ms, &compare_ms, req.alpha, false, false);
-    let mw = mann_whitney_u(&target_ms, &compare_ms, req.alpha, false, false);
-    let significant = match (&welch, &mw) {
-        (Some(w), Some(m)) if req.repeats * 2 >= 8 => w.significant && m.significant,
-        (Some(w), _) => w.significant,
-        _ => false,
-    };
-    let plat_label = platform.unwrap_or("default").to_owned();
-    let stats = AbBenchStats {
-        target_mean_ms: round_dp(t_mean, 3),
-        compare_mean_ms: round_dp(c_mean, 3),
-        target_median_ms: round_dp(median(&target_ms), 3),
-        compare_median_ms: round_dp(median(&compare_ms), 3),
-        speedup: round_dp(speedup, 4),
-        p_value: welch.map(|w| round_dp(w.p_value, 6)),
-        mann_whitney_p_value: mw.map(|m| round_dp(m.p_value, 6)),
-        significant,
-        null_entry_ms: 0.0,
-        repeats: req.repeats,
-        target_samples_ms: target_ms,
-        compare_samples_ms: compare_ms,
-        output_parity_ok: Some(parity_ok),
-    };
-    let summary = PlatformAbResult {
-        platform: plat_label,
-        target_mean_ms: stats.target_mean_ms,
-        compare_mean_ms: stats.compare_mean_ms,
-        speedup: stats.speedup,
-        output_parity_ok: parity_ok,
-        repeats: req.repeats,
-        notes: vec!["interleaved A-B-B-A same-container wall timing".to_owned()],
-    };
-    Ok((summary, stats))
 }
 
 fn validate_tpe_space(items: Vec<TpeParamInput>) -> Result<TpeSpace, BackendError> {
@@ -772,8 +647,80 @@ impl EngineMcpBackend {
         } else {
             None
         };
-        let exec = probe_exec_context(run, params.timeout_secs, &extra_env, &extra_writable);
         let repeats = params.repeats.unwrap_or(3).clamp(1, 20);
+        let docker_img = params.docker_image.clone().or_else(|| {
+            (run.sandbox_mode == SandboxMode::Docker)
+                .then(|| run.base_config.evaluator.docker_image.clone())
+                .flatten()
+        });
+        if let Some(image) = docker_img {
+            let mut env_vec: Vec<(String, String)> = run
+                .base_config
+                .evaluator
+                .docker_env
+                .clone()
+                .into_iter()
+                .collect();
+            for (k, v) in params.env {
+                env_vec.push((k, v));
+            }
+            let dreq = DockerDecomposeRequest {
+                image,
+                platform: params
+                    .platforms
+                    .into_iter()
+                    .next()
+                    .or_else(|| run.base_config.evaluator.docker_platform.clone()),
+                script: target.script_path.clone(),
+                script_root: target.root_dir.clone(),
+                input_file,
+                input_dir,
+                makefun_mode: use_makefun,
+                env: env_vec,
+                py_bin: run.python_bin.clone(),
+                repeats,
+                timeout: Duration::from_secs(
+                    params.timeout_secs.unwrap_or(run.timeout_secs).max(1),
+                ),
+            };
+            let dto = tokio::task::spawn_blocking(move || run_docker_decompose(&dreq))
+                .await
+                .map_err(|e| {
+                    BackendError::Internal(format!("docker decompose join error: {e}"))
+                })??;
+            let mut probe_notes =
+                vec!["executed 4-phase decompose inside Docker container".to_owned()];
+            let persisted = if params.persist_breakdown.unwrap_or(false) {
+                if dto.valid {
+                    let breakdown = BTreeMap::from([
+                        ("imports".to_owned(), dto.imports_delta_ms),
+                        ("compile".to_owned(), dto.compile_delta_ms),
+                        ("solve".to_owned(), dto.solve_net_ms),
+                    ]);
+                    run.handle
+                        .record_phase_breakdown(breakdown, Some(dto.compile_load_ms))
+                        .await?;
+                    true
+                } else {
+                    probe_notes.push("docker decompose failed; refused to persist".to_owned());
+                    false
+                }
+            } else {
+                false
+            };
+            return Ok(ProbeOutput {
+                run_id: params.run_id,
+                mode: ProbeModeArg::Decompose,
+                archive_modified: false,
+                decompose: Some(dto),
+                breakdown_persisted: Some(persisted),
+                ab_bench: None,
+                platform_results: Vec::new(),
+                paradigm_attempt_id: None,
+                notes: probe_notes,
+            });
+        }
+        let exec = probe_exec_context(run, params.timeout_secs, &extra_env, &extra_writable);
         let script_path = target.script_path.clone();
         let cwd_path = target.root_dir.clone();
         let rep = tokio::task::spawn_blocking(move || {
@@ -795,18 +742,39 @@ impl EngineMcpBackend {
             probe_notes
                 .push("executed with isolated MAKEFUN_INPUT_DIR/MAKEFUN_OUTPUT_DIR".to_owned());
         }
+        let script_expects_input = fs::read_to_string(&target.script_path)
+            .map(|src| {
+                src.contains("if __name__")
+                    || src.contains("sys.stdin")
+                    || src.contains("sys.argv")
+                    || src.contains("MAKEFUN_INPUT_DIR")
+                    || src.contains("def solve")
+            })
+            .unwrap_or(false);
+        let empty_input_anomaly = params.input_path.is_none()
+            && params.input_dir.is_none()
+            && script_expects_input
+            && (rep.full_solve_ms <= rep.compile_load_ms * 1.05 || rep.solve_net_ms <= 0.05);
+        if empty_input_anomaly {
+            probe_notes.push(
+                "empty-input anomaly: full_solve_ms <= compile_load_ms without input_path/input_dir; compile_tax_pct reflects zero-workload startup and was not persisted"
+                    .to_owned(),
+            );
+        }
         let persisted = if params.persist_breakdown.unwrap_or(false) {
-            if rep.valid {
+            if rep.valid && !empty_input_anomaly {
                 let breakdown = rep.mutually_exclusive_phases();
                 run.handle
                     .record_phase_breakdown(breakdown, Some(rep.compile_load_ms))
                     .await?;
                 true
-            } else {
+            } else if !rep.valid {
                 probe_notes.push(
                     "decompose subprocess exited non-zero; refused to persist invalid breakdown"
                         .to_owned(),
                 );
+                false
+            } else {
                 false
             }
         } else {
@@ -903,6 +871,7 @@ impl EngineMcpBackend {
                 py_bin: run.python_bin.clone(),
                 warmup,
                 repeats,
+                null_repeats,
                 alpha,
                 timeout: Duration::from_secs(
                     params.timeout_secs.unwrap_or(run.timeout_secs).max(1),
@@ -1140,16 +1109,137 @@ impl EngineMcpBackend {
     ) -> Result<TpeSuggestOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
-        let src = params
-            .source_path
-            .as_deref()
-            .map(|rel| {
-                let safe = sanitize_relative_path(rel).map_err(BackendError::InvalidInput)?;
-                fs::read_to_string(run.workspace_dir.join(safe)).map_err(|e| {
-                    BackendError::InvalidInput(format!("failed to read source_path: {e}"))
+        let src = if let Some(ref cid_raw) = params.candidate_id {
+            let cid = Self::parse_cid(cid_raw)?;
+            let prog = run.handle.inspect_program(cid).await?.ok_or_else(|| {
+                BackendError::NotFound(format!("candidate {cid_raw} not found for tpe_suggest"))
+            })?;
+            if !prog.candidate_files.is_empty() {
+                let mut combined = String::new();
+                for content in prog.candidate_files.values() {
+                    combined.push_str(content);
+                    combined.push('\n');
+                }
+                Some(combined)
+            } else {
+                Some(prog.code)
+            }
+        } else if let Some(bidx) = params.branch_index {
+            let grid = run.handle.branch_grid_state().await;
+            let slot = grid.get(bidx).cloned().ok_or_else(|| {
+                BackendError::InvalidInput(format!("branch_index {bidx} out of range"))
+            })?;
+            let wt = slot.worktree_path.clone().ok_or_else(|| {
+                BackendError::InvalidInput(format!(
+                    "branch_index {bidx} has no materialized worktree"
+                ))
+            })?;
+            if let Some(ref rel) = params.source_path {
+                let p = PathBuf::from(rel);
+                let target = if p.is_absolute() {
+                    p
+                } else {
+                    wt.join(sanitize_relative_path(rel).map_err(BackendError::InvalidInput)?)
+                };
+                Some(fs::read_to_string(&target).map_err(|e| {
+                    BackendError::InvalidInput(format!(
+                        "failed to read branch source_path {}: {e}",
+                        target.display()
+                    ))
+                })?)
+            } else {
+                // Scope scanning strictly to active candidate files in the branch worktree
+                // (never sibling baselines, evaluators, or test harnesses).
+                let mut target_rels: Vec<PathBuf> = Vec::new();
+                if !run.base_config.candidate_paths.is_empty() {
+                    for cp in &run.base_config.candidate_paths {
+                        let rel = cp.strip_prefix(&run.workspace_dir).unwrap_or(cp.as_path());
+                        target_rels.push(rel.to_path_buf());
+                    }
+                } else if let Some(ref init_p) = run.base_config.initial_program {
+                    let rel = init_p
+                        .strip_prefix(&run.workspace_dir)
+                        .unwrap_or(init_p.as_path());
+                    target_rels.push(rel.to_path_buf());
+                } else if let Some(head_id) = slot.head_candidate_id
+                    && let Ok(Some(head)) = run.handle.inspect_program(head_id).await
+                {
+                    if !head.candidate_files.is_empty() {
+                        target_rels.extend(head.candidate_files.keys().map(PathBuf::from));
+                    } else if let Some(ep) = head.entrypoint_path {
+                        target_rels.push(PathBuf::from(ep));
+                    }
+                }
+
+                let mut found = String::new();
+                for rel in &target_rels {
+                    let candidate_file = wt.join(rel);
+                    if candidate_file.is_file()
+                        && let Ok(text) = fs::read_to_string(&candidate_file)
+                    {
+                        found.push_str(&text);
+                        found.push('\n');
+                    }
+                }
+                if found.is_empty()
+                    && let Ok(entries) = fs::read_dir(&wt)
+                {
+                    let mut fallback_paths: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            if !p.is_file() {
+                                return false;
+                            }
+                            let is_code =
+                                matches!(p.extension().and_then(|e| e.to_str()), Some("py" | "rs"));
+                            let name = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let ignored = name.starts_with("seed_baseline")
+                                || name.starts_with("evaluator")
+                                || name.starts_with("verify_")
+                                || name.starts_with("gen_")
+                                || name.starts_with("test_");
+                            is_code && !ignored
+                        })
+                        .collect();
+                    fallback_paths.sort();
+                    for p in fallback_paths {
+                        if let Ok(text) = fs::read_to_string(&p)
+                            && text.contains("EVOLVE-PARAM(")
+                        {
+                            found.push_str(&text);
+                            found.push('\n');
+                        }
+                    }
+                }
+                (!found.is_empty()).then_some(found)
+            }
+        } else {
+            params
+                .source_path
+                .as_deref()
+                .map(|raw| {
+                    let p = PathBuf::from(raw);
+                    let target = if p.is_absolute() {
+                        p
+                    } else {
+                        let safe =
+                            sanitize_relative_path(raw).map_err(BackendError::InvalidInput)?;
+                        run.workspace_dir.join(safe)
+                    };
+                    fs::read_to_string(&target).map_err(|e| {
+                        BackendError::InvalidInput(format!(
+                            "failed to read source_path {}: {e}",
+                            target.display()
+                        ))
+                    })
                 })
-            })
-            .transpose()?;
+                .transpose()?
+        };
         let space = params.params.map(validate_tpe_space).transpose()?;
         let algo = match params
             .algorithm

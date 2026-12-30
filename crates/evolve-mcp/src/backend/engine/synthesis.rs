@@ -44,7 +44,7 @@ struct StagedCommand {
 }
 
 const MAKEFUN_STDIN_WRAPPER: &str = r#"
-import os, runpy, sys, tempfile
+import os, subprocess, sys, tempfile
 script = sys.argv[1]
 data = sys.stdin.buffer.read()
 with tempfile.TemporaryDirectory() as td:
@@ -52,13 +52,15 @@ with tempfile.TemporaryDirectory() as td:
     out_d = os.path.join(td, "out")
     os.makedirs(in_d, exist_ok=True)
     os.makedirs(out_d, exist_ok=True)
-    with open(os.path.join(in_d, "input.txt"), "wb") as f:
+    with open(os.path.join(in_d, "case_0.in"), "wb") as f:
         f.write(data)
-    os.environ["MAKEFUN_INPUT_DIR"] = in_d
-    os.environ["MAKEFUN_OUTPUT_DIR"] = out_d
-    sys.argv = [script]
-    runpy.run_path(script, run_name="__main__")
-    outs = sorted(os.listdir(out_d))
+    env = os.environ.copy()
+    env["MAKEFUN_INPUT_DIR"] = in_d
+    env["MAKEFUN_OUTPUT_DIR"] = out_d
+    proc = subprocess.run([sys.executable, script], env=env, cwd=os.path.dirname(os.path.abspath(script)) or None)
+    if proc.returncode != 0:
+        sys.exit(proc.returncode)
+    outs = sorted(f for f in os.listdir(out_d) if os.path.isfile(os.path.join(out_d, f)))
     if outs:
         with open(os.path.join(out_d, outs[0]), "rb") as f:
             sys.stdout.buffer.write(f.read())
@@ -142,8 +144,57 @@ fn build_python_command(
     target
 }
 
-fn find_default_py(dir: &Path) -> Result<PathBuf, BackendError> {
-    for name in ["solve.py", "solution.py", "main.py", "program.py"] {
+fn is_auxiliary_py_script(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "build_datasets",
+        "evaluator",
+        "eval_",
+        "verify_",
+        "gen_",
+        "test_",
+        "seed_baseline",
+        "bench",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn find_default_py(run: &ManagedRun, dir: &Path) -> Result<PathBuf, BackendError> {
+    for raw in &run.base_config.candidate_paths {
+        let p = Path::new(raw);
+        let rel = p
+            .strip_prefix(&run.workspace_dir)
+            .unwrap_or(p)
+            .to_string_lossy();
+        let trimmed = rel.trim_start_matches("./");
+        if !trimmed.is_empty() {
+            let candidate = dir.join(trimmed);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(ref init_prog) = run.base_config.initial_program {
+        let rel = init_prog
+            .strip_prefix(&run.workspace_dir)
+            .ok()
+            .or_else(|| init_prog.file_name().map(Path::new));
+        if let Some(r) = rel {
+            let candidate = dir.join(r);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    for name in [
+        "solver.py",
+        "solve.py",
+        "solution.py",
+        "main.py",
+        "program.py",
+        "entry/main.py",
+    ] {
         let p = dir.join(name);
         if p.is_file() {
             return Ok(p);
@@ -156,9 +207,18 @@ fn find_default_py(dir: &Path) -> Result<PathBuf, BackendError> {
         .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py"))
         .collect();
     found.sort();
-    found.into_iter().next().ok_or_else(|| {
-        BackendError::InvalidInput(format!("no Python script found in {}", dir.display()))
-    })
+    found
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|name| !is_auxiliary_py_script(name))
+        })
+        .cloned()
+        .or_else(|| found.into_iter().next())
+        .ok_or_else(|| {
+            BackendError::InvalidInput(format!("no Python script found in {}", dir.display()))
+        })
 }
 
 struct CegisCommandRequest<'a> {
@@ -202,7 +262,7 @@ async fn resolve_cegis_command(
             .ok_or_else(|| BackendError::InvalidInput(format!("branch {bidx} has no worktree")))?;
         let script = match target_path {
             Some(rel) => wt.join(sanitize_relative_path(rel).map_err(BackendError::InvalidInput)?),
-            None => find_default_py(&wt)?,
+            None => find_default_py(run, &wt)?,
         };
         if !script.is_file() {
             return Err(BackendError::InvalidInput(format!(
@@ -221,8 +281,22 @@ async fn resolve_cegis_command(
             "CEGIS {label} requires {label}_candidate_id, branch_index, or {label}_path"
         ))
     })?;
-    let rel = sanitize_relative_path(raw).map_err(BackendError::InvalidInput)?;
-    let script = run.workspace_dir.join(&rel);
+    if raw.contains('\0') {
+        return Err(BackendError::InvalidInput(format!(
+            "NUL byte rejected in {label}_path"
+        )));
+    }
+    let p = PathBuf::from(raw);
+    let (script, script_cwd) = if p.is_absolute() {
+        let cwd = p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| run.workspace_dir.clone());
+        (p, cwd)
+    } else {
+        let rel = sanitize_relative_path(raw).map_err(BackendError::InvalidInput)?;
+        (run.workspace_dir.join(&rel), run.workspace_dir.clone())
+    };
     if !script.is_file() {
         return Err(BackendError::InvalidInput(format!(
             "{label}_path not found: {}",
@@ -234,7 +308,7 @@ async fn resolve_cegis_command(
         target: build_python_command(
             py_bin,
             &script,
-            &run.workspace_dir,
+            &script_cwd,
             &source,
             makefun_mode,
             extra_env,
@@ -282,7 +356,18 @@ impl EngineMcpBackend {
     ) -> Result<PortfolioDispatchOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
-        let mut portfolio = run.handle.portfolio_snapshot().await;
+        let mut portfolio = if params.include_archive_members {
+            run.handle.portfolio_snapshot().await
+        } else {
+            evolve_core::portfolio::HydraPortfolio::with_config(
+                evolve_core::portfolio::HydraConfig {
+                    max_size: evolve_core::portfolio::MAX_PORTFOLIO_SIZE,
+                    min_vbs_gain_ratio: 0.0,
+                    min_instances: 1,
+                    baseline_costs_ms: std::collections::BTreeMap::new(),
+                },
+            )
+        };
         let mut instance_features = params.instance_features.clone();
 
         if params.include_archive_members {
@@ -312,6 +397,8 @@ impl EngineMcpBackend {
             }
         }
 
+        let mut resolved_members: Vec<(String, String, std::collections::BTreeMap<String, f64>)> =
+            Vec::new();
         for m in params.members {
             let costs = if !m.per_instance_cost_ms.is_empty() {
                 m.per_instance_cost_ms
@@ -321,8 +408,39 @@ impl EngineMcpBackend {
                 continue;
             };
             let label = m.label.unwrap_or_else(|| m.candidate_id.clone());
-            let member = PortfolioMember::new(m.candidate_id, label, costs);
-            let _outcome = portfolio.try_admit(member);
+            resolved_members.push((m.candidate_id, label, costs));
+        }
+
+        // Seed an order-invariant worst-case reference envelope for isolated multi-member calls
+        // so the first admitted specialist receives its true symmetric Shapley attribution.
+        if portfolio.baseline_costs_ms().is_empty() && resolved_members.len() >= 2 {
+            let mut baseline_env: std::collections::BTreeMap<String, f64> =
+                std::collections::BTreeMap::new();
+            for (_, _, costs) in &resolved_members {
+                for (inst, &cost) in costs {
+                    if cost.is_finite() && cost > 0.0 {
+                        baseline_env
+                            .entry(inst.clone())
+                            .and_modify(|prev| *prev = prev.max(cost))
+                            .or_insert(cost);
+                    }
+                }
+            }
+            if !baseline_env.is_empty() {
+                portfolio = evolve_core::portfolio::HydraPortfolio::with_config(
+                    evolve_core::portfolio::HydraConfig {
+                        max_size: evolve_core::portfolio::MAX_PORTFOLIO_SIZE,
+                        min_vbs_gain_ratio: 0.0,
+                        min_instances: 1,
+                        baseline_costs_ms: baseline_env,
+                    },
+                );
+            }
+        }
+
+        for (candidate_id, label, costs) in resolved_members {
+            let member = PortfolioMember::new(candidate_id, label, costs);
+            let _outcome = portfolio.admit_explicit(member);
         }
 
         if portfolio.is_empty() {
@@ -358,9 +476,15 @@ impl EngineMcpBackend {
                 instance_count: c.instance_count,
             });
 
+        let auto_lambda =
+            if eval.single_best_total_cost_ms.is_finite() && eval.single_best_total_cost_ms > 0.0 {
+                (eval.single_best_total_cost_ms * 0.005).clamp(1e-4, 1.0)
+            } else {
+                1.0
+            };
         let synth = DispatcherSynthesizer::new(DispatcherConfig {
             max_depth: params.max_depth.unwrap_or(3),
-            lambda_leaf: params.lambda_leaf.unwrap_or(1.0),
+            lambda_leaf: params.lambda_leaf.unwrap_or(auto_lambda),
             feature_cost_ms: params.feature_cost_ms,
             min_leaf_support_override: params.min_leaf_support,
         });
@@ -399,9 +523,15 @@ impl EngineMcpBackend {
             None
         };
 
-        run.handle
-            .persist_portfolio_state(portfolio.clone())
-            .await?;
+        let persisted =
+            if params.include_archive_members || run.handle.portfolio_snapshot().await.is_empty() {
+                run.handle
+                    .persist_portfolio_state(portfolio.clone())
+                    .await?;
+                true
+            } else {
+                false
+            };
 
         Ok(PortfolioDispatchOutput {
             run_id: params.run_id,
@@ -426,7 +556,7 @@ impl EngineMcpBackend {
             target_lang: params.target_lang,
             emitted_path,
             emitted_code: dispatched.emitted_code,
-            persisted: true,
+            persisted,
         })
     }
 
@@ -531,7 +661,26 @@ impl EngineMcpBackend {
                 )));
             }
             if !gen_out.stdout.is_empty() {
-                test_inputs.push(gen_out.stdout);
+                let raw_text = String::from_utf8_lossy(&gen_out.stdout);
+                let trimmed = raw_text.trim();
+                if trimmed.starts_with('[')
+                    && let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
+                    && !arr.is_empty()
+                {
+                    for item in arr {
+                        if !item.is_empty() {
+                            test_inputs.push(item.into_bytes());
+                        }
+                    }
+                } else if raw_text.contains("\n---CEGIS-CASE---\n") {
+                    for chunk in raw_text.split("\n---CEGIS-CASE---\n") {
+                        if !chunk.trim().is_empty() {
+                            test_inputs.push(chunk.as_bytes().to_vec());
+                        }
+                    }
+                } else {
+                    test_inputs.push(gen_out.stdout);
+                }
             }
         }
         if test_inputs.is_empty() {
@@ -640,7 +789,7 @@ impl EngineMcpBackend {
             .collect();
         let bundle = run
             .handle
-            .extract_primitives_and_morphisms(extra, params.problem_keywords)
+            .extract_primitives_and_morphisms(extra, params.problem_keywords, params.max_body_size)
             .await?;
         let max_prims = params.max_primitives.clamp(1, 64);
         let max_bps = params.max_blueprints.clamp(1, 8);
@@ -681,6 +830,16 @@ impl EngineMcpBackend {
             })
             .collect();
         let persisted = bundle.total_primitives > 0;
+        let diagnostics = Some(PrimitiveExtractionStatsDto {
+            helpers_seen: bundle.diagnostics.helpers_seen,
+            helpers_kept: bundle.diagnostics.helpers_kept,
+            rejected_impure: bundle.diagnostics.rejected_impure,
+            rejected_too_long: bundle.diagnostics.rejected_too_long,
+            rejected_parse: bundle.diagnostics.rejected_parse,
+            rejected_size_bounds: bundle.diagnostics.rejected_size_bounds,
+            verified_count: bundle.diagnostics.verified_count,
+            verification_rejected: bundle.diagnostics.verification_rejected,
+        });
         Ok(ExtractPrimitivesOutput {
             run_id: params.run_id,
             evaluator_digest,
@@ -689,6 +848,7 @@ impl EngineMcpBackend {
             total_primitives: bundle.total_primitives,
             candidates_scanned: bundle.candidates_scanned,
             sibling_tabu: bundle.sibling_tabu,
+            diagnostics,
             persisted,
         })
     }
@@ -732,6 +892,7 @@ impl EngineMcpBackend {
             input_sexpr: report.input_sexpr,
             optimized_sexpr: report.optimized_sexpr,
             python_code: report.python_code,
+            python_cse_code: report.python_cse_code,
             rust_code: report.rust_code,
             input_cost: round_dp(report.input_cost, 3),
             optimized_cost: round_dp(report.optimized_cost, 3),

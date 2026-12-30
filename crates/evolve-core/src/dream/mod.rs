@@ -187,7 +187,8 @@ impl DreamEngine {
         Ok(())
     }
 
-    /// Archives a [`TraceWorld`] built from `programs` into the run's trace pool and advances `cycle`.
+    /// Archives a [`TraceWorld`] built from `programs` into the run's trace pool and advances `cycle`,
+    /// skipping duplicate snapshots when the run's evaluated trace content is unchanged.
     pub fn archive_cycle_trace(
         &mut self,
         run_id: &str,
@@ -195,14 +196,28 @@ impl DreamEngine {
         programs: &[Program],
         mirror_shared: bool,
     ) -> Result<(TraceWorld, PathBuf)> {
-        self.cycle = self.cycle.saturating_add(1);
+        let candidate_cycle = self.cycle.saturating_add(1);
         let trace = TraceWorld::from_programs(
             run_id,
-            self.cycle,
+            candidate_cycle,
             self.catalog.task(),
             baseline_score,
             programs,
         );
+        let fp = trace.content_fingerprint();
+        if let Some(existing) = self
+            .trace_pool
+            .load_all(false)
+            .into_iter()
+            .find(|t| t.content_fingerprint() == fp)
+        {
+            let existing_path = self
+                .trace_pool
+                .run_pool_dir()
+                .join(format!("cycle_{:04}.json", existing.cycle));
+            return Ok((existing, existing_path));
+        }
+        self.cycle = candidate_cycle;
         let path = self.trace_pool.archive_trace(&trace, mirror_shared)?;
         Ok((trace, path))
     }
@@ -218,9 +233,10 @@ impl DreamEngine {
         let mut traces = self.trace_pool.load_all(include_shared_pool);
         if let Some(cur) = current_trace
             && cur.evaluated_count() >= 2
-            && !traces
-                .iter()
-                .any(|t| t.run_id == cur.run_id && t.cycle == cur.cycle)
+            && !traces.iter().any(|t| {
+                t.content_fingerprint() == cur.content_fingerprint()
+                    || (t.run_id == cur.run_id && t.cycle == cur.cycle)
+            })
         {
             traces.push(cur);
         }

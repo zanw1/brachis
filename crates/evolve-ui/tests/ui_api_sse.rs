@@ -544,12 +544,15 @@ async fn embedded_modular_assets_served_with_mime_types_and_strict_csp_headers()
     let charts_pos = html
         .find(r#"src="/assets/charts.js""#)
         .expect("index.html must load /assets/charts.js");
+    let arch_pos = html
+        .find(r#"src="/assets/arch_views.js""#)
+        .expect("index.html must load /assets/arch_views.js");
     let app_pos = html
         .find(r#"src="/assets/app.js""#)
         .expect("index.html must load /assets/app.js");
     assert!(
-        css_pos < i18n_pos && i18n_pos < charts_pos && charts_pos < app_pos,
-        "modular assets must load in deterministic order: styles.css -> i18n.js -> charts.js -> app.js"
+        css_pos < i18n_pos && i18n_pos < charts_pos && charts_pos < arch_pos && arch_pos < app_pos,
+        "modular assets must load in deterministic order: styles.css -> i18n.js -> charts.js -> arch_views.js -> app.js"
     );
 
     let expected_assets = [
@@ -559,6 +562,11 @@ async fn embedded_modular_assets_served_with_mime_types_and_strict_csp_headers()
             "charts.js",
             "text/javascript; charset=utf-8",
             "EvolveUiCharts",
+        ),
+        (
+            "arch_views.js",
+            "text/javascript; charset=utf-8",
+            "EvolveUiArch",
         ),
         ("app.js", "text/javascript; charset=utf-8", "loadRuns"),
     ];
@@ -600,4 +608,167 @@ async fn embedded_modular_assets_served_with_mime_types_and_strict_csp_headers()
         .await
         .expect("GET traversal asset");
     assert_eq!(traversal.status(), 400);
+}
+
+#[tokio::test]
+async fn architecture_endpoint_exposes_adaptive_regime_roles_branches_and_synthesis() {
+    let tmp = TestDir::new("evolve-ui-arch");
+    let db_path = tmp.path().join("runs").join("run-arch").join("evolve.db");
+    let seeded = seed_wal_db(&db_path, tmp.path(), "run-arch");
+    let store = SqliteStore::open(&db_path).expect("reopen wal db");
+    let run_id = RunId::from_slug(&seeded.run_id);
+
+    // Enrich candidate metadata/metrics to test ProgramDetailDto additions.
+    let mut best = store
+        .get_candidate(seeded.merge_id, None)
+        .expect("get merge")
+        .expect("merge exists");
+    best.metrics.insert("ast_tokens".to_owned(), 128.0);
+    best.metadata.insert(
+        "promotion_reason".to_owned(),
+        json!("paired ABBA t-test significant (p=0.008)"),
+    );
+    if let Some(rep) = best.eval_report.as_mut() {
+        rep.measurements
+            .per_instance_cost_ms
+            .insert("sparse_tree".to_owned(), 4.2);
+        rep.measurements
+            .per_instance_cost_ms
+            .insert("dense_clique".to_owned(), 9.7);
+    }
+    store.upsert_candidate(&best, None).expect("upsert best");
+
+    // Seed adaptive_arch + synthesis tables.
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "adaptive_arch",
+            &json!({
+                "enabled": true,
+                "active_regime": "heterogeneous_portfolio",
+                "calibrated": true,
+                "last_switch_iter": 4,
+                "last_urgent_migration_iter": 4,
+                "transitions": [{
+                    "iteration": 4,
+                    "from_regime": "combinatorial_search",
+                    "to_regime": "heterogeneous_portfolio",
+                    "reason": "VBS gap 38% across 16 instances",
+                    "trigger_signals": { "vbs_gap_ratio": 0.38 }
+                }],
+                "saturation": {
+                    "valid_evals_since_champion": 2,
+                    "pregate_rejected_streak": 0,
+                    "effective_eval_ratio": 0.85,
+                    "recent_best_rel_gain": 0.14,
+                    "advice": "continue",
+                    "reason": "healthy progress"
+                },
+                "last_pes_summary": {
+                    "iteration": 5,
+                    "outcome_nature": "champion_promoted",
+                    "causal_factor": "degree-order pruning cut dense branch factor",
+                    "sibling_rank": 1,
+                    "lineage_weight": 1.35,
+                    "recommended_next_action": "fuse tree DP specialist into island 2"
+                }
+            }),
+        )
+        .expect("upsert adaptive_arch");
+
+    store
+        .save_portfolio_specialist(
+            &run_id,
+            "cand_sparse",
+            &json!({
+                "candidate_id": "cand_sparse",
+                "label": "tree_dp_specialist",
+                "per_instance_cost_ms": { "sparse_tree": 2.0, "dense_clique": 40.0 }
+            }),
+        )
+        .expect("save specialist 1");
+    store
+        .save_portfolio_specialist(
+            &run_id,
+            "cand_dense",
+            &json!({
+                "candidate_id": "cand_dense",
+                "label": "clique_bnb_specialist",
+                "per_instance_cost_ms": { "sparse_tree": 22.0, "dense_clique": 5.0 }
+            }),
+        )
+        .expect("save specialist 2");
+    store
+        .save_verified_primitive(
+            &run_id,
+            "prim_deg",
+            &json!({
+                "id": "prim_deg",
+                "name": "order_by_weight_deg",
+                "language": "python",
+                "arity": 2,
+                "param_types": ["any", "any"],
+                "return_type": "any",
+                "body_sexpr": "(sort v0)",
+                "body_size": 6,
+                "occurrence_count": 3,
+                "source_candidate_ids": ["c1", "c2"],
+                "mdl_utility": 12,
+                "verified": true,
+                "verification_note": "python ast.parse OK",
+                "raw_source_snippet": "def order_by_weight_deg(w, deg): return sorted(range(len(w)), key=lambda i: -w[i]/(deg[i]+1))"
+            }),
+        )
+        .expect("save verified primitive");
+    store
+        .save_counterexample(
+            &run_id,
+            "ce-1",
+            &json!({ "hash": "abc", "verdict": "wrong_output" }),
+        )
+        .expect("save counterexample");
+
+    let base = spawn_server(router(UiState::from_state_dir(tmp.path()))).await;
+    let client = reqwest::Client::new();
+
+    let arch: Value = client
+        .get(format!("{base}/api/runs/{}/architecture", seeded.run_id))
+        .send()
+        .await
+        .expect("GET architecture")
+        .json()
+        .await
+        .expect("parse architecture");
+    assert_eq!(arch["active_regime"], "heterogeneous_portfolio");
+    assert_eq!(arch["regime_transitions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        arch["last_pes_summary"]["outcome_nature"],
+        "champion_promoted"
+    );
+    assert_eq!(arch["island_roles"].as_array().unwrap().len(), 2);
+    assert_eq!(arch["portfolio"]["member_count"], 2);
+    assert!(arch["portfolio"]["vbs_gap_pct"].as_f64().unwrap() > 50.0);
+    assert_eq!(arch["counterexample_count"], 1);
+    assert_eq!(arch["verified_primitives_passed"], 1);
+    assert_eq!(arch["verified_primitives_total"], 1);
+
+    let prog: Value = client
+        .get(format!(
+            "{base}/api/runs/{}/programs/{}",
+            seeded.run_id, seeded.merge_id
+        ))
+        .send()
+        .await
+        .expect("GET program")
+        .json()
+        .await
+        .expect("parse program");
+    assert_eq!(prog["ast_tokens"], 128.0);
+    assert!(
+        prog["promotion_reason"]
+            .as_str()
+            .unwrap()
+            .contains("paired ABBA")
+    );
+    assert_eq!(prog["per_instance_cost_ms"]["sparse_tree"], 4.2);
 }

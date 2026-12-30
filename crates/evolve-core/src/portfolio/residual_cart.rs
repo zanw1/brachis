@@ -299,7 +299,7 @@ fn build_cluster(
     let predicate = if clauses.is_empty() {
         "ALL".to_owned()
     } else {
-        clauses.join(" AND ")
+        simplify_predicate_clauses(clauses)
     };
 
     ResidualCluster {
@@ -309,6 +309,54 @@ fn build_cluster(
         mean_cost_ms,
         instance_count: indices.len(),
         slowest_instances: slowest,
+    }
+}
+
+fn simplify_predicate_clauses(clauses: &[String]) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut bounds: BTreeMap<String, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    let mut passthrough: Vec<String> = Vec::new();
+
+    for clause in clauses {
+        if let Some((feat, val_str)) = clause.split_once(" <= ")
+            && let Ok(val) = val_str.trim().parse::<f64>()
+        {
+            let key = feat.trim().to_owned();
+            if !bounds.contains_key(&key) {
+                order.push(key.clone());
+            }
+            let entry = bounds.entry(key).or_insert((None, None));
+            entry.1 = Some(entry.1.map_or(val, |prev| prev.min(val)));
+        } else if let Some((feat, val_str)) = clause.split_once(" > ")
+            && let Ok(val) = val_str.trim().parse::<f64>()
+        {
+            let key = feat.trim().to_owned();
+            if !bounds.contains_key(&key) {
+                order.push(key.clone());
+            }
+            let entry = bounds.entry(key).or_insert((None, None));
+            entry.0 = Some(entry.0.map_or(val, |prev| prev.max(val)));
+        } else {
+            passthrough.push(clause.clone());
+        }
+    }
+
+    let mut simplified = Vec::new();
+    for feat in order {
+        if let Some((lower, upper)) = bounds.get(&feat) {
+            if let Some(lo) = lower {
+                simplified.push(format!("{feat} > {lo:.4}"));
+            }
+            if let Some(hi) = upper {
+                simplified.push(format!("{feat} <= {hi:.4}"));
+            }
+        }
+    }
+    simplified.extend(passthrough);
+    if simplified.is_empty() {
+        "ALL".to_owned()
+    } else {
+        simplified.join(" AND ")
     }
 }
 

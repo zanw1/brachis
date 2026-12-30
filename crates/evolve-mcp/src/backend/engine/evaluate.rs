@@ -4,17 +4,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::Duration;
 
 use chrono::Utc;
 use evolve_core::archive::compute_code_size_metrics;
-use evolve_core::config::{EvolutionConfig, SandboxMode};
-use evolve_core::eval::{DockerEvalConfig, DockerEvaluator, PythonBridgeEvaluator, SandboxProfile};
 use evolve_core::governor::{CommitResult, EngineHandle};
 use evolve_core::model::*;
 use evolve_core::selection::compute_amdahl_attribution;
 use evolve_core::storage::sqlite::CandidateQuery;
-use evolve_core::traits::EvalPipeline;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -34,117 +30,6 @@ struct EvalParadigmContext<'a> {
     res: &'a CommitResult,
     prev_best: Option<f64>,
     branch_incubating: bool,
-}
-
-/// Builds a per-invocation Python/Docker evaluator wired to a cooperative cancellation flag.
-fn build_cancellable_evaluator(
-    config: &EvolutionConfig,
-    cancel_flag: Option<Arc<AtomicBool>>,
-) -> Option<Arc<dyn EvalPipeline>> {
-    let eval_file = config.evaluator_file.as_ref()?;
-    if eval_file.extension().and_then(|e| e.to_str()) != Some("py")
-        || config.evaluator.command.is_some()
-    {
-        return None;
-    }
-    let mut writable_dirs = vec![config.workspace_dir.clone()];
-    writable_dirs.extend(config.evaluator.sandbox_writable_dirs.iter().cloned());
-    let local_sandbox = SandboxProfile::restricted(writable_dirs)
-        .with_unix_sockets(config.evaluator.allow_unix_sockets.iter().cloned());
-    let suffix = config
-        .file_suffix
-        .as_deref()
-        .map(|ext| {
-            if ext.starts_with('.') {
-                ext.to_owned()
-            } else {
-                format!(".{ext}")
-            }
-        })
-        .or_else(|| {
-            config
-                .initial_program
-                .as_ref()
-                .and_then(|p| p.extension())
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{e}"))
-        })
-        .unwrap_or_else(|| ".py".to_owned());
-
-    match config.evaluator.sandbox_mode {
-        SandboxMode::Docker => {
-            let image = config
-                .evaluator
-                .docker_image
-                .clone()
-                .unwrap_or_else(|| "python:3.12-slim".to_owned());
-            let mut dcfg = DockerEvalConfig::new(
-                image,
-                vec!["python3".into(), eval_file.to_string_lossy().into_owned()],
-            );
-            dcfg.timeout = Duration::from_secs(config.evaluator.timeout_secs);
-            dcfg.max_parallel = config.evaluator.parallel_evaluations.max(1);
-            if let Some(mb) = config.evaluator.memory_limit_mb {
-                dcfg.memory_mb = mb;
-            }
-            dcfg.platform = config.evaluator.docker_platform.clone();
-            dcfg.extra_mounts = config.evaluator.docker_extra_mounts.clone();
-            dcfg.env_vars = config.evaluator.docker_env.clone();
-            dcfg.pids_limit = config
-                .evaluator
-                .max_processes
-                .or(config.evaluator.docker_pids_limit);
-            dcfg.read_only_root = config.evaluator.docker_read_only;
-            dcfg.python_bridge = true;
-            dcfg.evaluator_file = Some(eval_file.clone());
-            dcfg.cascade = config.evaluator.cascade_evaluation;
-            dcfg.cascade_thresholds = config.evaluator.cascade_thresholds.clone();
-            dcfg.feature_dimensions = config.database.feature_dimensions.clone();
-            dcfg.evaluator_args = config.evaluator.evaluator_args.clone();
-            dcfg.enable_artifacts = config.evaluator.enable_artifacts;
-            dcfg.program_suffix = suffix;
-            dcfg.cancel_flag = cancel_flag;
-            if let Some(ref py) = config.evaluator.python_bin {
-                dcfg.python_bin = py.clone();
-            }
-            Some(Arc::new(DockerEvaluator::new(dcfg)))
-        }
-        SandboxMode::Local | SandboxMode::TrustedHost => {
-            let is_trusted = config.evaluator.sandbox_mode == SandboxMode::TrustedHost;
-            let mut bridge = PythonBridgeEvaluator::new(
-                eval_file,
-                Duration::from_secs(config.evaluator.timeout_secs),
-            )
-            .with_cascade(
-                config.evaluator.cascade_evaluation,
-                config.evaluator.cascade_thresholds.clone(),
-            )
-            .with_feature_dimensions(config.database.feature_dimensions.clone())
-            .with_parallel_evaluations(config.evaluator.parallel_evaluations)
-            .with_memory_limit_mb(config.evaluator.memory_limit_mb)
-            .with_max_processes(config.evaluator.max_processes)
-            .with_evaluator_args(config.evaluator.evaluator_args.clone())
-            .with_max_retries(config.evaluator.max_retries)
-            .with_enable_artifacts(config.evaluator.enable_artifacts)
-            .with_suffix(suffix)
-            .with_sandbox_mode_label(config.evaluator.sandbox_mode.as_str())
-            .with_python_isolated_flags(if is_trusted {
-                config.evaluator.python_isolated_flags.or(Some(false))
-            } else {
-                config.evaluator.python_isolated_flags
-            });
-            if !is_trusted {
-                bridge = bridge.with_sandbox(local_sandbox);
-            }
-            if let Some(ref py) = config.evaluator.python_bin {
-                bridge = bridge.with_python_bin(py.clone());
-            }
-            if let Some(flag) = cancel_flag {
-                bridge = bridge.with_cancel_flag(flag);
-            }
-            Some(Arc::new(bridge))
-        }
-    }
 }
 
 /// Selects up to [`MAX_EVAL_SCALARS`] finite non-size metrics for inline `EvaluateOutput`.
@@ -372,10 +257,34 @@ impl EngineMcpBackend {
 
         let tier_override = params.tier.map(TierArg::into_eval_tier);
         let live_islands = run.handle.island_count().await;
+        let inferred_island = if params.island_id.is_none()
+            && issued_ticket.is_none()
+            && active_branch_slot.is_none()
+        {
+            if let Some(parent_island) = parent
+                .as_ref()
+                .map(|p| p.island_id.index())
+                .filter(|&i| i > 0)
+            {
+                Some(parent_island)
+            } else if live_islands > 1 && params.paradigm.is_some() && prev.total_evaluations > 0 {
+                // Route distinct manual paradigms across underpopulated exploration islands instead of crowding island 0.
+                prev.islands
+                    .iter()
+                    .filter(|d| d.island_id.index() > 0)
+                    .min_by_key(|d| (d.size, d.island_id.index()))
+                    .map(|d| d.island_id.index())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let island = params
             .island_id
             .or_else(|| issued_ticket.as_ref().map(|t| t.island_id.index()))
             .or_else(|| active_branch_slot.as_ref().map(|s| s.island_id.index()))
+            .or(inferred_island)
             .unwrap_or(0)
             .min(live_islands.saturating_sub(1));
         let variation_op = issued_ticket
@@ -428,17 +337,33 @@ impl EngineMcpBackend {
             metadata,
         });
 
-        let cancellable_override = if run.uses_default_config_evaluator
-            && let Some(ref flag) = cancel_flag
+        let compliance_audit = run.handle.audit_proposal_compliance(&prop).await;
+        let compliance_warnings = if compliance_audit.has_marshal_or_blob_loader
+            || compliance_audit.has_generated_header
+            || compliance_audit.estimated_authorship_ratio < 0.50
         {
-            build_cancellable_evaluator(&run.base_config, Some(Arc::clone(flag)))
+            let mut w = compliance_audit.findings;
+            w.push(format!(
+                "estimated_authorship_ratio={:.1}%",
+                compliance_audit.estimated_authorship_ratio * 100.0
+            ));
+            w
         } else {
-            None
+            Vec::new()
+        };
+        let source_root_label = if active_branch_slot
+            .as_ref()
+            .and_then(|s| s.worktree_path.as_ref())
+            .is_some_and(|p| p == &source_root)
+        {
+            format!("branch_worktree:b{}", branch_index.unwrap_or(0))
+        } else {
+            "workspace".to_owned()
         };
 
         let res = run
             .handle
-            .evaluate_and_commit_with_evaluator(prop, None, tier_override, cancellable_override)
+            .evaluate_and_commit_cancellable(prop, None, tier_override, cancel_flag)
             .await?;
 
         if let Some(ref th) = params.thought {
@@ -481,6 +406,22 @@ impl EngineMcpBackend {
             res.report.measurements.compile_tax_ms,
         );
 
+        let bloat_warning = res
+            .report
+            .integrity
+            .notes
+            .iter()
+            .any(|n| n.starts_with("bloat_warning:"));
+
+        let error_excerpt = res
+            .report
+            .error_message
+            .as_deref()
+            .map(|e| compact_excerpt(e, MAX_ERROR_EXCERPT_CHARS));
+        let valid_meas = res.acceptance.valid_measurement;
+        let show_saturation = valid_meas
+            || res.saturation_status.advice != evolve_core::governor::SaturationAdvice::Continue;
+
         Ok(EvaluateOutput {
             diff_uri: format!("evolve://runs/{}/programs/{cid}/diff", params.run_id),
             profile_uri: format!("evolve://runs/{}/programs/{cid}/profile", params.run_id),
@@ -492,7 +433,7 @@ impl EngineMcpBackend {
             accepted,
             is_new_best,
             acceptance_state,
-            valid_measurement: res.acceptance.valid_measurement,
+            valid_measurement: valid_meas,
             stepping_stone: res.acceptance.stepping_stone_admitted,
             champion_promoted: res.acceptance.champion_promoted,
             score,
@@ -515,11 +456,29 @@ impl EngineMcpBackend {
             sha256: sha,
             added_lines,
             removed_lines,
-            error_excerpt: res
-                .report
-                .error_message
-                .as_deref()
-                .map(|e| compact_excerpt(e, MAX_ERROR_EXCERPT_CHARS)),
+            gate_reason: if error_excerpt.is_none() {
+                Some(compact_excerpt(&gate_reason(&res.decision), 180))
+            } else {
+                None
+            },
+            error_excerpt,
+            stepping_stone_reason: res.acceptance.stepping_stone_reason,
+            promotion_reason: res.acceptance.promotion_reason,
+            active_regime: Some(res.active_regime.as_str().to_owned()),
+            island_role: Some(res.island_role.as_str().to_owned()),
+            pes_summary: if valid_meas {
+                res.pes_summary.as_ref().map(PesSummaryMcpDto::from)
+            } else {
+                None
+            },
+            saturation_status: if show_saturation {
+                Some(SaturationStatusMcpDto::from(&res.saturation_status))
+            } else {
+                None
+            },
+            compliance_warnings,
+            bloat_warning,
+            source_root: Some(source_root_label),
         })
     }
 }

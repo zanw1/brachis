@@ -13,6 +13,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
+description = "Autonomous algorithm discovery and statistical code optimization engine in Rust"
+repository = "https://github.com/zanw1/evolve-rs"
+homepage = "https://github.com/zanw1/evolve-rs"
 
 [workspace.dependencies]
 # Internal crates

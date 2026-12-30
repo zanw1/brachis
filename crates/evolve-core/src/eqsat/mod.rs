@@ -3,6 +3,7 @@
 
 pub mod cost;
 pub mod ir;
+pub mod parser;
 pub mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,11 +14,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{EvolveError, Result};
 
-pub use cost::{CostTarget, dag_cost, extract_best_dag, render_python, render_rust, render_sexpr};
+pub use cost::{
+    CostTarget, dag_cost, extract_best_dag, render_python, render_python_cse, render_rust,
+    render_sexpr, tree_cost,
+};
 pub use ir::{
     AnalysisContext, CVEC_LEN, Cvec, IntervalBound, KernelAnalysis, KernelData, KernelLang,
     bit_length_i128, eval_expr, eval_op_i128,
 };
+pub use parser::normalize_kernel_expr_input;
 pub use rules::{
     CandidateRewriteRule, FALSIFIER_TRIALS, RuleFalsification, builtin_rules,
     verify_and_compile_rule,
@@ -62,6 +67,8 @@ pub struct EqSatReport {
     pub input_sexpr: String,
     pub optimized_sexpr: String,
     pub python_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_cse_code: Option<String>,
     pub rust_code: String,
     pub input_cost: f64,
     pub optimized_cost: f64,
@@ -129,10 +136,12 @@ impl EqSatOptimizer {
         expr_sexpr: &str,
         candidate_rules: &[CandidateRewriteRule],
     ) -> Result<EqSatReport> {
-        let expr: RecExpr<KernelLang> = expr_sexpr.parse().map_err(|err| {
+        let normalized_input = normalize_kernel_expr_input(expr_sexpr)?;
+        let expr: RecExpr<KernelLang> = normalized_input.parse().map_err(|err| {
             EvolveError::Validation(format!("failed to parse KernelLang expr: {err}"))
         })?;
-        let input_cost = dag_cost(&expr, self.config.target);
+        let input_cost = tree_cost(&expr, self.config.target);
+        let input_dag_cost = dag_cost(&expr, self.config.target);
 
         let mut rules = builtin_rules();
         let mut accepted_custom_rules = Vec::new();
@@ -170,10 +179,10 @@ impl EqSatOptimizer {
 
         let root = runner.roots[0];
         let (best_expr, best_cost) = extract_best_dag(&runner.egraph, root, self.config.target);
-        let (chosen_expr, optimized_cost) = if best_cost <= input_cost + 1e-9 {
+        let (chosen_expr, optimized_cost) = if best_cost <= input_dag_cost + 1e-9 {
             (best_expr, best_cost)
         } else {
-            (expr.clone(), input_cost)
+            (expr.clone(), input_dag_cost)
         };
 
         let stop_reason = format_stop_reason(runner.stop_reason.as_ref());
@@ -181,6 +190,7 @@ impl EqSatOptimizer {
             input_sexpr: render_sexpr(&expr),
             optimized_sexpr: render_sexpr(&chosen_expr),
             python_code: render_python(&chosen_expr),
+            python_cse_code: render_python_cse(&chosen_expr),
             rust_code: render_rust(&chosen_expr),
             input_cost,
             optimized_cost,

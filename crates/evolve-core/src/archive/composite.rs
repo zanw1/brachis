@@ -529,6 +529,15 @@ impl CompositeArchiveIndex {
         Ok(created)
     }
 
+    /// Plans an urgency/divergence migration wave bypassing the periodic interval timer.
+    pub fn plan_migrations_urgent(&self, iteration: u64, reason: &str) -> Vec<MigrationMove> {
+        self.last_planned_iteration
+            .store(iteration, Ordering::Relaxed);
+        let mut mgr = self.islands.clone();
+        mgr.plan_migrations_forced(&self.store, &self.feature_dimensions, reason)
+            .moves
+    }
+
     /// Spawns a new island keeping `islands`, `island_best`, and `map_elites` in sync.
     pub fn spawn_island(&mut self, iteration: u64) -> IslandId {
         let id = self.islands.spawn_island(iteration);

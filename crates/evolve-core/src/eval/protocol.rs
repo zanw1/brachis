@@ -45,6 +45,14 @@ pub struct ProtocolResponse {
     #[serde(default)]
     pub compile_tax_ms: Option<f64>,
     #[serde(default)]
+    pub per_instance_cost_ms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub instance_features: Option<serde_json::Value>,
+    #[serde(default)]
+    pub instance_feature_names: Vec<String>,
+    #[serde(default)]
+    pub paired_baseline_samples: Vec<f64>,
+    #[serde(default)]
     pub artifacts: BTreeMap<String, String>,
     pub runtime_ms: Option<f64>,
     pub cost_usd: Option<f64>,
@@ -250,6 +258,26 @@ pub(crate) fn build_protocol_report(
     } else {
         timed.total_cpu_us
     };
+    let per_instance_cost_ms: BTreeMap<String, f64> = resp
+        .per_instance_cost_ms
+        .into_iter()
+        .filter(|(_, c)| c.is_finite() && *c > 0.0)
+        .collect();
+    let explicit_names =
+        (!resp.instance_feature_names.is_empty()).then_some(resp.instance_feature_names.as_slice());
+    let (instance_feature_names, instance_features) = resp
+        .instance_features
+        .as_ref()
+        .map(|val| {
+            crate::eval::bridge_telemetry::parse_flexible_instance_features(val, explicit_names)
+        })
+        .unwrap_or_else(|| (resp.instance_feature_names, BTreeMap::new()));
+    let paired_baseline_samples: Vec<f64> = resp
+        .paired_baseline_samples
+        .into_iter()
+        .filter(|x| x.is_finite())
+        .collect();
+
     EvalReport {
         candidate_id,
         status,
@@ -264,6 +292,10 @@ pub(crate) fn build_protocol_report(
             artifacts: resp.artifacts.clone(),
             phase_breakdown_ms: resp.phase_breakdown_ms,
             compile_tax_ms: resp.compile_tax_ms,
+            paired_baseline_samples,
+            per_instance_cost_ms,
+            instance_features,
+            instance_feature_names,
             ..MeasurementTensor::default()
         },
         evidence: EvalEvidence {

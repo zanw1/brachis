@@ -3,6 +3,7 @@
 //! used identically by `evolve-llm`, `evolve-mcp`, `evolve-ui`, and `evolve-cli`.
 
 mod acceptance;
+pub mod adaptive_arch;
 mod branches;
 mod commit;
 mod eval_plan;
@@ -42,8 +43,13 @@ use crate::storage::blobs::sanitize_segment;
 use crate::traits::{ArmScheduler, EvalPipeline};
 use crate::workspace::GitWorktreeStore;
 
+use self::adaptive_arch::AdaptiveArchController;
 use self::types::WindowAccum;
 
+pub use self::adaptive_arch::{
+    ArchTransition, IslandRole, PesSummaryDto, ProblemRegime, RegimeSignals, SaturationAdvice,
+    SaturationStatus,
+};
 pub use self::eval_plan::build_default_evaluator;
 pub use self::handle::EngineHandle;
 pub use self::presets::{BanditKind, PresetProfile, preset_profile};
@@ -78,6 +84,7 @@ pub struct Governor {
     portfolio: HydraPortfolio,
     counterexamples: CounterexampleArchive,
     primitive_bank: VerifiedPrimitiveBank,
+    adaptive_arch: AdaptiveArchController,
     evaluator_digest: Option<EvaluatorContractDigest>,
     uses_default_evaluator: bool,
     trace_history: Vec<Program>,
@@ -222,6 +229,12 @@ impl Governor {
     #[must_use]
     pub fn merge_tracker(&self) -> &MergeTracker {
         &self.merge_tracker
+    }
+
+    /// Returns the adaptive problem-regime architecture controller.
+    #[must_use]
+    pub fn adaptive_arch(&self) -> &AdaptiveArchController {
+        &self.adaptive_arch
     }
 
     /// Returns the filesystem run directory under `state_dir`.

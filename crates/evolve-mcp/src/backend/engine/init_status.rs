@@ -2,25 +2,70 @@
 //! Fork-and-Flush handoff briefs, and `evolve://` resource reads.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use chrono::Utc;
 use evolve_core::config::{EvolutionConfig, SandboxMode};
 use evolve_core::governor::EngineHandle;
 use evolve_core::model::*;
-use evolve_core::storage::sqlite::{CandidateAcceptanceFilter, CandidateQuery};
+use evolve_core::storage::blobs::sanitize_segment;
+use evolve_core::storage::sqlite::{CandidateAcceptanceFilter, CandidateQuery, SqliteStore};
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    AttachedRunMeta, EngineMcpBackend, PreEvalCommit, ProposalDraft, read_workspace_files,
+    AttachedRunMeta, EngineMcpBackend, PreEvalCommit, ProposalDraft, read_workspace_files, round_dp,
 };
 use crate::backend::{BackendError, compute_multifile_diff, fitness_score, is_builtin_feature_dim};
 use crate::resources::{
     EVALUATOR_CONTRACT_MARKDOWN, ResourceTarget, parse_resource_uri, slice_lines,
 };
 use crate::types::*;
+
+fn build_effective_config_summary(cfg: &EvolutionConfig) -> EffectiveRunConfigSummary {
+    EffectiveRunConfigSummary {
+        preset: cfg.preset.to_string(),
+        num_islands: cfg.database.num_islands,
+        max_iterations: cfg.max_iterations,
+        migration_interval: cfg.database.migration_interval,
+        migration_rate: cfg.database.migration_rate,
+        paired_interleaved_eval: cfg.evaluator.paired_interleaved_eval,
+        paired_abba_repeats: cfg.evaluator.paired_abba_repeats,
+        cascade_evaluation: cfg.evaluator.cascade_evaluation,
+        cascade_thresholds: cfg.evaluator.cascade_thresholds.clone(),
+        timing_repeats: cfg.evaluator.timing_repeats,
+        early_stopping_patience: cfg.early_stopping_patience,
+        novelty_threshold: cfg.database.similarity_threshold,
+        disable_novelty_gate: cfg.database.disable_novelty_gate,
+        compliance_mode: cfg.evaluator.compliance_mode.as_str().to_owned(),
+        adaptive_arch_enabled: cfg.adaptive_arch.enabled,
+        guard_metrics: cfg.evaluator.guard_metrics.clone(),
+        branch_width: cfg.dream.branch_width,
+        refine_steps: cfg.dream.refine_steps,
+    }
+}
+
+fn resolve_config_file(ws: &Path, explicit: Option<&str>) -> Result<Option<PathBuf>, BackendError> {
+    if let Some(raw) = explicit {
+        let p = PathBuf::from(raw);
+        let candidate = if p.is_absolute() { p } else { ws.join(p) };
+        if !candidate.is_file() {
+            return Err(BackendError::InvalidInput(format!(
+                "config_path not found: {}",
+                candidate.display()
+            )));
+        }
+        return Ok(Some(candidate));
+    }
+    let default_toml = ws.join("evolve.toml");
+    if default_toml.is_file() {
+        return Ok(Some(default_toml));
+    }
+    Ok(None)
+}
 
 impl EngineMcpBackend {
     pub(super) async fn run_init_impl(
@@ -29,16 +74,28 @@ impl EngineMcpBackend {
     ) -> Result<RunInitOutput, BackendError> {
         Self::reject_ser(&params)?;
         let ws = PathBuf::from(&params.workspace_dir);
-        let mut cfg = EvolutionConfig {
-            workspace_dir: ws.clone(),
-            state_dir: self.state_dir.clone(),
-            run_name: params.run_name.clone(),
-            language: params.language.clone(),
-            ..Default::default()
+        let config_file = resolve_config_file(&ws, params.config_path.as_deref())?;
+        let loaded_config_file = config_file.as_ref().map(|p| p.display().to_string());
+        let mut cfg = match config_file {
+            Some(ref path) => EvolutionConfig::from_file(path)?,
+            None => EvolutionConfig::default(),
         };
         if let Some(p) = params.preset {
             cfg.apply_preset(p.into_preset());
+            // Re-apply toml numeric overrides if user passed preset alongside an explicit config?
+            // Explicit MCP params below always take highest precedence.
+        } else if loaded_config_file.is_none() {
+            cfg.apply_preset(cfg.preset);
         }
+        cfg.workspace_dir = ws.clone();
+        cfg.state_dir = self.state_dir.clone();
+        if let Some(ref rn) = params.run_name {
+            cfg.run_name = Some(rn.clone());
+        }
+        if let Some(ref lang) = params.language {
+            cfg.language = Some(lang.clone());
+        }
+
         let seed_paths: Vec<String> = if !params.candidate_paths.is_empty() {
             params
                 .candidate_paths
@@ -47,6 +104,18 @@ impl EngineMcpBackend {
                 .collect::<Result<_, _>>()?
         } else if let Some(ref rel) = params.initial_program_path {
             vec![sanitize_relative_path(rel).map_err(BackendError::InvalidInput)?]
+        } else if !cfg.candidate_paths.is_empty() {
+            cfg.candidate_paths
+                .iter()
+                .map(|p| {
+                    sanitize_relative_path(&p.to_string_lossy()).map_err(BackendError::InvalidInput)
+                })
+                .collect::<Result<_, _>>()?
+        } else if let Some(ref ip) = cfg.initial_program {
+            vec![
+                sanitize_relative_path(&ip.to_string_lossy())
+                    .map_err(BackendError::InvalidInput)?,
+            ]
         } else {
             Vec::new()
         };
@@ -63,6 +132,11 @@ impl EngineMcpBackend {
             } else {
                 p
             });
+        } else if let Some(ref eval_p) = cfg.evaluator_file
+            && !eval_p.is_absolute()
+            && ws.join(eval_p).exists()
+        {
+            cfg.evaluator_file = Some(ws.join(eval_p));
         }
         if !params.feature_dimensions.is_empty() {
             cfg.database.feature_dimensions = params.feature_dimensions.clone();
@@ -79,13 +153,16 @@ impl EngineMcpBackend {
         if !params.lexicase_cases.is_empty() {
             cfg.database.lexicase_cases = params.lexicase_cases;
         }
-        cfg.prompt.max_code_length = params
-            .max_code_length
-            .unwrap_or(DEFAULT_MCP_MAX_CODE_LENGTH);
-        cfg.evaluator.sandbox_mode = params
-            .sandbox_mode
-            .map(SandboxModeArg::into_core)
-            .unwrap_or(SandboxMode::Local);
+        if let Some(max_len) = params.max_code_length {
+            cfg.prompt.max_code_length = max_len;
+        } else if loaded_config_file.is_none() {
+            cfg.prompt.max_code_length = DEFAULT_MCP_MAX_CODE_LENGTH;
+        }
+        if let Some(sb) = params.sandbox_mode {
+            cfg.evaluator.sandbox_mode = sb.into_core();
+        } else if loaded_config_file.is_none() {
+            cfg.evaluator.sandbox_mode = SandboxMode::Local;
+        }
         if let Some(img) = params.docker_image {
             cfg.evaluator.docker_image = Some(img);
         }
@@ -96,7 +173,7 @@ impl EngineMcpBackend {
             cfg.evaluator.docker_extra_mounts = params.docker_extra_mounts;
         }
         if !params.docker_env.is_empty() {
-            cfg.evaluator.docker_env = params.docker_env;
+            cfg.evaluator.docker_env.extend(params.docker_env);
         }
         if !params.allow_unix_sockets.is_empty() {
             cfg.evaluator.allow_unix_sockets = params
@@ -111,7 +188,11 @@ impl EngineMcpBackend {
         if let Some(r) = params.max_retries {
             cfg.evaluator.max_retries = r;
         }
-        cfg.evaluator.exclusive_benchmark = params.exclusive_benchmark.unwrap_or(true);
+        if let Some(ex) = params.exclusive_benchmark {
+            cfg.evaluator.exclusive_benchmark = ex;
+        } else if loaded_config_file.is_none() {
+            cfg.evaluator.exclusive_benchmark = true;
+        }
         if let Some(py) = params.python_bin {
             cfg.evaluator.python_bin = Some(py);
         }
@@ -133,7 +214,189 @@ impl EngineMcpBackend {
             }
             cfg.dream.shared_trace_pool_dir = Some(PathBuf::from(pool_dir));
         }
+        if let Some(paired) = params.paired_interleaved_eval {
+            cfg.evaluator.paired_interleaved_eval = paired;
+        }
+        if let Some(abba) = params.paired_abba_repeats {
+            cfg.evaluator.paired_abba_repeats = abba;
+        }
+        if !params.guard_metrics.is_empty() {
+            cfg.evaluator.guard_metrics.extend(params.guard_metrics);
+        }
+        if let Some(mi) = params.migration_interval {
+            cfg.database.migration_interval = mi;
+        }
+        if let Some(mr) = params.migration_rate {
+            cfg.database.migration_rate = mr;
+        }
+        if let Some(ps) = params.population_size {
+            cfg.database.population_size = ps.max(1);
+        }
+        if let Some(asz) = params.archive_size {
+            cfg.database.archive_size = asz.max(1);
+        }
+        if let Some(fb) = params.feature_bins {
+            cfg.database.feature_bins = fb.max(1);
+        }
+        if let Some(ce) = params.cascade_evaluation {
+            cfg.evaluator.cascade_evaluation = ce;
+        }
+        if !params.cascade_thresholds.is_empty() {
+            cfg.evaluator.cascade_thresholds = params.cascade_thresholds;
+        }
+        if let Some(tr) = params.timing_repeats {
+            cfg.evaluator.timing_repeats = tr.max(1);
+        }
+        if let Some(wu) = params.warmup_runs {
+            cfg.evaluator.warmup_runs = wu;
+        }
+        if let Some(pat) = params.early_stopping_patience {
+            cfg.early_stopping_patience = Some(pat);
+        }
+        if let Some(ct) = params.convergence_threshold {
+            cfg.convergence_threshold = ct;
+        }
+        if let Some(seed) = params.random_seed {
+            cfg.random_seed = seed;
+        }
+        if let Some(frp) = params.full_rewrite_probability {
+            cfg.prompt.full_rewrite_probability = frp;
+        }
+        if let Some(ssr) = params.stepping_stone_min_score_ratio {
+            cfg.dream.stepping_stone_min_score_ratio = ssr;
+        }
+        if let Some(prm) = params.pareto_rel_margin {
+            cfg.dream.pareto_rel_margin = prm;
+        }
+        if let Some(nt) = params.novelty_threshold {
+            cfg.database.similarity_threshold = Some(nt);
+        }
+        if let Some(dng) = params.disable_novelty_gate {
+            cfg.database.disable_novelty_gate = dng;
+        }
+        if let Some(cm) = params.compliance_mode {
+            cfg.evaluator.compliance_mode = cm.into_core();
+        }
+        if let Some(abr) = params.max_ast_bloat_ratio {
+            cfg.evaluator.max_ast_bloat_ratio = abr;
+        }
+        if let Some(aa) = params.adaptive_arch_enabled {
+            cfg.adaptive_arch.enabled = aa;
+        }
+        if let Some(sp) = params.saturation_patience {
+            cfg.adaptive_arch.saturation_patience = sp.max(1);
+        }
+        cfg.validate()?;
 
+        // Handle run_id collisions in SQLite so re-running with the same run_name never mixes history.
+        let mut collision_action = None;
+        let db_path = self.state_dir.join("evolve.db");
+        if let Some(raw_name) = cfg
+            .run_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            && db_path.is_file()
+        {
+            let target_id = RunId::from_slug(&raw_name);
+            let exists_in_db = SqliteStore::open_read_only(&db_path)
+                .ok()
+                .and_then(|s| s.get_run(&target_id).ok().flatten())
+                .is_some();
+            if exists_in_db {
+                match params.if_exists.unwrap_or_default() {
+                    IfExistsPolicyArg::FreshSlug => {
+                        let store = SqliteStore::open_read_only(&db_path)?;
+                        let mut suffix = 2u64;
+                        let fresh_name = loop {
+                            let cand = format!("{raw_name}-run{suffix}");
+                            let cid = RunId::from_slug(&cand);
+                            if store.get_run(&cid)?.is_none() {
+                                break cand;
+                            }
+                            suffix += 1;
+                        };
+                        collision_action = Some(format!("minted_fresh_slug:{fresh_name}"));
+                        cfg.run_name = Some(fresh_name);
+                    }
+                    IfExistsPolicyArg::Resume => {
+                        let handle =
+                            EngineHandle::open_run(&self.state_dir, target_id.clone()).await?;
+                        if let Some(ref eval) = self.default_evaluator {
+                            handle.set_evaluator(Arc::clone(eval)).await;
+                        }
+                        let run_rec = handle.persistence().get_run(target_id.clone()).await?;
+                        let eff_cfg = run_rec.as_ref().map_or(cfg.clone(), |r| r.config.clone());
+                        let num_islands = handle.island_count().await;
+                        let run_id = handle.run_id().as_str().to_owned();
+                        let dims = eff_cfg.database.feature_dimensions.clone();
+                        let preset_str = eff_cfg.preset.to_string();
+                        let sb_str = eff_cfg.evaluator.sandbox_mode.as_str().to_owned();
+                        let eff_summary = build_effective_config_summary(&eff_cfg);
+                        self.attach_with_config(
+                            handle,
+                            AttachedRunMeta {
+                                workspace_dir: ws,
+                                output_dir: self.state_dir.join("runs").join(&run_id),
+                                feature_dimensions: dims.clone(),
+                                num_islands,
+                                name: raw_name,
+                            },
+                            eff_cfg,
+                            false,
+                        )
+                        .await;
+                        return Ok(RunInitOutput {
+                            summary_uri: format!("evolve://runs/{run_id}/summary"),
+                            run_id,
+                            preset: preset_str,
+                            sandbox_mode: sb_str,
+                            num_islands,
+                            feature_dimensions: dims,
+                            seed_id: None,
+                            seed_evaluated: false,
+                            workspace_modified: false,
+                            loaded_config_file,
+                            collision_action: Some("resumed_existing".to_owned()),
+                            effective_config: Some(eff_summary),
+                            binary_stale_warning: crate::server::check_binary_staleness(),
+                        });
+                    }
+                    IfExistsPolicyArg::Reset => {
+                        self.runs.write().await.remove(target_id.as_str());
+                        let store = SqliteStore::open(&db_path)?;
+                        store.purge_run(&target_id)?;
+                        let run_dir = self
+                            .state_dir
+                            .join("runs")
+                            .join(sanitize_segment(target_id.as_str()));
+                        if run_dir.exists()
+                            && let Err(err) = fs::remove_dir_all(&run_dir)
+                        {
+                            tracing::warn!(path = %run_dir.display(), error = %err, "failed removing reset run_dir");
+                        }
+                        if ws.join(".git").exists()
+                            && let Err(err) = Command::new("git")
+                                .arg("-C")
+                                .arg(&ws)
+                                .args(["worktree", "prune"])
+                                .output()
+                        {
+                            tracing::debug!(error = %err, "git worktree prune on reset failed");
+                        }
+                        collision_action = Some("reset_existing".to_owned());
+                    }
+                    IfExistsPolicyArg::Error => {
+                        return Err(BackendError::InvalidInput(format!(
+                            "run_id {:?} already exists in SQLite; pass if_exists=fresh_slug|resume|reset",
+                            target_id.as_str()
+                        )));
+                    }
+                }
+            }
+        }
+
+        let effective_config = build_effective_config_summary(&cfg);
         let (dims, preset, sandbox_mode_str) = (
             cfg.database.feature_dimensions.clone(),
             cfg.preset.to_string(),
@@ -226,7 +489,7 @@ impl EngineMcpBackend {
         };
 
         let num_islands = handle.island_count().await;
-        let name = params.run_name.unwrap_or_else(|| run_id.clone());
+        let name = cfg.run_name.clone().unwrap_or_else(|| run_id.clone());
         self.attach_with_config(
             handle,
             AttachedRunMeta {
@@ -250,6 +513,9 @@ impl EngineMcpBackend {
             seed_id,
             seed_evaluated,
             workspace_modified: false,
+            loaded_config_file,
+            collision_action,
+            effective_config: Some(effective_config),
             binary_stale_warning: crate::server::check_binary_staleness(),
         })
     }
@@ -358,6 +624,31 @@ impl EngineMcpBackend {
             None => None,
         };
         let num_programs = Self::stored_count(&run.handle, p.total_evaluations).await;
+        let arch = run.handle.adaptive_arch_state().await;
+        let (total_tokens, total_cost_usd) = run.handle.persisted_budget_usage().await;
+        let halted = run.handle.is_halted().await;
+        let halt_reason = run
+            .handle
+            .precheck_hard_stops()
+            .await
+            .err()
+            .map(|e| e.to_string());
+        let run_rec = run
+            .handle
+            .persistence()
+            .get_run(run.handle.run_id().clone())
+            .await
+            .ok()
+            .flatten();
+        let elapsed_wall_secs = run_rec
+            .as_ref()
+            .map(|r| (Utc::now() - r.created_at).num_seconds().max(0) as u64);
+        let valid_evaluations = if arch.saturation.total_evaluations > 0 || p.total_evaluations == 0
+        {
+            arch.saturation.valid_evaluations
+        } else {
+            (p.total_evaluations as f64 * arch.saturation.effective_eval_ratio).round() as u64
+        };
         Ok(StatusOutput {
             session_id: run_id.clone(),
             summary_uri: format!("evolve://runs/{run_id}/summary"),
@@ -374,6 +665,19 @@ impl EngineMcpBackend {
             stagnation_steps: p.stagnation_steps,
             best_score: p.best_score,
             best,
+            max_iterations: Some(p.max_iterations),
+            total_evaluations: Some(p.total_evaluations),
+            valid_evaluations: Some(valid_evaluations),
+            effective_eval_ratio: Some(round_dp(arch.saturation.effective_eval_ratio, 3)),
+            active_regime: Some(arch.active_regime.as_str().to_owned()),
+            regime_reason: (!arch.regime_reason.is_empty())
+                .then(|| compact_excerpt(&arch.regime_reason, 160)),
+            saturation_status: Some(SaturationStatusMcpDto::from(&arch.saturation)),
+            total_tokens: Some(total_tokens),
+            total_cost_usd: Some(round_dp(total_cost_usd, 4)),
+            elapsed_wall_secs,
+            halted,
+            halt_reason,
             binary_stale_warning: crate::server::check_binary_staleness(),
         })
     }

@@ -229,6 +229,28 @@ pub(super) fn build_program_detail(
         search_mode: p.search_mode.map(|m| m.as_str().to_owned()),
         branch_index: p.branch_index,
         acceptance: enum_label(p.acceptance),
+        stepping_stone_reason: p
+            .metadata
+            .get("stepping_stone_reason")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        promotion_reason: p
+            .metadata
+            .get("promotion_reason")
+            .or_else(|| p.metadata.get("gate_reason"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        ast_tokens: finite_opt(p.metrics.get("ast_tokens").copied()),
+        per_instance_cost_ms: rep
+            .map(|r| {
+                r.measurements
+                    .per_instance_cost_ms
+                    .iter()
+                    .filter(|(_, v)| v.is_finite())
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect()
+            })
+            .unwrap_or_default(),
         metrics: sanitize_f64_map(&p.metrics),
         features: sanitize_f64_map(&p.features),
         per_task_scores: rep

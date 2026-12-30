@@ -1,5 +1,6 @@
 //! Data transfer objects, `UiDataSource` abstraction, and read-only WAL SQLite reader.
 
+mod architecture;
 mod diff;
 mod dtos;
 mod pareto;
@@ -25,6 +26,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+pub use architecture::{
+    ArchTransitionViewDto, ArchitectureViewDto, BranchSlotViewDto, DirectionSummaryViewDto,
+    IslandRoleViewDto, PesSummaryViewDto, PortfolioMemberViewDto, PortfolioSummaryViewDto,
+    PrimitiveSummaryViewDto, SaturationViewDto,
+};
 pub use dtos::{
     BanditArmDto, BanditDto, BanditStateDto, BudgetDto, CandidateSummaryDto, CurvePointDto,
     DiffLineDto, DiffResponseDto, FeatureBoundDto, HotspotDto, InsightRowDto, InsightsDto,
@@ -33,6 +39,7 @@ pub use dtos::{
     ProgramDetailDto, RunSnapshotDto, RunSummaryDto, TreeEdgeDto, TreeNodeDto,
 };
 
+use architecture::build_architecture_dto;
 use diff::compute_diff_dto;
 use pareto::build_pareto_dto;
 use snapshot::{build_snapshot, run_to_summary, sanitize_islands};
@@ -229,6 +236,7 @@ pub trait UiDataSource: Send + Sync {
     async fn get_bandit(&self, run_id: &str) -> Result<BanditDto, UiError>;
     async fn get_migrations(&self, run_id: &str) -> Result<MigrationsDto, UiError>;
     async fn get_insights(&self, run_id: &str) -> Result<InsightsDto, UiError>;
+    async fn get_architecture(&self, run_id: &str) -> Result<ArchitectureViewDto, UiError>;
     async fn poll_data_versions(&self) -> Result<BTreeMap<String, i64>, UiError>;
 }
 
@@ -551,6 +559,21 @@ impl UiDataSource for SqliteUiDataSource {
                 tpe_trials: s.list_tpe_trials(&r.id)?,
                 dead_ends,
             })
+        })
+        .await
+    }
+
+    async fn get_architecture(&self, run_id: &str) -> Result<ArchitectureViewDto, UiError> {
+        self.with_run(run_id, move |ds, rid, p, r, s| {
+            let blobs = ds.blob_store_for(p, &r.id);
+            let candidates = s.list_candidates_for_run(&r.id, blobs.as_ref())?;
+            build_architecture_dto(
+                rid,
+                &r,
+                s,
+                &candidates,
+                ds.ledger_path_for(p, &r.id).as_deref(),
+            )
         })
         .await
     }

@@ -225,6 +225,10 @@ pub(super) fn parse_parent_strategy(
         }),
         "rank_inverse" => Some(ParentStrategyKind::RankInverse { offset: 0.0 }),
         "pairwise_contrast" => Some(ParentStrategyKind::PairwiseContrast),
+        "adaptive_boltzmann" | "boltzmann" => Some(ParentStrategyKind::AdaptiveBoltzmann {
+            initial_temp: 1.0,
+            sampling_weight_power: 1.0,
+        }),
         "three_way" | "three_way_ratio" => Some(ParentStrategyKind::ThreeWayRatio {
             exploration_ratio: cfg.database.exploration_ratio,
             exploitation_ratio: cfg.database.exploitation_ratio,

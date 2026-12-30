@@ -11,6 +11,7 @@ pub mod skills_install;
 pub mod tasks;
 pub mod tools;
 pub mod types;
+pub mod types_adaptive;
 pub mod types_synthesis;
 
 use std::path::PathBuf;

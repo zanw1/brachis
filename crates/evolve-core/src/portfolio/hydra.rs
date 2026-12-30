@@ -597,6 +597,185 @@ impl HydraPortfolio {
             ),
         }
     }
+
+    /// Unconditionally inserts or refreshes a promoted global champion in the portfolio,
+    /// expanding `baseline_costs_ms` for any newly observed positive instances so a global
+    /// champion is never rejected for small marginal VBS deltas.
+    pub fn upsert_champion(&mut self, champion: PortfolioMember) -> AdmissionOutcome {
+        let utility_before = self.submodular_utility();
+        let valid_costs: BTreeMap<String, f64> = champion
+            .per_instance_cost_ms
+            .iter()
+            .filter(|(_, c)| c.is_finite() && **c > 0.0)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        if valid_costs.is_empty() {
+            return AdmissionOutcome {
+                admitted: false,
+                evicted_member_id: None,
+                vbs_marginal_gain_ms: 0.0,
+                vbs_rel_gain_ratio: 0.0,
+                won_instances: 0,
+                utility_before,
+                utility_after: utility_before,
+                reason: "champion has no finite positive instance costs".to_owned(),
+            };
+        }
+        for (inst_id, cost) in &valid_costs {
+            self.baseline_costs_ms
+                .entry(inst_id.clone())
+                .or_insert(*cost);
+        }
+        let (abs_gain, rel_gain, won_instances) = self.marginal_vbs_gain(&champion);
+
+        if let Some(existing) = self
+            .members
+            .iter_mut()
+            .find(|m| m.candidate_id == champion.candidate_id)
+        {
+            *existing = champion;
+            let utility_after = self.submodular_utility();
+            return AdmissionOutcome {
+                admitted: true,
+                evicted_member_id: None,
+                vbs_marginal_gain_ms: abs_gain,
+                vbs_rel_gain_ratio: rel_gain,
+                won_instances,
+                utility_before,
+                utility_after,
+                reason: "updated existing champion in portfolio".to_owned(),
+            };
+        }
+
+        if self.members.len() < self.max_size {
+            self.members.push(champion);
+            let utility_after = self.submodular_utility();
+            return AdmissionOutcome {
+                admitted: true,
+                evicted_member_id: None,
+                vbs_marginal_gain_ms: abs_gain,
+                vbs_rel_gain_ratio: rel_gain,
+                won_instances,
+                utility_before,
+                utility_after,
+                reason: "admitted global champion into portfolio".to_owned(),
+            };
+        }
+
+        // Portfolio is full: evict the existing member with smallest marginal submodular loss
+        // (tie-broken by Shapley value, then candidate_id) so the global champion is always retained.
+        let mut expanded = self.members.clone();
+        expanded.push(champion.clone());
+        let expanded_mask = (1usize << expanded.len()) - 1;
+        let expanded_utility =
+            submodular_utility_for_slice(&self.baseline_costs_ms, &expanded, expanded_mask);
+        let expanded_shapley = exact_shapley_for_slice(&self.baseline_costs_ms, &expanded);
+
+        let mut best_evict: Option<(usize, f64, f64)> = None;
+        for idx in 0..self.members.len() {
+            let without_mask = expanded_mask & !(1usize << idx);
+            let utility_without =
+                submodular_utility_for_slice(&self.baseline_costs_ms, &expanded, without_mask);
+            let marginal_loss = expanded_utility - utility_without;
+            let phi = expanded_shapley
+                .get(&expanded[idx].candidate_id)
+                .copied()
+                .unwrap_or(0.0);
+            let replace = match best_evict {
+                None => true,
+                Some((best_idx, best_loss, best_phi)) => {
+                    marginal_loss + EPS < best_loss
+                        || ((marginal_loss - best_loss).abs() <= EPS && phi + EPS < best_phi)
+                        || ((marginal_loss - best_loss).abs() <= EPS
+                            && (phi - best_phi).abs() <= EPS
+                            && expanded[idx].candidate_id < expanded[best_idx].candidate_id)
+                }
+            };
+            if replace {
+                best_evict = Some((idx, marginal_loss, phi));
+            }
+        }
+        let evict_idx = best_evict.map_or(0, |(idx, _, _)| idx);
+        let evicted = self.members.remove(evict_idx);
+        self.members.push(champion);
+        let utility_after = self.submodular_utility();
+        AdmissionOutcome {
+            admitted: true,
+            evicted_member_id: Some(evicted.candidate_id),
+            vbs_marginal_gain_ms: abs_gain,
+            vbs_rel_gain_ratio: rel_gain,
+            won_instances,
+            utility_before,
+            utility_after,
+            reason: format!(
+                "admitted global champion with eviction; F(P) {:.6} -> {:.6}",
+                utility_before, utility_after
+            ),
+        }
+    }
+
+    /// Admits an explicit caller-supplied member, expanding `baseline_costs_ms` across any
+    /// newly observed instance keys so ad-hoc custom portfolios never drop members on key mismatch.
+    pub fn admit_explicit(&mut self, candidate: PortfolioMember) -> AdmissionOutcome {
+        let utility_before = self.submodular_utility();
+        let valid_costs: BTreeMap<String, f64> = candidate
+            .per_instance_cost_ms
+            .iter()
+            .filter(|(_, c)| c.is_finite() && **c > 0.0)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        if valid_costs.is_empty() {
+            return AdmissionOutcome {
+                admitted: false,
+                evicted_member_id: None,
+                vbs_marginal_gain_ms: 0.0,
+                vbs_rel_gain_ratio: 0.0,
+                won_instances: 0,
+                utility_before,
+                utility_after: utility_before,
+                reason: "explicit member has no finite positive instance costs".to_owned(),
+            };
+        }
+        for (inst_id, cost) in &valid_costs {
+            self.baseline_costs_ms
+                .entry(inst_id.clone())
+                .or_insert(*cost);
+        }
+        if let Some(existing) = self
+            .members
+            .iter_mut()
+            .find(|m| m.candidate_id == candidate.candidate_id)
+        {
+            *existing = candidate;
+            let utility_after = self.submodular_utility();
+            return AdmissionOutcome {
+                admitted: true,
+                evicted_member_id: None,
+                vbs_marginal_gain_ms: 0.0,
+                vbs_rel_gain_ratio: 0.0,
+                won_instances: 0,
+                utility_before,
+                utility_after,
+                reason: "updated existing explicit portfolio member".to_owned(),
+            };
+        }
+        let (abs_gain, rel_gain, won_instances) = self.marginal_vbs_gain(&candidate);
+        if self.members.len() < self.max_size {
+            self.members.push(candidate);
+            let utility_after = self.submodular_utility();
+            return AdmissionOutcome {
+                admitted: true,
+                evicted_member_id: None,
+                vbs_marginal_gain_ms: abs_gain,
+                vbs_rel_gain_ratio: rel_gain,
+                won_instances,
+                utility_before,
+                utility_after,
+                reason: "admitted explicit portfolio member".to_owned(),
+            };
+        }
+        self.try_admit(candidate)
+    }
 }
 
 fn submodular_utility_for_slice(

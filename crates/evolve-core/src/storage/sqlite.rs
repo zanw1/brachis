@@ -1002,6 +1002,20 @@ impl SqliteStore {
         )
     }
 
+    /// Synchronizes `portfolio_specialists` for `run_id` to exactly `items`, pruning evicted rows.
+    pub fn sync_portfolio_specialists(
+        &self,
+        run_id: &RunId,
+        items: &[(String, serde_json::Value)],
+    ) -> Result<()> {
+        crate::storage::sqlite_synthesis::sync_synthesis_table(
+            &self.conn,
+            "portfolio_specialists",
+            run_id,
+            items,
+        )
+    }
+
     /// Loads all persisted portfolio specialist rows for `run_id`.
     pub fn load_portfolio_specialists(
         &self,
@@ -1027,6 +1041,20 @@ impl SqliteStore {
             run_id,
             item_id,
             payload,
+        )
+    }
+
+    /// Synchronizes `counterexample_archive` for `run_id` to exactly `items`, pruning evicted rows.
+    pub fn sync_counterexamples(
+        &self,
+        run_id: &RunId,
+        items: &[(String, serde_json::Value)],
+    ) -> Result<()> {
+        crate::storage::sqlite_synthesis::sync_synthesis_table(
+            &self.conn,
+            "counterexample_archive",
+            run_id,
+            items,
         )
     }
 
@@ -1058,6 +1086,20 @@ impl SqliteStore {
         )
     }
 
+    /// Synchronizes `verified_primitives` for `run_id` to exactly `items`, pruning evicted rows.
+    pub fn sync_verified_primitives(
+        &self,
+        run_id: &RunId,
+        items: &[(String, serde_json::Value)],
+    ) -> Result<()> {
+        crate::storage::sqlite_synthesis::sync_synthesis_table(
+            &self.conn,
+            "verified_primitives",
+            run_id,
+            items,
+        )
+    }
+
     /// Loads all persisted verified primitive rows for `run_id`.
     pub fn load_verified_primitives(
         &self,
@@ -1068,6 +1110,55 @@ impl SqliteStore {
             "verified_primitives",
             run_id,
         )
+    }
+
+    /// Atomically purges a run and all dependent child rows so `if_exists = Reset` starts clean.
+    pub fn purge_run(&self, run_id: &RunId) -> Result<()> {
+        let rid = run_id.as_str();
+        self.begin_immediate()?;
+        let res = (|| -> Result<()> {
+            for table in [
+                "portfolio_specialists",
+                "counterexample_archive",
+                "verified_primitives",
+                "paradigm_ledger",
+                "strategy_history",
+                "tpe_trials",
+                "insights",
+                "bandit_states",
+                "pareto_frontier",
+                "map_elites_cells",
+                "islands",
+                "measurements",
+                "candidates",
+            ] {
+                let exists: Option<String> = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name = ?1",
+                    )?
+                    .query_row(params![table], |r| r.get(0))
+                    .ok();
+                if exists.is_some() {
+                    let sql = format!("DELETE FROM {table} WHERE run_id = ?1");
+                    self.conn.prepare_cached(&sql)?.execute(params![rid])?;
+                }
+            }
+            self.conn
+                .prepare_cached("DELETE FROM runs WHERE id = ?1")?
+                .execute(params![rid])?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.commit()?;
+                Ok(())
+            }
+            Err(err) => {
+                self.rollback();
+                Err(err)
+            }
+        }
     }
 
     /// Returns core table names sorted alphabetically (useful for diagnostics and tests).

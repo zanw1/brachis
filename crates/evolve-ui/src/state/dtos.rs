@@ -133,6 +133,14 @@ pub struct ProgramDetailDto {
     pub branch_index: Option<usize>,
     #[serde(default)]
     pub acceptance: String,
+    #[serde(default)]
+    pub stepping_stone_reason: Option<String>,
+    #[serde(default)]
+    pub promotion_reason: Option<String>,
+    #[serde(default)]
+    pub ast_tokens: Option<f64>,
+    #[serde(default)]
+    pub per_instance_cost_ms: BTreeMap<String, f64>,
     pub metrics: BTreeMap<String, Value>,
     pub features: BTreeMap<String, Value>,
     pub per_task_scores: BTreeMap<String, Value>,

@@ -212,11 +212,8 @@ impl Governor {
             );
         }
 
-        // Layer 2: SteppingStoneAdmit — orthogonal stepping-stone survival without lowering global best.
-        let parent_improved = parent_score.is_some_and(|ps| score > ps);
-        let pareto_win = preview.is_some_and(|d| d.pareto_entered);
-        let pareto_instance_win = preview.is_some_and(|d| d.pareto_instance_entered);
-        let island_best_win = preview.is_some_and(|d| d.is_island_best);
+        // Layer 2: SteppingStoneAdmit — enforce quality floor across ALL paths (except genuine
+        // per-instance Pareto specialists) and guard against AST bloat without meaningful gain.
         let ratio = self
             .config
             .dream
@@ -233,11 +230,42 @@ impl Governor {
             Some(base) => scaled_floor(base, ratio),
             None => f64::NEG_INFINITY,
         };
-        let branch_incubating = program
+        let meets_quality_floor = score >= quality_floor;
+        let valley_floor = match prev_best.or(self.progress.baseline_score) {
+            Some(base) => scaled_floor(base, (ratio * 0.65).clamp(0.40, ratio)),
+            None => f64::NEG_INFINITY,
+        };
+        let active_slot = program
             .branch_index
-            .and_then(|idx| self.dream_engine.branch_grid().get(idx))
-            .is_some_and(BranchSlot::is_incubating)
-            && (score >= quality_floor || pareto_instance_win);
+            .and_then(|idx| self.dream_engine.branch_grid().get(idx));
+        let valley_root_incubating = active_slot.is_some_and(|slot| {
+            slot.is_incubating()
+                && slot.baseline_mode == crate::config::BaselineMode::CleanWithChampionHistory
+                && slot.refine_step == 0
+                && program.island_id.index() > 0
+                && matches!(
+                    slot.origin,
+                    crate::dream::BranchOrigin::New | crate::dream::BranchOrigin::Underexplored
+                )
+        }) && score >= valley_floor;
+        let valley_climb_incubating = active_slot.is_some_and(|slot| {
+            slot.is_incubating()
+                && slot.baseline_mode == crate::config::BaselineMode::CleanWithChampionHistory
+                && slot.refine_step > 0
+                && program.island_id.index() > 0
+                && (parent_score.is_some_and(|ps| score > ps)
+                    || slot.head_score.is_some_and(|hs| score > hs))
+        }) && score >= valley_floor;
+        let pareto_instance_win = preview.is_some_and(|d| d.pareto_instance_entered);
+        let pareto_win = preview.is_some_and(|d| d.pareto_entered)
+            && (meets_quality_floor || pareto_instance_win);
+        let parent_improved = parent_score.is_some_and(|ps| score > ps) && meets_quality_floor;
+        let island_best_win = preview.is_some_and(|d| d.is_island_best) && meets_quality_floor;
+        let branch_incubating = active_slot.is_some_and(BranchSlot::is_incubating)
+            && (meets_quality_floor
+                || pareto_instance_win
+                || valley_root_incubating
+                || valley_climb_incubating);
         let parent_floor = match parent_score.or(self.progress.baseline_score).or(prev_best) {
             Some(base) => scaled_floor(base, 0.98),
             None => f64::NEG_INFINITY,
@@ -245,12 +273,52 @@ impl Governor {
         let latency_regression_only = preview.is_some_and(|d| d.latency_regression_bin);
         let map_elites_stone = preview.is_some_and(|d| d.map_elites_accepted)
             && !latency_regression_only
-            && (score >= parent_floor || score >= quality_floor);
-        let hydra_niche_win = self.check_hydra_vbs_gain(program, report).is_some();
+            && meets_quality_floor
+            && score >= parent_floor;
+        let hydra_niche_win = (meets_quality_floor || pareto_instance_win)
+            && self.check_hydra_vbs_gain(program, report).is_some();
         let fast_candidate_exceeds_best =
             !is_champion_eligible_tier(report.tier) && prev_best.is_none_or(|b| score > b);
 
-        let stepping_reason = if fast_candidate_exceeds_best {
+        // Parsimony / AST-bloat guard: reject stepping stones that bloat AST tokens beyond
+        // `max_ast_bloat_ratio` without >= 0.5% score gain or genuine per-instance specialization.
+        let ref_prog = program
+            .parent_id
+            .and_then(|pid| self.archive.get(pid))
+            .or_else(|| self.best_program());
+        let bloat_blocked = if !pareto_instance_win
+            && !fast_candidate_exceeds_best
+            && !valley_root_incubating
+            && self.config.evaluator.max_ast_bloat_ratio > 0.0
+            && let Some(rp) = ref_prog
+            && let (Some(&cand_ast), Some(&ref_ast)) = (
+                program.metrics.get("ast_tokens"),
+                rp.metrics.get("ast_tokens"),
+            )
+            && ref_ast > 40.0
+        {
+            let ast_growth = (cand_ast - ref_ast) / ref_ast;
+            let ref_sc = parent_score.or(prev_best).unwrap_or(score);
+            let rel_gain = (score - ref_sc) / ref_sc.abs().max(1.0);
+            if ast_growth > self.config.evaluator.max_ast_bloat_ratio && rel_gain < 0.005 {
+                report.integrity.notes.push(format!(
+                    "bloat_warning: ast_tokens grew +{:.1}% ({:.0} -> {:.0}) with only {:+.2}% score delta",
+                    ast_growth * 100.0,
+                    ref_ast,
+                    cand_ast,
+                    rel_gain * 100.0
+                ));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let stepping_reason = if bloat_blocked {
+            None
+        } else if fast_candidate_exceeds_best {
             Some(
                 "stepping stone on non-full tier (full verification required for champion promotion)",
             )

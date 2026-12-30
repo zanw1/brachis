@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use chrono::Utc;
 use tokio::sync::{Mutex, broadcast};
@@ -28,12 +29,13 @@ use crate::traits::{
 use crate::tuner::{ConstantTuner, TunerAlgorithm, TunerConfig};
 
 use super::Governor;
-use super::eval_plan::execute_eval_plan;
+use super::adaptive_arch::{AdaptiveArchController, RegimeSignals};
+use super::eval_plan::{EvalPlanOverrides, execute_eval_plan};
 use super::recovery::program_primary_score;
 use super::types::{
-    ADAEVOLVE_STATE_KEY, BranchCheckoutRequest, BranchCheckoutResult, CommitResult,
-    DREAM_ENGINE_KEY, IssuedTicket, PARADIGM_SCHEDULER_KEY, PHASE_BREAKDOWN_KEY, TaskTicket,
-    WINDOW_MONITOR_KEY,
+    ACTIVE_TICKETS_KEY, ADAEVOLVE_STATE_KEY, ADAPTIVE_ARCH_KEY, BranchCheckoutRequest,
+    BranchCheckoutResult, CommitResult, DREAM_ENGINE_KEY, IssuedTicket, PARADIGM_SCHEDULER_KEY,
+    PHASE_BREAKDOWN_KEY, TaskTicket, WINDOW_MONITOR_KEY,
 };
 
 /// Thread-safe, cloneable shared facade used identically by `evolve-llm`, `evolve-mcp`, `evolve-ui`, and `evolve-cli`.
@@ -127,14 +129,32 @@ impl EngineHandle {
         self.inner.lock().await.persisted_budget_limits()
     }
 
-    /// Selects the next bandit-scheduled task ticket across active islands.
+    /// Selects the next bandit-scheduled task ticket across active islands and persists active tickets.
     pub async fn next_task(&self) -> Result<TaskTicket> {
-        self.inner.lock().await.next_task()
+        self.next_task_for_island(None).await
     }
 
-    /// Selects the next task targeting `island` when supplied, or the bandit-selected island otherwise.
+    /// Selects the next task targeting `island` when supplied, persisting `active_tickets` for restart recovery.
     pub async fn next_task_for_island(&self, island: Option<IslandId>) -> Result<TaskTicket> {
-        self.inner.lock().await.next_task_for_island(island)
+        let (ticket, tickets_json) = {
+            let mut gov = self.inner.lock().await;
+            let ticket = gov.next_task_for_island(island)?;
+            let json = serde_json::to_value(&gov.active_tickets)?;
+            (ticket, json)
+        };
+        if let Err(err) = self
+            .persistence
+            .upsert_bandit_state(self.run_id.clone(), ACTIVE_TICKETS_KEY, tickets_json)
+            .await
+        {
+            tracing::debug!(error = %err, "failed persisting active_tickets snapshot");
+        }
+        Ok(ticket)
+    }
+
+    /// Returns a snapshot of the live adaptive problem-regime controller.
+    pub async fn adaptive_arch_state(&self) -> AdaptiveArchController {
+        self.inner.lock().await.adaptive_arch.clone()
     }
 
     /// Resolves a previously issued ticket by ID.
@@ -354,24 +374,46 @@ impl EngineHandle {
             .await
     }
 
-    /// Records an external phase-breakdown diagnosis and updates `ParadigmScheduler`'s baseline.
+    /// Records an external phase-breakdown diagnosis, reconciles `AdaptiveArchController`,
+    /// and updates `ParadigmScheduler`'s baseline.
     pub async fn record_phase_breakdown(
         &self,
         breakdown: BTreeMap<String, f64>,
         compile_tax_ms: Option<f64>,
     ) -> Result<()> {
-        let (phase_json, ps_json) = {
+        let (phase_json, ps_json, arch_json) = {
             let mut gov = self.inner.lock().await;
             gov.active_phase_breakdown_ms = breakdown;
             gov.active_compile_tax_ms = compile_tax_ms;
             let best_score = gov.progress.best_score;
             gov.paradigm_scheduler.mark_diagnosed(best_score);
+            let (_, compile_tax_pct) = crate::selection::compute_amdahl_attribution(
+                &gov.active_phase_breakdown_ms,
+                gov.active_compile_tax_ms,
+            );
+            let eval = gov.portfolio.evaluate();
+            let signals = RegimeSignals {
+                iteration: gov.progress.iteration,
+                compile_tax_pct,
+                per_instance_count: eval.instance_count,
+                vbs_gap_ratio: eval.vbs_gap_ratio,
+                stagnation_steps: gov.progress.stagnation_steps,
+                ..RegimeSignals::default()
+            };
+            if let Some(transition) = gov.adaptive_arch.reconcile(&signals)
+                && gov.strategy.rhai_script.is_none()
+                && gov.config.database.parent_strategy.is_none()
+            {
+                gov.selector
+                    .set_strategy(transition.to_regime.recommended_parent_strategy());
+            }
             (
                 serde_json::json!({
                     "phase_breakdown_ms": gov.active_phase_breakdown_ms,
                     "compile_tax_ms": gov.active_compile_tax_ms,
                 }),
                 serde_json::to_value(&gov.paradigm_scheduler)?,
+                serde_json::to_value(&gov.adaptive_arch)?,
             )
         };
         self.persistence
@@ -379,6 +421,9 @@ impl EngineHandle {
             .await?;
         self.persistence
             .upsert_bandit_state(self.run_id.clone(), PARADIGM_SCHEDULER_KEY, ps_json)
+            .await?;
+        self.persistence
+            .upsert_bandit_state(self.run_id.clone(), ADAPTIVE_ARCH_KEY, arch_json)
             .await?;
         Ok(())
     }
@@ -471,22 +516,69 @@ impl EngineHandle {
             .await
     }
 
+    /// Runs static Make.fun authorship & packed-blob compliance audit on `proposal`.
+    pub async fn audit_proposal_compliance(
+        &self,
+        proposal: &Proposal,
+    ) -> crate::eval::AuthorshipAudit {
+        self.inner.lock().await.audit_proposal_compliance(proposal)
+    }
+
+    /// Evaluates and commits `proposal` with cooperative cancellation while preserving
+    /// engine-managed paired baseline ABBA staging (for both Local and Docker modes).
+    pub async fn evaluate_and_commit_cancellable(
+        &self,
+        proposal: Proposal,
+        pre_evaluated: Option<EvalReport>,
+        tier: Option<EvalTier>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<CommitResult> {
+        self.evaluate_and_commit_inner(
+            proposal,
+            pre_evaluated,
+            tier,
+            EvalPlanOverrides {
+                evaluator_override: None,
+                cancel_flag,
+            },
+        )
+        .await
+    }
+
     /// Evaluates and commits `proposal` with an optional per-call [`EvalPipeline`] override
     /// (enabling race-free cooperative cancellation under concurrent evaluations).
     pub async fn evaluate_and_commit_with_evaluator(
         &self,
-        mut proposal: Proposal,
+        proposal: Proposal,
         pre_evaluated: Option<EvalReport>,
         tier: Option<EvalTier>,
         evaluator_override: Option<Arc<dyn EvalPipeline>>,
+    ) -> Result<CommitResult> {
+        self.evaluate_and_commit_inner(
+            proposal,
+            pre_evaluated,
+            tier,
+            EvalPlanOverrides {
+                evaluator_override,
+                cancel_flag: None,
+            },
+        )
+        .await
+    }
+
+    async fn evaluate_and_commit_inner(
+        &self,
+        mut proposal: Proposal,
+        pre_evaluated: Option<EvalReport>,
+        tier: Option<EvalTier>,
+        overrides: EvalPlanOverrides,
     ) -> Result<CommitResult> {
         let had_pre_eval = pre_evaluated.is_some();
         let (pre_gate, plan, ticket_id) = {
             let mut gov = self.inner.lock().await;
             gov.apply_ticket_fields(&mut proposal);
             let tid = proposal.ticket_id.clone();
-            match gov.prepare_evaluation(&proposal, pre_evaluated, tier, evaluator_override.clone())
-            {
+            match gov.prepare_evaluation(&proposal, pre_evaluated, tier, overrides.clone()) {
                 Ok((pg, pl)) => (pg, pl, tid),
                 Err(err) => {
                     if let Some(ref t) = tid {
@@ -508,13 +600,13 @@ impl EngineHandle {
         if !had_pre_eval {
             let escalation_plan = {
                 let mut gov = self.inner.lock().await;
-                let has_eval = evaluator_override.is_some() || gov.evaluator.is_some();
+                let has_eval = overrides.evaluator_override.is_some() || gov.evaluator.is_some();
                 if has_eval
                     && gov.should_escalate_fast_to_full(&report)
                     && let Some(fast_score) = report.primary_score.filter(|s| s.is_finite())
                 {
                     let ws = gov.workspace.clone();
-                    match gov.build_run_eval_plan(&proposal, EvalTier::Full, evaluator_override) {
+                    match gov.build_run_eval_plan(&proposal, EvalTier::Full, overrides) {
                         Ok(full_plan) => Ok(Some((fast_score, ws, full_plan))),
                         Err(err) => {
                             if let Some(ref tid) = ticket_id {

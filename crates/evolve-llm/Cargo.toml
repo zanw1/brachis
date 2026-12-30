@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Multi-provider LLM orchestration, reflective mutation synthesis, and budget-guarded autonomous runner for evolve-rs"
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 async-trait.workspace = true

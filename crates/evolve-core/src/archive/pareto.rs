@@ -128,6 +128,11 @@ pub fn is_minimize_objective(objective_name: &str) -> bool {
             | "code_kb"
             | "main_kb"
             | "file_count"
+            | "ast_nodes"
+            | "total_ast_nodes"
+            | "ast_tokens"
+            | "line_count"
+            | "loc"
             | "compile_load_ms"
             | "compile_tax_ms"
             | "compile_delta_ms"
@@ -156,9 +161,10 @@ pub fn is_minimize_objective(objective_name: &str) -> bool {
         || low.ends_with("_retries")
         || low.ends_with("_errors")
         || low.ends_with("_penalty")
+        || low.ends_with("_nodes")
 }
 
-/// Returns `true` for diagnostic, metadata, size, or stage-flag metrics excluded from Pareto fronts.
+/// Returns `true` for diagnostic, metadata, size, proxy-stage, or stage-flag metrics excluded from Pareto fronts.
 #[must_use]
 pub fn is_excluded_pareto_objective(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
@@ -168,6 +174,15 @@ pub fn is_excluded_pareto_objective(name: &str) -> bool {
             | "code_kb"
             | "main_kb"
             | "file_count"
+            | "ast_nodes"
+            | "total_ast_nodes"
+            | "ast_tokens"
+            | "line_count"
+            | "loc"
+            | "proxy_score"
+            | "stage1_score"
+            | "stage2_score"
+            | "authored_code_ratio"
             | "null_entry_ms"
             | "null_model_delta"
             | "e_value"
@@ -176,6 +191,53 @@ pub fn is_excluded_pareto_objective(name: &str) -> bool {
             | "stage3_passed"
             | "ablation_unverified"
     ) || low.ends_with("_passed")
+}
+
+/// Returns `true` for physical non-negative measurements (timing, memory, fault counters)
+/// where negative readings indicate subtraction jitter and must not win Pareto buckets.
+#[must_use]
+pub fn is_physical_nonnegative_metric(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "compile_load_ms"
+            | "compile_tax_ms"
+            | "compile_delta_ms"
+            | "imports_delta_ms"
+            | "solve_net_ms"
+            | "full_solve_ms"
+            | "cpu_us"
+            | "net_cpu_us"
+            | "runtime_ms"
+            | "latency_ms"
+            | "minflt"
+            | "d_minflt"
+            | "max_rss_bytes"
+    ) || low.ends_with("_ms")
+        || low.ends_with("_us")
+        || low.ends_with("_bytes")
+        || low.ends_with("_kb")
+        || low.ends_with("_minflt")
+        || low.ends_with("_majflt")
+        || low.ends_with("_faults")
+        || low.ends_with("_allocs")
+}
+
+fn is_core_hybrid_objective(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "combined_score"
+            | "score"
+            | "primary_score"
+            | "runtime_ms"
+            | "compile_tax_ms"
+            | "compile_load_ms"
+            | "max_rss_bytes"
+            | "memory_mb"
+            | "speedup"
+            | "accuracy"
+    )
 }
 
 /// Orients an objective score so larger values are always better (negating minimize-objectives).
@@ -582,8 +644,15 @@ impl ParetoArchive {
             self.frontier_type,
             FrontierType::Objective | FrontierType::Hybrid
         ) {
+            let restrict_hybrid_objs = self.frontier_type == FrontierType::Hybrid
+                && !instance_scores.is_empty()
+                && objective_scores.len() > 6;
             for (k, &s) in objective_scores {
-                if !s.is_finite() || is_excluded_pareto_objective(k) {
+                if !s.is_finite()
+                    || is_excluded_pareto_objective(k)
+                    || (s < 0.0 && is_physical_nonnegative_metric(k))
+                    || (restrict_hybrid_objs && !is_core_hybrid_objective(k))
+                {
                     continue;
                 }
                 let oriented = orient_objective_score(k, s);
@@ -601,7 +670,10 @@ impl ParetoArchive {
                     continue;
                 }
                 for (o, &os) in objective_scores {
-                    if !os.is_finite() || is_excluded_pareto_objective(o) {
+                    if !os.is_finite()
+                        || is_excluded_pareto_objective(o)
+                        || (os < 0.0 && is_physical_nonnegative_metric(o))
+                    {
                         continue;
                     }
                     let combined = 0.5 * (is + orient_objective_score(o, os));
@@ -673,8 +745,15 @@ impl ParetoArchive {
             self.frontier_type,
             FrontierType::Objective | FrontierType::Hybrid
         ) {
+            let restrict_hybrid_objs = self.frontier_type == FrontierType::Hybrid
+                && !instance_scores.is_empty()
+                && objective_scores.len() > 6;
             for (k, &s) in objective_scores {
-                if !s.is_finite() || is_excluded_pareto_objective(k) {
+                if !s.is_finite()
+                    || is_excluded_pareto_objective(k)
+                    || (s < 0.0 && is_physical_nonnegative_metric(k))
+                    || (restrict_hybrid_objs && !is_core_hybrid_objective(k))
+                {
                     continue;
                 }
                 let b = self.bucket_for(true, k);

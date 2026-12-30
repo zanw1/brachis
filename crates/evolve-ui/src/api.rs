@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::state::{
-    BanditDto, DiffResponseDto, InsightsDto, LineageTreeDto, MapElitesDto, MigrationsDto,
-    ParetoDto, ProgramDetailDto, RunSnapshotDto, RunSummaryDto, UiError, UiState,
+    ArchitectureViewDto, BanditDto, DiffResponseDto, InsightsDto, LineageTreeDto, MapElitesDto,
+    MigrationsDto, ParetoDto, ProgramDetailDto, RunSnapshotDto, RunSummaryDto, UiError, UiState,
 };
 
 /// Query parameters for `GET /api/runs/{id}/map-elites`.
@@ -24,7 +24,7 @@ pub struct ParetoQuery {
     pub frontier_type: Option<String>,
 }
 
-/// Builds the sub-router exposing all 11 `/api/*` REST endpoints.
+/// Builds the sub-router exposing all 12 `/api/*` REST endpoints.
 pub fn api_router() -> Router<UiState> {
     Router::new()
         .route("/api/health", get(health))
@@ -38,6 +38,7 @@ pub fn api_router() -> Router<UiState> {
         .route("/api/runs/{id}/bandit", get(get_bandit))
         .route("/api/runs/{id}/migrations", get(get_migrations))
         .route("/api/runs/{id}/insights", get(get_insights))
+        .route("/api/runs/{id}/architecture", get(get_architecture))
 }
 
 fn parse_cid(pid: &str) -> Result<CandidateId, UiError> {
@@ -117,4 +118,10 @@ async fn get_insights(
     Path(id): Path<String>,
 ) -> Result<Json<InsightsDto>, UiError> {
     Ok(Json(s.data_source.get_insights(&id).await?))
+}
+async fn get_architecture(
+    State(s): State<UiState>,
+    Path(id): Path<String>,
+) -> Result<Json<ArchitectureViewDto>, UiError> {
+    Ok(Json(s.data_source.get_architecture(&id).await?))
 }

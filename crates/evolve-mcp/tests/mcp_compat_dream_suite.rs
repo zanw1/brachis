@@ -1,5 +1,5 @@
-//! `openevolve-mcp` compatibility primitives, real Governor engine integration,
-//! Dream-RSI branch/replay/policy tools, and remediation regression tests.
+//! Stateful session/checkpoint primitives, real Governor engine integration,
+//! physical branch/replay/policy tools, and remediation regression tests.
 
 mod common;
 

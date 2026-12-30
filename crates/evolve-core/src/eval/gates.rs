@@ -622,11 +622,11 @@ impl StatisticalPromoteGate {
                     progress,
                     score_hib,
                     format!(
-                        "stat promote: Welch t={:.3} p={:.4}, MW U={:.1} p={:.4}",
+                        "stat promote (unpaired_fallback): Welch t={:.3} p={:.4}, MW U={:.1} p={:.4}",
                         w.t_stat, w.p_value, m.u_stat, m.p_value
                     ),
                     format!(
-                        "stat reject: Welch p={:.4}, MW p={:.4} (alpha={:.4})",
+                        "stat reject (unpaired_fallback): Welch p={:.4}, MW p={:.4} (alpha={:.4})",
                         w.p_value, m.p_value, self.alpha
                     ),
                 );
@@ -682,10 +682,21 @@ impl StatisticalPromoteGate {
             .primary_score
             .filter(|s| s.is_finite())
             .map_or((pt.mean_diff, hib), |s| (s, self.fallback.higher_is_better));
-        let sig = if cand.len() >= 8 {
-            pt.significant && wx.significant
+        let mut diffs: Vec<f64> = cand
+            .iter()
+            .zip(base.iter())
+            .map(|(c, b)| if hib { c - b } else { b - c })
+            .collect();
+        diffs.sort_by(f64::total_cmp);
+        let median_diff = if diffs.len() % 2 == 1 {
+            diffs[diffs.len() / 2]
         } else {
-            pt.significant
+            0.5 * (diffs[diffs.len() / 2 - 1] + diffs[diffs.len() / 2])
+        };
+        let sig = if cand.len() >= 6 {
+            pt.significant && wx.significant && median_diff > 0.0
+        } else {
+            pt.significant && median_diff > 0.0
         };
         Some(stat_decision(
             sig,
@@ -693,12 +704,12 @@ impl StatisticalPromoteGate {
             progress,
             score_hib,
             format!(
-                "paired stat promote ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}",
-                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value
+                "paired stat promote ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}, med_diff={:.4}",
+                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, median_diff
             ),
             format!(
-                "paired stat reject ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4} (alpha={:.4})",
-                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, self.alpha
+                "paired stat reject ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}, med_diff={:.4} (alpha={:.4})",
+                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, median_diff, self.alpha
             ),
         ))
     }
@@ -761,17 +772,22 @@ fn extract_paired_samples(
     let explicit_paired = &report.measurements.paired_baseline_samples;
     if explicit_paired.len() >= 2 && explicit_paired.iter().all(|v| v.is_finite()) {
         for (ck, dir) in [
+            ("paired_candidate_samples", hib),
             ("combined_score", hib),
             ("primary_score", hib),
             ("score", hib),
             ("net_cpu_us", false),
             ("samples", hib),
         ] {
-            if let Some(c) = finite_samples(ss.get(ck)) {
+            if let Some(c) = finite_samples(ss.get(ck))
+                && c.len() == explicit_paired.len()
+            {
                 return Some((ck.into(), c, explicit_paired.clone(), dir));
             }
         }
-        if let Some(c) = json_samples(report.evidence.raw_json.as_ref(), "samples") {
+        if let Some(c) = json_samples(report.evidence.raw_json.as_ref(), "samples")
+            && c.len() == explicit_paired.len()
+        {
             return Some(("samples".into(), c, explicit_paired.clone(), hib));
         }
     }

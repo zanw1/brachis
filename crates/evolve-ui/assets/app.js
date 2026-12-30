@@ -3,6 +3,7 @@
 
   const i18n = window.EvolveUiI18n;
   const charts = window.EvolveUiCharts;
+  const archViews = window.EvolveUiArch;
   const {
     el, fmtNum, fmtCpu, fmtUsd, shortId, fmtPct, islandColor,
     kpi, metaCell, meterRow, noteBox, renderEmptyState,
@@ -30,6 +31,7 @@
     paretoY: null,
     cache: {
       snapshot: null,
+      architecture: null,
       mapElites: null,
       pareto: null,
       tree: null,
@@ -84,6 +86,7 @@
 
     const tabKeys = {
       overview: "tab_overview",
+      architecture: "tab_architecture",
       "map-elites": "tab_map_elites",
       pareto: "tab_pareto",
       lineage: "tab_lineage",
@@ -203,6 +206,9 @@
       }
       if (forceAll || state.activeTab === "lineage") {
         tasks.push(apiGet("/api/runs/" + rid + "/tree").then((d) => { state.cache.tree = d; }));
+      }
+      if (forceAll || state.activeTab === "architecture" || state.activeTab === "islands") {
+        tasks.push(apiGet("/api/runs/" + rid + "/architecture").then((d) => { state.cache.architecture = d; }));
       }
       if (forceAll || state.activeTab === "islands") {
         tasks.push(apiGet("/api/runs/" + rid + "/migrations").then((d) => { state.cache.migrations = d; }));
@@ -415,10 +421,11 @@
     }
     switch (state.activeTab) {
       case "overview": main.replaceChildren(renderOverview(state.cache.snapshot)); break;
+      case "architecture": main.replaceChildren(archViews.renderArchitectureTab(state.cache.architecture, state.cache.snapshot, chartCtx())); break;
       case "map-elites": main.replaceChildren(renderMapElites(state.cache.mapElites)); break;
       case "pareto": main.replaceChildren(renderPareto(state.cache.pareto)); break;
       case "lineage": main.replaceChildren(renderLineage(state.cache.tree, state.cache.program, state.cache.diff)); break;
-      case "islands": main.replaceChildren(renderIslands(state.cache.migrations)); break;
+      case "islands": main.replaceChildren(renderIslands(state.cache.migrations, state.cache.architecture)); break;
       case "bandit": main.replaceChildren(renderBanditAndInsights(state.cache.bandit, state.cache.insights)); break;
       default: main.replaceChildren(renderOverview(state.cache.snapshot));
     }
@@ -693,17 +700,42 @@
   }
 
   // ---------- View 5: Islands & Migrations ----------
-  function renderIslands(data) {
+  function renderIslands(data, arch) {
     if (!data) return renderEmptyState(t("isl_loading_title"), t("isl_loading_sub"));
     const islands = data.islands || [];
+    const roles = arch && Array.isArray(arch.island_roles) ? arch.island_roles : [];
+    const roleById = new Map();
+    for (const r of roles) roleById.set(r.island_id, r);
     const maxG = Math.max(0.001, ...islands.map((i) => i.rmsprop_g || 0));
 
+    const topoSvg = archViews.buildIslandTopologySvg(islands, roles, data.migrations || [], chartCtx());
+    const topoPanel = topoSvg
+      ? el("div", { class: "panel" },
+          el("div", { class: "panel-head" },
+            el("span", { class: "panel-title" }, t("isl_topo_title")),
+            el("div", { class: "panel-controls" },
+              el("span", { class: "tag ok" }, t("role_champion_refinement")),
+              el("span", { class: "tag info" }, t("role_orthogonal_exploration")),
+              el("span", { class: "tag warn" }, t("role_synergistic_fusion"))
+            )
+          ),
+          el("div", { class: "panel-body" },
+            el("div", { class: "chart-wrap" }, topoSvg)
+          )
+        )
+      : null;
+
     const islandCards = islands.length > 0
-      ? el("div", { class: "grid-2" }, islands.map((isl) =>
-          el("div", { class: "panel" },
+      ? el("div", { class: "grid-2" }, islands.map((isl) => {
+          const rInfo = roleById.get(isl.island_id);
+          const rm = rInfo ? archViews.roleMeta(rInfo.role) : null;
+          return el("div", { class: "panel" },
             el("div", { class: "panel-head" },
               el("span", { class: "panel-title" }, t("isl_title", { n: isl.island_id })),
-              el("span", { class: "tag", style: "border-color:" + islandColor(isl.island_id) }, t("isl_tag", { size: isl.size, gen: isl.generation }))
+              el("div", { class: "panel-controls" },
+                rInfo ? el("span", { class: "tag " + rm.cls }, archViews.roleLabel(t, rInfo.role)) : null,
+                el("span", { class: "tag", style: "border-color:" + islandColor(isl.island_id) }, t("isl_tag", { size: isl.size, gen: isl.generation }))
+              )
             ),
             el("div", { class: "panel-body" },
               el("div", { class: "meta-grid" },
@@ -714,8 +746,8 @@
               meterRow(t("isl_explore"), Math.max(0, Math.min(1, isl.local_exploration_i)), fmtNum(isl.local_exploration_i, 4), "amber"),
               meterRow(t("isl_fill_ratio"), Math.max(0, Math.min(1, isl.archive_fill_ratio)), fmtPct(isl.archive_fill_ratio), "")
             )
-          )
-        ))
+          );
+        }))
       : renderEmptyState(t("isl_empty_title"), t("isl_empty_sub"));
 
     const migRows = (data.migrations || []).map((m) =>
@@ -730,6 +762,7 @@
     );
 
     return el("div", { class: "stack" },
+      topoPanel,
       islandCards,
       el("div", { class: "panel" },
         el("div", { class: "panel-head" },
@@ -916,7 +949,7 @@
       state.runId = ev.target.value || null;
       state.selectedPid = null;
       state.lastError = null;
-      state.cache = { snapshot: null, mapElites: null, pareto: null, tree: null, bandit: null, migrations: null, insights: null, program: null, diff: null };
+      state.cache = { snapshot: null, architecture: null, mapElites: null, pareto: null, tree: null, bandit: null, migrations: null, insights: null, program: null, diff: null };
       connectSse();
       refreshRunData(true);
     });

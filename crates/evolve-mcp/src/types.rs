@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+pub use crate::types_adaptive::*;
 pub use crate::types_synthesis::*;
 
 /// Maximum serialized size in bytes accepted for `evolve_commit` artifacts.
@@ -540,6 +541,7 @@ dto! {
     pub struct TpeSuggestion { pub trial_id: u64, pub params: BTreeMap<String, Value>, pub algorithm: String }
 
     /// Input parameters for `evolve_run_init`.
+    #[derive(Default)]
     pub struct RunInitParams {
         pub workspace_dir: String,
         #[serde(default)] pub run_name: Option<String>,
@@ -572,12 +574,41 @@ dto! {
         #[serde(default)] pub baseline_mode: Option<BaselineModeArg>,
         #[serde(default)] pub use_shared_trace_pool: Option<bool>,
         #[serde(default)] pub shared_trace_pool_dir: Option<String>,
+        #[serde(default)] pub config_path: Option<String>,
+        #[serde(default)] pub if_exists: Option<IfExistsPolicyArg>,
+        #[serde(default)] pub paired_interleaved_eval: Option<bool>,
+        #[serde(default)] pub paired_abba_repeats: Option<usize>,
+        #[serde(default)] pub guard_metrics: BTreeMap<String, f64>,
+        #[serde(default)] pub migration_interval: Option<u64>,
+        #[serde(default)] pub migration_rate: Option<f64>,
+        #[serde(default)] pub population_size: Option<usize>,
+        #[serde(default)] pub archive_size: Option<usize>,
+        #[serde(default)] pub feature_bins: Option<usize>,
+        #[serde(default)] pub cascade_evaluation: Option<bool>,
+        #[serde(default)] pub cascade_thresholds: Vec<f64>,
+        #[serde(default)] pub timing_repeats: Option<usize>,
+        #[serde(default)] pub warmup_runs: Option<usize>,
+        #[serde(default)] pub early_stopping_patience: Option<u64>,
+        #[serde(default)] pub convergence_threshold: Option<f64>,
+        #[serde(default)] pub random_seed: Option<u64>,
+        #[serde(default)] pub full_rewrite_probability: Option<f64>,
+        #[serde(default)] pub stepping_stone_min_score_ratio: Option<f64>,
+        #[serde(default)] pub pareto_rel_margin: Option<f64>,
+        #[serde(default)] pub novelty_threshold: Option<f64>,
+        #[serde(default)] pub disable_novelty_gate: Option<bool>,
+        #[serde(default)] pub compliance_mode: Option<ComplianceModeArg>,
+        #[serde(default)] pub max_ast_bloat_ratio: Option<f64>,
+        #[serde(default)] pub adaptive_arch_enabled: Option<bool>,
+        #[serde(default)] pub saturation_patience: Option<u64>,
     }
     /// Output returned by `evolve_run_init` summarizing the initialized run and optional seed.
     pub struct RunInitOutput {
         pub run_id: String, pub preset: String, pub sandbox_mode: String, pub num_islands: usize,
         pub feature_dimensions: Vec<String>, pub seed_id: Option<String>,
         pub seed_evaluated: bool, pub summary_uri: String, pub workspace_modified: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub loaded_config_file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub collision_action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub effective_config: Option<EffectiveRunConfigSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub binary_stale_warning: Option<String>,
     }
     /// Input parameters for `evolve_next_task`.
@@ -615,6 +646,10 @@ dto! {
         pub recent_failures: Vec<FailureSummary>,
         #[serde(skip_serializing_if = "Option::is_none")] pub tpe_suggestion: Option<TpeSuggestion>,
         #[serde(skip_serializing_if = "Option::is_none")] pub insight_excerpt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub active_regime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub regime_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub island_role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub saturation_advice: Option<String>,
         pub workspace_modified: bool,
     }
     /// Input parameters for `evolve_evaluate`.
@@ -655,6 +690,16 @@ dto! {
         pub main_kb: f64,
         pub sha256: String, pub added_lines: usize, pub removed_lines: usize,
         #[serde(skip_serializing_if = "Option::is_none")] pub error_excerpt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub stepping_stone_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub promotion_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub gate_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub active_regime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub island_role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub pes_summary: Option<PesSummaryMcpDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub saturation_status: Option<SaturationStatusMcpDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compliance_warnings: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub bloat_warning: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub source_root: Option<String>,
         pub diff_uri: String, pub profile_uri: String, pub log_uri: String, pub artifacts_uri: String,
     }
     /// Immediate receipt returned when `evolve_evaluate` is invoked with `async_mode = true`.
@@ -769,9 +814,12 @@ dto! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub notes: Vec<String>,
     }
     /// Input parameters for `evolve_tpe_suggest`.
+    #[derive(Default)]
     pub struct TpeSuggestParams {
         #[serde(alias = "session_id")] pub run_id: String,
         #[serde(default)] pub source_path: Option<String>,
+        #[serde(default)] pub branch_index: Option<usize>,
+        #[serde(default)] pub candidate_id: Option<String>,
         #[serde(default)] pub algorithm: Option<String>,
         #[serde(default)] pub params: Option<Vec<TpeParamInput>>,
     }
@@ -797,6 +845,18 @@ dto! {
         pub feature_dimensions: Vec<String>, pub accepted_count: u64, pub rejected_count: u64,
         pub stagnation_steps: u64, pub best_score: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")] pub best: Option<ProgramMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub max_iterations: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub total_evaluations: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub valid_evaluations: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub effective_eval_ratio: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub active_regime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub regime_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub saturation_status: Option<SaturationStatusMcpDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub total_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub total_cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub elapsed_wall_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub halted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub halt_reason: Option<String>,
         pub summary_uri: String,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub binary_stale_warning: Option<String>,
     }
@@ -895,7 +955,7 @@ dto! {
         pub reason: String,
     }
 
-    // --- OpenEvolve-MCP compatibility DTOs ---
+    // --- Stateful session & checkpoint DTOs ---
     /// Compatibility input parameters for `evolve_init`.
     pub struct CompatInitParams {
         pub initial_program_path: String, pub feature_dimensions: Vec<String>,

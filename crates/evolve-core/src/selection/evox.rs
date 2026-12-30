@@ -163,6 +163,7 @@ pub fn validate_policy_ir(ir: &StrategyPolicyIr) -> Result<()> {
         "rank_inverse",
         "pairwise_contrast",
         "lexicase",
+        "adaptive_boltzmann",
     ];
     if let Some(ref ps) = ir.parent_strategy
         && !KNOWN.contains(&ps.as_str())

@@ -305,7 +305,8 @@ impl ParadigmScheduler {
             self.accepted_structural_wins = self.accepted_structural_wins.saturating_add(1);
         }
 
-        if has_phase_breakdown
+        if accepted
+            && has_phase_breakdown
             && let Some(score) = score_after.filter(|s| s.is_finite())
             && (mode == Some(SearchMode::Diagnose) || self.last_diagnosed_best_score.is_none())
         {
@@ -520,12 +521,14 @@ pub fn compute_amdahl_attribution(
     let total: f64 = entries.iter().map(|(_, ms)| *ms).sum();
     entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let items = entries
+    let items: Vec<BottleneckItem> = entries
         .into_iter()
         .map(|(name, ms)| {
             let lower = name.to_ascii_lowercase();
-            let is_compile_tax =
-                lower.contains("compile") || lower.contains("load") || lower.contains("import");
+            let is_compile_tax = lower.contains("compile")
+                || lower.contains("load")
+                || lower.contains("import")
+                || lower.contains("startup");
             let pct = if total > 0.0 {
                 (100.0 * ms / total).clamp(0.0, 100.0)
             } else {
@@ -540,12 +543,20 @@ pub fn compute_amdahl_attribution(
         })
         .collect();
 
-    let compile_tax_pct = compile_tax_ms
+    let effective_compile_ms = compile_tax_ms
         .filter(|c| c.is_finite() && *c >= 0.0)
-        .and_then(|c| {
-            let denom = total.max(c);
-            (denom > 0.0).then(|| (100.0 * c / denom).clamp(0.0, 100.0))
+        .or_else(|| {
+            let inferred: f64 = items
+                .iter()
+                .filter(|item| item.is_compile_tax)
+                .map(|item| item.ms)
+                .sum();
+            (inferred > 0.0).then_some(inferred)
         });
+    let compile_tax_pct = effective_compile_ms.and_then(|c| {
+        let denom = total.max(c);
+        (denom > 0.0).then(|| (100.0 * c / denom).clamp(0.0, 100.0))
+    });
 
     (items, compile_tax_pct)
 }

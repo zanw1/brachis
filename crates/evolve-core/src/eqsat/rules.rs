@@ -199,6 +199,7 @@ pub fn builtin_rules() -> Vec<Rewrite<KernelLang, KernelAnalysis>> {
         // CPython BigInt `and_not` identities (4)
         rewrite!("and-not-to-xor-or"; "(and ?a (not ?b))" => "(xor (or ?a ?b) ?b)"),
         rewrite!("xor-or-to-and-not"; "(xor (or ?a ?b) ?b)" => "(and ?a (not ?b))"),
+        rewrite!("xor-or-left-to-and-not"; "(xor ?b (or ?b ?a))" => "(and ?a (not ?b))"),
         rewrite!("and-not-to-xor-and"; "(and ?a (not ?b))" => "(xor ?a (and ?a ?b))"),
         rewrite!("xor-and-to-and-not"; "(xor ?a (and ?a ?b))" => "(and ?a (not ?b))"),
         // LSB & bit-twiddling identities (16)
@@ -221,6 +222,9 @@ pub fn builtin_rules() -> Vec<Rewrite<KernelLang, KernelAnalysis>> {
         rewrite!("add-zero"; "(add ?a 0)" => "?a"),
         rewrite!("sub-zero"; "(sub ?a 0)" => "?a"),
         rewrite!("sub-self"; "(sub ?a ?a)" => "0"),
+        rewrite!("neg-to-sub"; "(neg ?a)" => "(sub 0 ?a)"),
+        rewrite!("sub-zero-to-neg"; "(sub 0 ?a)" => "(neg ?a)"),
+        rewrite!("neg-involutive"; "(neg (neg ?a))" => "?a"),
         rewrite!("neg-neg"; "(sub 0 (sub 0 ?a))" => "?a"),
         rewrite!("add-self-to-shl1"; "(add ?a ?a)" => "(shl ?a 1)"),
         rewrite!("mul-zero"; "(mul ?a 0)" => "0"),

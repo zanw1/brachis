@@ -128,6 +128,7 @@ async fn list_tools_reports_29_and_status_exposes_binary_staleness_field() {
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("run_init");
@@ -183,6 +184,7 @@ async fn portfolio_dispatch_synthesizes_cv_passing_bimodal_dispatcher_and_persis
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("run_init");
@@ -300,6 +302,7 @@ async fn adversarial_cegis_catches_wrong_output_and_timeout_and_persists() {
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("run_init");
@@ -419,6 +422,7 @@ def evaluate_stage2(path):
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("run_init");
@@ -445,6 +449,7 @@ def evaluate_stage2(path):
             problem_keywords: vec!["bitset".to_owned()],
             max_primitives: 10,
             max_blueprints: 5,
+            max_body_size: None,
         })
         .await
         .expect("extract_primitives");
@@ -537,6 +542,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("init unpromoted");
@@ -589,6 +595,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("init promoted");
@@ -670,6 +677,7 @@ print(int(text) * 3)
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("run_init");
@@ -801,6 +809,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
             baseline_mode: None,
             use_shared_trace_pool: None,
             shared_trace_pool_dir: None,
+            ..RunInitParams::default()
         })
         .await
         .expect("run_init");

@@ -17,18 +17,36 @@ use crate::model::{
     GateDecision, GitOid, PreGateVerdict, Program, Proposal, SandboxHandle, SearchMode,
     SelectionPlan,
 };
-use crate::storage::actor::{CandidateCommitBundle, PersistedMigrant};
+use crate::storage::actor::{CandidateCommitBundle, PersistedMigrant, SynthesisTableSync};
 use crate::storage::sqlite::MapEliteCellRow;
 use crate::traits::{ArchiveIndex, ParentSelector, VariationOperator, WorkspaceStore};
 
 use super::Governor;
+use super::adaptive_arch::{
+    AdaptiveArchController, IslandRole, PesSummaryDto, RegimeSignals, SaturationAdvice,
+    compute_instance_cost_cv, estimate_bitwise_density,
+};
 use super::branches::write_program_files_to_dir;
-use super::eval_plan::execute_eval_plan;
+use super::eval_plan::{EvalPlanOverrides, execute_eval_plan};
 use super::recovery::{program_primary_score, slim_program_for_trace};
 use super::types::{
     CommitResult, FAST_PROXY_YARDSTICK, FailedAttemptSummary, GitCommitContext,
     MAX_RECENT_FAILURES, ProgressUpdateContext, ProposalCommitMeta,
 };
+
+struct PesSummaryContext<'a> {
+    program: &'a Program,
+    report: &'a EvalReport,
+    parent_score: Option<f64>,
+    prev_best: Option<f64>,
+    is_pregate_rejected: bool,
+    accepted: bool,
+    champion_promoted: bool,
+    lineage_weight: f64,
+    island_role: IslandRole,
+    compile_tax_pct: Option<f64>,
+    next_iter: u64,
+}
 
 impl Governor {
     fn build_program_from_proposal(
@@ -90,6 +108,11 @@ impl Governor {
             &prop_candidate_files,
             prop_entrypoint_path.as_deref(),
         );
+        let lang_for_ast = self.config.language.as_deref().unwrap_or("python");
+        let ast_tokens =
+            crate::code::novelty::normalize_structural_tokens(&canonical_for_hash, lang_for_ast)
+                .len() as f64;
+        metrics.entry("ast_tokens".to_owned()).or_insert(ast_tokens);
         let code_hash = code_sha256(&canonical_for_hash);
         let tpe_params = prop_tpe_trial.as_ref().map(|t| t.params.clone());
         let changes_description = prop_rationale.clone().or_else(|| {
@@ -656,8 +679,149 @@ impl Governor {
             &report,
         );
 
-        // Apply migrations and capture newly cloned migrant programs for atomic persistence.
-        let migrations = self.archive.plan_migrations(next_iter);
+        // Update adaptive Boltzmann lineage weight & adaptive architecture router + PES summary.
+        let lineage_weight = if acceptance.valid_measurement
+            && let Some(score) = report.primary_score.filter(|s| s.is_finite())
+        {
+            self.selector.boltzmann_state_mut().update_lineage_weight(
+                program.id,
+                program.parent_id,
+                score,
+                parent_score.or(prev_best),
+                next_iter,
+                self.config.max_iterations,
+            )
+        } else {
+            self.selector.boltzmann_state().lineage_weight(program.id)
+        };
+
+        let rel_champion_gain = match (champion_promoted, report.primary_score, prev_best) {
+            (true, Some(sc), Some(pb)) if sc.is_finite() && pb.is_finite() => {
+                (sc - pb) / pb.abs().max(1.0)
+            }
+            _ => 0.0,
+        };
+        let valid_total = self
+            .trace_history
+            .iter()
+            .filter(|p| {
+                !p.migrant
+                    && p.eval_report
+                        .as_ref()
+                        .is_some_and(|r| r.status == EvalStatus::Passed)
+            })
+            .count() as u64;
+        self.adaptive_arch
+            .update_saturation(super::adaptive_arch::SaturationUpdateInput {
+                valid_measurement: acceptance.valid_measurement,
+                champion_promoted,
+                pregate_rejected: is_pregate_rejected,
+                rel_champion_gain,
+                total_evaluations: self.progress.total_evaluations,
+                valid_total,
+                patience: self
+                    .config
+                    .early_stopping_patience
+                    .unwrap_or(self.config.adaptive_arch.saturation_patience),
+            });
+
+        let portfolio_specialists_sync = if acceptance.valid_measurement {
+            self.record_portfolio_member_if_gained(&program, &report, champion_promoted)
+        } else {
+            None
+        };
+
+        // Keep `active_phase_breakdown_ms` current when a valid champion reports live phase timings.
+        if acceptance.valid_measurement
+            && !report.measurements.phase_breakdown_ms.is_empty()
+            && (champion_promoted || self.active_phase_breakdown_ms.is_empty())
+        {
+            self.active_phase_breakdown_ms = report.measurements.phase_breakdown_ms.clone();
+            if report.measurements.compile_tax_ms.is_some() {
+                self.active_compile_tax_ms = report.measurements.compile_tax_ms;
+            }
+        }
+        // Reconcile adaptive problem-regime controller from fresh telemetry & switch strategy if needed.
+        let (phase_src, compile_src) =
+            if acceptance.valid_measurement && !report.measurements.phase_breakdown_ms.is_empty() {
+                (
+                    &report.measurements.phase_breakdown_ms,
+                    report.measurements.compile_tax_ms,
+                )
+            } else {
+                (&self.active_phase_breakdown_ms, self.active_compile_tax_ms)
+            };
+        let (_, live_compile_tax_pct) =
+            crate::selection::compute_amdahl_attribution(phase_src, compile_src);
+        let eval_summary = self.portfolio.evaluate();
+        let inst_costs = crate::governor::collect_instance_costs(&report).unwrap_or_default();
+        let bitwise_density = estimate_bitwise_density(&program.code);
+        let regime_signals = RegimeSignals {
+            iteration: next_iter,
+            compile_tax_pct: live_compile_tax_pct,
+            per_instance_count: eval_summary.instance_count.max(inst_costs.len()),
+            vbs_gap_ratio: eval_summary.vbs_gap_ratio,
+            instance_cost_cv: compute_instance_cost_cv(
+                if !eval_summary.per_instance_vbs_ms.is_empty() {
+                    &eval_summary.per_instance_vbs_ms
+                } else {
+                    &inst_costs
+                },
+            ),
+            bitwise_op_density: bitwise_density,
+            active_tpe_trials: usize::from(meta.auto_tpe_id.is_some()),
+            stagnation_steps: self.progress.stagnation_steps,
+        };
+        if let Some(transition) = self.adaptive_arch.reconcile(&regime_signals) {
+            // Switch parent selector automatically when no custom Rhai/explicit strategy overrides it.
+            if self.strategy.rhai_script.is_none() && self.config.database.parent_strategy.is_none()
+            {
+                self.selector
+                    .set_strategy(transition.to_regime.recommended_parent_strategy());
+            }
+        }
+
+        let island_role = AdaptiveArchController::island_role(
+            program.island_id,
+            self.archive.num_islands().max(1),
+            self.config.adaptive_arch.role_specialized_islands,
+        );
+        let pes_summary = self.build_pes_summary(&PesSummaryContext {
+            program: &program,
+            report: &report,
+            parent_score,
+            prev_best,
+            is_pregate_rejected,
+            accepted,
+            champion_promoted,
+            lineage_weight,
+            island_role,
+            compile_tax_pct: live_compile_tax_pct,
+            next_iter,
+        });
+        self.adaptive_arch.last_pes_summary = Some(pes_summary.clone());
+
+        // Apply scheduled migrations AND adaptive urgency/divergence migrations when needed.
+        let mut migrations = self.archive.plan_migrations(next_iter);
+        if migrations.is_empty() {
+            let island_bests: Vec<Option<f64>> = self
+                .archive
+                .populations()
+                .iter()
+                .map(|p| p.best_score)
+                .collect();
+            if let Some(reason) = self.adaptive_arch.should_trigger_urgent_migration(
+                next_iter,
+                self.archive.num_islands(),
+                &island_bests,
+                self.config.adaptive_arch.urgent_migration_cooldown,
+            ) {
+                migrations = self.archive.plan_migrations_urgent(next_iter, reason);
+                if !migrations.is_empty() {
+                    self.adaptive_arch.record_urgent_migration(next_iter);
+                }
+            }
+        }
         let migrated_programs: Vec<PersistedMigrant> = if !migrations.is_empty() {
             let now = Utc::now();
             let created = self.archive.apply_migrations_returning(&migrations)?;
@@ -753,12 +917,7 @@ impl Governor {
             })
         });
 
-        let portfolio_specialists = if acceptance.valid_measurement {
-            self.record_portfolio_member_if_gained(&program, &report, champion_promoted)
-        } else {
-            Vec::new()
-        };
-        let verified_primitives = self.maybe_extract_primitives_on_commit(accepted);
+        let verified_primitives_sync = self.maybe_extract_primitives_on_commit(accepted);
 
         let _seq = self
             .persistence
@@ -775,9 +934,14 @@ impl Governor {
                 tpe_trial_update,
                 migrated_programs,
                 promoted_payload,
-                portfolio_specialists,
+                portfolio_specialists: Vec::new(),
                 counterexamples: Vec::new(),
-                verified_primitives,
+                verified_primitives: Vec::new(),
+                synthesis_sync: SynthesisTableSync {
+                    portfolio_specialists: portfolio_specialists_sync,
+                    counterexamples: None,
+                    verified_primitives: verified_primitives_sync,
+                },
             })
             .await?;
 
@@ -799,7 +963,95 @@ impl Governor {
             promoted,
             migrations,
             progress: self.progress.clone(),
+            active_regime: self.adaptive_arch.active_regime,
+            island_role,
+            saturation_status: self.adaptive_arch.saturation.clone(),
+            pes_summary: Some(pes_summary),
         })
+    }
+
+    fn build_pes_summary(&self, ctx: &PesSummaryContext<'_>) -> PesSummaryDto {
+        let outcome_nature = if ctx.is_pregate_rejected {
+            "pregate_blocked"
+        } else if ctx.champion_promoted {
+            "champion_breakthrough"
+        } else if ctx.accepted {
+            "stepping_stone_progress"
+        } else if ctx.report.status == EvalStatus::Passed {
+            "measurement_regression"
+        } else {
+            "eval_failure"
+        }
+        .to_owned();
+
+        let ref_score = ctx.parent_score.or(ctx.prev_best);
+        let causal_factor = if ctx.is_pregate_rejected {
+            ctx.report
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "blocked by pre-gate".to_owned())
+        } else if let (Some(sc), Some(rs)) = (ctx.report.primary_score, ref_score) {
+            let rel_pct = 100.0 * (sc - rs) / rs.abs().max(1.0);
+            if let Some(tax) = ctx.compile_tax_pct
+                && tax >= 18.0
+            {
+                format!(
+                    "score {rel_pct:+.2}% vs ref ({rs:.3} -> {sc:.3}); compile_tax={tax:.1}% dominant"
+                )
+            } else {
+                format!("score {rel_pct:+.2}% vs ref ({rs:.3} -> {sc:.3})")
+            }
+        } else if let Some(ref err) = ctx.report.error_message {
+            err.chars().take(120).collect()
+        } else {
+            format!("status={:?}", ctx.report.status)
+        };
+
+        let sibling_rank = ctx.program.parent_id.and_then(|pid| {
+            let my_score = ctx.report.primary_score.filter(|s| s.is_finite())?;
+            let mut better = 0usize;
+            for p in self.trace_history.iter() {
+                if p.parent_id == Some(pid)
+                    && p.id != ctx.program.id
+                    && let Some(ps) = program_primary_score(p)
+                    && ps > my_score
+                {
+                    better += 1;
+                }
+            }
+            Some(better + 1)
+        });
+
+        let recommended_next_action = match self.adaptive_arch.saturation.advice {
+            SaturationAdvice::StopSaturated => "stop_and_export_champion",
+            SaturationAdvice::SwitchRegime => "fuse_migrated_elites_or_switch_regime",
+            SaturationAdvice::PivotParadigm => "pivot_orthogonal_island_branch",
+            SaturationAdvice::Continue => {
+                if ctx.champion_promoted {
+                    match ctx.island_role {
+                        IslandRole::ChampionRefinement => "refine_champion_or_tpe_on_branch",
+                        IslandRole::OrthogonalExploration => "incubate_breakthrough_branch",
+                        IslandRole::SynergisticFusion => "synthesize_portfolio_or_merge",
+                    }
+                } else if ctx.accepted {
+                    "continue_branch_incubation"
+                } else if ctx.is_pregate_rejected {
+                    "mutate_distinct_hunk_or_orthogonal_branch"
+                } else {
+                    "inspect_residual_and_retry_orthogonal"
+                }
+            }
+        }
+        .to_owned();
+
+        PesSummaryDto {
+            iteration: ctx.next_iter,
+            outcome_nature,
+            causal_factor,
+            sibling_rank,
+            lineage_weight: (ctx.lineage_weight * 1000.0).round() / 1000.0,
+            recommended_next_action,
+        }
     }
 
     /// Executes Steps 4–8 (`PreGate -> Evaluate -> AcceptGate -> Commit -> MetaHooks`) for `proposal`.
@@ -824,7 +1076,12 @@ impl Governor {
         let had_pre_eval = pre_evaluated.is_some();
         self.apply_ticket_fields(&mut proposal);
         let ticket_id = proposal.ticket_id.clone();
-        let (pre_gate, plan) = match self.prepare_evaluation(&proposal, pre_evaluated, tier, None) {
+        let (pre_gate, plan) = match self.prepare_evaluation(
+            &proposal,
+            pre_evaluated,
+            tier,
+            EvalPlanOverrides::default(),
+        ) {
             Ok(v) => v,
             Err(err) => {
                 if let Some(ref tid) = ticket_id {
@@ -852,7 +1109,11 @@ impl Governor {
             {
                 tracing::warn!(error = %err, sandbox = %sb.id, "failed cleaning up fast-tier sandbox before full escalation");
             }
-            let full_plan = match self.build_run_eval_plan(&proposal, EvalTier::Full, None) {
+            let full_plan = match self.build_run_eval_plan(
+                &proposal,
+                EvalTier::Full,
+                EvalPlanOverrides::default(),
+            ) {
                 Ok(pl) => pl,
                 Err(err) => {
                     if let Some(ref tid) = ticket_id {

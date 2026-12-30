@@ -22,6 +22,7 @@ define_language! {
         "or" = Or([Id; 2]),
         "xor" = Xor([Id; 2]),
         "not" = Not(Id),
+        "neg" = Neg(Id),
         "shl" = Shl([Id; 2]),
         "shr" = Shr([Id; 2]),
         "popcnt" = Popcnt(Id),
@@ -362,6 +363,7 @@ pub fn eval_op_i128(op: &KernelLang, args: &[Option<i128>]) -> Option<i128> {
         KernelLang::Const(v) => Some(*v),
         KernelLang::Var(_) => None,
         KernelLang::Not(_) => Some(!args.first().copied()??),
+        KernelLang::Neg(_) => args.first().copied()??.checked_neg(),
         KernelLang::And(_) => Some(args.first().copied()?? & args.get(1).copied()??),
         KernelLang::Or(_) => Some(args.first().copied()?? | args.get(1).copied()??),
         KernelLang::Xor(_) => Some(args.first().copied()?? ^ args.get(1).copied()??),
@@ -506,6 +508,14 @@ fn eval_interval(enode: &KernelLang, bound_of: impl Fn(&Id) -> IntervalBound) ->
             IntervalBound {
                 lo: ba.hi.saturating_neg().saturating_sub(1),
                 hi: ba.lo.saturating_neg().saturating_sub(1),
+            }
+            .clamped()
+        }
+        KernelLang::Neg(a) => {
+            let ba = bound_of(a);
+            IntervalBound {
+                lo: ba.hi.saturating_neg(),
+                hi: ba.lo.saturating_neg(),
             }
             .clamped()
         }

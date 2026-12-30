@@ -235,6 +235,17 @@ impl TraceWorld {
         self.nodes.iter().filter(|n| n.evaluated).count()
     }
 
+    /// Returns a deterministic content fingerprint used to deduplicate unchanged archived traces.
+    #[must_use]
+    pub fn content_fingerprint(&self) -> (String, usize, usize, Option<(String, u64)>) {
+        (
+            self.run_id.clone(),
+            self.evaluated_count(),
+            self.nodes.len(),
+            self.nodes.last().map(|n| (n.id.clone(), n.score.to_bits())),
+        )
+    }
+
     /// Saves this trace world atomically as JSON.
     pub fn save_json(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
@@ -320,6 +331,7 @@ impl TracePool {
     pub fn load_all(&self, include_shared: bool) -> Vec<TraceWorld> {
         let mut traces = Vec::new();
         let mut seen_keys = BTreeSet::new();
+        let mut seen_fingerprints = BTreeSet::new();
         let mut load_dir = |dir: &Path| {
             let Ok(entries) = fs::read_dir(dir) else {
                 return;
@@ -334,7 +346,8 @@ impl TracePool {
                 match TraceWorld::load_json(&p) {
                     Ok(tw) => {
                         let key = (tw.run_id.clone(), tw.cycle);
-                        if seen_keys.insert(key) {
+                        let fp = tw.content_fingerprint();
+                        if seen_keys.insert(key) && seen_fingerprints.insert(fp) {
                             traces.push(tw);
                         }
                     }
@@ -797,6 +810,13 @@ impl BranchSlot {
         matches!(self.status, BranchStatus::Open | BranchStatus::Incubating)
             && self.refine_step < self.max_refine_steps
     }
+
+    /// Returns `true` while this branch owns an active worktree (including after promotion).
+    #[must_use]
+    pub const fn is_active_worktree(&self) -> bool {
+        self.is_incubating()
+            || (matches!(self.status, BranchStatus::Promoted) && self.worktree_path.is_some())
+    }
 }
 
 /// Persistent `W x R` branch grid tracking physical branch worktrees and incubation state.
@@ -893,11 +913,14 @@ impl BranchGridState {
                 slot.root_candidate_id = Some(candidate_id);
             }
             if admitted {
-                let better_than_head = match (slot.head_score, score) {
-                    (None, Some(_)) => true,
-                    (Some(hs), Some(sc)) => sc >= hs,
-                    _ => slot.head_candidate_id.is_none(),
-                };
+                let establish_clean_root = slot.refine_step == 1
+                    && slot.baseline_mode == BaselineMode::CleanWithChampionHistory;
+                let better_than_head = establish_clean_root
+                    || match (slot.head_score, score) {
+                        (None, Some(_)) => true,
+                        (Some(hs), Some(sc)) => sc >= hs,
+                        _ => slot.head_candidate_id.is_none(),
+                    };
                 if better_than_head {
                     slot.head_candidate_id = Some(candidate_id);
                     if let Some(sc) = score.filter(|s| s.is_finite()) {

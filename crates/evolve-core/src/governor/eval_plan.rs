@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -50,6 +51,20 @@ pub(super) struct RunEvalPlan {
     pub(super) paired_baseline_guard: Option<PairedBaselineGuard>,
 }
 
+/// Optional per-evaluation overrides (custom pipeline or cooperative cancellation flag).
+#[derive(Clone, Default)]
+pub(super) struct EvalPlanOverrides {
+    pub(super) evaluator_override: Option<Arc<dyn EvalPipeline>>,
+    pub(super) cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+struct PairedBridgeOptions {
+    paired_baseline_dir: Option<PathBuf>,
+    paired_baseline_entrypoint: Option<String>,
+    baseline_score: Option<f64>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+}
+
 pub(super) enum EvalPlan {
     Immediate(Box<EvalReport>),
     Run(Box<RunEvalPlan>),
@@ -71,8 +86,12 @@ impl Governor {
         &self,
         proposal: &Proposal,
         tier: EvalTier,
-        evaluator_override: Option<Arc<dyn EvalPipeline>>,
+        overrides: EvalPlanOverrides,
     ) -> Result<EvalPlan> {
+        let EvalPlanOverrides {
+            evaluator_override,
+            cancel_flag,
+        } = overrides;
         let used_override = evaluator_override.is_some();
         let Some(mut eval) = evaluator_override.or_else(|| self.evaluator.clone()) else {
             return Err(EvolveError::Config(
@@ -80,30 +99,52 @@ impl Governor {
             ));
         };
         let mut paired_baseline_guard = None;
-        if self.config.evaluator.paired_interleaved_eval
-            && !used_override
-            && self.uses_default_evaluator
-            && let Some(champ_id) = self.progress.best_candidate_id
-            && champ_id != proposal.id
-            && let Some(champ) = self.archive.get(champ_id)
-            && let Some(eval_file) = self.config.evaluator_file.as_ref()
-            && eval_file.extension().and_then(|e| e.to_str()) == Some("py")
-            && self.config.evaluator.sandbox_mode != SandboxMode::Docker
-        {
-            let stage_dir =
-                std::env::temp_dir().join(format!("evolve-paired-{}", Uuid::now_v7().simple()));
-            if fs::create_dir_all(&stage_dir).is_ok()
-                && write_program_files_to_dir(
-                    &stage_dir,
-                    champ,
-                    self.config.initial_program.as_deref(),
-                )
-                .is_ok()
-                && let Some(paired_eval) =
-                    build_python_bridge_from_config(&self.config, Some(stage_dir.clone()))
+        let is_py_eval = self
+            .config
+            .evaluator_file
+            .as_ref()
+            .is_some_and(|f| f.extension().and_then(|e| e.to_str()) == Some("py"));
+        if !used_override && self.uses_default_evaluator && is_py_eval {
+            let mut staged_dir = None;
+            let mut staged_ep = None;
+            if self.config.evaluator.paired_interleaved_eval
+                && let Some(champ_id) = self.progress.best_candidate_id
+                && champ_id != proposal.id
+                && let Some(champ) = self.archive.get(champ_id)
             {
-                eval = paired_eval;
-                paired_baseline_guard = Some(PairedBaselineGuard(stage_dir));
+                let stage_dir =
+                    std::env::temp_dir().join(format!("evolve-paired-{}", Uuid::now_v7().simple()));
+                if fs::create_dir_all(&stage_dir).is_ok()
+                    && write_program_files_to_dir(
+                        &stage_dir,
+                        champ,
+                        self.config.initial_program.as_deref(),
+                    )
+                    .is_ok()
+                {
+                    staged_ep = champ.entrypoint_path.clone().or_else(|| {
+                        self.config
+                            .initial_program
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                    });
+                    staged_dir = Some(stage_dir.clone());
+                    paired_baseline_guard = Some(PairedBaselineGuard(stage_dir));
+                }
+            }
+            if (staged_dir.is_some() || cancel_flag.is_some() || self.progress.best_score.is_some())
+                && let Some(built) = build_py_or_docker_evaluator(
+                    &self.config,
+                    PairedBridgeOptions {
+                        paired_baseline_dir: staged_dir,
+                        paired_baseline_entrypoint: staged_ep,
+                        baseline_score: self.progress.best_score.or(self.progress.baseline_score),
+                        cancel_flag,
+                    },
+                )
+            {
+                eval = built;
             }
         }
         let branch_slot = proposal
@@ -137,7 +178,7 @@ impl Governor {
         proposal: &Proposal,
         pre_evaluated: Option<EvalReport>,
         tier_override: Option<EvalTier>,
-        evaluator_override: Option<Arc<dyn EvalPipeline>>,
+        overrides: EvalPlanOverrides,
     ) -> Result<(PreGateVerdict, EvalPlan)> {
         if self.hard_stops.halted {
             return Err(self
@@ -166,7 +207,7 @@ impl Governor {
             self.build_run_eval_plan(
                 proposal,
                 tier_override.unwrap_or_else(|| self.recommended_tier()),
-                evaluator_override,
+                overrides,
             )?
         };
         Ok((pre_gate, plan))
@@ -288,9 +329,80 @@ pub fn build_default_evaluator(config: &EvolutionConfig) -> Option<Arc<dyn EvalP
     default_evaluator_from_config(config)
 }
 
+fn build_py_or_docker_evaluator(
+    config: &EvolutionConfig,
+    opts: PairedBridgeOptions,
+) -> Option<Arc<dyn EvalPipeline>> {
+    if config.evaluator.sandbox_mode == SandboxMode::Docker {
+        let eval_file = config.evaluator_file.as_ref()?;
+        if config.evaluator.command.is_some()
+            || eval_file.extension().and_then(|e| e.to_str()) != Some("py")
+        {
+            return None;
+        }
+        let image = config
+            .evaluator
+            .docker_image
+            .clone()
+            .unwrap_or_else(|| "python:3.12-slim".to_owned());
+        let mut dcfg = DockerEvalConfig::new(
+            image,
+            vec!["python3".into(), eval_file.to_string_lossy().into_owned()],
+        );
+        dcfg.timeout = Duration::from_secs(config.evaluator.timeout_secs);
+        dcfg.max_parallel = config.evaluator.parallel_evaluations.max(1);
+        if let Some(mb) = config.evaluator.memory_limit_mb {
+            dcfg.memory_mb = mb;
+        }
+        dcfg.platform = config.evaluator.docker_platform.clone();
+        dcfg.extra_mounts = config.evaluator.docker_extra_mounts.clone();
+        dcfg.env_vars = config.evaluator.docker_env.clone();
+        dcfg.pids_limit = config
+            .evaluator
+            .max_processes
+            .or(config.evaluator.docker_pids_limit);
+        dcfg.read_only_root = config.evaluator.docker_read_only;
+        dcfg.python_bridge = true;
+        dcfg.evaluator_file = Some(eval_file.clone());
+        dcfg.cascade = config.evaluator.cascade_evaluation;
+        dcfg.cascade_thresholds = config.evaluator.cascade_thresholds.clone();
+        dcfg.feature_dimensions = config.database.feature_dimensions.clone();
+        dcfg.evaluator_args = config.evaluator.evaluator_args.clone();
+        dcfg.enable_artifacts = config.evaluator.enable_artifacts;
+        dcfg.baseline_score = opts.baseline_score;
+        dcfg.paired_baseline_dir = opts.paired_baseline_dir;
+        dcfg.paired_abba_repeats = if config.evaluator.paired_interleaved_eval {
+            config.evaluator.paired_abba_repeats
+        } else {
+            0
+        };
+        dcfg.paired_baseline_entrypoint = opts.paired_baseline_entrypoint;
+        dcfg.cancel_flag = opts.cancel_flag;
+        if let Some(ref py) = config.evaluator.python_bin {
+            dcfg.python_bin = py.clone();
+        }
+        if let Some(ext) = config.file_suffix.as_deref() {
+            dcfg.program_suffix = if ext.starts_with('.') {
+                ext.to_owned()
+            } else {
+                format!(".{ext}")
+            };
+        } else if let Some(ext) = config
+            .initial_program
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+        {
+            dcfg.program_suffix = format!(".{ext}");
+        }
+        return Some(Arc::new(DockerEvaluator::new(dcfg)));
+    }
+    build_python_bridge_from_config(config, opts)
+}
+
 fn build_python_bridge_from_config(
     config: &EvolutionConfig,
-    paired_baseline_dir: Option<PathBuf>,
+    opts: PairedBridgeOptions,
 ) -> Option<Arc<dyn EvalPipeline>> {
     let eval_file = config.evaluator_file.as_ref()?;
     if eval_file.extension().and_then(|e| e.to_str()) != Some("py") {
@@ -301,6 +413,11 @@ fn build_python_bridge_from_config(
     writable_dirs.extend(config.evaluator.sandbox_writable_dirs.iter().cloned());
     let local_sandbox = SandboxProfile::restricted(writable_dirs)
         .with_unix_sockets(config.evaluator.allow_unix_sockets.iter().cloned());
+    let abba_blocks = if config.evaluator.paired_interleaved_eval {
+        config.evaluator.paired_abba_repeats
+    } else {
+        0
+    };
     let mut bridge = PythonBridgeEvaluator::new(
         eval_file,
         Duration::from_secs(config.evaluator.timeout_secs),
@@ -317,7 +434,10 @@ fn build_python_bridge_from_config(
     .with_max_retries(config.evaluator.max_retries)
     .with_enable_artifacts(config.evaluator.enable_artifacts)
     .with_sandbox_mode_label(config.evaluator.sandbox_mode.as_str())
-    .with_paired_baseline_dir(paired_baseline_dir)
+    .with_baseline_score(opts.baseline_score)
+    .with_paired_baseline_dir(opts.paired_baseline_dir)
+    .with_paired_abba_repeats(abba_blocks)
+    .with_paired_baseline_entrypoint(opts.paired_baseline_entrypoint)
     .with_python_isolated_flags(if is_trusted {
         config.evaluator.python_isolated_flags.or(Some(false))
     } else {
@@ -325,6 +445,9 @@ fn build_python_bridge_from_config(
     });
     if !is_trusted {
         bridge = bridge.with_sandbox(local_sandbox);
+    }
+    if let Some(flag) = opts.cancel_flag {
+        bridge = bridge.with_cancel_flag(flag);
     }
     if let Some(ref py) = config.evaluator.python_bin {
         bridge = bridge.with_python_bin(py.clone());
@@ -463,7 +586,15 @@ pub(super) fn default_evaluator_from_config(
         }
         SandboxMode::Local | SandboxMode::TrustedHost => {
             let is_trusted = config.evaluator.sandbox_mode == SandboxMode::TrustedHost;
-            if let Some(bridge) = build_python_bridge_from_config(config, None) {
+            if let Some(bridge) = build_python_bridge_from_config(
+                config,
+                PairedBridgeOptions {
+                    paired_baseline_dir: None,
+                    paired_baseline_entrypoint: None,
+                    baseline_score: None,
+                    cancel_flag: None,
+                },
+            ) {
                 return Some(bridge);
             }
             if let Some(ref cmd_str) = config.evaluator.command {

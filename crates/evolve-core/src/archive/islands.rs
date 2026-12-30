@@ -193,13 +193,45 @@ impl IslandManager {
                 suppress_target_ucb_credit: suppress,
             };
         }
+        self.plan_migrations_inner(store, dims, suppress, None)
+    }
+
+    /// Plans an immediate urgency/divergence cross-island migration bypassing the fixed interval
+    /// timer while still deduplicating against destination island members.
+    pub fn plan_migrations_forced(
+        &mut self,
+        store: &CandidateStore,
+        dims: &[String],
+        reason_tag: &str,
+    ) -> MigrationPlan {
+        let n = self.islands.len();
+        let suppress = matches!(self.topology, MigrationTopology::AdaEvolveRing);
+        if n < 2 || self.migration_rate <= 0.0 {
+            return MigrationPlan {
+                moves: Vec::new(),
+                suppress_target_ucb_credit: suppress,
+            };
+        }
+        self.plan_migrations_inner(store, dims, suppress, Some(reason_tag))
+    }
+
+    fn plan_migrations_inner(
+        &mut self,
+        store: &CandidateStore,
+        dims: &[String],
+        suppress: bool,
+        forced_reason: Option<&str>,
+    ) -> MigrationPlan {
+        let n = self.islands.len();
         let (mut moves, mut chosen) = (Vec::new(), BTreeSet::new());
         let is_shinka = matches!(self.topology, MigrationTopology::ShinkaElitist { .. });
         for i in 0..n {
             let mut eligible: Vec<&Program> = self.islands[i]
                 .iter()
                 .filter_map(|id| store.get(id))
-                .filter(|p| !p.migrant && (!is_shinka || p.generation > 0))
+                .filter(|p| {
+                    !p.migrant && (forced_reason.is_some() || !is_shinka || p.generation > 0)
+                })
                 .collect();
             if eligible.is_empty() {
                 continue;
@@ -213,10 +245,24 @@ impl IslandManager {
                         candidate_id: p.id,
                         from_island: IslandId::new(i),
                         to_island: IslandId::new(dst),
-                        reason: reason.to_owned(),
+                        reason: forced_reason.unwrap_or(reason).to_owned(),
                     });
                 }
             };
+            if forced_reason.is_some() {
+                // Route each island's top elite into the fusion island (last) and next ring neighbor.
+                let fusion_dst = n - 1;
+                let ring_dst = (i + 1) % n;
+                for p in eligible.into_iter().take(k) {
+                    if i != fusion_dst {
+                        push(&mut moves, p, fusion_dst, "adaptive_fusion");
+                    }
+                    if ring_dst != fusion_dst {
+                        push(&mut moves, p, ring_dst, "adaptive_ring");
+                    }
+                }
+                continue;
+            }
             match self.topology {
                 MigrationTopology::OpenEvolveRing => {
                     for p in eligible.into_iter().take(k) {

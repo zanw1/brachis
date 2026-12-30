@@ -1,4 +1,4 @@
-//! `openevolve-mcp` compatibility primitives (`evolve_init`, `evolve_propose`, `evolve_commit`,
+//! Stateful session & checkpoint primitives (`evolve_init`, `evolve_propose`, `evolve_commit`,
 //! `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_resume`, `evolve_best`,
 //! `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`).
 
@@ -636,12 +636,16 @@ impl EngineMcpBackend {
         &self,
     ) -> Result<ListSessionsOutput, BackendError> {
         let runs: Vec<ManagedRun> = self.runs.read().await.values().cloned().collect();
+        let closed = self.closed_runs.read().await.clone();
+        let mut seen = std::collections::BTreeSet::new();
         let mut sessions = Vec::with_capacity(runs.len());
         for r in runs {
+            let sid = r.handle.run_id().as_str().to_owned();
+            seen.insert(sid.clone());
             let st = r.handle.status().await?;
             let num_islands = r.handle.island_count().await;
             sessions.push(SessionSummary {
-                session_id: r.handle.run_id().as_str().to_owned(),
+                session_id: sid,
                 name: r.name,
                 iteration: st.iteration,
                 num_programs: Self::stored_count(&r.handle, st.total_evaluations).await,
@@ -649,6 +653,31 @@ impl EngineMcpBackend {
                 feature_dimensions: r.feature_dimensions,
                 output_dir: r.output_dir.display().to_string(),
             });
+        }
+        // Also surface persisted runs from SQLite so freshly restarted servers discover them immediately.
+        let db_path = self.state_dir.join("evolve.db");
+        if db_path.is_file()
+            && let Ok(store) = SqliteStore::open_read_only(&db_path)
+            && let Ok(records) = store.list_runs(200)
+        {
+            for rec in records {
+                let sid = rec.id.as_str().to_owned();
+                if seen.contains(&sid) || closed.contains(&sid) {
+                    continue;
+                }
+                let num_programs = store
+                    .list_candidates_for_run(&rec.id, None)
+                    .map_or(rec.total_evaluations as usize, |v| v.len());
+                sessions.push(SessionSummary {
+                    session_id: sid.clone(),
+                    name: rec.name.unwrap_or_else(|| sid.clone()),
+                    iteration: rec.iteration,
+                    num_programs,
+                    num_islands: rec.config.database.num_islands.max(1),
+                    feature_dimensions: rec.config.database.feature_dimensions,
+                    output_dir: self.state_dir.join("runs").join(&sid).display().to_string(),
+                });
+            }
         }
         Ok(ListSessionsOutput { sessions })
     }
@@ -665,6 +694,10 @@ impl EngineMcpBackend {
             .ok_or_else(|| {
                 BackendError::NotFound(format!("session {:?} not found", params.session_id))
             })?;
+        self.closed_runs
+            .write()
+            .await
+            .insert(params.session_id.clone());
         let checkpoint_path = if params.checkpoint {
             entry.handle.checkpoint().await?;
             Some(entry.output_dir.display().to_string())

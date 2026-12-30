@@ -85,6 +85,8 @@ pub struct ExtractPrimitivesBundle {
     pub total_primitives: usize,
     pub candidates_scanned: usize,
     pub sibling_tabu: Vec<String>,
+    #[serde(default)]
+    pub diagnostics: crate::reformulate::PrimitiveExtractionStats,
 }
 
 /// Restores a [`HydraPortfolio`] losslessly from SQLite `portfolio_specialists` rows.
@@ -341,28 +343,30 @@ impl Governor {
             .then_some(outcome)
     }
 
-    /// Admits `program` into `self.portfolio` when it seeds the portfolio or strictly improves VBS,
-    /// returning SQLite persistence rows for atomic commit.
+    /// Admits `program` into `self.portfolio` when it seeds the portfolio, is promoted as global
+    /// champion, or strictly improves VBS, returning full-table SQLite sync rows when updated.
     pub(super) fn record_portfolio_member_if_gained(
         &mut self,
         program: &Program,
         report: &EvalReport,
         champion_promoted: bool,
-    ) -> Vec<(String, serde_json::Value)> {
-        let Some(costs) = collect_instance_costs(report) else {
-            return Vec::new();
-        };
+    ) -> Option<Vec<(String, serde_json::Value)>> {
+        let costs = collect_instance_costs(report)?;
         let member = PortfolioMember::new(program.id.to_string(), candidate_label(program), costs);
-        let should_try = self.portfolio.is_empty() || champion_promoted || program.is_accepted();
+        if champion_promoted {
+            let outcome = self.portfolio.upsert_champion(member);
+            return outcome
+                .admitted
+                .then(|| serialize_portfolio_rows(&self.portfolio));
+        }
+        let should_try = self.portfolio.is_empty() || program.is_accepted();
         if !should_try {
-            return Vec::new();
+            return None;
         }
         let outcome = self.portfolio.try_admit(member);
-        if outcome.admitted {
-            serialize_portfolio_rows(&self.portfolio)
-        } else {
-            Vec::new()
-        }
+        outcome
+            .admitted
+            .then(|| serialize_portfolio_rows(&self.portfolio))
     }
 
     /// Aggregates named per-instance feature vectors across archived candidates.
@@ -511,14 +515,22 @@ impl Governor {
         let mut tried_morphisms = Vec::new();
         for kind in ReformulationMorphismKind::all() {
             let k_str = kind.as_str();
+            let dir_id = ReformulationCatalog::new()
+                .blueprint(*kind)
+                .direction_id
+                .to_ascii_lowercase();
             let was_tried = self.trace_history.iter().any(|p| {
-                p.paradigm
-                    .as_deref()
-                    .is_some_and(|par| par.to_ascii_lowercase().contains(k_str))
-            }) || self
-                .dead_ends
-                .iter()
-                .any(|d| d.paradigm.to_ascii_lowercase().contains(k_str));
+                p.paradigm.as_deref().is_some_and(|par| {
+                    let low = par.to_ascii_lowercase();
+                    low.contains(k_str) || low.contains(&dir_id)
+                }) || p.effective_changes_description().is_some_and(|desc| {
+                    let low = desc.to_ascii_lowercase();
+                    low.contains(k_str) || low.contains(&dir_id)
+                })
+            }) || self.dead_ends.iter().any(|d| {
+                let low = d.paradigm.to_ascii_lowercase();
+                low.contains(k_str) || low.contains(&dir_id)
+            });
             if was_tried {
                 tried_morphisms.push(*kind);
             }
@@ -543,29 +555,40 @@ impl Governor {
         })
     }
 
-    /// Periodically runs MDL primitive extraction across accepted archive elites on commit.
+    /// Periodically runs MDL primitive extraction and static AST verification across accepted
+    /// archive elites on commit, returning full-table sync rows when updated.
     pub(super) fn maybe_extract_primitives_on_commit(
         &mut self,
         accepted: bool,
-    ) -> Vec<(String, serde_json::Value)> {
+    ) -> Option<Vec<(String, serde_json::Value)>> {
         if !accepted {
-            return Vec::new();
+            return None;
         }
         let accepted_count = self.progress.accepted_count;
         if accepted_count < 2
             || (!accepted_count.is_multiple_of(4) && !self.primitive_bank.primitives().is_empty())
         {
-            return Vec::new();
+            return None;
         }
         let sources = self.collect_elite_candidate_sources(AUTO_EXTRACT_LIMIT);
         if sources.len() < 2 {
-            return Vec::new();
+            return None;
         }
         let discovered = self.primitive_bank.extract_from_candidates(&sources);
-        if discovered.is_empty() {
-            return Vec::new();
+        if discovered.is_empty() && self.primitive_bank.primitives().is_empty() {
+            return None;
         }
-        serialize_primitive_rows(&self.primitive_bank)
+        let py_bin = self
+            .config
+            .evaluator
+            .python_bin
+            .as_deref()
+            .unwrap_or("python3")
+            .to_owned();
+        let summary = crate::reformulate::verify_primitives(&mut self.primitive_bank, &py_bin);
+        self.primitive_bank
+            .record_verification_counts(summary.verified, summary.rejected);
+        Some(serialize_primitive_rows(&self.primitive_bank))
     }
 
     /// Collects accepted archive elites ordered by descending score for primitive extraction.
@@ -621,20 +644,18 @@ impl EngineHandle {
         self.inner.lock().await.primitive_bank.clone()
     }
 
-    /// Replaces the live [`HydraPortfolio`] snapshot and persists all rows to SQLite.
+    /// Replaces the live [`HydraPortfolio`] snapshot and atomically syncs all rows in SQLite.
     pub async fn persist_portfolio_state(&self, portfolio: HydraPortfolio) -> Result<()> {
         let rows = serialize_portfolio_rows(&portfolio);
         self.inner.lock().await.portfolio = portfolio;
-        for (item_id, payload) in rows {
-            let _ev = self
-                .persistence
-                .save_portfolio_specialist(self.run_id.clone(), item_id, payload)
-                .await?;
-        }
+        let _ev = self
+            .persistence
+            .sync_portfolio_specialists(self.run_id.clone(), rows)
+            .await?;
         Ok(())
     }
 
-    /// Inserts shrunk counterexamples into the live archive and persists each entry to SQLite.
+    /// Inserts shrunk counterexamples into the live archive and atomically syncs SQLite rows.
     pub async fn persist_counterexamples(
         &self,
         entries: Vec<CounterexampleEntry>,
@@ -642,60 +663,65 @@ impl EngineHandle {
         if entries.is_empty() {
             return Ok(0);
         }
-        let to_save = {
+        let (touched, all_rows) = {
             let mut gov = self.inner.lock().await;
-            let mut saved = Vec::new();
+            let mut touched = 0usize;
             for entry in entries {
                 let inserted = gov.counterexamples.insert(entry.clone());
-                if (inserted || gov.counterexamples.contains_sha256(&entry.input_sha256))
-                    && let Some(canon) = gov
-                        .counterexamples
-                        .entries()
-                        .iter()
-                        .find(|e| e.input_sha256 == entry.input_sha256)
-                        .cloned()
-                {
-                    saved.push(canon);
+                if inserted || gov.counterexamples.contains_sha256(&entry.input_sha256) {
+                    touched += 1;
                 }
             }
-            saved
+            let rows: Result<Vec<(String, serde_json::Value)>> = gov
+                .counterexamples
+                .entries()
+                .iter()
+                .map(|e| Ok((e.input_sha256.clone(), serde_json::to_value(e)?)))
+                .collect();
+            (touched, rows?)
         };
-        let count = to_save.len();
-        for entry in to_save {
-            let payload = serde_json::to_value(&entry)?;
-            let _ev = self
-                .persistence
-                .save_counterexample(self.run_id.clone(), entry.input_sha256, payload)
-                .await?;
-        }
-        Ok(count)
+        let _ev = self
+            .persistence
+            .sync_counterexamples(self.run_id.clone(), all_rows)
+            .await?;
+        Ok(touched)
     }
 
-    /// Runs MDL primitive extraction, refreshes evaluator contract digest, ranks untried
-    /// reformulation blueprints, and persists extracted primitives to SQLite.
+    /// Runs MDL primitive extraction, static AST verification, refreshes evaluator contract digest,
+    /// ranks untried reformulation blueprints, and atomically syncs primitives in SQLite.
     pub async fn extract_primitives_and_morphisms(
         &self,
         extra_candidates: Vec<CandidateSource>,
         extra_keywords: Vec<String>,
+        max_body_size: Option<usize>,
     ) -> Result<ExtractPrimitivesBundle> {
         let (bundle, rows_to_save) = {
             let mut gov = self.inner.lock().await;
             if gov.evaluator_digest.is_none() {
                 gov.evaluator_digest = inspect_evaluator_file(gov.config.evaluator_file.as_deref());
             }
+            if let Some(limit) = max_body_size {
+                gov.primitive_bank.set_max_body_size(limit);
+            }
             let mut sources = gov.collect_elite_candidate_sources(AUTO_EXTRACT_LIMIT);
             sources.extend(extra_candidates);
             let candidates_scanned = sources.len();
-            let extracted = if sources.len() >= gov.primitive_bank.config().min_candidates {
-                gov.primitive_bank.extract_from_candidates(&sources)
-            } else {
-                gov.primitive_bank.primitives().to_vec()
-            };
-            let rows = if !gov.primitive_bank.primitives().is_empty() {
-                serialize_primitive_rows(&gov.primitive_bank)
-            } else {
-                Vec::new()
-            };
+            if sources.len() >= gov.primitive_bank.config().min_candidates {
+                let _raw = gov.primitive_bank.extract_from_candidates(&sources);
+            }
+            let py_bin = gov
+                .config
+                .evaluator
+                .python_bin
+                .as_deref()
+                .unwrap_or("python3")
+                .to_owned();
+            let summary = crate::reformulate::verify_primitives(&mut gov.primitive_bank, &py_bin);
+            gov.primitive_bank
+                .record_verification_counts(summary.verified, summary.rejected);
+            let extracted = gov.primitive_bank.primitives().to_vec();
+            let diagnostics = gov.primitive_bank.last_stats().clone();
+            let rows = serialize_primitive_rows(&gov.primitive_bank);
             let (bottlenecks, compile_tax_pct) = crate::selection::compute_amdahl_attribution(
                 &gov.active_phase_breakdown_ms,
                 gov.active_compile_tax_ms,
@@ -718,16 +744,15 @@ impl EngineHandle {
                     total_primitives,
                     candidates_scanned,
                     sibling_tabu,
+                    diagnostics,
                 },
                 rows,
             )
         };
-        for (item_id, payload) in rows_to_save {
-            let _ev = self
-                .persistence
-                .save_verified_primitive(self.run_id.clone(), item_id, payload)
-                .await?;
-        }
+        let _ev = self
+            .persistence
+            .sync_verified_primitives(self.run_id.clone(), rows_to_save)
+            .await?;
         Ok(bundle)
     }
 

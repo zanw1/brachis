@@ -114,7 +114,7 @@ fn tool_catalog_has_all_29_tools_schemas_and_annotations() {
         "evolve_status",
         "evolve_search_archive",
         "evolve_handoff_brief",
-        // 11 additional compat (evolve_status shared -> all 12 openevolve-mcp names present)
+        // 11 stateful session & checkpoint primitives (plus shared evolve_status)
         "evolve_init",
         "evolve_propose",
         "evolve_commit",

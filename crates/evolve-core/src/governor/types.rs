@@ -23,6 +23,8 @@ use crate::reformulate::{EvaluatorContractDigest, RankedBlueprint, VerifiedPrimi
 use crate::selection::{BottleneckItem, SearchModeDirective, SpecialistPair};
 use crate::storage::actor::PersistenceHandle;
 
+use super::adaptive_arch::{IslandRole, PesSummaryDto, ProblemRegime, SaturationStatus};
+
 /// Default filename storing persistent circuit-breaker state per run.
 pub const HARD_STOP_FILENAME: &str = ".evolution_state.json";
 /// Maximum byte length emitted by [`EngineHandle::handoff_brief`](super::EngineHandle::handoff_brief).
@@ -39,6 +41,9 @@ pub(super) const MERGE_TRACKER_KEY: &str = "merge_tracker_state";
 pub(super) const DREAM_ENGINE_KEY: &str = "dream_engine_state";
 pub(super) const YARDSTICK_STATE_KEY: &str = "yardstick_state";
 pub(super) const LEXICASE_STATE_KEY: &str = "lexicase_state";
+pub(super) const ADAPTIVE_BOLTZMANN_KEY: &str = "adaptive_boltzmann";
+pub(super) const ADAPTIVE_ARCH_KEY: &str = "adaptive_arch";
+pub(super) const ACTIVE_TICKETS_KEY: &str = "active_tickets_state";
 pub(super) const FAST_PROXY_YARDSTICK: &str = "fast-proxy";
 pub(super) const MAX_ACTIVE_TICKETS: usize = 64;
 pub(super) const MAX_RECENT_FAILURES: usize = 32;
@@ -307,6 +312,14 @@ pub struct TaskTicket {
     pub evox_needs_strategy_evolution: bool,
     pub ada_needs_meta_guidance: bool,
     pub ada_exploration_intensity: f64,
+    #[serde(default)]
+    pub active_regime: ProblemRegime,
+    #[serde(default)]
+    pub regime_reason: Option<String>,
+    #[serde(default)]
+    pub island_role: IslandRole,
+    #[serde(default)]
+    pub saturation_status: SaturationStatus,
 }
 
 /// Complete outcome emitted by Steps 4–8 (`PreGate -> Evaluate -> AcceptGate -> Commit -> MetaHooks`).
@@ -322,6 +335,14 @@ pub struct CommitResult {
     pub promoted: bool,
     pub migrations: Vec<MigrationMove>,
     pub progress: GlobalProgress,
+    #[serde(default)]
+    pub active_regime: ProblemRegime,
+    #[serde(default)]
+    pub island_role: IslandRole,
+    #[serde(default)]
+    pub saturation_status: SaturationStatus,
+    #[serde(default)]
+    pub pes_summary: Option<PesSummaryDto>,
 }
 
 #[derive(Default)]

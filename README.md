@@ -2,9 +2,9 @@
 
 # evolve-rs
 
-**High-performance autonomous algorithm discovery and code optimization engine in Rust.**
+**Autonomous algorithm discovery and statistically verified code optimization in Rust.**
 
-*Multi-branch Git worktrees · Offline trace-replay policy evolution · 4 synthesis engines · 3-layer statistical gates · 29-tool MCP server · Embedded live Web UI*
+*Problem-adaptive multi-island evolution · Physical Git branch worktrees · Paired ABBA statistical gates · Four native synthesis engines · 29-tool MCP server · Embedded zero-Node Web UI*
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_%28%E2%89%A51.90%29-0F766E?logo=rust&logoColor=white)](./Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-1E40AF)](./Cargo.toml)
@@ -13,65 +13,125 @@
 
 **English** | [简体中文](./README_CN.md)
 
+[Highlights](#highlights) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Architecture](#architecture) · [Core Engine](#core-engine) · [MCP & Agents](#mcp-server--coding-agents) · [Configuration](#configuration) · [CLI Reference](#cli-reference) · [Live Dashboard](#embedded-live-dashboard) · [Verification](#verification)
+
 </div>
 
 ---
 
-`evolve-rs` is a standalone Rust engine (`evolve`) for discovering faster algorithms, optimizing multi-file codebases, and verifying every gain with microsecond net-CPU telemetry and statistical rigor.
+`evolve-rs` (`evolve`) is a single-binary Rust engine for discovering faster algorithms, refactoring multi-file codebases, and optimizing performance-critical kernels with microsecond net-CPU telemetry and formal statistical promotion gates.
 
-It ships as a single native binary with **three first-class interfaces** over the same deterministic core: an autonomous LLM-driven CLI runner, a low-context Workspace-First MCP server (`<400` tokens per step) for coding agents, and an embedded real-time Web UI backed by crash-safe SQLite WAL + SHA-256 hash-chained lineage storage.
+One deterministic Rust kernel powers **three first-class workflows**:
 
-## Why `evolve-rs`?
+- **Autonomous CLI runner (`evolve run`)** driving 13 LLM providers with budget ceilings, reflective multi-file diffs, and automated hyperparameter sweeps.
+- **Low-context MCP server (`evolve mcp`)** exposing 29 tools, 7 line-sliced `evolve://` resources, and 3 prompts so coding agents edit files directly in isolated Git worktrees at `<400` tokens per turn.
+- **Embedded live Web UI (`evolve ui`)** streaming real-time telemetry from crash-safe WAL SQLite and SHA-256 hash-chained lineage storage with zero Node or external frontend dependencies.
 
-Naive iterative code-optimization loops stall quickly: editing a single working copy traps search inside the initial algorithm's local optimum, noisy benchmarks ratchet lucky outliers into false champions, and static heuristics never adapt to the problem structure. `evolve-rs` is engineered from the ground up to solve all four failure modes:
+```bash
+# Build the native binary (Rust >= 1.90, edition 2024)
+cargo build --release
 
-- **Escape Local Optima by Construction**: Isolates parallel algorithmic hypotheses in physical `W × R` Git branch worktrees (`.evolve/runs/<run_id>/branches/b<idx>/`) with optional clean-baseline restarts, `R`-step incubation budgets, and a 9-state semantic direction catalog that forces paradigm switches when a direction saturates.
-- **3-Layer Orthogonal Acceptance & Statistical Rigor**: Decouples *valid measurement* (relative-to-parent bandit updates), *stepping-stone preservation* (incubating branches, MAP-Elites cells, directional Pareto frontiers), and *global champion promotion* (strictly full-tier evaluation + paired Welch's *t*-test / exact Mann-Whitney *U* / anytime-valid Robbins e-process + null-model anti-cheat hard stops).
-- **Self-Evolving Search Policies**: Freezes historical branch trees into an offline trace simulator (`TraceEnv`) and evaluates candidate Rhai/controller policies across a 5-point budget sweep (β ∈ {0.0, 0.25, 0.5, 0.75, 1.0}), promoting a new search policy only when its attainment AUC strictly beats the incumbent.
-- **Single-Binary Systems Craft**: Zero-Python core, strict compile-time crate boundaries, process-group `wait4` net-CPU timing, macOS Seatbelt / Linux rlimit / hardened Docker sandboxes, pure-Rust hyperparameter tuners, and a zero-Node embedded dashboard.
+# Scaffold a project, decompose compile vs. solve overhead, and start optimizing
+evolve init my-opt --preset hybrid --name kernel-sprint
+evolve bench --entry ./src/solver.py --decompose
+evolve run -c my-opt/evolve.toml --candidate-files src/solver.py --iterations 60 --with-ui
+```
+
+## Highlights
+
+Single-file iterative tuning loops break down in four predictable ways: overwriting one working copy traps search in local optima, benchmark jitter promotes lucky outliers into false champions, fixed search heuristics stall as workloads shift, and unguarded edits accumulate bloated code that regresses out-of-sample. `evolve-rs` addresses all four at the systems level:
+
+- **Problem-Adaptive Regime Routing**: Continuously inspects compile/import tax (`compile_tax_pct`), multi-instance cost heterogeneity (Virtual Best Solver gap and CV), bitwise operator density, and active constant-tuning trials to switch across **5 search regimes** (`cold_start_micro_constant`, `combinatorial_search`, `heterogeneous_portfolio`, `bitwise_numeric_kernel`, `parametric_continuous`) with hysteresis, updating parent selection, variation weights, and saturation advice (`continue`, `pivot_paradigm`, `switch_regime`, `stop_saturated`).
+- **Physical `W × R` Git Worktrees & Role-Differentiated Islands**: Materializes competing algorithmic hypotheses in isolated Git branch worktrees (`.evolve/runs/<run_id>/branches/b<idx>/`) backed by a 9-state semantic direction catalog that separates conceptual dead ends from recoverable implementation bugs. Multi-island runs specialize Island `0` for champion refinement, Islands `1..N-2` for valley-crossing orthogonal exploration, and Island `N-1` for synergistic fusion, with both periodic and stagnation-triggered urgent cross-island migration.
+- **3-Layer Orthogonal Acceptance & Engine-Managed Paired ABBA Gates**: Decouples *valid measurement* (parent-relative bandit rewards), *stepping-stone preservation* (quality floor, `+25%` AST bloat guard, MAP-Elites cells, direction-aware Pareto frontiers), and *global champion promotion* (strictly `EvalTier::Full` with engine-managed `[B, C, C, B] × repeats` paired ABBA interleaving, dual paired *t*-test + exact Wilcoxon signed-rank, anytime-valid Robbins `InfoClockEProcess`, `guard_metrics` regression ceilings, and null-model anti-cheat hard stops).
+- **Four Native Pure-Rust Synthesis Engines**: Specialist portfolio selection & exact depth `≤ 3` cost-sensitive decision-tree dispatchers (marginal VBS, exact Shapley attribution, depth `≤ 2` residual CART); dual-oracle adversarial CEGIS with `ddmin` + numeric bisection counterexample shrinking; static evaluator-contract digestion & AST-verified procedural MDL primitive extraction; and bounded `egg` equality saturation accepting S-expressions or Python/Rust infix expressions with automatic `:=` walrus CSE.
+- **PES Causal Diagnostics & Offline Policy Replay**: Emits structured `Plan → Execute → Evaluate → Summarize` post-evaluation digests alongside scale-invariant `AdaptiveBoltzmann` lineage momentum, and evaluates candidate Rhai/controller policies offline across a 5-point budget sweep (β ∈ `{0.0, 0.25, 0.5, 0.75, 1.0}`) on `TraceEnv` before hot-swapping.
+- **Single-Binary Systems Engineering**: Zero-Python core, process-group `wait4` net-CPU timing with grandchild reaping, macOS Seatbelt / Linux `rlimit` / hardened Docker (`--read-only`, `--cap-drop=ALL`, container `RUSAGE_CHILDREN` + `minflt`) sandboxes, pure-Rust `# EVOLVE-PARAM` tuners (`sobol`, `tpe`, `cmaes`, `nsga2`, `gp-ego`), atomic single-transaction WAL SQLite, and strict compile-time crate boundaries.
+
+## Benchmarks
+
+### End-to-End Algorithmic Discovery (Unseen Holdouts)
+
+Evaluated across heterogeneous NP-hard benchmark suites with independent 7-round interleaved paired A/B timing against unmodified baselines and **100% exact oracle verification** on every unseen holdout instance:
+
+| Problem Suite | Baseline Median | Discovered Champion | Unseen Speedup | Oracle Parity | Key Discovered Mechanisms |
+| --- | ---: | ---: | ---: | :---: | --- |
+| **Exact Minimum Graph Coloring** | `38.70 ms` | `0.386 ms` | **100.15×** | `16/16` exact | DSATUR ordering + clique lower bound + structural Mycielski solver + exact tree/bipartite DP |
+| **Exact Weighted Max Independent Set** | `105.93 ms` | `2.14 ms` | **49.57×** | `16/16` exact | Exact degree-0/1/2 graph kernelization + connected-component split + weighted tree DP + bitset B&B |
+| **Exact Weighted Min Set Cover** | `23.72 ms` | `2.44 ms` | **9.70×** | `16/16` exact | Forced-element & dominated-set reductions + bitmask branch-and-bound with LP/greedy lower bounds |
+
+### Deterministic Core Hot-Path Throughput
+
+Measured in `--release` profile across the core-8 engine benchmark suite (`cargo run --release --example bench_hotpaths`). Total batch wall time drops from **`66,132.28 ms` to `1,252.21 ms` (`52.81×` faster)** with **8/8 exact parity checksums**:
+
+| Benchmark | Workload | Median (µs) | Speedup vs. Baseline |
+| --- | --- | ---: | ---: |
+| `novelty_check_500` | 500 × 200-line files, 200 novelty queries | `90,042.21` | **654.93×** |
+| `map_elites_admit_rebin_5000` | 5,000 admits (pop 1,000) + `rebin_all` + 500 `top_k` | `9,768.58` | **23.22×** |
+| `pareto_admit_and_freq_500` | 500 admits × 64 buckets + `frequencies()` | `877.83` | **14.73×** |
+| `parent_select_1000` | 3 strategies × 1,000 selects over 500 programs | `6,077.29` | **7.34×** |
+| `bandit_and_mcts_10000` | Asymmetric UCB + MCTS × 10,000 steps | `21,486.67` | **6.60×** |
+| `code_ops_1000` | Diff + block guard + param subst × 1,000 (300 lines) | `6,673.02` | **5.60×** |
+| `sqlite_commit_batch_500` | 500 atomic `commit_bundle` + 500 `search_candidates` | `99,220.08` | **3.00×** |
+| `tpe_ask_tell_300` | Multivariate TPE ask+tell, 300 trials × 12 mixed params | `18,012.75` | **2.77×** |
+
+## Installation
+
+Requires Rust `>= 1.90` (edition 2024). Gaussian-process Bayesian optimization (`gp-ego`) is enabled by default in `evolve-cli`:
+
+```bash
+# Clone and build the optimized release binary
+git clone https://github.com/zanw1/evolve-rs.git
+cd evolve-rs
+cargo build --release
+
+# Or install `evolve` directly into ~/.cargo/bin
+cargo install --path crates/evolve-cli
+
+# Install the bundled MCP workflow skill for coding agents
+evolve init-skills --target all --scope global
+```
 
 ## Quickstart
 
 ```bash
-# 1. Build the release binary (Rust >= 1.90, edition 2024)
-#    Include `--features gp-ego` to enable Gaussian-process Bayesian optimization
-cargo build --release --features gp-ego
+# 1. Scaffold configuration and starter evaluator harness
+evolve init my-opt --preset hybrid --name kernel-sprint
 
-# 2. Scaffold a workspace configuration and starter harness
-./target/release/evolve init my-opt --preset hybrid --name kernel-sprint
+# 2. Profile 4-phase Amdahl overhead (null entry / imports / compile / net solve)
+evolve bench --entry ./src/kernel.py --decompose
 
-# 3. Run autonomous multi-file evolution with the live dashboard attached
-./target/release/evolve run -c my-opt/evolve.toml \
+# 3. Run paired statistical A/B comparison against a baseline
+evolve bench --entry ./candidate.py --compare ./baseline.py \
+  --warmup 2 --repeats 7 --null-repeats 3 --alpha 0.05
+
+# 4. Run autonomous multi-file evolution with the embedded live Web UI
+evolve run -c my-opt/evolve.toml \
   --candidate-files src/kernel.py,src/helpers.py \
   --iterations 60 --with-ui
 
-# 4. Decompose Amdahl compile/import/solve phases or run statistical A/B benchmarks
-./target/release/evolve bench --entry ./src/kernel.py --decompose
-./target/release/evolve bench --entry ./candidate.py --compare ./baseline.py \
-  --warmup 2 --repeats 7 --null-repeats 3 --alpha 0.05
-
-# 5. Sweep `# EVOLVE-PARAM(...)` constants with pure-Rust optimizers
-./target/release/evolve tune ./src/kernel.py \
+# 5. Sweep `# EVOLVE-PARAM(name, type=int, low=4, high=32)` constants in pure Rust
+evolve tune ./src/kernel.py \
   --eval-cmd 'python3 eval.py "$EVOLVE_CANDIDATE_PATH"' \
   --algo tpe --trials 40 --write-best ./src/kernel.best.py
 
-# 6. Open the live dashboard over any persisted WAL SQLite state directory
-./target/release/evolve ui --dir .evolve --bind 127.0.0.1:8787
+# 6. Serve the 29-tool MCP server + live dashboard over loopback HTTP
+evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui
 ```
 
-## System Architecture
+## Architecture
 
-`evolve-rs` is organized as five strictly bounded Rust crates with modular internal directories (every source, test, script, and UI asset file is CI-enforced to stay `≤ 2,000` lines).
+`evolve-rs` is structured as five strictly bounded Rust crates. Compile-time architecture lints (`arch_lints`) enforce crate isolation, zero `too_many_arguments` overrides, zero internal versioned symbols, and a hard `≤ 2,000`-line modularization ceiling across every source, test, script, and frontend file.
 
-### 1. Workspace Topology & Crate Boundaries
+### Workspace Topology & Enforced Boundaries
 
 ```mermaid
 flowchart TB
   CLI["evolve-cli\nSingle Binary · 11 Commands"]
-  CORE["evolve-core\nDeterministic Evolutionary Kernel"]
+  CORE["evolve-core\nDeterministic Evolutionary & Synthesis Kernel"]
   LLM["evolve-llm\n13 Backends · AutonomousRunner · Judge"]
   MCP["evolve-mcp\nrmcp 3.17 · 29 Tools · 7 Resources · 3 Prompts"]
-  UI["evolve-ui\nAxum · 11 REST Endpoints · SSE · Embedded Assets"]
+  UI["evolve-ui\nAxum · 12 REST Endpoints · SSE · Embedded Assets"]
 
   CLI --> CORE
   CLI --> LLM
@@ -87,96 +147,86 @@ flowchart TB
   CORE --> STORAGE[("Atomic WAL SQLite\n+ SHA-256 ledger.jsonl\n+ Content-Addressed blobs/\n+ Git Branch Worktrees")]
 ```
 
-| Crate | Internal Modules | Responsibility | Enforced Boundary (`arch_lints`) |
+| Crate | Key Modules | Responsibility | Enforced Boundary (`arch_lints`) |
 | --- | --- | --- | --- |
-| **`evolve-core`** | `governor/` (13 modules), `portfolio/`, `cegis/`, `reformulate/`, `eqsat/`, `archive/` (MAP-Elites, directional Pareto, MCTS, islands, Lexicase), `selection/` (8-module bandits, paradigm scheduler, Rhai policy sandbox), `dream/` (BranchGrid, 9-state DirectionCatalog, Live/Replay TraceEnv), `eval/` (timing, Amdahl profiler, statistical gates, Seatbelt/rlimit/Docker), `tuner/` (Sobol, TPE, CMA-ES, NSGA-II, GP-EGO), `code/` (structural diff, 3-way module merge, novelty LSH, blocks/params), `storage/` (atomic SQLite actor, hash-chained JSONL ledger, BlobStore) | Pure-Rust deterministic engine, 4 breakthrough synthesis subsystems, multi-branch worktrees, statistical promotion gates, offline replay evaluator, and crash-safe persistence. | Zero Python runtime dependency; zero LLM network dependency; single-transaction atomic commits. |
-| **`evolve-llm`** | `providers/` (13 backends + weighted ensemble + atomic `BudgetGuard`), `prompt/` (sampler, contrastive/3-stage reflector, templates), `judge.rs`, `runner.rs` | Autonomous multi-branch evolution loop, Reflexion retries, multi-file patch/rewrite synthesis, and LLM-as-Judge cascade blending. | Depends only on `evolve-core`. |
-| **`evolve-mcp`** | `backend/engine/` (8 modules), `tools.rs`, `resources.rs`, `prompts.rs`, `types.rs`, `types_synthesis.rs`, `server.rs`, `tasks.rs`, `skills_install.rs` | Workspace-First 29-tool MCP server (`stdio` and Streamable HTTP `/mcp`), binary staleness checks, secret-argument guard, DNS-rebinding protection, and cross-client skill installer. | **Never** depends on `evolve-llm`; `stdio` writes JSON-RPC strictly to `stdout` and all logs strictly to `stderr`. |
-| **`evolve-ui`** | `state/` (6 modules), `api.rs`, `sse.rs`, `lib.rs`, `assets/` (`index.html`, `styles.css`, `i18n.js`, `charts.js`, `app.js`) | Read-only WAL SQLite observer, live SSE event stream (`PRAGMA data_version` cross-process polling), and zero-Node embedded dashboard. | **Never** depends on `evolve-llm` or `evolve-mcp`; zero `.innerHTML`, `eval(`, `document.write(`, or external asset URLs. |
-| **`evolve-cli`** | `commands/` (`init`, `run`, `shell_eval`, `tune`, `bench`, `status`, `inspect`, `migrate`, `replay`, `ui`, `init_skills`) | Unified user-facing binary assembling CLI workflows, MCP transport, and optional co-hosted live UI. | Thin imperative shell over the four library crates. |
+| **`evolve-core`** | `governor/` (14 modules incl. `adaptive_arch.rs`), `portfolio/`, `cegis/`, `reformulate/` (incl. `primitive_verifier.rs`, `procedural_norm.rs`), `eqsat/` (incl. `parser.rs`), `archive/` (MAP-Elites, directional Pareto, MCTS, islands, Lexicase), `selection/` (bandits, `boltzmann.rs`, paradigm scheduler, Rhai sandbox), `dream/` (`BranchGrid`, 9-state `DirectionCatalog`, `TraceEnv`), `eval/` (`bridge_telemetry.rs`, timing, Amdahl, statistical gates, Seatbelt/rlimit/Docker), `tuner/`, `code/`, `storage/` | Pure-Rust deterministic kernel, adaptive regime router, 4 synthesis engines, Git branch worktrees, paired statistical gates, offline replay evaluator, and atomic persistence. | Zero Python runtime dependency; zero LLM network dependency; single-transaction atomic commits. |
+| **`evolve-llm`** | `providers/` (13 backends + weighted ensemble + atomic `BudgetGuard`), `prompt/` (sampler, contrastive/3-stage reflector, templates), `judge.rs`, `runner.rs` | Autonomous multi-branch evolution loop, Reflexion retries, multi-file diff/rewrite synthesis, and LLM-as-Judge cascade blending. | Depends only on `evolve-core`. |
+| **`evolve-mcp`** | `backend/engine/` (9 modules incl. `probe_docker.rs`), `tools.rs`, `resources.rs`, `prompts.rs`, `types.rs`, `types_adaptive.rs`, `types_synthesis.rs`, `server.rs`, `tasks.rs`, `skills_install.rs` | Workspace-first 29-tool MCP server (`stdio` and Streamable HTTP `/mcp`), transparent SQLite auto-resume, binary staleness checks, secret-argument guard, DNS-rebinding checks, and skill installer. | **Never** depends on `evolve-llm`; `stdio` writes JSON-RPC strictly to `stdout` and all logs strictly to `stderr`. |
+| **`evolve-ui`** | `state/` (7 modules incl. `architecture.rs`), `api.rs`, `sse.rs`, `lib.rs`, `assets/` (`index.html`, `styles.css`, `i18n.js`, `charts.js`, `arch_views.js`, `app.js`) | Read-only WAL SQLite observer, cross-process `PRAGMA data_version` SSE stream, Architecture & Synthesis diagnostics, interactive SVG island migration ring, and embedded dashboard. | **Never** depends on `evolve-llm` or `evolve-mcp`; zero `.innerHTML`, `eval(`, `document.write(`, or external asset URLs. |
+| **`evolve-cli`** | `commands/` (`init`, `run`, `shell_eval`, `tune`, `bench`, `status`, `inspect`, `migrate`, `replay`, `ui`, `init_skills`) | Unified user-facing binary assembling CLI workflows, MCP transport, and co-hosted live UI. | Thin imperative shell over the four library crates. |
 
-### 2. End-to-End Evolutionary Lifecycle
+### End-to-End Evolutionary Lifecycle
 
 ```mermaid
 flowchart LR
-  P0["0. Diagnose\n4-Phase Amdahl\nCompile vs Solve"] --> P1["1. Branch & Direct\nW × R Git Worktrees\n9-State Direction Catalog"]
-  P1 --> P2["2. Mutate & PreGate\nMulti-File Diff/Rewrite\nScope · Blocks · Novelty\nStructural Ratio"]
-  P2 --> P3["3. Sandboxed Eval\nFast -> Full Escalation\nwait4 Net-CPU · Oracle\nNull-Model Anti-Cheat"]
-  P3 --> G1["4a. ValidMeasurement\nRelative-to-Parent\nBandit Reward Update"]
+  P0["0. Diagnose\n4-Phase Amdahl\nCompile vs. Solve"] --> P1["1. Route & Branch\n5-Regime Router\nW × R Git Worktrees\n9-State Directions"]
+  P1 --> P2["2. Mutate & PreGate\nMulti-File Diff/Rewrite\nScope · Blocks · Novelty\nBloat & Compliance"]
+  P2 --> P3["3. Sandboxed Eval\nFast -> Full Escalation\nEngine-Managed ABBA\nwait4 Net-CPU · Oracle"]
+  P3 --> G1["4a. ValidMeasurement\nParent-Relative\nBandit & Lineage Update"]
   G1 --> G2["4b. SteppingStoneAdmit\nR-Step Incubation\nMAP-Elites · Pareto"]
-  G2 --> G3["4c. ChampionPromote\nFull-Tier Only\nWelch · MW-U · e-Process"]
+  G2 --> G3["4c. ChampionPromote\nFull-Tier Only\nPaired t · Wilcoxon · Guard"]
   G3 --> P5["5. Atomic Commit\nSingle SQLite Tx\nSHA-256 Ledger + Blobs"]
-  P5 -->|"Cycle End"| REPLAY["6. Offline Policy Replay\n5-Point β Sweep on TraceEnv\nPromote iff AUC > Incumbent"]
+  P5 -->|"Cycle End"| REPLAY["6. PES Digest & Replay\n5-Point β Sweep on TraceEnv\nPromote iff AUC > Incumbent"]
   REPLAY --> P1
 ```
 
-## Core Subsystems
+## Core Engine
 
-### 3-Layer Orthogonal Acceptance & Statistical Rigor
-Every candidate evaluation passes through three decoupled layers rather than a single greedy scalar ratchet:
-1. **`ValidMeasurement`**: Any evaluation passing correctness, sandbox limits, and null-model anti-cheat checks updates bandit `n_completed` and relative-to-parent reward (`parent_baseline`). Valid exploratory dips never pollute failure reliability counters.
-2. **`SteppingStoneAdmit`**: Preserves promising intermediates—candidates improving over their branch parent during `R`-step incubation, occupying or improving a MAP-Elites behavioral cell, or strictly advancing a direction-aware Pareto frontier (automatically minimizing latency/runtime/cost/size metrics while maximizing primary scores).
-3. **`ChampionPromote`**: Global `best_score`, `best_candidate_id`, and `refs/evo/accepted` advance **only** on `EvalTier::Full` evaluations backed by paired Welch's *t*-test, exact Mann-Whitney *U* DP (`n1 + n2 ≤ 16`), and anytime-valid Robbins `InfoClockEProcess` against the incumbent champion's persisted sample distribution.
+### Adaptive Problem-Regime Routing & Role-Differentiated Islands
+`AdaptiveArchController` monitors live telemetry (`compile_tax_pct`, per-instance VBS gap and cost CV, bitwise operator density, active tuner trials) and routes automatically across five regimes with hysteresis:
 
-### Physical Multi-Branch Exploration & 9-State Direction Catalog
-- **`BranchGrid (W × R)`**: Materializes isolated per-branch working trees under `.evolve/runs/<run_id>/branches/b<idx>/` via `GitWorktreeStore`, supporting both `clean_with_champion_history` (fresh-skeleton restarts with read-only access to prior champions) and `ratchet_champion` baselines.
-- **Semantic Direction Catalog**: Classifies every algorithmic direction across 9 states (`unexplored`, `underexplored`, `promising`, `promising_but_fragile`, `promising_but_underexplored`, `well_explored`, `saturated`, `failed_but_recoverable`, `unpromising`), separating `ConceptualFailure` from recoverable `ImplementationFailure` (routed to a targeted repair queue) and forcing `Combination` or `New` branches upon saturation.
-- **Diagnostic Paradigm Scheduler**: Transitions cleanly across 5 search modes (`diagnose`, `architectural_pivot`, `structural_refactor`, `merge_specialists`, `local_tune`) using dual stagnation, fixed pivot cadence, bounded specialist merge caps, and multi-file weighted `structural_change_ratio` gates.
+| Regime | Trigger Signal | Primary Strategy & Tooling Bias |
+| --- | --- | --- |
+| `cold_start_micro_constant` | `compile_tax_pct >= 18%` | `SigmoidMadWeighted` + surgical `Diff` / `M3Simplify` + strict AST parsimony |
+| `combinatorial_search` | Default discrete search | `AdaptiveBoltzmann` lineage momentum + `E1Explore` / `Diff` / `Crossover` |
+| `heterogeneous_portfolio` | Multi-instance VBS gap `>= 10%` or high cost CV | `ParetoFrequency` + 3-way structural merge + `evolve_portfolio_dispatch` |
+| `bitwise_numeric_kernel` | High bitwise/word-op density | `AdaptiveBoltzmann` + `evolve_eqsat_optimize` + `M3Simplify` |
+| `parametric_continuous` | Active late-stage TPE / GP-EGO sweeps | `SigmoidMadWeighted` + `M2Parameter` / `TpeSample` |
 
-### Offline Trace-Replay Policy Evolution
-- **Unified `TraceEnv` (`Live | Replay`)**: Captures each cycle's `branch × attempt` exploration tree (including failures and recoverable outcomes) into a persistent trace pool (`~/.local/share/evolve/trace_pool/` supports cross-run warm-start).
-- **Zero-Cost β-Sweep Promotion**: Candidate Rhai policy scripts (executed inside a zero-IO operation-bounded `RhaiPolicySandbox`) or parametric controllers are replayed across β ∈ {0.0, 0.25, 0.5, 0.75, 1.0} and scored by normalized budget-attainment AUC minus sequential-round parallelism penalty. Live hot-swap occurs strictly when `reward_delta > 0.0`.
+When `num_islands >= 3` and `role_specialized_islands = true`:
+- **Island `0` (`champion_refinement`)**: focused diffs, simplification, and constant tuning around the incumbent champion.
+- **Islands `1..N-2` (`orthogonal_exploration`)**: protected valley-crossing root incubation (`CleanWithChampionHistory` down to `0.65 × floor`, monotonic climb across steps `1..R`) so genuinely new algorithmic families mature before competing globally.
+- **Island `N-1` (`synergistic_fusion`)**: ingests migrated elites and disjoint specialists for 3-way structural merging, crossover, and multi-specialist dispatcher synthesis.
 
-### Sandboxed Multi-File Evaluation & 4-Phase Amdahl Profiling
-- **Multi-File Staging**: Stages co-evolving files natively with `EVOLVE_CANDIDATE_DIR`, `EVOLVE_CANDIDATE_FILES`, and `EVOLVE_WORKSPACE_DIR`; enforces per-file `ScopePolicy`, `# EVOLVE-BLOCK-START/END` immutability, MinHash/LSH multi-file novelty filtering, and anti-version symbol checks.
-- **4-Phase Decomposition (`evolve bench --decompose` / `evolve_probe`)**: Validates process exit status (failed/crashed runs are never persisted) and decomposes mutually exclusive `null_entry_ms`, `imports_delta_ms`, `compile_delta_ms`, and `solve_net_ms` with Amdahl percentage shares.
-- **Execution Isolation**: Process-group `wait4` net-CPU timing with grandchild reaping (`setpgid`/`killpg`), macOS Seatbelt profiles (with Unix socket allowlists), safe UID-headroom + process-group `max_processes` watchdog, `SandboxMode::TrustedHost` for external container harnesses, and hardened native `DockerEvaluator` (`--read-only`, `--cap-drop=ALL`, `--pids-limit`, `/workspace:ro` + `/candidate:ro` mounts, container-side `RUSAGE_CHILDREN`).
+### 3-Layer Orthogonal Gates & Engine-Managed ABBA
+Every evaluated candidate clears three decoupled stages:
+1. **`ValidMeasurement`**: Updates bandit completion counts, parent-relative reward (`parent_baseline`), and `AdaptiveBoltzmann` lineage weights without treating exploratory dips as arm failures.
+2. **`SteppingStoneAdmit`**: Preserves branch-incubating intermediates, MAP-Elites behavioral elites, and direction-aware Pareto winners while enforcing `stepping_stone_min_score_ratio` (`0.85` default) and `max_ast_bloat_ratio` (`+25%` AST growth requires `>= 0.5%` gain).
+3. **`ChampionPromote`**: Strictly requires `EvalTier::Full`, `guard_metrics` non-regression checks against the incumbent champion, null-model anti-cheat verification, and paired statistical significance (`paired_ttest` plus exact `wilcoxon_signed_rank` at `n >= 6` via `paired_abba_repeats = 3`, alongside anytime-valid Robbins `InfoClockEProcess`).
 
-### Breakthrough Synthesis Engines
-Four pure-Rust synthesis subsystems run directly inside `evolve-core` and persist atomically across restarts in SQLite (`portfolio_specialists`, `counterexample_archive`, `verified_primitives`):
-- **Hydra Specialist Portfolio & Dispatcher Synthesis (`evolve-core::portfolio`)**: Tracks complementary specialists by marginal Virtual Best Solver (VBS) gain, monotone submodular log-speedup, and exact coalitional Shapley values; clusters slow bottlenecks via depth `<= 2` weighted residual CART; and learns exact depth `<= 3` cost-sensitive dispatchers with deterministic stratified CV and zero-dependency Python/Rust code generation.
-- **Dual-Oracle Adversarial CEGIS (`evolve-core::cegis`)**: Executes reference vs. candidate programs under anytime process-group timeouts, measures complexity regret, shrinks failing inputs via deterministic `ddmin` + numeric bisection, and stores deduplicated SHA-256 smoke fixtures.
-- **Problem Reformulation & MDL Primitive Bank (`evolve-core::reformulate`)**: Statically digests evaluator contracts (`EvaluatorInspector`), ranks 8 structural algorithmic morphisms while suppressing dead ends and sibling tabu, and extracts reusable helpers via top-down MDL anti-unification.
-- **Bounded Equality-Saturation Kernel Optimizer (`evolve-core::eqsat`)**: Uses `egg` with interval + `Cvec` analysis and 4,096-valuation custom rule falsification to extract optimal `NativeWord64` and `CPythonBigInt` kernels in Python and Rust.
+When `paired_interleaved_eval = true` and `paired_abba_repeats >= 1`, the Python evaluator bridge automatically interleaves `[B, C, C, B] × repeats` using the persisted champion staged in `EVOLVE_BASELINE_DIR` (mounted read-only at `/baseline` in Docker) whenever the user evaluator does not emit custom `paired_baseline_samples`.
 
-### Pure-Rust Hyperparameter Optimizers
-Sweep annotated `# EVOLVE-PARAM(name, min, max, ...)` constants directly inside code without Python dependencies:
-- **`sobol`**: Low-discrepancy quasi-random sequence with persistent cursor advancement across pending trials.
-- **`tpe`**: Multivariate Tree-structured Parzen Estimator with KDE acquisition and program warm-starting.
-- **`cmaes`**: Covariance Matrix Adaptation Evolution Strategy for continuous/mixed search spaces.
-- **`nsga2`**: Non-dominated sorting + crowding distance multi-objective optimizer.
-- **`gp-ego`** *(optional `--features gp-ego`)*: Gaussian-process Bayesian optimization (`egobox-ego`).
+### Four Pure-Rust Synthesis Engines
+All four engines run inside `evolve-core` and persist atomically across restarts in SQLite (`portfolio_specialists`, `counterexample_archive`, `verified_primitives`):
+- **Specialist Portfolio & Dispatcher (`evolve-core::portfolio`)**: Admits complementary specialists by marginal VBS gain, monotone submodular log-speedup, and exact Shapley value; segments slow residual instances via depth `<= 2` weighted CART; and synthesizes exact depth `<= 3` cost-sensitive dispatchers validated with deterministic stratified CV (emitting zero-dependency Python or Rust routers).
+- **Dual-Oracle Adversarial CEGIS (`evolve-core::cegis`)**: Runs reference vs. candidate programs under anytime process-group timeouts (both `stdin` and isolated subprocess `makefun_dir` protocols), tracks complexity regret, shrinks failing witnesses via deterministic `ddmin` + numeric bisection, and archives SHA-256 deduplicated smoke fixtures.
+- **Evaluator-Aware Reformulation & MDL Primitive Bank (`evolve-core::reformulate`)**: Statically digests evaluator contracts (`EvaluatorInspector`), ranks 8 structural algorithmic morphisms while suppressing dead ends and sibling tabu, and extracts AST-verified procedural helpers via top-down MDL anti-unification.
+- **Bounded Equality Saturation (`evolve-core::eqsat`)**: Runs `egg` with interval + `Cvec` abstract interpretation and 4,096-valuation custom rule falsification, parsing both Lisp S-expressions and Python/Rust infix syntax (`+`, `-`, `*`, `//`, `%`, `&`, `|`, `^`, `~`, `<<`, `>>`, `.bit_count()`, `.bit_length()`, `.trailing_zeros()`) and extracting optimal `NativeWord64` / `CPythonBigInt` kernels with automatic Python `:=` walrus CSE.
 
-## Built-in Search Presets
+### Pure-Rust Hyperparameter Optimizers & Built-in Search Profiles
+Sweep `# EVOLVE-PARAM(name, type=int|float|cat, low=..., high=...)` constants directly inside source files with zero Python dependencies:
+- **`sobol`** (low-discrepancy quasi-random sequence with persistent cursor), **`tpe`** (multivariate KDE Tree-structured Parzen Estimator), **`cmaes`** (Covariance Matrix Adaptation), **`nsga2`** (non-dominated sorting multi-objective optimizer), and **`gp-ego`** (Gaussian-process Bayesian optimization, enabled by default in `evolve-cli`).
 
-Select a search topology via `--preset <NAME>` or `preset = "..."` in `evolve.toml`:
+Select a base search topology via `--preset <NAME>` or `preset = "..."` in `evolve.toml` (12 built-in profiles in total; run `evolve init --help` for the full list):
 
-| Preset | Archive & Topology | Parent Selector | Controller & Gates |
+| Flagship Profile | Archive & Topology | Parent Selector | Primary Use Case |
 | --- | --- | --- | --- |
-| `hybrid` *(default)* | MAP-Elites + Directional Pareto + Islands | `SigmoidMadWeighted` | Asymmetric UCB, null-model ablation, window monitor, adaptive spawning, proxy yardstick, offline policy replay |
-| `openevolve` | MAP-Elites + Islands | `ThreeWayRatio` | Balanced exploration/exploitation multi-island loop |
-| `shinka` | MAP-Elites + Elitist Island Ring | `SigmoidMadWeighted` | Asymmetric UCB with reproduction-count decay |
-| `gepa` | Multi-Task Pareto Frontier | `ParetoFrequency` | Thompson sampling, reflective synthesis, zero-LLM 3-way AST/module merge |
-| `ada_evolve` | MAP-Elites + Adaptive Ring | `AdaLocal` | Decayed-magnitude UCB, productivity-gated dynamic island spawning & meta-guidance |
-| `evo_x` | MAP-Elites + Objective Pareto + Ring | `PowerLaw` | Asymmetric UCB, sliding-window monitor, zero-IO Rhai policy hot-swap |
-| `sky_opt` | MAP-Elites + Objective Pareto + Elitist | `PowerLaw` | Asymmetric UCB, null-model ablation, proxy yardstick, anytime-valid `InfoClockEProcess` |
-| `eoh` | Diversity-First Population Archive | `RankInverse` | Rotating evolutionary heuristic operators (`E1`/`E2`/`M1`/`M2`/`M3`) |
-| `re_evo` | Contrastive Population Archive | `PairwiseContrast` | Short/long contrastive reflection over high- vs. low-performing pairs |
-| `mcts_ahd` | `MctsTree` Arena | `NormUctLinearDecay` | Progressive widening, incremental Max-Backup, virtual visits, thought alignment |
-| `autoresearch` | Fast Linear Ratchet | `ThreeWayRatio` (0.1 / 0.85) | Lightweight low-overhead loop with local novelty bypass |
-| `evolution_kernel` | MAP-Elites + Elitist Ring | `ThreeWayRatio` (0.1 / 0.8) | Asymmetric UCB, strict empty-scope guard, null-model ablation gate |
+| `hybrid` *(default)* | MAP-Elites + Directional Pareto + Role-Specialized Islands | `AdaptiveBoltzmann` / `SigmoidMadWeighted` (regime-routed) | General-purpose algorithm discovery with paired statistical gates, adaptive regime switching, and offline policy replay |
+| `mcts_ahd` | Progressive-widening `MctsTree` Arena | `NormUctLinearDecay` | Deep sequential refinement trees with incremental Max-Backup and virtual-visit concurrency |
+| `autoresearch` | Lightweight Linear Ratchet | `ThreeWayRatio` | Fast single-track experimental loops with minimal pre-gate overhead |
+| `evolution_kernel` | MAP-Elites + Elitist Island Ring | `ThreeWayRatio` | Strict empty-scope and null-model anti-cheat guarded optimization |
 
-## MCP Server & Agent Integration
+## MCP Server & Coding Agents
 
-Install the bundled [`evolve-mcp`](./skills/evolve-mcp/SKILL.md) workflow skill across Antigravity, Claude Code, Codex, and Cursor:
+Install the bundled [`evolve-mcp`](./skills/evolve-mcp/SKILL.md) skill across Antigravity, Claude Code, Codex, and Cursor:
 
 ```bash
 evolve init-skills --target all --scope global
-# Or install into the current workspace only:
+# Or install into the current project workspace only:
 evolve init-skills --target all --scope project
 ```
 
-Configure `evolve-mcp` in your agent client (`stdio` keeps `stdout` strictly pure JSON-RPC; HTTP `/mcp` enforces loopback binding and Host/Origin DNS-rebinding checks):
+Register `evolve` in your MCP client (`stdio` keeps `stdout` strictly pure JSON-RPC; HTTP `/mcp` enforces loopback binding and Host/Origin DNS-rebinding checks):
 
 ```json
 {
@@ -199,17 +249,17 @@ args = ["mcp", "--transport", "stdio"]
 env = { EVOLVE_LOG = "warn" }
 ```
 
-- **Core Loop Tools (8)**: `evolve_run_init`, `evolve_next_task`, `evolve_evaluate`, `evolve_eval_poll`, `evolve_tpe_suggest`, `evolve_status`, `evolve_search_archive`, `evolve_handoff_brief`.
-- **Diagnostics, Branching & Policy Replay Tools (5)**: `evolve_probe`, `evolve_record_insight`, `evolve_checkout_branch`, `evolve_dream_replay`, `evolve_promote_policy`.
-- **Breakthrough Synthesis & Verified Export Tools (5)**: `evolve_portfolio_dispatch`, `evolve_adversarial_cegis`, `evolve_extract_primitives`, `evolve_eqsat_optimize`, `evolve_export_champion`.
-- **Session & Checkpoint Tools (11)**: `evolve_init`, `evolve_resume`, `evolve_propose`, `evolve_commit`, `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_best`, `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`.
-- **7 Sliced `evolve://` Resources**: `summary`, `programs/{id}/source{?lines}`, `programs/{id}/diff`, `programs/{id}/profile`, `programs/{id}/log`, `programs/{id}/artifacts`, `evolve://docs/evaluator-contract` (1-indexed `?lines=start-end` keeps context under `<400` tokens).
+- **Core Evolution Loop (8)**: `evolve_run_init`, `evolve_next_task`, `evolve_evaluate`, `evolve_eval_poll`, `evolve_tpe_suggest`, `evolve_status`, `evolve_search_archive`, `evolve_handoff_brief`.
+- **Diagnostics, Branching & Policy Replay (5)**: `evolve_probe`, `evolve_record_insight`, `evolve_checkout_branch`, `evolve_dream_replay`, `evolve_promote_policy`.
+- **Program Synthesis & Verified Export (5)**: `evolve_portfolio_dispatch`, `evolve_adversarial_cegis`, `evolve_extract_primitives`, `evolve_eqsat_optimize`, `evolve_export_champion`.
+- **Stateful Session & Checkpoint Primitives (11)**: `evolve_init`, `evolve_resume`, `evolve_propose`, `evolve_commit`, `evolve_apply_diff`, `evolve_migrate`, `evolve_checkpoint`, `evolve_best`, `evolve_inspect_program`, `evolve_list_sessions`, `evolve_close`.
+- **7 Line-Sliced `evolve://` Resources**: `summary`, `programs/{id}/source{?lines}`, `programs/{id}/diff`, `programs/{id}/profile`, `programs/{id}/log`, `programs/{id}/artifacts`, and `evolve://docs/evaluator-contract` (1-indexed `?lines=start-end` keeps context under `<400` tokens per turn).
 - **3 Built-in Prompts**: `evolve_loop`, `evolve_postmortem`, `evolve_flush_restart`.
-- **Secret Guard**: All mutating tools reject credential/secret-like keys in raw JSON arguments before execution.
+- **Cross-Process Resilience & Security**: Persisted runs auto-resume transparently from SQLite on any tool call after server restart (preserving tickets, islands, regime state, and synthesis tables), and all mutating tools reject credential/secret keys in raw JSON arguments before execution.
 
-## Configuration (`evolve.toml`)
+## Configuration
 
-`evolve-rs` uses a strongly typed `evolve.toml` schema (and also imports existing YAML configs or legacy checkpoint directories via `evolve migrate <INPUT> -o evolve.toml`):
+`evolve-rs` uses a strongly typed `evolve.toml` schema automatically loaded by both CLI runs and MCP `evolve_run_init` (overridable via `config_path` or explicit tool arguments). Existing YAML configs or checkpoint directories can be converted via `evolve migrate <INPUT> -o evolve.toml`:
 
 ```toml
 preset = "hybrid"
@@ -234,12 +284,24 @@ feature_bins = 8
 [dream]
 enabled = true
 branch_width = 4
-refine_depth = 3
+refine_steps = 3
 baseline_mode = "clean_with_champion_history"
 use_shared_trace_pool = true
 
+[adaptive_arch]
+enabled = true
+saturation_patience = 24
+urgent_migration_cooldown = 4
+role_specialized_islands = true
+
 [evaluator]
-sandbox_mode = "local" # local | trusted-host | docker
+sandbox_mode = "local" # local | trusted_host | docker
+paired_interleaved_eval = true
+paired_abba_repeats = 3 # 2 => n=4 paired-t; 3 => n=6 dual paired-t + Wilcoxon (p < 0.05)
+compliance_mode = "auto" # auto | makefun_strict | off
+max_ast_bloat_ratio = 0.25
+# Max allowed relative regression vs. incumbent champion (0.25 => +25% max latency regression)
+guard_metrics = { max_case_ms = 0.25 }
 cascade_evaluation = true
 cascade_thresholds = [0.5, 0.75, 0.9]
 parallel_evaluations = 4
@@ -258,19 +320,19 @@ All 11 subcommands accept global `--log-level <LEVEL>` (`EVOLVE_LOG`, default `i
 | --- | --- | --- |
 | `evolve init [DIR]` | Scaffold `evolve.toml` and starter evaluation harness | `--preset`, `--makefun`, `--name`, `--force` |
 | `evolve run [PROGRAM] [EVALUATOR]` | Execute autonomous evolutionary optimization | `-c/--config`, `-o/--output`, `-t/--target-score`, `--preset`, `--iterations`, `--concurrency`, `--resume`, `--run-id`, `--with-ui`, `--ui-bind`, `--provider`, `--model`, `--primary-model`, `--secondary-model`, `--api-base`, `--max-budget-usd`, `--max-total-tokens`, `--state-dir`, `--sandbox <local\|trusted-host\|docker>`, `--docker-image`, `--makefun-manifest`, `--candidate-files`, `--evaluator-args`, `--dry-run` |
-| `evolve tune <TARGET>` | Sweep `# EVOLVE-PARAM(...)` constants | `--eval-cmd`, `--algo <sobol\|tpe\|cmaes\|nsga2\|gp-ego>`, `--trials`, `--startup-trials`, `--objectives`, `--seed`, `--write-best`, `--json` |
+| `evolve tune <TARGET>` | Sweep `# EVOLVE-PARAM(...)` constants in pure Rust | `--eval-cmd`, `--algo <sobol\|tpe\|cmaes\|nsga2\|gp-ego>`, `--trials`, `--startup-trials`, `--objectives`, `--seed`, `--write-best`, `--json` |
 | `evolve bench --entry <PATH>` | `wait4` net-CPU benchmark, 4-phase Amdahl decomposition, oracle & A/B stats | `--compare`, `--decompose`, `--input`, `--interpreter`, `--warmup`, `--repeats`, `--null-repeats`, `--timeout-secs`, `--oracle`, `--alpha`, `--sandbox <local\|trusted-host\|docker>`, `--docker-image`, `--makefun-manifest`, `--verify-compliance`, `--json` |
 | `evolve status` | Inspect run progress, archive elites & spend | `--state-dir`, `--run-id`, `--json` |
-| `evolve inspect` | Inspect candidate code, multi-file diff, insights or ledger events | `--state-dir`, `--run-id`, `--candidate`, `--insights`, `--code`, `--diff`, `--events <N>`, `--json` |
-| `evolve migrate <INPUT>` | Convert YAML/TOML configs or legacy checkpoint directories (`metadata.json` + `programs/`) | `-o/--output` |
+| `evolve inspect` | Inspect candidate source, multi-file diff, insights or ledger events | `--state-dir`, `--run-id`, `--candidate`, `--insights`, `--code`, `--diff`, `--events <N>`, `--json` |
+| `evolve migrate <INPUT>` | Convert YAML/TOML configs or checkpoint directories (`metadata.json` + `programs/`) | `-o/--output` |
 | `evolve replay <PATH>` | Replay and verify SHA-256 hash-chained `ledger.jsonl` or SQLite `evolve.db` | `--until-seq`, `--verify`, `--json` |
 | `evolve mcp` | Start MCP server (`stdio` or Streamable `http`) | `--transport <stdio\|http>`, `--state-dir`, `--bind`, `--with-ui`, `--stateless`, `--legacy-session-mode <true\|false>` |
 | `evolve ui` | Launch embedded real-time Web UI dashboard | `--dir`, `--bind`, `--poll-ms`, `--run-id` |
 | `evolve init-skills` | Install bundled `evolve-mcp` skill & print client config snippets | `--target <all\|antigravity\|claude\|codex\|cursor>`, `--scope <global\|project>`, `--project-dir`, `--skills-dir` |
 
-## 13 LLM Backends
+## LLM Backends
 
-Every backend enforces atomic pre-call `BudgetGuard` spend ceilings (`--max-budget-usd`, `--max-total-tokens`, persisted across `--resume`) and can be mixed inside weighted `EnsembleProvider` pools:
+All 13 backends enforce atomic pre-call `BudgetGuard` ceilings (`--max-budget-usd`, `--max-total-tokens`, persisted across `--resume`) and compose inside weighted `EnsembleProvider` pools:
 
 | Backend (`ProviderKind`) | Default Endpoint / Transport | Capabilities |
 | --- | --- | --- |
@@ -288,35 +350,22 @@ Every backend enforces atomic pre-call `BudgetGuard` spend ceilings (`--max-budg
 | `copilot_cli` | GitHub Copilot CLI | Per-call credit hard stop + reasoning effort |
 | `manual` | Local file queue (`extra.queue_dir`) | Human-in-the-loop or external agent handoff |
 
-Any other OpenAI-compatible endpoint (vLLM, Groq, LiteLLM, etc.) works via `openai` with `--api-base`.
+Any other OpenAI-compatible server (vLLM, Groq, LiteLLM) works through `openai` with `--api-base`.
 
-## Embedded Live Web UI
+## Embedded Live Dashboard
 
-Launch `evolve ui --dir .evolve` (or add `--with-ui` to `evolve run` / `evolve mcp --transport http` to share one loopback port). All frontend assets (`index.html`, `styles.css`, `i18n.js`, `charts.js`, `app.js`) are compiled directly into the binary via `rust-embed` under strict CSP (`default-src 'self'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `no-store`):
+Launch `evolve ui --dir .evolve`, or append `--with-ui` to `evolve run` or `evolve mcp --transport http` to share one loopback port. All frontend assets (`index.html`, `styles.css`, `i18n.js`, `charts.js`, `arch_views.js`, `app.js`) are compiled into the binary via `rust-embed` under strict CSP (`default-src 'self'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `no-store`):
 
-- **6 Real-Time Views**: `Overview` (Champion curve + Amdahl compile-tax breakdown), `MAP-Elites` (interactive behavior grid), `Pareto` (objective-oriented `(↑)`/`(↓)` frontier scatter & table), `Lineage` (multi-branch ancestor tree + multi-file Unified/Split Diff + Candidate Inspector), `Islands` (migration topology), and `Bandit` (arm reliability + Dead-End Paradigm Ledger), with live **EN / 中文** switching.
-- **11 Read-Only REST Routes + SSE**: `/api/health`, `/api/runs`, `/api/runs/{id}/snapshot`, `/api/runs/{id}/programs/{pid}`, `/api/runs/{id}/diff/{pid}`, `/api/runs/{id}/map-elites`, `/api/runs/{id}/pareto`, `/api/runs/{id}/tree`, `/api/runs/{id}/bandit`, `/api/runs/{id}/migrations`, `/api/runs/{id}/insights`, and `/events`.
+- **7 Real-Time Views**: `Overview` (champion curve + 4-phase Amdahl breakdown), `Architecture & Synthesis` (live ProblemRegime timeline, PES causal digest, specialist portfolio, AST-verified primitives, CEGIS counterexamples), `MAP-Elites` (interactive behavior grid), `Pareto` (direction-aware `(↑)`/`(↓)` frontier scatter & table), `Lineage` (multi-branch ancestor tree + multi-file Unified/Split Diff + candidate inspector), `Islands` (interactive SVG role-differentiated migration ring), and `Bandit` (arm reliability + dead-end paradigm ledger), with instant **EN / 中文** toggling.
+- **12 Read-Only REST Routes + SSE**: `/api/health`, `/api/runs`, `/api/runs/{id}/snapshot`, `/api/runs/{id}/architecture`, `/api/runs/{id}/programs/{pid}`, `/api/runs/{id}/diff/{pid}`, `/api/runs/{id}/map-elites`, `/api/runs/{id}/pareto`, `/api/runs/{id}/tree`, `/api/runs/{id}/bandit`, `/api/runs/{id}/migrations`, `/api/runs/{id}/insights`, and `/events`.
 
-## Performance & Verification
+## Verification
 
-Measured in `--release` profile across the core-8 hot-path suite (`cargo run --release --example bench_hotpaths`), total batch wall time dropped from **`66,132.28 ms` to `1,252.21 ms` (`52.81×` faster)** with **8/8 exact parity checksums**:
-
-| Benchmark | Workload | Median (µs) | Speedup vs. Unoptimized Baseline |
-| --- | --- | ---: | ---: |
-| `novelty_check_500` | 500 × 200-line files, 200 novelty queries | 90,042.21 | **654.93×** |
-| `map_elites_admit_rebin_5000` | 5,000 admits (pop 1,000) + `rebin_all` + 500 `top_k` | 9,768.58 | **23.22×** |
-| `pareto_admit_and_freq_500` | 500 admits × 64 buckets + `frequencies()` | 877.83 | **14.73×** |
-| `parent_select_1000` | 3 strategies × 1,000 selects over 500 programs | 6,077.29 | **7.34×** |
-| `bandit_and_mcts_10000` | Asymmetric UCB + MCTS × 10,000 steps | 21,486.67 | **6.60×** |
-| `code_ops_1000` | Diff + block guard + param subst × 1,000 (300 lines) | 6,673.02 | **5.60×** |
-| `sqlite_commit_batch_500` | 500 atomic `commit_bundle` + 500 `search_candidates` | 99,220.08 | **3.00×** |
-| `tpe_ask_tell_300` | Multivariate TPE ask+tell, 300 trials × 12 mixed params | 18,012.75 | **2.77×** |
-
-Run the full CI verification suite (formatting, `clippy -D warnings`, workspace + `gp-ego` tests, golden-vector coverage, 14 architecture/security/`≤ 2,000`-LOC lints, git hygiene, calibration self-test, and live HTTP/SSE/stdio/skills smoke checks):
+Run the full CI verification suite (formatting, `clippy -D warnings`, workspace + `--features gp-ego` tests, golden-vector parity coverage, 14 architecture/security/`≤ 2,000`-LOC lints, git hygiene, statistical calibration self-tests, and live HTTP/SSE/stdio/skills smoke checks):
 
 ```bash
 ./scripts/ci_check.sh          # Standard gate
-./scripts/ci_check.sh --full   # Extended gate with live binary, MCP & UI smoke checks
+./scripts/ci_check.sh --full   # Extended gate with live binary, MCP & Web UI smoke checks
 ```
 
 ## License

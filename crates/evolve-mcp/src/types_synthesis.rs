@@ -293,7 +293,7 @@ pub struct ExtraCandidateSourceInput {
 }
 
 /// Input parameters for `evolve_extract_primitives`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ExtractPrimitivesParams {
     #[serde(alias = "session_id")]
     pub run_id: String,
@@ -305,6 +305,21 @@ pub struct ExtractPrimitivesParams {
     pub max_primitives: usize,
     #[serde(default = "default_max_blueprints")]
     pub max_blueprints: usize,
+    #[serde(default)]
+    pub max_body_size: Option<usize>,
+}
+
+/// Diagnostic filter counts explaining how archive helpers were accepted or pruned during extraction.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PrimitiveExtractionStatsDto {
+    pub helpers_seen: usize,
+    pub helpers_kept: usize,
+    pub rejected_impure: usize,
+    pub rejected_too_long: usize,
+    pub rejected_parse: usize,
+    pub rejected_size_bounds: usize,
+    pub verified_count: usize,
+    pub verification_rejected: usize,
 }
 
 /// Compact representation of an MDL-extracted algorithmic primitive.
@@ -334,6 +349,8 @@ pub struct ExtractPrimitivesOutput {
     pub candidates_scanned: usize,
     #[serde(default)]
     pub sibling_tabu: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<PrimitiveExtractionStatsDto>,
     pub persisted: bool,
 }
 
@@ -390,6 +407,8 @@ pub struct EqSatOptimizeOutput {
     pub input_sexpr: String,
     pub optimized_sexpr: String,
     pub python_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_cse_code: Option<String>,
     pub rust_code: String,
     pub input_cost: f64,
     pub optimized_cost: f64,

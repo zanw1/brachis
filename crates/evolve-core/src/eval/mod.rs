@@ -1,4 +1,5 @@
 //! Evaluation infrastructure: timing, sandboxing, JSON stdio, Python bridge, LLM-as-Judge, `make.fun`, Docker, profiler, gates, and yardstick.
+pub(crate) mod bridge_telemetry;
 pub mod docker;
 pub mod gates;
 pub mod llm_judge;
@@ -23,9 +24,9 @@ pub use llm_judge::{
     parse_judge_json_response, strip_python_comments,
 };
 pub use makefun::{
-    ComplianceReport, DEFAULT_FORBIDDEN_TOKENS, MakefunBenchReport, MakefunConfig, MakefunRunner,
-    check_compliance, compute_sample_stats, harmonic_mean, harmonic_mean_clamped,
-    verify_compliance,
+    AuthorshipAudit, ComplianceReport, DEFAULT_FORBIDDEN_TOKENS, MakefunBenchReport, MakefunConfig,
+    MakefunRunner, audit_code_authorship_and_blobs, check_compliance, compute_sample_stats,
+    harmonic_mean, harmonic_mean_clamped, verify_compliance,
 };
 pub use paired_gates::{
     PairedTestResult, WilcoxonResult, check_guard_metrics, paired_ttest, wilcoxon_signed_rank,

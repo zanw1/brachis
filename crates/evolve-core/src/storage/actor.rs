@@ -81,6 +81,15 @@ pub struct PersistedMigrant {
     pub move_record: MigrationMove,
 }
 
+/// Optional atomic full-table synchronization snapshots for the 3 synthesis SQLite tables.
+/// `None` leaves the table untouched; `Some(rows)` replaces all rows for the run atomically.
+#[derive(Debug, Clone, Default)]
+pub struct SynthesisTableSync {
+    pub portfolio_specialists: Option<Vec<(String, serde_json::Value)>>,
+    pub counterexamples: Option<Vec<(String, serde_json::Value)>>,
+    pub verified_primitives: Option<Vec<(String, serde_json::Value)>>,
+}
+
 /// Atomic bundle committing a candidate and all derived evaluation side-effects in one SQLite transaction.
 #[derive(Debug, Clone)]
 pub struct CandidateCommitBundle {
@@ -96,12 +105,14 @@ pub struct CandidateCommitBundle {
     pub tpe_trial_update: Option<(TpeTrial, Option<CandidateId>)>,
     pub migrated_programs: Vec<PersistedMigrant>,
     pub promoted_payload: Option<serde_json::Value>,
-    /// Optional portfolio specialist items `(item_id, json_payload)` committed atomically.
+    /// Optional incremental portfolio specialist upserts `(item_id, json_payload)`.
     pub portfolio_specialists: Vec<(String, serde_json::Value)>,
-    /// Optional CEGIS counterexample items `(item_id, json_payload)` committed atomically.
+    /// Optional incremental CEGIS counterexample upserts `(item_id, json_payload)`.
     pub counterexamples: Vec<(String, serde_json::Value)>,
-    /// Optional verified primitive items `(item_id, json_payload)` committed atomically.
+    /// Optional incremental verified primitive upserts `(item_id, json_payload)`.
     pub verified_primitives: Vec<(String, serde_json::Value)>,
+    /// Optional full-table atomic sync snapshots pruning evicted rows.
+    pub synthesis_sync: SynthesisTableSync,
 }
 
 impl CandidateCommitBundle {
@@ -130,6 +141,7 @@ impl CandidateCommitBundle {
             portfolio_specialists: Vec::new(),
             counterexamples: Vec::new(),
             verified_primitives: Vec::new(),
+            synthesis_sync: SynthesisTableSync::default(),
         }
     }
 }
@@ -149,6 +161,9 @@ enum WriteOp {
     PortfolioSpecialist(RunId, String, serde_json::Value),
     Counterexample(RunId, String, serde_json::Value),
     VerifiedPrimitive(RunId, String, serde_json::Value),
+    SyncPortfolioSpecialists(RunId, Vec<(String, serde_json::Value)>),
+    SyncCounterexamples(RunId, Vec<(String, serde_json::Value)>),
+    SyncVerifiedPrimitives(RunId, Vec<(String, serde_json::Value)>),
 }
 
 enum PersistCommand {
@@ -415,6 +430,33 @@ impl PersistenceHandle {
         payload: serde_json::Value,
     ) -> Result<LedgerEvent> {
         self.send_write(WriteOp::VerifiedPrimitive(run_id, item_id.into(), payload))
+            .await
+    }
+    /// Atomically replaces all `portfolio_specialists` rows for `run_id`, deleting evicted entries.
+    pub async fn sync_portfolio_specialists(
+        &self,
+        run_id: RunId,
+        items: Vec<(String, serde_json::Value)>,
+    ) -> Result<LedgerEvent> {
+        self.send_write(WriteOp::SyncPortfolioSpecialists(run_id, items))
+            .await
+    }
+    /// Atomically replaces all `counterexample_archive` rows for `run_id`, deleting evicted entries.
+    pub async fn sync_counterexamples(
+        &self,
+        run_id: RunId,
+        items: Vec<(String, serde_json::Value)>,
+    ) -> Result<LedgerEvent> {
+        self.send_write(WriteOp::SyncCounterexamples(run_id, items))
+            .await
+    }
+    /// Atomically replaces all `verified_primitives` rows for `run_id`, deleting evicted entries.
+    pub async fn sync_verified_primitives(
+        &self,
+        run_id: RunId,
+        items: Vec<(String, serde_json::Value)>,
+    ) -> Result<LedgerEvent> {
+        self.send_write(WriteOp::SyncVerifiedPrimitives(run_id, items))
             .await
     }
     /// Flushes SQLite WAL and fsyncs the JSONL ledger for `run_id`.
@@ -690,7 +732,10 @@ impl ActorWriterCtx {
             | WriteOp::ParadigmAttempt(r, _)
             | WriteOp::PortfolioSpecialist(r, _, _)
             | WriteOp::Counterexample(r, _, _)
-            | WriteOp::VerifiedPrimitive(r, _, _) => r,
+            | WriteOp::VerifiedPrimitive(r, _, _)
+            | WriteOp::SyncPortfolioSpecialists(r, _)
+            | WriteOp::SyncCounterexamples(r, _)
+            | WriteOp::SyncVerifiedPrimitives(r, _) => r,
             WriteOp::Island(i) => &i.run_id,
             WriteOp::MapElite(c) => &c.run_id,
         }
@@ -856,6 +901,39 @@ impl ActorWriterCtx {
                         }))?,
                     )
                 }
+                WriteOp::SyncPortfolioSpecialists(r, items) => {
+                    self.store.sync_portfolio_specialists(&r, &items)?;
+                    (
+                        "portfolio_specialists_synced",
+                        None,
+                        None,
+                        serde_json::to_string(&serde_json::json!({
+                            "count": items.len(),
+                        }))?,
+                    )
+                }
+                WriteOp::SyncCounterexamples(r, items) => {
+                    self.store.sync_counterexamples(&r, &items)?;
+                    (
+                        "counterexamples_synced",
+                        None,
+                        None,
+                        serde_json::to_string(&serde_json::json!({
+                            "count": items.len(),
+                        }))?,
+                    )
+                }
+                WriteOp::SyncVerifiedPrimitives(r, items) => {
+                    self.store.sync_verified_primitives(&r, &items)?;
+                    (
+                        "verified_primitives_synced",
+                        None,
+                        None,
+                        serde_json::to_string(&serde_json::json!({
+                            "count": items.len(),
+                        }))?,
+                    )
+                }
             })
         })();
         let fsync = self.cfg.fsync_ledger;
@@ -921,6 +999,15 @@ impl ActorWriterCtx {
             }
             for (name, state) in &b.bandit_states {
                 self.store.upsert_bandit_state(&b.run_id, name, state)?;
+            }
+            if let Some(ref items) = b.synthesis_sync.portfolio_specialists {
+                self.store.sync_portfolio_specialists(&b.run_id, items)?;
+            }
+            if let Some(ref items) = b.synthesis_sync.counterexamples {
+                self.store.sync_counterexamples(&b.run_id, items)?;
+            }
+            if let Some(ref items) = b.synthesis_sync.verified_primitives {
+                self.store.sync_verified_primitives(&b.run_id, items)?;
             }
             for (item_id, payload) in &b.portfolio_specialists {
                 self.store

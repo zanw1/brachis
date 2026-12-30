@@ -676,8 +676,16 @@
           metaCell(
             t("ins_meta_files"),
             (prog.entrypoint_path || "—") + (prog.candidate_files && Object.keys(prog.candidate_files).length > 0 ? (" (" + Object.keys(prog.candidate_files).length + ")") : "")
-          )
+          ),
+          metaCell(t("ins_meta_ast"), prog.ast_tokens !== null && prog.ast_tokens !== undefined ? fmtNum(prog.ast_tokens, 0) : "—"),
+          metaCell(t("ins_meta_instances"), prog.per_instance_cost_ms ? String(Object.keys(prog.per_instance_cost_ms).length) : "0")
         ),
+        (prog.promotion_reason || prog.stepping_stone_reason)
+          ? el("div", { class: "gate-rationale" },
+              el("div", { class: "kpi-label", style: "margin-bottom:2px;" }, t("ins_gate_reason")),
+              el("div", null, prog.promotion_reason || prog.stepping_stone_reason)
+            )
+          : null,
         hotspots,
         diff ? el("div", { class: "legend-row", style: "margin:0 0 6px;" },
           el("span", { class: "tag ok" }, "+" + diff.added),

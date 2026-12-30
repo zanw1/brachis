@@ -282,6 +282,13 @@ impl EngineMcpBackend {
                 .insights
                 .as_ref()
                 .map(|i| compact_excerpt(&i.summary, 240)),
+            active_regime: Some(ticket.active_regime.as_str().to_owned()),
+            regime_reason: ticket
+                .regime_reason
+                .as_deref()
+                .map(|r| compact_excerpt(r, 120)),
+            island_role: Some(ticket.island_role.as_str().to_owned()),
+            saturation_advice: Some(ticket.saturation_status.advice.as_str().to_owned()),
             workspace_modified: false,
         })
     }

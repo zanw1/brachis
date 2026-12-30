@@ -185,6 +185,9 @@ pub struct DatabaseConfig {
     pub lexicase_cases: Vec<String>,
     pub embedding_model: Option<String>,
     pub similarity_threshold: Option<f64>,
+    /// Disables the local novelty similarity pre-gate while retaining exact SHA-256 deduplication.
+    #[serde(default)]
+    pub disable_novelty_gate: bool,
 }
 
 impl Default for DatabaseConfig {
@@ -207,6 +210,7 @@ impl Default for DatabaseConfig {
             lexicase_cases: Vec::new(),
             embedding_model: None,
             similarity_threshold: None,
+            disable_novelty_gate: false,
         }
     }
 }
@@ -280,6 +284,56 @@ impl Default for LlmSectionConfig {
     }
 }
 
+/// Policy controlling Make.fun authorship and packed-blob pre-gate enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ComplianceMode {
+    /// Enforce authorship/blob guard automatically when Make.fun rules are detected; otherwise warn.
+    #[default]
+    Auto,
+    /// Strictly reject marshal/compressed-blob candidates with low authored-code ratio.
+    MakefunStrict,
+    /// Disable authorship/blob pre-gate checks (still records static audit notes if relevant).
+    Off,
+}
+
+impl ComplianceMode {
+    /// Returns canonical snake_case string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::MakefunStrict => "makefun_strict",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Adaptive problem-regime architecture routing and island specialization settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdaptiveArchConfig {
+    /// Automatically detect problem regime and adapt strategy/operator weights.
+    pub enabled: bool,
+    /// Valid evaluations without champion promotion before advising `stop_saturated`.
+    pub saturation_patience: u64,
+    /// Minimum iterations between adaptive urgency/divergence cross-island migrations.
+    pub urgent_migration_cooldown: u64,
+    /// Differentiate islands into ChampionRefinement / OrthogonalExploration / SynergisticFusion.
+    pub role_specialized_islands: bool,
+}
+
+impl Default for AdaptiveArchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            saturation_patience: 24,
+            urgent_migration_cooldown: 4,
+            role_specialized_islands: true,
+        }
+    }
+}
+
 /// Evaluation pipeline configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -327,6 +381,16 @@ pub struct EvaluatorConfig {
     /// Run paired interleaved baseline/candidate timing within the same evaluator invocation.
     #[serde(default = "default_true")]
     pub paired_interleaved_eval: bool,
+    /// Number of engine-managed ABBA paired interleaving blocks (each block runs 2 paired samples;
+    /// `0` disables bridge-managed ABBA while still exporting `EVOLVE_BASELINE_DIR`).
+    #[serde(default = "default_paired_abba_repeats")]
+    pub paired_abba_repeats: usize,
+    /// Authorship & packed-blob pre-gate policy (`auto`, `makefun_strict`, `off`).
+    #[serde(default)]
+    pub compliance_mode: ComplianceMode,
+    /// Maximum tolerated relative AST token growth over parent/champion without `>= 0.5%` gain.
+    #[serde(default = "default_max_ast_bloat_ratio")]
+    pub max_ast_bloat_ratio: f64,
     /// Secondary regression guard metrics mapping metric name to maximum allowed relative
     /// regression tolerance (oriented automatically for minimize vs. maximize metrics).
     #[serde(default)]
@@ -339,6 +403,14 @@ const fn default_docker_pids_limit() -> Option<u32> {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_paired_abba_repeats() -> usize {
+    2
+}
+
+const fn default_max_ast_bloat_ratio() -> f64 {
+    0.25
 }
 
 const fn default_stepping_stone_min_score_ratio() -> f64 {
@@ -383,6 +455,9 @@ impl Default for EvaluatorConfig {
             memory_limit_mb: None,
             max_processes: None,
             paired_interleaved_eval: true,
+            paired_abba_repeats: default_paired_abba_repeats(),
+            compliance_mode: ComplianceMode::Auto,
+            max_ast_bloat_ratio: default_max_ast_bloat_ratio(),
             guard_metrics: BTreeMap::new(),
         }
     }
@@ -526,6 +601,7 @@ pub struct EvolutionConfig {
     pub prompt: PromptConfig,
     pub scope: ScopePolicy,
     pub dream: DreamConfig,
+    pub adaptive_arch: AdaptiveArchConfig,
 }
 
 impl Default for EvolutionConfig {
@@ -555,6 +631,7 @@ impl Default for EvolutionConfig {
             prompt: PromptConfig::default(),
             scope: ScopePolicy::default(),
             dream: DreamConfig::default(),
+            adaptive_arch: AdaptiveArchConfig::default(),
         }
     }
 }
@@ -621,17 +698,84 @@ impl EvolutionConfig {
     pub fn apply_preset(&mut self, preset: Preset) {
         self.preset = preset;
         match preset {
+            Preset::Hybrid => {
+                self.database.num_islands = 4;
+                self.database.migration_interval = 8;
+                self.database.migration_rate = 0.2;
+                self.prompt.diff_based_evolution = true;
+                self.prompt.full_rewrite_probability = 0.15;
+                self.dream.branch_width = 4;
+                self.dream.refine_steps = 3;
+            }
             Preset::OpenEvolve => {
                 self.database.num_islands = 5;
+                self.database.migration_interval = 50;
+                self.database.migration_rate = 0.1;
                 self.prompt.diff_based_evolution = true;
+            }
+            Preset::Shinka => {
+                self.database.num_islands = 4;
+                self.database.migration_interval = 10;
+                self.database.migration_rate = 0.15;
+                self.prompt.diff_based_evolution = true;
+                self.prompt.full_rewrite_probability = 0.10;
+            }
+            Preset::Gepa => {
+                self.database.num_islands = 3;
+                self.database.migration_interval = 12;
+                self.database.migration_rate = 0.15;
+                self.prompt.diff_based_evolution = false;
+            }
+            Preset::AdaEvolve => {
+                self.database.num_islands = 4;
+                self.database.migration_interval = 6;
+                self.database.migration_rate = 0.2;
+                self.prompt.full_rewrite_probability = 0.15;
+            }
+            Preset::EvoX => {
+                self.database.num_islands = 4;
+                self.database.migration_interval = 8;
+                self.database.migration_rate = 0.2;
+                self.prompt.full_rewrite_probability = 0.12;
+            }
+            Preset::SkyOpt => {
+                self.database.num_islands = 4;
+                self.database.migration_interval = 8;
+                self.database.migration_rate = 0.2;
+                self.prompt.full_rewrite_probability = 0.15;
+                self.evaluator.paired_interleaved_eval = true;
+            }
+            Preset::EoH => {
+                self.database.num_islands = 3;
+                self.database.migration_interval = 10;
+                self.database.migration_rate = 0.15;
+                self.prompt.diff_based_evolution = false;
+            }
+            Preset::ReEvo => {
+                self.database.num_islands = 3;
+                self.database.migration_interval = 10;
+                self.database.migration_rate = 0.15;
+                self.prompt.diff_based_evolution = false;
+            }
+            Preset::MctsAhd => {
+                self.database.num_islands = 2;
+                self.database.migration_interval = 12;
+                self.database.migration_rate = 0.15;
+                self.prompt.full_rewrite_probability = 0.20;
             }
             Preset::Autoresearch => {
                 self.database.num_islands = 1;
+                self.database.migration_interval = 50;
                 self.evaluator.parallel_evaluations = 1;
                 self.evaluator.cascade_evaluation = false;
             }
-            Preset::Gepa => self.prompt.diff_based_evolution = false,
-            _ => {}
+            Preset::EvolutionKernel => {
+                self.database.num_islands = 4;
+                self.database.migration_interval = 8;
+                self.database.migration_rate = 0.2;
+                self.prompt.diff_based_evolution = true;
+                self.prompt.full_rewrite_probability = 0.10;
+            }
         }
     }
 
@@ -761,6 +905,23 @@ impl EvolutionConfig {
         {
             return Err(EvolveError::Validation(
                 "database.similarity_threshold must be within [0.0, 1.0]".to_owned(),
+            ));
+        }
+        if !self.evaluator.max_ast_bloat_ratio.is_finite()
+            || !(0.0..=5.0).contains(&self.evaluator.max_ast_bloat_ratio)
+        {
+            return Err(EvolveError::Validation(
+                "evaluator.max_ast_bloat_ratio must be finite within [0.0, 5.0]".to_owned(),
+            ));
+        }
+        if self.adaptive_arch.saturation_patience == 0 {
+            return Err(EvolveError::Validation(
+                "adaptive_arch.saturation_patience must be greater than 0".to_owned(),
+            ));
+        }
+        if self.adaptive_arch.urgent_migration_cooldown == 0 {
+            return Err(EvolveError::Validation(
+                "adaptive_arch.urgent_migration_cooldown must be greater than 0".to_owned(),
             ));
         }
         Ok(())

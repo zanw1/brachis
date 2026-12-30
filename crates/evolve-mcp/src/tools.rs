@@ -1,4 +1,4 @@
-//! Tool registry (18 core Workspace-First tools + 11 `openevolve-mcp` compat primitives = 29),
+//! Tool registry (18 core Workspace-First tools + 11 stateful session/checkpoint primitives = 29),
 //! JSON Schema 2020-12 definitions, annotations, S14 zero-secret guard, and dispatch.
 
 use std::sync::Arc;
@@ -38,7 +38,7 @@ pub fn list_tools() -> Vec<Tool> {
     vec![
         build_tool::<RunInitParams, RunInitOutput>(
             "evolve_run_init",
-            "Initialize a Workspace-First evolution run without modifying workspace files. Supports multi-file candidate_paths, sandbox_mode (local|trusted_host|docker), max_code_length (default 262144; 0=unlimited), and automatic seed evaluation when evaluator_path is set.",
+            "Initialize a Workspace-First evolution run without modifying workspace files. Automatically loads `<workspace_dir>/evolve.toml` (or explicit `config_path`), overlays MCP parameters (`paired_interleaved_eval`, `paired_abba_repeats` — use `3` for n=6 dual paired-t + Wilcoxon promotion, `guard_metrics` — map of metric name to max allowed relative regression ratio vs champion e.g. `0.25` = max +25% latency regression, `migration_interval`, `cascade_*`, `novelty_threshold`, `disable_novelty_gate`, `compliance_mode`, `adaptive_arch_enabled`, etc.), handles existing run_id collisions via `if_exists` (`fresh_slug`|`resume`|`reset`|`error`), and echoes `effective_config`.",
             "Initialize Evolution Run",
             false,
             false,
@@ -86,7 +86,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<TpeSuggestParams, TpeSuggestOutput>(
             "evolve_tpe_suggest",
-            "Suggest next hyperparameter trial via TPE/Sobol/CMA-ES/NSGA-II without mutating workspace files. Pass returned trial_id back as tpe_trial_id in evolve_evaluate to close the loop.",
+            "Suggest next hyperparameter trial via TPE/Sobol/CMA-ES/NSGA-II/GP-EGO without mutating workspace files. Reads `EVOLVE-PARAM(...)` markers from `source_path` (workspace or branch worktree via `branch_index`), `candidate_id`, or explicit `params`. Pass returned `trial_id` as `tpe_trial_id` in `evolve_evaluate`.",
             "Suggest TPE Parameters",
             false,
             false,
@@ -134,7 +134,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<ExtractPrimitivesParams, ExtractPrimitivesOutput>(
             "evolve_extract_primitives",
-            "Run top-down MDL anti-unification primitive extraction across archive elites and return the static evaluator contract digest plus ranked untried reformulation blueprints avoiding dead ends and sibling tabu. Persists extracted primitives atomically.",
+            "Run top-down MDL anti-unification primitive extraction across archive elites (including multi-line procedural Python helpers up to `max_body_size`, default 240) and return the static evaluator contract digest, extraction `diagnostics`, and ranked untried reformulation blueprints avoiding dead ends and sibling tabu. Persists verified primitives atomically.",
             "Extract Primitives & Morphisms",
             false,
             false,
@@ -142,7 +142,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<EqSatOptimizeParams, EqSatOptimizeOutput>(
             "evolve_eqsat_optimize",
-            "Run bounded pure-Rust equality saturation (NativeWord64 or CPythonBigInt cost model) with 4,096-valuation falsification of any custom rewrite rules. Returns optimal S-expression, rendered Python/Rust kernels, cost delta, and counterexamples for unsound rules.",
+            "Run bounded pure-Rust equality saturation (`native_word64` or `cpython_bigint` cost model) with 4,096-valuation custom rule falsification, emitting `python_code`, optional walrus-CSE `python_cse_code` when compound subexpressions repeat, and `rust_code`. Accepts either canonical S-expressions (`and`, `or`, `xor`, `not`, `neg`, `shl`, `shr`, `popcnt`, `tzcnt`, `bit_len`, `clear_lsb`, `isolate_lsb`, `lsb_index_plus1`, `add`, `sub`, `mul`, `div`, `rem`, `min`, `max`, `abs_diff`, `select`, plus aliases `+ - * // % & | ^ ~ << >> bitand bitor bitxor bitnot bit_length bit_count`) OR Python/Rust infix expressions such as `(a & ~b)` or `(x & -x).bit_length()`.",
             "EqSat Kernel Optimizer",
             true,
             false,
@@ -182,16 +182,16 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<CompatInitParams, CompatInitOutput>(
             "evolve_init",
-            "Compatibility alias for openevolve-mcp: create a session seeded with initial_program_path and authoritative feature_dimensions. Rejects credential/secret keys in config.",
-            "Init Compat Session",
+            "Create a stateful session seeded with initial_program_path and authoritative feature_dimensions. Rejects credential/secret keys in config.",
+            "Init Session",
             false,
             false,
             false,
         ),
         build_tool::<CompatProposeParams, CompatProposeOutput>(
             "evolve_propose",
-            "Sample parent + inspirations from an island (openevolve-mcp compat). Oversized code is truncated with resource_link. Renders bounded preview prompt when include_rendered_prompt=true.",
-            "Propose Parent (Compat)",
+            "Sample parent + inspirations from an island. Oversized code is truncated with resource_link. Renders bounded preview prompt when include_rendered_prompt=true.",
+            "Propose Parent",
             false,
             false,
             false,
@@ -206,7 +206,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<CompatApplyDiffParams, CompatApplyDiffOutput>(
             "evolve_apply_diff",
-            "Pure helper applying OpenEvolve SEARCH/REPLACE diff blocks to a parent program without committing or modifying workspace files.",
+            "Pure helper applying SEARCH/REPLACE diff blocks to a parent program without committing or modifying workspace files.",
             "Apply SEARCH/REPLACE Diff",
             true,
             false,
@@ -246,8 +246,8 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<CompatInspectProgramParams, CompatInspectProgramOutput>(
             "evolve_inspect_program",
-            "Inspect a historical program record by id (openevolve-mcp compat). Oversized code/artifacts link to evolve:// resources.",
-            "Inspect Program (Compat)",
+            "Inspect a historical program record by id. Oversized code/artifacts link to evolve:// resources.",
+            "Inspect Program",
             true,
             false,
             true,

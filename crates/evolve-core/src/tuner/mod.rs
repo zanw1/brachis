@@ -198,7 +198,7 @@ impl ConstantTuner {
     /// Warm-starts from evaluated [`Program`] records carrying `tpe_params` or `EVOLVE-PARAM`,
     /// advancing startup/generation cursors and skipping programs already present in trial history.
     pub fn warm_start_from_programs(&mut self, programs: &[Program]) {
-        for prog in programs {
+        for (idx, prog) in programs.iter().enumerate() {
             let Some(score) = prog
                 .eval_report
                 .as_ref()
@@ -230,13 +230,14 @@ impl ConstantTuner {
                 #[cfg(feature = "gp-ego")]
                 TunerBackend::GpEgo(gp) => gp.advance_sobol(1),
             }
+            // Use synthetic warm-start IDs without advancing `self.next_trial_id` so persisted
+            // trial IDs remain contiguous (`0, 1, 2, ...`) across `tpe` and `gp_ego`.
             let trial = TpeTrial {
-                trial_id: self.next_trial_id,
+                trial_id: u64::MAX.saturating_sub(idx as u64),
                 params,
                 score: Some(score),
                 state: EvalStatus::Passed,
             };
-            self.next_trial_id += 1;
             self.tell(trial);
         }
     }

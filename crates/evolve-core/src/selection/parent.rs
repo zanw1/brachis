@@ -9,6 +9,7 @@ use crate::model::{
     AdaptiveSignal, CandidateId, EvalReport, IslandId, IslandScope, Program, SelectionPlan,
     VariationOpKind,
 };
+use crate::selection::boltzmann::BoltzmannSelectorState;
 use crate::traits::{ArchiveIndex, ParentSelector};
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -138,6 +139,10 @@ pub enum ParentStrategyKind {
         cases: Vec<LexicaseCase>,
         epsilon_mode: EpsilonMode,
     },
+    AdaptiveBoltzmann {
+        initial_temp: f64,
+        sampling_weight_power: f64,
+    },
 }
 
 /// Stateful selector implementing [`ParentSelector`] over any [`ArchiveIndex`].
@@ -154,6 +159,7 @@ pub struct UnifiedParentSelector {
     pareto_freqs: BTreeMap<CandidateId, usize>,
     mcts: Option<MctsTree>,
     lexicase: Option<EpsilonLexicaseSelector>,
+    boltzmann: BoltzmannSelectorState,
     evals_seen: u64,
     eoh_cursor: usize,
     reevo_cursor: usize,
@@ -195,6 +201,13 @@ impl UnifiedParentSelector {
             )),
             _ => None,
         };
+        let boltzmann = match &strategy {
+            ParentStrategyKind::AdaptiveBoltzmann {
+                initial_temp,
+                sampling_weight_power,
+            } => BoltzmannSelectorState::new(*initial_temp, *sampling_weight_power),
+            _ => BoltzmannSelectorState::default(),
+        };
         Self {
             strategy,
             feature_dims,
@@ -208,6 +221,7 @@ impl UnifiedParentSelector {
             pareto_freqs: BTreeMap::new(),
             mcts,
             lexicase,
+            boltzmann,
             evals_seen: 0,
             eoh_cursor: 0,
             reevo_cursor: 0,
@@ -308,6 +322,28 @@ impl UnifiedParentSelector {
         Ok(true)
     }
 
+    /// Returns the adaptive Boltzmann state (lineage momentum + temperature).
+    #[must_use]
+    pub fn boltzmann_state(&self) -> &BoltzmannSelectorState {
+        &self.boltzmann
+    }
+
+    /// Mutably borrows the adaptive Boltzmann state.
+    pub fn boltzmann_state_mut(&mut self) -> &mut BoltzmannSelectorState {
+        &mut self.boltzmann
+    }
+
+    /// Exports persisted adaptive Boltzmann state as JSON.
+    pub fn export_boltzmann_state(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(&self.boltzmann)?)
+    }
+
+    /// Restores persisted adaptive Boltzmann state from JSON.
+    pub fn import_boltzmann_state(&mut self, val: &serde_json::Value) -> Result<()> {
+        self.boltzmann = serde_json::from_value(val.clone())?;
+        Ok(())
+    }
+
     /// Returns total evaluations observed by this selector.
     #[must_use]
     pub const fn evals_seen(&self) -> u64 {
@@ -356,6 +392,14 @@ impl UnifiedParentSelector {
                 *epsilon_mode,
                 self.seed,
             ));
+        }
+        if let ParentStrategyKind::AdaptiveBoltzmann {
+            initial_temp,
+            sampling_weight_power,
+        } = &strategy
+        {
+            self.boltzmann.initial_temperature = initial_temp.clamp(0.15, 4.0);
+            self.boltzmann.sampling_weight_power = sampling_weight_power.clamp(0.0, 3.0);
         }
         self.strategy = strategy;
     }
@@ -707,6 +751,31 @@ impl ParentSelector for UnifiedParentSelector {
                             .and_then(|sel| sel.select(&map))
                             .unwrap_or(island_progs[0].id)
                     }
+                }
+                ParentStrategyKind::AdaptiveBoltzmann { .. } => {
+                    let scores: Vec<f64> = island_progs
+                        .iter()
+                        .map(|p| program_fitness(p, &self.feature_dims))
+                        .collect();
+                    let ids: Vec<CandidateId> = island_progs.iter().map(|p| p.id).collect();
+                    let offspring: Vec<u64> =
+                        island_progs.iter().map(|p| p.offspring_count).collect();
+                    let idx = self.boltzmann.select_index(
+                        &scores,
+                        &ids,
+                        &offspring,
+                        signal.diversity,
+                        signal.stagnation_steps,
+                        &mut self.rng,
+                    );
+                    let eff_temp = self
+                        .boltzmann
+                        .effective_temperature(signal.diversity, signal.stagnation_steps);
+                    prompt_context.insert(
+                        "boltzmann_temperature".into(),
+                        serde_json::json!((eff_temp * 1000.0).round() / 1000.0),
+                    );
+                    island_progs[idx].id
                 }
             }
         };

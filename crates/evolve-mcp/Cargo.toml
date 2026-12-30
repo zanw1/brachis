@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Low-context 29-tool Model Context Protocol (MCP) server for workspace-first evolutionary code optimization"
+repository.workspace = true
+homepage.workspace = true
 
 [features]
 default = []

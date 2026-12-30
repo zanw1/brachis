@@ -29,6 +29,7 @@ use crate::storage::sqlite::{IslandStateRow, RunRecord};
 use crate::traits::ArchiveIndex;
 
 use super::Governor;
+use super::adaptive_arch::AdaptiveArchController;
 use super::branches::build_workspace_if_git;
 use super::eval_plan::default_evaluator_from_config;
 use super::presets::{build_scheduler, parse_parent_strategy, preset_profile};
@@ -37,8 +38,9 @@ use super::synthesis::{
     restore_portfolio, restore_primitive_bank,
 };
 use super::types::{
-    ADAEVOLVE_STATE_KEY, DREAM_ENGINE_KEY, EPROCESS_STATE_KEY, FAST_PROXY_YARDSTICK,
-    FailedAttemptSummary, GovernorAssembly, HardStopState, LEXICASE_STATE_KEY, MAX_RECENT_FAILURES,
+    ACTIVE_TICKETS_KEY, ADAEVOLVE_STATE_KEY, ADAPTIVE_ARCH_KEY, ADAPTIVE_BOLTZMANN_KEY,
+    DREAM_ENGINE_KEY, EPROCESS_STATE_KEY, FAST_PROXY_YARDSTICK, FailedAttemptSummary,
+    GovernorAssembly, HardStopState, IssuedTicket, LEXICASE_STATE_KEY, MAX_RECENT_FAILURES,
     MCTS_TREE_KEY, MERGE_TRACKER_KEY, PARADIGM_SCHEDULER_KEY, PHASE_BREAKDOWN_KEY,
     SCHEDULER_STATE_KEY, WINDOW_MONITOR_KEY, WindowAccum, YARDSTICK_STATE_KEY,
 };
@@ -120,28 +122,32 @@ impl Governor {
         let mut recent_failures = Vec::new();
         let mut trace_history = Vec::with_capacity(candidates.len());
         for prog in candidates {
-            trace_history.push(slim_program_for_trace(&prog));
+            if !prog.migrant {
+                trace_history.push(slim_program_for_trace(&prog));
+            }
             if !prog.is_accepted() {
-                recent_failures.push(FailedAttemptSummary {
-                    candidate_id: prog.id,
-                    iteration: prog.iteration_found,
-                    status: prog
-                        .eval_report
-                        .as_ref()
-                        .map_or(EvalStatus::Rejected, |r| r.status),
-                    score: prog
-                        .eval_report
-                        .as_ref()
-                        .and_then(|r| r.primary_score)
-                        .or_else(|| prog.metrics.get("combined_score").copied()),
-                    score_delta: None,
-                    paradigm: prog.paradigm.clone(),
-                    rationale: prog.effective_changes_description().map(str::to_owned),
-                    error_excerpt: prog
-                        .eval_report
-                        .as_ref()
-                        .and_then(|r| r.error_message.clone()),
-                });
+                if !prog.migrant {
+                    recent_failures.push(FailedAttemptSummary {
+                        candidate_id: prog.id,
+                        iteration: prog.iteration_found,
+                        status: prog
+                            .eval_report
+                            .as_ref()
+                            .map_or(EvalStatus::Rejected, |r| r.status),
+                        score: prog
+                            .eval_report
+                            .as_ref()
+                            .and_then(|r| r.primary_score)
+                            .or_else(|| prog.metrics.get("combined_score").copied()),
+                        score_delta: None,
+                        paradigm: prog.paradigm.clone(),
+                        rationale: prog.effective_changes_description().map(str::to_owned),
+                        error_excerpt: prog
+                            .eval_report
+                            .as_ref()
+                            .and_then(|r| r.error_message.clone()),
+                    });
+                }
                 continue;
             }
             let key = (prog.iteration_found, prog.created_at);
@@ -336,6 +342,33 @@ impl Governor {
         {
             tracing::warn!(error = %err, "failed restoring persisted EpsilonLexicaseSelector state");
         }
+        if let Some(boltz_val) = bandit_states.get(ADAPTIVE_BOLTZMANN_KEY)
+            && let Err(err) = selector.import_boltzmann_state(boltz_val)
+        {
+            tracing::warn!(error = %err, "failed restoring persisted BoltzmannSelectorState");
+        }
+        let mut adaptive_arch: AdaptiveArchController = bandit_states
+            .get(ADAPTIVE_ARCH_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| AdaptiveArchController::new(config.adaptive_arch.enabled));
+        adaptive_arch.enabled = config.adaptive_arch.enabled;
+        let valid_non_migrant = trace_history
+            .iter()
+            .filter(|p| {
+                !p.migrant
+                    && p.eval_report
+                        .as_ref()
+                        .is_some_and(|r| r.status == EvalStatus::Passed)
+            })
+            .count() as u64;
+        let restored_total_evals = progress_override
+            .as_ref()
+            .map_or(trace_history.len() as u64, |po| po.total_evaluations);
+        adaptive_arch.sync_eval_counts(valid_non_migrant, restored_total_evals);
+        let active_tickets: BTreeMap<String, IssuedTicket> = bandit_states
+            .get(ACTIVE_TICKETS_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
 
         let champion_gate =
             StatisticalPromoteGate::new(0.05, true, true, HardScalarRatchet::default());
@@ -382,12 +415,13 @@ impl Governor {
             portfolio,
             counterexamples,
             primitive_bank,
+            adaptive_arch,
             evaluator_digest,
             uses_default_evaluator,
             trace_history,
             dead_ends,
             recent_failures,
-            active_tickets: BTreeMap::new(),
+            active_tickets,
             active_phase_breakdown_ms,
             active_compile_tax_ms,
             hard_stops,
@@ -618,6 +652,18 @@ impl Governor {
             Err(err) => {
                 tracing::warn!(error = %err, "failed serializing EpsilonLexicaseSelector")
             }
+        }
+        match self.selector.export_boltzmann_state() {
+            Ok(v) => states.push((ADAPTIVE_BOLTZMANN_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing BoltzmannSelectorState"),
+        }
+        match serde_json::to_value(&self.adaptive_arch) {
+            Ok(v) => states.push((ADAPTIVE_ARCH_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing AdaptiveArchController"),
+        }
+        match serde_json::to_value(&self.active_tickets) {
+            Ok(v) => states.push((ACTIVE_TICKETS_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing active_tickets"),
         }
         states
     }

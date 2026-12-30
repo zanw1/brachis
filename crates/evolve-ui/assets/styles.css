@@ -15,8 +15,8 @@ html[data-theme="dark"] {
   --border: #253142;
   --border-strong: #334358;
   --text: #e6edf3;
-  --text-muted: #92a4b8;
-  --text-dim: #6f8298;
+  --text-muted: #9eb0c4;
+  --text-dim: #8296ac;
   --accent: #14b8a6;
   --accent-bg: rgba(20, 184, 166, 0.14);
   --accent-text: #2dd4bf;
@@ -47,8 +47,8 @@ html[data-theme="light"] {
   --border: #cfd8e3;
   --border-strong: #9fb0c4;
   --text: #0f172a;
-  --text-muted: #475569;
-  --text-dim: #64748b;
+  --text-muted: #425066;
+  --text-dim: #526075;
   --accent: #0f766e;
   --accent-bg: rgba(15, 118, 110, 0.11);
   --accent-text: #0f766e;
@@ -638,10 +638,127 @@ td.wrap-cell {
 
 .hidden { display: none !important; }
 
+/* Architecture & Synthesis + Island Topology */
+.arch-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.arch-regime-card, .arch-sat-card {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.arch-regime-name {
+  margin-top: 4px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--accent-text);
+  word-break: break-word;
+}
+
+.arch-regime-sub {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.arch-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.arch-wrap-val {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.pes-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pes-step {
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pes-step.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent-text);
+}
+
+.pes-arrow {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.branch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.branch-card {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  min-width: 0;
+}
+
+.branch-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.topo-svg {
+  max-height: 380px;
+}
+
+.gate-rationale {
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  word-break: break-word;
+}
+
 /* Responsive */
 @media (max-width: 1100px) {
   .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid-split { grid-template-columns: 1fr; }
+  .arch-hero-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 780px) {
