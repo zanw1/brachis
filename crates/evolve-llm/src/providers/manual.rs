@@ -107,7 +107,7 @@ impl LlmProvider for ManualQueueProvider {
                 return Ok(LlmResponse {
                     text: answer,
                     usage,
-                    cost_usd: 0.0,
+                    cost_usd: Some(0.0),
                     model,
                     finish_reason: Some("stop".to_owned()),
                     latency_ms: started.elapsed().as_millis() as u64,
@@ -117,6 +117,12 @@ impl LlmProvider for ManualQueueProvider {
                         (
                             "task_path".to_owned(),
                             Value::String(task_path.display().to_string()),
+                        ),
+                        (
+                            "cost_basis".to_owned(),
+                            Value::String(
+                                evolve_core::storage::CostBasis::Zero.as_str().to_owned(),
+                            ),
                         ),
                     ]),
                 });

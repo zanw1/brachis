@@ -180,6 +180,26 @@ impl EngineMcpBackend {
                         match_reasons: m.match_reasons,
                     })
                     .collect(),
+                paradigm_attempts: snap
+                    .judgment
+                    .paradigm_attempts
+                    .into_iter()
+                    .map(|p| ParadigmAttemptDto {
+                        id: p.id,
+                        run_id: p.run_id,
+                        paradigm: p.paradigm,
+                        search_mode: p.search_mode.map(|m| m.as_str().to_owned()),
+                        hypothesis: p.hypothesis,
+                        candidate_id: p.candidate_id,
+                        status: p.status.as_str().to_owned(),
+                        baseline_score: p.baseline_score,
+                        achieved_score: p.achieved_score,
+                        bottleneck_delta: p.bottleneck_delta,
+                        failure_reason: p.failure_reason,
+                        evidence_summary: p.evidence_summary,
+                        created_at: p.created_at.to_rfc3339(),
+                    })
+                    .collect(),
             },
             resources: RecoveryResourceDto {
                 pause_reason: snap.resources.pause_reason,

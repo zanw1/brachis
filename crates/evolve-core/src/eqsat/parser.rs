@@ -1,10 +1,11 @@
-//! Pre-normalizer translating S-expression operator aliases and Python/Rust infix
-//! bitwise/arithmetic expressions into canonical [`crate::eqsat::KernelLang`] S-expressions.
+//! Pre-normalizer translating S-expression operator aliases, RVSDG region forms,
+//! tuple sort-key markers, and Python/Rust infix expressions into canonical
+//! [`crate::eqsat::KernelLang`] S-expressions.
 
 use crate::error::{EvolveError, Result};
 
 /// Normalizes either an S-expression (resolving operator aliases like `+`, `-`, `&`, `bitand`,
-/// `bit_length`) or a Python/Rust infix expression (such as `(a & ~b)` or
+/// `bit_length`, `sort_key`) or a Python/Rust infix expression (such as `(a & ~b)` or
 /// `(x & -x).bit_length()`) into a canonical `KernelLang` S-expression.
 pub fn normalize_kernel_expr_input(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -19,31 +20,132 @@ pub fn normalize_kernel_expr_input(raw: &str) -> Result<String> {
     parse_infix_to_sexpr(trimmed)
 }
 
+/// Returns `true` when `s` is a single well-formed S-expression whose head is a known
+/// operator followed by whitespace and well-typed atomic/sublist arguments matching its arity.
 fn looks_like_sexpr(s: &str) -> bool {
-    let inner = s.trim_start_matches('(').trim_start();
-    let head: String = inner
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ')')
-        .collect();
-    if head.is_empty() {
+    if !s.starts_with('(') || !s.ends_with(')') || s.contains(',') || s.contains('.') {
         return false;
     }
-    let after_head = inner[head.len()..].trim_start();
-    // Infix `(a & b)` has a binary operator right after the first identifier, whereas an S-expr
-    // starts with an operator head followed by whitespace/subexpr.
-    let head_is_op = map_sexpr_op(&head, 2).is_some()
-        || map_sexpr_op(&head, 1).is_some()
-        || head == "select"
-        || head == "-";
-    if !head_is_op {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+                if depth == 0 && idx + ch.len_utf8() != s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
         return false;
     }
-    // Guard against Python `(not x)`? Wait: `(not x)` is valid S-expr too!
-    // Guard against `(-x)` where there is no space after `-`: treat as infix!
-    if head.starts_with('-') && head.len() > 1 {
+    let inner = s[1..s.len() - 1].trim_start();
+    let head_len = inner
+        .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .unwrap_or(inner.len());
+    let head = &inner[..head_len];
+    if head.is_empty() || (head.starts_with('-') && head.len() > 1) {
         return false;
     }
-    !after_head.is_empty() && !after_head.starts_with(')')
+    let after_head = &inner[head_len..];
+    if !after_head
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some(arity) = count_valid_sexpr_args(after_head) else {
+        return false;
+    };
+    is_valid_sexpr_arity(head, arity)
+}
+
+/// Scans direct top-level arguments after an S-expression head, accepting only balanced `(...)`
+/// sublists, integer literals, or valid identifiers/wildcards.
+fn count_valid_sexpr_args(mut rest: &str) -> Option<usize> {
+    let mut count = 0usize;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(count);
+        }
+        if rest.starts_with('(') {
+            let mut depth = 0usize;
+            let mut end = None;
+            for (idx, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            end = Some(idx + ch.len_utf8());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = end?;
+            rest = &rest[close..];
+            count += 1;
+            continue;
+        }
+        let tok_end = rest
+            .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
+            .unwrap_or(rest.len());
+        let tok = &rest[..tok_end];
+        if !is_valid_sexpr_atom(tok) {
+            return None;
+        }
+        rest = &rest[tok_end..];
+        count += 1;
+    }
+}
+
+/// Returns `true` for decimal/hex/binary integer literals and `[?][A-Za-z_][A-Za-z0-9_]*` names.
+fn is_valid_sexpr_atom(tok: &str) -> bool {
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(bin) = tok.strip_prefix("0b").or_else(|| tok.strip_prefix("0B")) {
+        return !bin.is_empty() && bin.bytes().all(|b| b == b'0' || b == b'1');
+    }
+    let digits = tok.strip_prefix('-').unwrap_or(tok);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let ident = tok.strip_prefix('?').unwrap_or(tok);
+    let mut bytes = ident.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Checks whether `head` is a recognized S-expression operator matching `arity`.
+fn is_valid_sexpr_arity(head: &str, arity: usize) -> bool {
+    let Some(canon) = map_sexpr_op(head, arity) else {
+        return false;
+    };
+    match canon {
+        "not" | "neg" | "popcnt" | "word_popcnt" | "tzcnt" | "word_tzcnt" | "bit_len"
+        | "clear_lsb" | "isolate_lsb" | "lsb_index_plus1" => {
+            if head == "-" {
+                arity == 1 || arity == 2
+            } else {
+                arity == 1
+            }
+        }
+        "and" | "or" | "xor" | "shl" | "shr" | "add" | "sub" | "mul" | "div" | "floordiv"
+        | "rem" | "floormod" | "min" | "max" | "abs_diff" => arity == 2,
+        "select" | "pack_triple" | "loop" | "gamma" | "let" => arity == 3,
+        _ => false,
+    }
 }
 
 fn map_sexpr_op(op: &str, arity: usize) -> Option<&'static str> {
@@ -62,8 +164,10 @@ fn map_sexpr_op(op: &str, arity: usize) -> Option<&'static str> {
         }
         "shl" | "<<" | "lshift" => Some("shl"),
         "shr" | ">>" | "rshift" => Some("shr"),
-        "popcnt" | "popcount" | "bit_count" | "count_ones" => Some("popcnt"),
-        "tzcnt" | "ctz" | "trailing_zeros" => Some("tzcnt"),
+        "popcnt" | "popcount" | "bit_count" => Some("popcnt"),
+        "word_popcnt" | "count_ones" => Some("word_popcnt"),
+        "tzcnt" | "ctz" => Some("tzcnt"),
+        "word_tzcnt" | "trailing_zeros" => Some("word_tzcnt"),
         "bit_len" | "bit_length" | "bitlen" => Some("bit_len"),
         "clear_lsb" => Some("clear_lsb"),
         "isolate_lsb" => Some("isolate_lsb"),
@@ -71,12 +175,18 @@ fn map_sexpr_op(op: &str, arity: usize) -> Option<&'static str> {
         "add" | "+" => Some("add"),
         "sub" => Some("sub"),
         "mul" | "*" => Some("mul"),
-        "div" | "/" | "//" | "floordiv" => Some("div"),
-        "rem" | "%" | "mod" => Some("rem"),
+        "div" | "/" => Some("div"),
+        "//" | "floordiv" => Some("floordiv"),
+        "rem" => Some("rem"),
+        "%" | "mod" | "floormod" => Some("floormod"),
         "min" => Some("min"),
         "max" => Some("max"),
         "abs_diff" => Some("abs_diff"),
         "select" => Some("select"),
+        "pack_triple" | "sort_key" => Some("pack_triple"),
+        "loop" => Some("loop"),
+        "gamma" => Some("gamma"),
+        "let" => Some("let"),
         _ => None,
     }
 }
@@ -145,6 +255,28 @@ fn parse_sexpr_node(tokens: &[String], pos: &mut usize) -> Result<String> {
         )));
     }
     *pos += 1;
+    if head == "let" {
+        let Some(name) = tokens.get(*pos).cloned() else {
+            return Err(EvolveError::Validation(
+                "missing binding name after '(let'".to_owned(),
+            ));
+        };
+        if name == "(" || name == ")" {
+            return Err(EvolveError::Validation(format!(
+                "invalid binding name {name:?} in let"
+            )));
+        }
+        *pos += 1;
+        let val = parse_sexpr_node(tokens, pos)?;
+        let body = parse_sexpr_node(tokens, pos)?;
+        if tokens.get(*pos).map(String::as_str) != Some(")") {
+            return Err(EvolveError::Validation(
+                "expected ')' closing '(let name val body)'".to_owned(),
+            ));
+        }
+        *pos += 1;
+        return Ok(format!("(let {name} {val} {body})"));
+    }
     let mut args = Vec::new();
     while let Some(next) = tokens.get(*pos) {
         if next == ")" {
@@ -200,22 +332,27 @@ fn tokenize_infix(input: &str) -> Result<Vec<InfixTok>> {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().filter(|&&c| c != '_').collect();
-            let parsed = if let Some(hex) =
-                raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+            let raw_no_suf = raw.strip_suffix("i64").unwrap_or(&raw);
+            let parsed = if let Some(hex) = raw_no_suf
+                .strip_prefix("0x")
+                .or_else(|| raw_no_suf.strip_prefix("0X"))
             {
                 i128::from_str_radix(hex, 16)
                     .map_err(|e| {
                         EvolveError::Validation(format!("invalid hex literal {raw}: {e}"))
                     })?
                     .to_string()
-            } else if let Some(bin) = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B")) {
+            } else if let Some(bin) = raw_no_suf
+                .strip_prefix("0b")
+                .or_else(|| raw_no_suf.strip_prefix("0B"))
+            {
                 i128::from_str_radix(bin, 2)
                     .map_err(|e| {
                         EvolveError::Validation(format!("invalid bin literal {raw}: {e}"))
                     })?
                     .to_string()
             } else {
-                raw
+                raw_no_suf.to_owned()
             };
             out.push(InfixTok::Int(parsed));
             continue;
@@ -283,8 +420,9 @@ impl InfixParser<'_> {
             "+" => Some((5, "add")),
             "-" => Some((5, "sub")),
             "*" => Some((6, "mul")),
-            "//" | "/" => Some((6, "div")),
-            "%" => Some((6, "rem")),
+            "//" => Some((6, "floordiv")),
+            "/" => Some((6, "div")),
+            "%" => Some((6, "floormod")),
             _ => None,
         }
     }
@@ -315,10 +453,13 @@ impl InfixParser<'_> {
                 }
                 "-" => {
                     self.pos += 1;
-                    if let Some(InfixTok::Int(num)) = self.peek() {
-                        let lit = format!("-{num}");
-                        self.pos += 1;
-                        return self.parse_postfix(lit);
+                    if matches!(self.peek(), Some(InfixTok::Int(_))) {
+                        let primary = self.parse_primary()?;
+                        let with_postfix = self.parse_postfix(primary.clone())?;
+                        if with_postfix == primary {
+                            return Ok(format!("-{primary}"));
+                        }
+                        return Ok(format!("(neg {with_postfix})"));
                     }
                     let inner = self.parse_unary()?;
                     return Ok(format!("(neg {inner})"));
@@ -366,8 +507,10 @@ impl InfixParser<'_> {
             self.pos += 1;
             node = match (method.as_str(), extra_args.len()) {
                 ("bit_length" | "bit_len", 0) => format!("(bit_len {node})"),
-                ("bit_count" | "count_ones" | "popcnt", 0) => format!("(popcnt {node})"),
-                ("trailing_zeros" | "tzcnt", 0) => format!("(tzcnt {node})"),
+                ("bit_count" | "popcnt", 0) => format!("(popcnt {node})"),
+                ("count_ones" | "word_popcnt", 0) => format!("(word_popcnt {node})"),
+                ("tzcnt", 0) => format!("(tzcnt {node})"),
+                ("trailing_zeros" | "word_tzcnt", 0) => format!("(word_tzcnt {node})"),
                 ("wrapping_neg", 0) => format!("(neg {node})"),
                 ("wrapping_sub", 1) => format!("(sub {node} {})", extra_args[0]),
                 ("wrapping_add", 1) => format!("(add {node} {})", extra_args[0]),
@@ -410,6 +553,12 @@ impl InfixParser<'_> {
                         )));
                     }
                     self.pos += 1;
+                    if !is_valid_sexpr_arity(&name, args.len()) {
+                        return Err(EvolveError::Validation(format!(
+                            "unsupported function call '{name}' with {} arg(s) in eqsat expression",
+                            args.len()
+                        )));
+                    }
                     let canon = map_sexpr_op(&name, args.len()).ok_or_else(|| {
                         EvolveError::Validation(format!(
                             "unsupported function call '{name}' in eqsat expression"
@@ -443,7 +592,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_infix_and_sexpr_aliases() {
+    fn normalizes_infix_rvsdg_and_sort_key_aliases() {
         assert_eq!(
             normalize_kernel_expr_input("(a & ~b)").unwrap(),
             "(and a (not b))"
@@ -460,6 +609,22 @@ mod tests {
         assert_eq!(
             normalize_kernel_expr_input("min(a, b) + max(a, b)").unwrap(),
             "(add (min a b) (max a b))"
+        );
+        assert_eq!(
+            normalize_kernel_expr_input("(sort_key w u v)").unwrap(),
+            "(pack_triple w u v)"
+        );
+        assert_eq!(
+            normalize_kernel_expr_input("sort_key(w, u, v)").unwrap(),
+            "(pack_triple w u v)"
+        );
+        assert_eq!(
+            normalize_kernel_expr_input("(let tmp (add a b) (loop 0 _i (add _acc tmp)))").unwrap(),
+            "(let tmp (add a b) (loop 0 _i (add _acc tmp)))"
+        );
+        assert_eq!(
+            normalize_kernel_expr_input("(gamma p t f)").unwrap(),
+            "(gamma p t f)"
         );
     }
 }

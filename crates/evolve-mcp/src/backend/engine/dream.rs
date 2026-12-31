@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use evolve_core::eval::contract::canonical_payload_hash;
 use evolve_core::governor::BranchCheckoutRequest;
 use evolve_core::model::{IslandId, StrategyPolicy, VariationOpKind};
 use evolve_core::storage::WriteAccessCategory;
@@ -108,12 +109,28 @@ impl EngineMcpBackend {
     ) -> Result<DreamReplayOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
+        let req_hash = canonical_payload_hash(&serde_json::json!({
+            "policy_id": params.policy.id,
+            "policy_name": params.policy.name,
+            "exploration_coeff": params.policy.exploration_coeff,
+            "rhai_script": params.policy.rhai_script,
+            "operator_weights": params.policy.operator_weights,
+            "parameters": params.policy.parameters,
+            "include_shared_pool": params.include_shared_pool,
+            "archive_current_trace": params.archive_current_trace,
+        }));
+        if let Some(ref req_id) = params.request_id
+            && let Some(replayed) =
+                Self::try_replay_receipt::<DreamReplayOutput>(&run, req_id, &req_hash).await?
+        {
+            return Ok(replayed);
+        }
         if params.archive_current_trace {
             let _guard = Self::verify_mcp_write_guard(
                 &run,
                 WriteAccessCategory::FactReconciliation,
-                None,
-                None,
+                params.client_id.as_deref(),
+                params.lease_epoch,
                 None,
             )
             .await?;
@@ -127,7 +144,7 @@ impl EngineMcpBackend {
             .handle
             .dream_replay(candidate, params.include_shared_pool)
             .await?;
-        Ok(DreamReplayOutput {
+        let out = DreamReplayOutput {
             run_id: params.run_id,
             candidate_policy_id: cmp.candidate.policy_id,
             incumbent_policy_id: cmp.incumbent.policy_id,
@@ -139,7 +156,11 @@ impl EngineMcpBackend {
             n_traces_scored: cmp.candidate.n_traces_scored,
             should_promote: cmp.should_promote,
             reason: cmp.reason,
-        })
+        };
+        if let Some(req_id) = params.request_id {
+            Self::persist_receipt(&run, req_id, params.client_id, req_hash, &out).await?;
+        }
+        Ok(out)
     }
 
     pub(super) async fn promote_policy_impl(

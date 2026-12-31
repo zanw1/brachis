@@ -117,6 +117,28 @@ impl Default for HttpConfig {
     }
 }
 
+impl HttpConfig {
+    /// Extends DNS-rebinding host/origin allowlists with a non-loopback, non-unspecified bind IP.
+    #[must_use]
+    pub fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
+        let ip = addr.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            let host_lit = match ip {
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            if !self.allowed_hosts.iter().any(|h| h == &host_lit) {
+                self.allowed_hosts.push(host_lit.clone());
+            }
+            let origin_pat = format!("http://{host_lit}:*");
+            if !self.allowed_origins.iter().any(|o| o == &origin_pat) {
+                self.allowed_origins.push(origin_pat);
+            }
+        }
+        self
+    }
+}
+
 /// Core MCP server closing over a pluggable [`McpBackend`] and shared [`EvalTaskCoordinator`].
 #[derive(Clone)]
 pub struct EvolveMcpServer {
@@ -158,7 +180,7 @@ impl ServerHandler for EvolveMcpServer {
         let tool_total = tools::list_tools().len();
         let build_id = evolve_core::eval::manifest::engine_build_id();
         let mut instructions = format!(
-            "Workspace-First evolutionary optimization server ({build_id}) exposing {tool_total} tools (incl. evolve_capabilities, evolve_freeze_proposal, evolve_commit_external_result, evolve_get_receipt, evolve_events_since, evolve_recovery_state, evolve_review_measurement, evolve_record_usage) and 7 evolve:// resources (including evolve://docs/evaluator-contract). Supports execution_mode: \"internal\" or \"external\" (external_evidence_v1), sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\", W×R physical branch worktrees, offline trace-replay policy evolution, Hydra portfolio dispatcher synthesis (evolve_portfolio_dispatch), dual-oracle adversarial CEGIS (evolve_adversarial_cegis), MDL primitive/morphism extraction (evolve_extract_primitives), bounded egg equality-saturation kernel optimization (evolve_eqsat_optimize), and verified champion export (evolve_export_champion). Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Follow Diagnose -> Multi-Branch Architectural Search -> Specialist Synthesis / CEGIS / EqSat / Policy Replay -> Late-Stage Tune -> Verified Export; never overwrite client files outside explicit export or return API keys.",
+            "Workspace-First evolutionary optimization server ({build_id}) exposing {tool_total} tools (incl. evolve_capabilities, evolve_profile_task, evolve_submit_observations, evolve_precheck, evolve_supernet, evolve_freeze_proposal, evolve_commit_external_result, evolve_get_receipt, evolve_events_since, evolve_recovery_state, evolve_review_measurement, evolve_record_usage) and 8 evolve:// resources (including evolve://runs/{{run_id}}/insights and evolve://docs/evaluator-contract). Supports execution_mode: \"internal\" or \"external\" (external_evidence_v1), sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\", W×R physical branch worktrees, offline trace-replay policy evolution, Hydra portfolio dispatcher synthesis (evolve_portfolio_dispatch), dual-oracle adversarial CEGIS (evolve_adversarial_cegis), MDL primitive/morphism extraction (evolve_extract_primitives), bounded egglog equality-saturation kernel optimization (evolve_eqsat_optimize), and verified champion export (evolve_export_champion). Default tool outputs are compact (<400 tokens) with evolve:// resource_links. Follow Diagnose -> Multi-Branch Architectural Search -> Specialist Synthesis / CEGIS / EqSat / Policy Replay -> Late-Stage Tune -> Verified Export; never overwrite client files outside explicit export or return API keys.",
         );
         if let Some(warning) = check_binary_staleness() {
             instructions.push_str(" WARNING: ");

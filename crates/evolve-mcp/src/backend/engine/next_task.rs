@@ -9,11 +9,238 @@ use super::{EngineMcpBackend, bottleneck_dtos, round_dp};
 use crate::backend::BackendError;
 use crate::types::*;
 
+const NEXT_TASK_MAX_BYTES: usize = 1596; // strictly < 400 estimated tokens (ceil(bytes / 4))
+
+/// Strips a redundant leading 36-char UUID from a disclosure entry so it stays readable and lean.
+fn compact_disclosure_entry(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .split_once(' ')
+        .filter(|(head, _)| head.len() == 36 && head.bytes().filter(|&b| b == b'-').count() == 4)
+        .map_or(trimmed, |(_, rest)| rest.trim());
+    compact_excerpt(body, max_chars)
+}
+
+/// Drops redundant internal metrics from `ProgramMeta` inside `evolve_next_task` and rounds floats.
+fn compact_task_meta(mut meta: ProgramMeta, keep_dims: &[String]) -> ProgramMeta {
+    meta.metrics = meta
+        .metrics
+        .into_iter()
+        .filter(|(k, _)| {
+            (k != "combined_score" || meta.score.is_none())
+                && (keep_dims.contains(k) || matches!(k.as_str(), "code_kb" | "complexity"))
+        })
+        .map(|(k, v)| (k, round_dp(v, 2)))
+        .collect();
+    meta
+}
+
+/// Enforces the strict `< 400` estimated-token ceiling on `NextTaskOutput` by tightening optional
+/// verbose digests while preserving structural routing fields and `evolve://` resource URIs.
+fn enforce_next_task_token_budget(out: &mut NextTaskOutput) {
+    let serialized_len =
+        |v: &NextTaskOutput| serde_json::to_string(v).map_or(usize::MAX, |s| s.len());
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    if let Some(ref mut r) = out.regime_reason {
+        *r = compact_excerpt(r, 48);
+    }
+    if let Some(ref mut ie) = out.insight_excerpt {
+        *ie = compact_excerpt(ie, 96);
+    }
+    for c in &mut out.dream_candidates {
+        c.instruction = compact_excerpt(&c.instruction, 40);
+        c.reason = compact_excerpt(&c.reason, 28);
+    }
+    if let Some(ref mut d) = out.evaluator_contract_digest {
+        d.summary = compact_excerpt(&d.summary, 32);
+        d.banned_patterns.truncate(3);
+        d.cascade_stages.truncate(3);
+    }
+    if let Some(ref mut rm) = out.recommended_morphism {
+        rm.title = compact_excerpt(&rm.title, 36);
+        rm.matched_triggers.truncate(2);
+    }
+    if let Some(ref mut m) = out.asg_minimal {
+        if let Some(ref st) = out.asg_state {
+            let prefix = format!("s={st} ");
+            if let Some(rest) = m.strip_prefix(&prefix) {
+                *m = rest.to_owned();
+            }
+        }
+        *m = compact_excerpt(m, 48);
+    }
+    if let Some(ref mut pd) = out.progressive_disclosure_summary {
+        *pd = compact_excerpt(pd, 40);
+    }
+    out.mode_directive = compact_excerpt(&out.mode_directive, 64);
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    // Tier 1: drop verbose optional supernet summaries.
+    out.asg_minimal = None;
+    out.progressive_disclosure_summary = None;
+    out.sampled_dag_nodes.clear();
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    // Tier 2: compact failure/dead-end/bottleneck lists while preserving hypotheses.
+    out.recent_failures.truncate(3);
+    for f in &mut out.recent_failures {
+        if let Some(ref mut h) = f.hypothesis {
+            *h = compact_excerpt(h, 40);
+        }
+        f.error_excerpt = compact_excerpt(&f.error_excerpt, 36);
+    }
+    out.dead_ends.truncate(3);
+    for d in &mut out.dead_ends {
+        d.reason = compact_excerpt(&d.reason, 40);
+    }
+    out.bottleneck_attribution.truncate(2);
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    // Tier 3: drop dream candidates and task profile metadata.
+    out.dream_candidates.clear();
+    out.task_profile = None;
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    // Tier 4: shed inspirations (`[]` still satisfies `len() <= 2` while saving ~275-550 bytes).
+    out.inspirations.clear();
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    // Tier 5: compact `regime_reason` and drop auxiliary telemetry scalars / secondary diagnostics.
+    if let Some(ref mut r) = out.regime_reason {
+        *r = compact_excerpt(r, 24);
+    }
+    out.mode_directive = compact_excerpt(&out.mode_directive, 40);
+    out.recommended_compute_tier = None;
+    out.asg_state = None;
+    out.ebr_energy = None;
+    out.gap_ratio_eta = None;
+    out.ada_exploration_intensity = None;
+    out.slowest_instances.clear();
+    out.top_residual_cluster = None;
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    // Tier 6: shed auxiliary supernet/UI labels and tighten list tails while preserving core guidance
+    // and `active_operator` so callers always know which supernet operator was dispatched.
+    out.saturation_advice = None;
+    out.island_role = None;
+    if out.phase.as_deref() != Some("ideation") {
+        out.phase = None;
+    }
+    if out.bottleneck_attribution.len() > 1 {
+        out.bottleneck_attribution.truncate(1);
+    }
+    if let Some(ref mut d) = out.evaluator_contract_digest {
+        d.banned_patterns.truncate(1);
+        d.cascade_stages.truncate(2);
+        d.summary = compact_excerpt(&d.summary, 20);
+    }
+    if let Some(ref mut rm) = out.recommended_morphism {
+        rm.matched_triggers.truncate(1);
+        rm.title = compact_excerpt(&rm.title, 24);
+    }
+    if let Some(ref mut bs) = out.bound_sketch {
+        bs.combined_plan = compact_excerpt(&bs.combined_plan, 36);
+    }
+    if let Some(ref mut ie) = out.insight_excerpt {
+        *ie = compact_excerpt(ie, 64);
+    }
+    if let Some(ref mut r) = out.regime_reason {
+        *r = compact_excerpt(r, 20);
+    }
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    // Tier 7: shed one optional field at a time so `recent_failures` (`<= 3`) and `regime_reason`
+    // survive unless every lower-priority guidance field has already been dropped.
+    if !out.specialist_pairs.is_empty() {
+        out.specialist_pairs.clear();
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    out.active_regime = None;
+    for f in out.recent_failures.iter_mut().skip(1) {
+        f.hypothesis = None;
+        f.error_excerpt = compact_excerpt(&f.error_excerpt, 20);
+    }
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    if out.recommended_morphism.is_some() {
+        out.recommended_morphism = None;
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    if out.evaluator_contract_digest.is_some() {
+        out.evaluator_contract_digest = None;
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    if out.insight_excerpt.is_some() {
+        out.insight_excerpt = None;
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    if !out.hotspots.is_empty() {
+        out.hotspots.clear();
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    out.compile_tax_pct = None;
+    out.bottleneck_attribution.clear();
+    out.mode_directive = compact_excerpt(&out.mode_directive, 16);
+    if let Some(ref mut p) = out.parent {
+        p.metrics.clear();
+        p.variation_op = None;
+    }
+    if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+        return;
+    }
+    if out.bound_sketch.is_some() {
+        out.bound_sketch = None;
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    if out.dead_ends.len() > 1 {
+        out.dead_ends.truncate(1);
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    if out.recent_failures.len() > 2 {
+        out.recent_failures.truncate(2);
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    if out.recent_failures.len() > 1 {
+        out.recent_failures.truncate(1);
+        if serialized_len(out) <= NEXT_TASK_MAX_BYTES {
+            return;
+        }
+    }
+    out.regime_reason = None;
+}
+
 impl EngineMcpBackend {
     pub(super) async fn next_task_impl(
         &self,
         params: NextTaskParams,
     ) -> Result<NextTaskOutput, BackendError> {
+        Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
         let (ticket, idempotent_replay) = run
             .handle
@@ -248,8 +475,52 @@ impl EngineMcpBackend {
             }
         }
         let tpe_trial_id = tpe_suggestion.as_ref().map(|t| t.trial_id);
+        let supernet_ext = ticket.supernet_ext.as_ref();
+        let active_operator = supernet_ext.map(|ext| ext.active_operator.as_str().to_owned());
+        let sampled_dag_nodes = supernet_ext
+            .map(|ext| {
+                ext.sampled_dag_nodes
+                    .iter()
+                    .take(4)
+                    .map(|n| n.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ebr_energy = supernet_ext
+            .filter(|ext| ext.ebr_energy.is_finite())
+            .map(|ext| round_dp(ext.ebr_energy, 3));
+        let ebr_converged = supernet_ext.is_some_and(|ext| ext.ebr_converged);
+        let asg_state = supernet_ext
+            .map(|ext| ext.asg_state.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let asg_minimal = supernet_ext
+            .map(|ext| ext.asg_minimal.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| compact_excerpt(s, 160));
+        let recommended_compute_tier = supernet_ext
+            .map(|ext| ext.recommended_compute_tier.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let progressive_disclosure_summary =
+            ticket.progressive_disclosure.as_ref().and_then(|pd| {
+                let first = pd
+                    .recent_detailed_deltas
+                    .first()
+                    .or_else(|| pd.distant_from_to_summaries.first())?;
+                let compacted = compact_disclosure_entry(first, 120);
+                (!compacted.is_empty()).then_some(compacted)
+            });
 
-        Ok(NextTaskOutput {
+        let gap_ratio_eta = run
+            .handle
+            .task_profile_snapshot()
+            .await
+            .and_then(|tp| tp.gap_ratio_eta)
+            .filter(|v| v.is_finite())
+            .map(|v| round_dp(v, 3));
+
+        let mut out = NextTaskOutput {
             ticket_id: ticket.ticket_id,
             run_id: run_id.clone(),
             iteration: ticket.iteration,
@@ -259,15 +530,22 @@ impl EngineMcpBackend {
             recommended_tier: format!("{:?}", ticket.recommended_tier).to_ascii_lowercase(),
             search_mode: SearchModeArg::from_core(ticket.search_mode_directive.mode),
             mode_directive: compact_excerpt(&ticket.search_mode_directive.reason, 160),
-            parent: ticket
-                .parent
-                .as_ref()
-                .map(|p| Self::program_meta(&run_id, p, &run.feature_dimensions)),
+            parent: ticket.parent.as_ref().map(|p| {
+                compact_task_meta(
+                    Self::program_meta(&run_id, p, &run.feature_dimensions),
+                    &run.feature_dimensions,
+                )
+            }),
             inspirations: ticket
                 .inspirations
                 .iter()
                 .take(MAX_INSPIRATIONS)
-                .map(|p| Self::program_meta(&run_id, p, &run.feature_dimensions))
+                .map(|p| {
+                    compact_task_meta(
+                        Self::program_meta(&run_id, p, &run.feature_dimensions),
+                        &run.feature_dimensions,
+                    )
+                })
                 .collect(),
             hotspots: ticket
                 .parent
@@ -308,8 +586,34 @@ impl EngineMcpBackend {
                 .map(|r| compact_excerpt(r, 120)),
             island_role: Some(ticket.island_role.as_str().to_owned()),
             saturation_advice: Some(ticket.saturation_status.advice.as_str().to_owned()),
+            phase: Some(match ticket.phase {
+                evolve_core::governor::supernet::TicketPhase::Ideation => "ideation".to_owned(),
+                evolve_core::governor::supernet::TicketPhase::Implementation => {
+                    "implementation".to_owned()
+                }
+            }),
+            bound_sketch: ticket.bound_sketch.as_ref().map(|s| CompositeSketchDto {
+                sketch_id: s.sketch_id.clone(),
+                observation_ids: s.observation_ids.clone(),
+                combined_plan: s.combined_plan.clone(),
+                dispatched_count: s.dispatched_count,
+            }),
+            task_profile: ticket.task_profile.as_ref().map(TaskProfileDto::from),
+            gap_ratio_eta,
+            active_operator,
+            sampled_dag_nodes,
+            ebr_energy,
+            ebr_converged,
+            asg_state,
+            asg_minimal,
+            recommended_compute_tier,
+            bytecode_quotas_active: ticket.bytecode_quotas_active,
+            progressive_disclosure_summary,
+            ada_needs_meta_guidance: ticket.ada_needs_meta_guidance,
             idempotent_replay,
             workspace_modified: false,
-        })
+        };
+        enforce_next_task_token_budget(&mut out);
+        Ok(out)
     }
 }

@@ -230,12 +230,10 @@ impl PricingTable {
             })
     }
 
-    /// Computes USD cost for `usage` on `model`; returns `0.0` when pricing is unknown.
+    /// Computes USD cost for `usage` on `model`; returns `None` when pricing is unknown.
     #[must_use]
-    pub fn calculate_cost(&self, model: &str, usage: &LlmUsage) -> f64 {
-        let Some(p) = self.lookup(model) else {
-            return 0.0;
-        };
+    pub fn calculate_cost(&self, model: &str, usage: &LlmUsage) -> Option<f64> {
+        let p = self.lookup(model)?;
         let prompt = usage
             .input_tokens
             .saturating_add(usage.cache_read_tokens)
@@ -253,16 +251,23 @@ impl PricingTable {
         };
         let cr_rate = p.cache_read_per_million.unwrap_or(in_rate * 0.1);
         let cw_rate = p.cache_write_per_million.unwrap_or(in_rate * 1.25);
-        ((usage.input_tokens as f64) * in_rate
-            + (usage.cache_read_tokens as f64) * cr_rate
-            + (usage.cache_write_tokens as f64) * cw_rate
-            + (usage.output_tokens.max(usage.thinking_tokens) as f64) * out_rate)
-            / 1_000_000.0
+        Some(
+            ((usage.input_tokens as f64) * in_rate
+                + (usage.cache_read_tokens as f64) * cr_rate
+                + (usage.cache_write_tokens as f64) * cw_rate
+                + (usage.output_tokens.max(usage.thinking_tokens) as f64) * out_rate)
+                / 1_000_000.0,
+        )
     }
 
-    /// Estimates a conservative upper-bound cost in USD before dispatching an API request.
+    /// Estimates a conservative upper-bound cost in USD before dispatching an API request; returns `None` when pricing is unknown.
     #[must_use]
-    pub fn estimate_cost(&self, model: &str, est_input_tokens: u64, max_output_tokens: u64) -> f64 {
+    pub fn estimate_cost(
+        &self,
+        model: &str,
+        est_input_tokens: u64,
+        max_output_tokens: u64,
+    ) -> Option<f64> {
         self.calculate_cost(
             model,
             &LlmUsage::new(est_input_tokens, max_output_tokens, 0),
@@ -303,30 +308,33 @@ mod tests {
     #[test]
     fn calculates_flat_and_tiered_costs() {
         let table = PricingTable::built_in();
-        assert!(
-            (table.calculate_cost("claude-sonnet-4-6", &LlmUsage::new(100_000, 10_000, 0))
-                - (0.3 + 0.15))
-                .abs()
-                < 1e-9
-        );
-        assert!(
-            (table.calculate_cost("claude-sonnet-4-6", &LlmUsage::new(250_000, 10_000, 0))
-                - (1.5 + 0.225))
-                .abs()
-                < 1e-9
-        );
+        let t1 = table
+            .calculate_cost("gemini-2.5-pro", &LlmUsage::new(100_000, 10_000, 0))
+            .expect("known tier 1 pricing");
+        assert!((t1 - (0.125 + 0.1)).abs() < 1e-9);
+        let t2 = table
+            .calculate_cost("gemini-2.5-pro", &LlmUsage::new(250_000, 10_000, 0))
+            .expect("known tier 2 pricing");
+        assert!((t2 - (0.625 + 0.15)).abs() < 1e-9);
     }
 
     #[test]
     fn supports_overrides_and_unknown_models() {
         let mut table = PricingTable::built_in();
         let usage = LlmUsage::new(1_000_000, 1_000_000, 0);
-        assert_eq!(table.calculate_cost("local-mlx-model", &usage), 0.0);
+        assert_eq!(table.calculate_cost("local-mlx-model", &usage), None);
+        assert_eq!(
+            table.estimate_cost("local-mlx-model", 1_000_000, 1_000_000),
+            None
+        );
         table.set_override(
             "local-mlx-model",
             ModelPricing::flat(0.5, 1.5, false, false),
         );
-        assert!((table.calculate_cost("local-mlx-model", &usage) - 2.0).abs() < 1e-9);
+        let overridden = table
+            .calculate_cost("local-mlx-model", &usage)
+            .expect("override pricing");
+        assert!((overridden - 2.0).abs() < 1e-9);
     }
 
     #[test]

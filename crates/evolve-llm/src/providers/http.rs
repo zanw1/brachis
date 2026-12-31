@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use evolve_core::storage::CostBasis;
 use evolve_core::{EvolveError, Result};
 use reqwest::{
     Client,
@@ -107,14 +108,23 @@ pub async fn post_json_with_retry(client: &Client, req: HttpRetryRequest<'_>) ->
     )))
 }
 
-/// Computes USD cost via `pricing`, commits `budget_res`, and returns an [`LlmResponse`].
+/// Computes USD cost via `pricing`, commits `budget_res`, records `cost_basis`, and returns an [`LlmResponse`].
 #[must_use]
 pub fn finalize_response(
-    input: FinalizeResponseInput,
+    mut input: FinalizeResponseInput,
     pricing: &PricingTable,
     budget_res: BudgetReservation,
 ) -> LlmResponse {
     let cost_usd = pricing.calculate_cost(&input.model, &input.usage);
+    let basis = if cost_usd.is_some() {
+        CostBasis::Estimated
+    } else {
+        CostBasis::Unknown
+    };
+    input
+        .raw_metadata
+        .entry("cost_basis".to_owned())
+        .or_insert_with(|| Value::String(basis.as_str().to_owned()));
     budget_res.commit(&input.usage, cost_usd);
     LlmResponse {
         text: input.text,

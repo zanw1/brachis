@@ -147,6 +147,9 @@ pub struct CandidateCommitBundle {
     pub verified_primitives: Vec<(String, serde_json::Value)>,
     /// Optional full-table atomic sync snapshots pruning evicted rows.
     pub synthesis_sync: SynthesisTableSync,
+    /// Optional candidate ID whose persisted `sample_stats` and `paired_baseline_samples`
+    /// must be cleared atomically after an anchor drift recalibration.
+    pub cleared_sample_stats_candidate_id: Option<CandidateId>,
     /// Optional single-transaction protocol attempt/event/receipt settlement (`Plan 03 Section 2.3`, `R05`).
     pub ledger_settlement: Option<LedgerSettlementCommit>,
 }
@@ -178,6 +181,7 @@ impl CandidateCommitBundle {
             counterexamples: Vec::new(),
             verified_primitives: Vec::new(),
             synthesis_sync: SynthesisTableSync::default(),
+            cleared_sample_stats_candidate_id: None,
             ledger_settlement: None,
         }
     }
@@ -1073,6 +1077,9 @@ impl ActorWriterCtx {
             }
             if let Some(ref rep) = b.measurement {
                 self.store.insert_measurement(&b.run_id, rep, Some(&blob))?;
+            }
+            if let Some(cid) = b.cleared_sample_stats_candidate_id {
+                self.store.clear_candidate_sample_stats(&b.run_id, cid)?;
             }
             if let Some(ref cell) = b.map_elite_cell {
                 self.store.upsert_map_elite_cell(cell)?;

@@ -99,6 +99,12 @@ impl IslandManager {
     pub const fn migration_rate(&self) -> f64 {
         self.migration_rate
     }
+    /// Updates the live migration fraction clamped to `[0.0, 1.0]`.
+    pub fn set_migration_rate(&mut self, rate: f64) {
+        if rate.is_finite() {
+            self.migration_rate = rate.clamp(0.0, 1.0);
+        }
+    }
     /// Returns the maximum permitted island count.
     #[must_use]
     pub const fn max_islands(&self) -> usize {
@@ -173,6 +179,17 @@ impl IslandManager {
         self.islands.push(BTreeSet::new());
         self.island_generations.push(0);
         self.last_spawn_iteration = iteration;
+        id
+    }
+
+    /// Spawns a new island pre-seeded with diverse high-novelty DNS stepping stones.
+    pub fn spawn_island_seeded(&mut self, iteration: u64, seeds: &[CandidateId]) -> IslandId {
+        let id = self.spawn_island(iteration);
+        if let Some(bucket) = self.islands.get_mut(id.index()) {
+            for &cid in seeds {
+                bucket.insert(cid);
+            }
+        }
         id
     }
 

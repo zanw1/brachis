@@ -75,104 +75,47 @@ impl PresetProfile {
     }
 }
 
-/// Maps any of the 12 [`Preset`] values (plus optional config overrides) to its component profile.
+/// Maps any of the 4 orthogonal [`Preset`] modes (plus optional config overrides) to its component profile.
+/// Dual-loop `AdaEvolve` + `WindowMonitor` + null-ablation + yardstick remain enabled across all modes.
 #[must_use]
 pub fn preset_profile(preset: Preset, cfg: &EvolutionConfig) -> PresetProfile {
     let mut p = PresetProfile::base(preset, cfg);
+    p.archive_view.enable_map_elites = true;
+    p.archive_view.enable_pareto = true;
+    p.enable_null_ablation_gate = true;
+    p.enable_window_monitor = true;
+    p.enable_adaevolve = true;
+    p.enable_yardstick = true;
     match preset {
-        Preset::Hybrid => {
-            p.archive_view.enable_map_elites = true;
-            p.archive_view.enable_pareto = true;
+        Preset::Adaptive => {
             p.parent_strategy = ParentStrategyKind::SigmoidMadWeighted { lambda: 1.0 };
-            p.bandit_kind = BanditKind::AsymmetricUcb;
-            p.enable_null_ablation_gate = true;
-            p.enable_window_monitor = true;
-            p.enable_adaevolve = true;
-            p.enable_yardstick = true;
-        }
-        Preset::OpenEvolve => p.archive_view.enable_map_elites = true,
-        Preset::Shinka => {
-            p.archive_view.enable_map_elites = true;
-            p.archive_view.migration_topology = MigrationTopology::ShinkaElitist {
-                protect_island_best: true,
-            };
-            p.parent_strategy = ParentStrategyKind::SigmoidMadWeighted { lambda: 1.0 };
-            p.bandit_kind = BanditKind::AsymmetricUcb;
-        }
-        Preset::Gepa => {
-            p.archive_view.enable_pareto = true;
-            p.parent_strategy = ParentStrategyKind::ParetoFrequency;
-            p.bandit_kind = BanditKind::ThompsonSampler;
-            p.default_op = VariationOpKind::Reflection;
-            p.use_local_novelty = false;
-        }
-        Preset::AdaEvolve => {
-            p.archive_view.enable_map_elites = true;
-            p.archive_view.migration_topology = MigrationTopology::AdaEvolveRing;
-            p.parent_strategy = ParentStrategyKind::AdaLocal;
             p.bandit_kind = BanditKind::DecayedMagnitudeUcb;
-            p.enable_adaevolve = true;
         }
-        Preset::EvoX => {
-            p.archive_view.enable_map_elites = true;
-            p.archive_view.enable_pareto = true;
-            p.archive_view.frontier_type = FrontierType::Objective;
+        Preset::Breakthrough => {
             p.archive_view.migration_topology = MigrationTopology::AdaEvolveRing;
-            p.parent_strategy = ParentStrategyKind::PowerLaw { alpha: 1.0 };
-            p.bandit_kind = BanditKind::AsymmetricUcb;
-            p.enable_window_monitor = true;
-            p.enable_adaevolve = true;
-        }
-        Preset::SkyOpt => {
-            p.archive_view.enable_map_elites = true;
-            p.archive_view.enable_pareto = true;
-            p.archive_view.frontier_type = FrontierType::Objective;
-            p.archive_view.migration_topology = MigrationTopology::ShinkaElitist {
-                protect_island_best: true,
-            };
-            p.parent_strategy = ParentStrategyKind::PowerLaw { alpha: 1.0 };
-            p.bandit_kind = BanditKind::AsymmetricUcb;
-            p.enable_null_ablation_gate = true;
-            p.enable_yardstick = true;
-            p.use_eprocess_gate = true;
-        }
-        Preset::EoH => {
-            p.parent_strategy = ParentStrategyKind::RankInverse { offset: 0.0 };
-            p.default_op = VariationOpKind::E1Explore;
-        }
-        Preset::ReEvo => {
-            p.parent_strategy = ParentStrategyKind::PairwiseContrast;
-            p.default_op = VariationOpKind::ReEvoShort;
-            p.use_local_novelty = false;
-        }
-        Preset::MctsAhd => {
             p.parent_strategy = ParentStrategyKind::NormUctLinearDecay {
                 lambda_0: 0.1,
                 alpha: 0.5,
                 max_depth: 10,
                 max_evals: cfg.max_iterations,
             };
-            p.default_op = VariationOpKind::MctsExpand;
+            p.bandit_kind = BanditKind::DecayedMagnitudeUcb;
+            p.default_op = VariationOpKind::E1Explore;
         }
-        Preset::Autoresearch => {
-            p.parent_strategy = ParentStrategyKind::ThreeWayRatio {
-                exploration_ratio: 0.1,
-                exploitation_ratio: 0.85,
-            };
-            p.use_local_novelty = false;
-        }
-        Preset::EvolutionKernel => {
-            p.archive_view.enable_map_elites = true;
+        Preset::MicroKernel => {
+            p.archive_view.frontier_type = FrontierType::Objective;
             p.archive_view.migration_topology = MigrationTopology::ShinkaElitist {
                 protect_island_best: true,
             };
-            p.parent_strategy = ParentStrategyKind::ThreeWayRatio {
-                exploration_ratio: 0.1,
-                exploitation_ratio: 0.8,
-            };
+            p.parent_strategy = ParentStrategyKind::SigmoidMadWeighted { lambda: 1.4 };
             p.bandit_kind = BanditKind::AsymmetricUcb;
-            p.strict_empty_scope = true;
-            p.enable_null_ablation_gate = true;
+            p.strict_empty_scope = false;
+            p.use_eprocess_gate = true;
+        }
+        Preset::Portfolio => {
+            p.parent_strategy = ParentStrategyKind::ParetoFrequency;
+            p.bandit_kind = BanditKind::ThompsonSampler;
+            p.default_op = VariationOpKind::Diff;
         }
     }
     if let Some(ref name) = cfg.database.parent_strategy

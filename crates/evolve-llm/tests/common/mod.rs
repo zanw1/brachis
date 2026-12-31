@@ -108,8 +108,19 @@ async fn handle_openai_chat(
     }
 
     let score_val = n + 1;
+    let body_py = match score_val % 3 {
+        1 => format!(
+            "def step_{score_val}():\n    return {score_val}\n\ndef solve():\n    return step_{score_val}()"
+        ),
+        2 => format!(
+            "def solve():\n    acc = 0\n    for i in range({score_val}):\n        acc += 1\n    return acc"
+        ),
+        _ => format!(
+            "def solve():\n    vals = [1] * {score_val}\n    return sum(vals) if vals else 0"
+        ),
+    };
     let code = format!(
-        "Changes Description\n1. Bump return value to {score_val}.\n\n```python\ndef solve():\n    return {score_val}\n```"
+        "Changes Description\n1. Structural variant {score_val}.\n\n```python\n{body_py}\n```"
     );
     (
         StatusCode::OK,

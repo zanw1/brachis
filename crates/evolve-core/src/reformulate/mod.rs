@@ -2,6 +2,7 @@
 //! and MDL primitive extraction across high-scoring candidate programs.
 
 pub mod evaluator_inspector;
+pub mod global_kb;
 pub mod morphisms;
 pub mod primitive_bank;
 pub mod primitive_verifier;
@@ -11,6 +12,7 @@ pub use evaluator_inspector::{
     EvaluatorContractDigest, EvaluatorInspector, EvaluatorSourceKind, MAX_DIGEST_SUMMARY_CHARS,
     PenaltyConstant, WeightTerm,
 };
+pub use global_kb::{GLOBAL_KB_PATH_ENV, GlobalPrimitiveStore, MicroKernelCard};
 pub use morphisms::{
     AlgorithmicSkeleton, MorphismQuery, RankedBlueprint, ReformulationBlueprint,
     ReformulationCatalog, ReformulationMorphismKind, ResidualClusterStat, is_tabu_or_dead_end,

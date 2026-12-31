@@ -12,6 +12,24 @@ fn neg_inf() -> f64 {
     f64::NEG_INFINITY
 }
 
+mod f64_or_neg_inf {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Serializes finite values as numbers and non-finite sentinels (such as `NEG_INFINITY`) as `null`.
+    pub(super) fn serialize<S: Serializer>(val: &f64, ser: S) -> Result<S::Ok, S::Error> {
+        if val.is_finite() {
+            ser.serialize_f64(*val)
+        } else {
+            ser.serialize_none()
+        }
+    }
+
+    /// Deserializes JSON numbers directly and maps `null` back to `f64::NEG_INFINITY`.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<f64, D::Error> {
+        Ok(Option::<f64>::deserialize(de)?.unwrap_or(f64::NEG_INFINITY))
+    }
+}
+
 /// Arena-allocated node inside [`MctsTree`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MctsNode {
@@ -22,8 +40,9 @@ pub struct MctsNode {
     pub children: Vec<usize>,
     pub subtree: Vec<usize>,
     pub depth: usize,
+    #[serde(default = "neg_inf", with = "f64_or_neg_inf")]
     pub q: f64,
-    #[serde(default = "neg_inf")]
+    #[serde(default = "neg_inf", with = "f64_or_neg_inf")]
     pub best_child_q: f64,
     pub visits: usize,
     pub virtual_visits: usize,
@@ -392,5 +411,28 @@ mod tests {
         assert!(!tree.progressive_widening_allows(n1));
         tree.nodes[n1].visits = 9;
         assert!(tree.progressive_widening_allows(n1));
+    }
+
+    #[test]
+    fn serde_round_trip_handles_neg_infinity_and_legacy_null() {
+        let mut tree = MctsTree::new(0.5, 1.0, 5);
+        let cid = CandidateId::new();
+        let nid = tree.add_child(0, cid, "unvisited", f64::NEG_INFINITY);
+        assert!(tree.nodes[0].best_child_q.is_infinite());
+        assert!(tree.nodes[nid].best_child_q.is_infinite());
+        assert!(tree.nodes[nid].q.is_infinite());
+
+        let json = serde_json::to_value(&tree).expect("serialize MctsTree");
+        assert!(json["nodes"][0]["best_child_q"].is_null());
+        assert!(json["nodes"][nid]["q"].is_null());
+
+        let mut restored: MctsTree = serde_json::from_value(json).expect("deserialize legacy null");
+        restored.rebuild_index();
+        assert_eq!(restored.nodes[0].best_child_q, f64::NEG_INFINITY);
+        assert_eq!(restored.nodes[nid].best_child_q, f64::NEG_INFINITY);
+        assert_eq!(restored.nodes[nid].q, f64::NEG_INFINITY);
+        assert_eq!(restored.node_id_for_candidate(cid), Some(nid));
+        assert!(restored.update_thought(cid, "aligned thought"));
+        assert_eq!(restored.nodes[nid].algorithm_desc, "aligned thought");
     }
 }

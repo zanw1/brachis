@@ -4,7 +4,7 @@
 
 **基于原生 Rust 构建的自主算法发现与统计学严谨代码优化引擎。**
 
-*问题自适应多岛演化 · 物理 Git 分支工作树 · 引擎托管 ABBA 配对门禁 · 四大原生合成引擎 · 37 工具 MCP 服务 · 零 Node 内嵌实时控制台*
+*问题自适应多岛演化 · 统一真超网 · 物理 Git 分支工作树 · 三层任意时刻有效统计门禁 · 四大原生合成引擎 · 31 工具 MCP 服务 · 无头 CLI 对等入口 · 零 Node 内嵌实时控制台*
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_%28%E2%89%A51.90%29-0F766E?logo=rust&logoColor=white)](./Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-1E40AF)](./Cargo.toml)
@@ -24,7 +24,7 @@
 同一个确定性 Rust 内核原生驱动**三种一等工作流**：
 
 - **全自动 CLI 运行器（`evolve run`）**：接入 13 种 LLM 后端，提供硬预算上限、多文件反思补丁与自动化参数寻优。
-- **低上下文 MCP 服务器（`evolve mcp`）**：暴露 37 个工具、7 个按行切片的 `evolve://` 资源与 3 个工作流提示词，让编程智能体以 `<400` token/轮 的极低上下文开销在物理隔离的 Git 工作树中直接迭代代码。
+- **低上下文 MCP 服务器（`evolve mcp`）与无头 CLI 对等入口**：暴露 **31 个纯工作区优先工具**（新增 `evolve_supernet`）、8 个按行切片的 `evolve://` 资源与 3 个工作流提示词，并可通过 `evolve tools`、`evolve call`、`evolve resource`、`evolve step` 零 API Key 无头调用，让编程智能体以 `<400` token/轮 的极低上下文开销在物理隔离的 Git 工作树中直接迭代代码。
 - **嵌入式实时 Web 控制台（`evolve ui`）**：直接观测崩溃安全 WAL SQLite 与 SHA-256 哈希链账本，零 Node 依赖，开箱即用。
 
 ```bash
@@ -43,8 +43,9 @@ evolve run -c my-opt/evolve.toml --candidate-files src/solver.py --iterations 60
 
 - **问题自适应架构路由**：持续追踪编译/导入开销占比（`compile_tax_pct`）、多实例耗时异构度（VBS 差距与变异系数）、位运算密度及参数调优活跃度，在 **5 个问题架构区**（`cold_start_micro_constant`、`combinatorial_search`、`heterogeneous_portfolio`、`bitwise_numeric_kernel`、`parametric_continuous`）间带滞回自动切换，联动调整父代选择策略、变异算子权重与可操作饱和度建议（`continue`、`pivot_paradigm`、`switch_regime`、`stop_saturated`）。
 - **物理 `W × R` Git 工作树与角色分化多岛迁移**：为不同算法假设在 `.evolve/runs/<run_id>/branches/b<idx>/` 检出独立 Git 分支工作树，配合 9 状态语义方向目录严格区分概念死胡同与可修复实现缺陷。多岛拓扑自动将 0 号岛专用于冠军精炼、中间岛专用于带跨谷孵化保护的正交探索、末号岛专用于跨岛精英与专家融合，同时支持周期性与停滞触发的紧急迁移。
-- **三层正交验收与引擎托管 ABBA 配对门禁**：彻底解耦*有效测量*（相对父代增益更新老虎机奖励）、*踏脚石准入*（质量底线、`+25%` AST 膨胀护栏、MAP-Elites 网格与方向感知 Pareto 前沿）及*全局冠军晋升*（严格限 `EvalTier::Full`，自动执行 `[B, C, C, B] × repeats` 交错配对测量、配对 *t* 检验 + 精确 Wilcoxon 符号秩检验、任意时刻有效 Robbins `InfoClockEProcess`、`guard_metrics` 指标防回退上限与空模型反作弊硬停）。
-- **四大纯 Rust 原生合成引擎**：专家组合与精确深度 `≤ 3` 代价敏感决策树分发器（边际 VBS、精确 Shapley 归因、深度 `≤ 2` 残差 CART）；双预言机对抗 CEGIS（`ddmin` + 数值二分最小反例收缩）；评测契约静态摘要与 AST 校验过程式 MDL 原语库；以及同时支持 Lisp S-表达式与 Python/Rust 中缀语法（附带自动 `:=` 海象运算符 CSE）的有界 `egg` 等价饱和内核优化器。
+- **统一真超网（`evolve-core::supernet`）**：融合能量推理机（单位 RMS 球面 `EBR` + SXM 75% 生态位池）、确定性 `ASG/FSM-D/Hier-IB` 轨迹自动机、`MaAS/AgentConductor` 14 算子 DAG 策略与 `SeaEvo/Evade/DGM` 策略空间，持久化于 `true_supernet_state`，并由 `evolve_supernet` 统一控制（7 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket`）。
+- **三层正交验收与任意时刻有效统计门禁**：彻底解耦*有效测量*（相对父代增益更新老虎机奖励）、*踏脚石准入*（质量底线、`+25%` AST 膨胀护栏、MAP-Elites 网格与方向感知 Pareto 前沿）及*全局冠军晋升*（严格限 `EvalTier::Full`，自动执行 `[B, C, C, B] × repeats` 交错配对测量、配对 *t* 检验 + 精确 Wilcoxon 符号秩检验、`E-valuator` 序列检验、`ShiryaevRobertsDetector`/`CusumEDetector` 锚点漂移重标定、`e-LOND` 在线 FDR 控制、`guard_metrics` 指标防回退上限与空模型反作弊硬停）。
+- **四大纯 Rust 原生合成引擎**：专家组合与精确深度 `≤ 3` 代价敏感决策树分发器（边际 VBS、精确 Shapley 归因、`AutoFolio` 成对悔值 LOOCV（`n >= 4`）、深度 `≤ 2` 残差 CART）；双预言机对抗 CEGIS（`ddmin` + 数值二分最小反例收缩）；评测契约静态摘要、**13 张内置全局微内核知识卡片** 与 AST 校验过程式 MDL 原语库；以及 Cranelift 风格 `aegraph` + 有界 `egglog 3.0.0` 等价饱和内核优化器（支持 Lisp S-表达式、中缀语法与 `source_path` + `function_name`，附带自动 `:=` 海象运算符 CSE）。
 - **PES 因果诊断与离线策略回放**：每次评测后自动生成结构化 `Plan → Execute → Evaluate → Summarize` 因果摘要并更新尺度不变 `AdaptiveBoltzmann` 谱系动量；周期结束时将探索树冻结为 `TraceEnv`，在 5 点预算网格（β ∈ `{0.0, 0.25, 0.5, 0.75, 1.0}`）上零评测成本离线回放候选 Rhai / 参数策略，严格胜过现任策略才热替换上线。
 - **单二进制系统工程品质**：零 Python 运行时核心、带子孙进程回收的进程组 `wait4` 净 CPU 计时、macOS Seatbelt / Linux `rlimit` / 加固 Docker（`--read-only`、`--cap-drop=ALL`、容器内 `RUSAGE_CHILDREN` 与 `minflt`）沙盒、纯 Rust `# EVOLVE-PARAM` 调参器（`sobol`、`tpe`、`cmaes`、`nsga2`、`gp-ego`）、单事务原子 WAL SQLite 以及编译期强制的 Crate 隔离边界。
 
@@ -115,7 +116,7 @@ evolve tune ./src/kernel.py \
   --eval-cmd 'python3 eval.py "$EVOLVE_CANDIDATE_PATH"' \
   --algo tpe --trials 40 --write-best ./src/kernel.best.py
 
-# 6. 在单个回环端口上同时启动 37 工具 MCP 服务与实时 Web 控制台
+# 6. 在单个回环端口上同时启动 31 工具 MCP 服务与实时 Web 控制台（或使用 `evolve tools/call/resource/step` 零 API Key 无头调用）
 evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui
 ```
 
@@ -127,10 +128,10 @@ evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui
 
 ```mermaid
 flowchart TB
-  CLI["evolve-cli\n单一原生二进制 · 11 个子命令"]
+  CLI["evolve-cli\n单一原生二进制 · 15 个子命令"]
   CORE["evolve-core\n确定性演化与程序合成核心"]
   LLM["evolve-llm\n13 种 LLM 后端 · 自治运行器 · 评委融合"]
-  MCP["evolve-mcp\nrmcp 3.17 · 37 工具 · 7 资源 · 3 提示词"]
+  MCP["evolve-mcp\nrmcp 3.17 · 31 工具 · 8 资源 · 3 提示词"]
   UI["evolve-ui\nAxum · 12 REST 接口 · SSE · 内嵌模块化前端"]
 
   CLI --> CORE
@@ -151,8 +152,8 @@ flowchart TB
 | --- | --- | --- | --- |
 | **`evolve-core`** | `governor/`（14 个子模块，含 `adaptive_arch.rs`）、`portfolio/`、`cegis/`、`reformulate/`（含 `primitive_verifier.rs`、`procedural_norm.rs`）、`eqsat/`（含 `parser.rs`）、`archive/`（MAP-Elites、方向感知 Pareto、MCTS、多岛、Lexicase）、`selection/`（老虎机、`boltzmann.rs`、范式调度、Rhai 沙盒）、`dream/`（`BranchGrid`、9 状态 `DirectionCatalog`、`TraceEnv`）、`eval/`（`bridge_telemetry.rs`、微秒计时、Amdahl、统计门禁、Seatbelt/rlimit/Docker）、`tuner/`、`code/`、`storage/` | 纯 Rust 确定性内核、自适应架构路由、四大合成引擎、物理分支工作树、配对统计门禁、离线回放评估器与崩溃安全持久化。 | 零 Python 运行时依赖；零 LLM 网络依赖；单事务原子提交与重启无损恢复。 |
 | **`evolve-llm`** | `providers/`（13 种后端 + 加权集成 + 原子 `BudgetGuard`）、`prompt/`（采样器、对比/三阶段反思器、模板）、`judge.rs`、`runner.rs` | 并发多分支自治演化循环、反思重试、多文件补丁/全量重写生成与 LLM-as-Judge 级联融合。 | 仅依赖 `evolve-core`。 |
-| **`evolve-mcp`** | `backend/engine/`（11 个子模块，含 `external_ops.rs`、`recovery_ops.rs`、`probe_docker.rs`）、`tools.rs`、`resources.rs`、`prompts.rs`、`types.rs`、`types_adaptive.rs`、`types_external.rs`、`types_recovery.rs`、`types_synthesis.rs`、`server.rs`、`tasks.rs`、`skills_install.rs` | 工作区优先 37 工具 MCP 服务（`stdio` 与 Streamable HTTP `/mcp`）、可恢复外部评测、租约与回执事务恢复、跨进程透明自动恢复、二进制陈旧检查、密钥参数拦截、DNS 重绑定防护与技能安装器。 | **严禁**依赖 `evolve-llm`；`stdio` 模式 `stdout` 仅输出 JSON-RPC 帧，日志严格写入 `stderr`。 |
-| **`evolve-ui`** | `state/`（7 个子模块，含 `architecture.rs`）、`api.rs`、`sse.rs`、`lib.rs`、`assets/`（`index.html`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`） | 只读 WAL SQLite 观测器、跨进程 `PRAGMA data_version` SSE 流、架构与合成遥测面板、交互式 SVG 岛屿拓扑迁移环与零 Node 内嵌控制台。 | **严禁**依赖 `evolve-llm` 与 `evolve-mcp`；严禁 `.innerHTML`、`eval(`、`document.write(` 与外部资源 URL。 |
+| **`evolve-mcp`** | `backend/engine/`（11 个子模块，含 `external_ops.rs`、`recovery_ops.rs`、`probe_docker.rs`）、`tools.rs`、`resources.rs`、`prompts.rs`、`types.rs`、`types_adaptive.rs`、`types_external.rs`、`types_recovery.rs`、`types_synthesis.rs`、`server.rs`、`tasks.rs`、`skills_install.rs` | 工作区优先 31 工具 MCP 服务（`stdio` 与 Streamable HTTP `/mcp`）、统一 `evolve_supernet` 控制面、可恢复外部评测、租约与回执事务恢复、跨进程透明自动恢复、二进制陈旧检查、密钥参数拦截、DNS 重绑定防护与技能安装器。 | **严禁**依赖 `evolve-llm`；`stdio` 模式 `stdout` 仅输出 JSON-RPC 帧，日志严格写入 `stderr`。 |
+| **`evolve-ui`** | `state/`（7 个子模块，含 `architecture.rs`）、`api.rs`、`sse.rs`、`lib.rs`、`assets/`（`index.html`、`boot.js`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`） | 只读 WAL SQLite 观测器、跨进程 `PRAGMA data_version` SSE 流、架构与合成遥测面板、交互式 SVG 岛屿拓扑迁移环与零 Node 内嵌控制台。 | **严禁**依赖 `evolve-llm` 与 `evolve-mcp`；严禁 `.innerHTML`、`eval(`、`document.write(` 与外部资源 URL。 |
 | **`evolve-cli`** | `commands/`（`init`、`run`、`shell_eval`、`tune`、`bench`、`status`、`inspect`、`migrate`、`replay`、`ui`、`init_skills`） | 组装全部能力的统一命令行入口，支持单端口共驻 MCP 与 Web UI。 | 面向 4 个库 Crate 的薄命令外壳。 |
 
 ### 端到端演化执行闭环
@@ -198,23 +199,23 @@ flowchart LR
 
 ### 四大纯 Rust 原生合成引擎
 四大合成引擎运行于 `evolve-core` 内部，并在 SQLite（`portfolio_specialists`、`counterexample_archive`、`verified_primitives`）中单事务原子落库与重启恢复：
-- **专家组合与分发树合成（`evolve-core::portfolio`）**：按边际 VBS 增益、单调次模对数加速效用与精确 Shapley 归因筛选互补专家；通过深度 `<= 2` 的残差加权 CART 定位高耗时瓶颈簇；以精确深度 `<= 3` 代价敏感 DP 与确定性分层交叉验证生成零依赖 Python/Rust 分发器。
+- **专家组合与分发树合成（`evolve-core::portfolio`）**：按边际 VBS 增益、单调次模对数加速效用与精确 Shapley 归因筛选互补专家；支持 `AutoFolio` 成对悔值 LOOCV（`n >= 4`）；通过深度 `<= 2` 的残差加权 CART 定位高耗时瓶颈簇；以精确深度 `<= 3` 代价敏感 DP 与确定性分层交叉验证生成零依赖 Python/Rust 分发器。
 - **双预言机对抗 CEGIS（`evolve-core::cegis`）**：在随时超时约束下对拍基准与候选程序（原生支持 `stdin` 与独立子进程 `makefun_dir` 协议，避免选手进程调用 `os._exit(0)` 中断包装器），度量复杂度悔值，通过确定性 `ddmin` + 数值二分收缩最小反例并存入 SHA-256 去重烟测库。
-- **评测契约重构与 MDL 原语库（`evolve-core::reformulate`）**：静态提炼评测脚本契约摘要（`EvaluatorInspector`），在规避死胡同与兄弟禁忌（sibling tabu）下排序 8 类算法重构形态，并通过自顶向下 MDL 反合一与 AST 校验抽取跨精英可复用过程式原语。
-- **有界等价饱和内核优化器（`evolve-core::eqsat`）**：基于 `egg` 结合区间 + `Cvec` 抽象解释与 4,096 组自定义规则反例证伪，同时解析 Lisp S-表达式与 Python/Rust 中缀语法（`+`、`-`、`*`、`//`、`%`、`&`、`|`、`^`、`~`、`<<`、`>>`、`.bit_count()`、`.bit_length()`、`.trailing_zeros()`），面向 `NativeWord64` / `CPythonBigInt` 抽取最优内核并自动生成 Python `:=` 海象运算符 CSE 代码。
+- **评测契约重构与 MDL 原语库（`evolve-core::reformulate`）**：静态提炼评测脚本契约摘要（`EvaluatorInspector`），在规避死胡同与兄弟禁忌（sibling tabu）下排序 8 类算法重构形态，内置 **13 张全局微内核知识卡片**，并通过自顶向下 MDL 反合一与 AST 校验抽取跨精英可复用过程式原语。
+- **Cranelift 风格 `aegraph` 与有界等价饱和内核优化器（`evolve-core::eqsat`）**：基于 `egglog 3.0.0` 结合区间 + `Cvec` 抽象解释与 4,096 组自定义规则反例证伪，支持 Lisp S-表达式、Python/Rust 中缀语法以及 `evolve_eqsat_optimize` 的 `source_path` + `function_name` 入口，面向 `NativeWord64` / `CPythonBigInt` 抽取最优内核并自动生成 Python `:=` 海象运算符 CSE 代码。
 
 ### 纯 Rust 超参数优化器与内置搜索配置
 直接面向源码中的 `# EVOLVE-PARAM(name, type=int|float|cat, low=..., high=...)` 注解执行参数寻优，零 Python 依赖：
 - **`sobol`**（带持久游标的低差异准随机序列）、**`tpe`**（多变量 KDE 树结构 Parzen 估计器）、**`cmaes`**（协方差矩阵自适应进化策略）、**`nsga2`**（非支配排序多目标优化器）与 **`gp-ego`**（高斯过程贝叶斯优化，`evolve-cli` 默认启用）。
 
-可通过 `--preset <NAME>` 或 `evolve.toml` 中的 `preset = "..."` 选择内置搜索拓扑（共 12 套配置，执行 `evolve init --help` 查看完整列表）：
+可通过 `--preset <NAME>` 或 `evolve.toml` 中的 `preset = "..."` 选择 4 大正交搜索模式（完全兼容全部 12 个历史预设别名）：
 
-| 常用配置 | 存档与搜索拓扑 | 父代选择策略 | 典型适用场景 |
+| 正交模式 | 存档与搜索拓扑 | 父代选择策略 | 典型适用场景 |
 | --- | --- | --- | --- |
-| `hybrid`（默认） | MAP-Elites + 方向 Pareto + 角色分化多岛 | `AdaptiveBoltzmann` / `SigmoidMadWeighted`（按架构区自动路由） | 通用算法发现与多文件性能优化，全量启用配对门禁、自适应路由与离线策略回放 |
-| `mcts_ahd` | 渐进拓宽 `MctsTree` 搜索树 | `NormUctLinearDecay` | 深度顺序精炼树搜索，支持增量 Max-Backup 与并发虚拟访问 |
-| `autoresearch` | 轻量线性棘轮 | `ThreeWayRatio` | 极低开销的单轨快速实验迭代循环 |
-| `evolution_kernel` | MAP-Elites + 精英岛屿环 | `ThreeWayRatio` | 强作用域与空模型反作弊硬守卫的严格优化任务 |
+| `adaptive`（默认） | MAP-Elites + 方向 Pareto + 角色分化多岛 | `AdaptiveBoltzmann` / `SigmoidMadWeighted`（`AdaEvolve` UCB） | 通用算法进化，自动启用差距倍率 `eta` 路由、Hedged-EB/Yuen 配对门禁、Final 模拟器与离线策略回放 |
+| `breakthrough` | 渐进拓宽 `MctsTree` + `AdaEvolveRing` | `NormUctLinearDecay` | 大幅算法差距（`eta > 1.35x`），强制两阶段 `PlanSearch` 思想树与山谷穿越孵化 |
+| `micro_kernel` | Objective Pareto + 精英岛屿环 + `InfoClockEProcess` | `SigmoidMadWeighted` | 高编译税 / CPython 3.13 16 槽位字节码配额与 `egglog 3.0` 内核极限压榨 |
+| `portfolio` | MAP-Elites + 方向 Pareto | `ParetoFrequency` + `ThompsonSampler` | 多实例异构专精算法组合与单文件内联分发器合成 |
 
 ## MCP 服务器与编程智能体
 
@@ -250,11 +251,12 @@ env = { EVOLVE_LOG = "warn" }
 ```
 
 - **核心演化循环（8 个）**：`evolve_run_init`、`evolve_next_task`、`evolve_evaluate`、`evolve_eval_poll`、`evolve_tpe_suggest`、`evolve_status`、`evolve_search_archive`、`evolve_handoff_brief`。
+- **超网画像与零预算快筛控制面（5 个）**：`evolve_list_runs`、`evolve_profile_task`、`evolve_precheck`、`evolve_submit_observations`、`evolve_supernet`（7 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket`）。
 - **诊断、分支与策略回放（5 个）**：`evolve_probe`、`evolve_record_insight`、`evolve_checkout_branch`、`evolve_dream_replay`、`evolve_promote_policy`。
-- **程序合成与校验导出（5 个）**：`evolve_portfolio_dispatch`、`evolve_adversarial_cegis`、`evolve_extract_primitives`、`evolve_eqsat_optimize`、`evolve_export_champion`。
+- **程序合成与校验导出（5 个）**：`evolve_portfolio_dispatch`（`AutoFolio` 成对悔值 LOOCV，`n >= 4`）、`evolve_adversarial_cegis`、`evolve_extract_primitives`（13 张内置全局微内核知识卡片）、`evolve_eqsat_optimize`（Cranelift 风格 `aegraph` + `egglog 3.0.0`，`source_path` + `function_name`）、`evolve_export_champion`。
 - **外部评测、溯源与事务恢复（8 个）**：`evolve_capabilities`、`evolve_freeze_proposal`、`evolve_commit_external_result`、`evolve_get_receipt`、`evolve_events_since`、`evolve_recovery_state`、`evolve_review_measurement`、`evolve_record_usage`。
-- **会话状态与检查点原语（11 个）**：`evolve_init`、`evolve_resume`、`evolve_propose`、`evolve_commit`、`evolve_apply_diff`、`evolve_migrate`、`evolve_checkpoint`、`evolve_best`、`evolve_inspect_program`、`evolve_list_sessions`、`evolve_close`。
-- **7 个按行切片 `evolve://` 资源**：`summary`、`programs/{id}/source{?lines}`、`programs/{id}/diff`、`programs/{id}/profile`、`programs/{id}/log`、`programs/{id}/artifacts` 与 `evolve://docs/evaluator-contract`（通过 1-indexed `?lines=start-end` 将单轮上下文控制在 `<400` token）。
+- **无头零 API Key CLI 对等入口**：`evolve tools`、`evolve call`、`evolve resource`、`evolve step`。
+- **8 个按行切片 `evolve://` 资源**（7 个运行级资源 + 1 个静态契约文档）：`summary`、`insights{?lines}`、`programs/{id}/source{?path,lines}`（别名：`candidates/{id}/source{?path,lines}`）、`programs/{id}/diff`、`programs/{id}/profile`、`programs/{id}/log`、`programs/{id}/artifacts` 与 `evolve://docs/evaluator-contract`（通过 1-indexed `?lines=start-end` 将单轮上下文控制在 `<400` token）。
 - **3 个内置提示词**：`evolve_loop`、`evolve_postmortem`、`evolve_flush_restart`。
 - **跨进程无损恢复与安全护栏**：MCP 服务重启后，任意引用历史 `run_id` 的工具调用都会从 SQLite 透明自动恢复（包含工单、多岛、架构路由与合成表）；所有写入类工具均在原始 JSON 参数层拦截密钥与凭证字段。
 
@@ -263,7 +265,7 @@ env = { EVOLVE_LOG = "warn" }
 `evolve-rs` 采用强类型 `evolve.toml` 配置，CLI 与 MCP `evolve_run_init` 均会自动发现并加载工作区 `evolve.toml`（可通过 `config_path` 或显式参数覆盖）。历史 YAML 配置或检查点目录可通过 `evolve migrate <INPUT> -o evolve.toml` 无缝迁移：
 
 ```toml
-preset = "hybrid"
+preset = "adaptive"
 max_iterations = 80
 target_score = 0.98
 early_stopping_patience = 12
@@ -272,10 +274,20 @@ early_stopping_metric = "combined_score"
 candidate_paths = ["src/kernel.py", "src/helpers.py"]
 
 [llm]
-provider = "openai"
-model = "gpt-5"
 api_base = "https://api.openai.com/v1"
-api_key = "$OPENAI_API_KEY"
+api_key_env = "OPENAI_API_KEY"
+temperature = 0.7
+top_p = 0.95
+max_tokens = 4096
+timeout_secs = 120
+retries = 3
+
+[[llm.models]]
+provider = "openai"
+name = "gpt-5"
+api_base = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+weight = 1.0
 
 [database]
 num_islands = 4
@@ -283,7 +295,7 @@ feature_dimensions = ["complexity", "diversity"]
 feature_bins = 8
 
 [dream]
-enabled = true
+enable_dream_replay = true
 branch_width = 4
 refine_steps = 3
 baseline_mode = "clean_with_champion_history"
@@ -298,7 +310,7 @@ role_specialized_islands = true
 [evaluator]
 sandbox_mode = "local" # local | trusted_host | docker
 paired_interleaved_eval = true
-paired_abba_repeats = 3 # 2 => n=4 配对 t 检验；3 => n=6 双检验（配对 t + Wilcoxon，p < 0.05）
+paired_abba_repeats = 2 # 默认 2 => n=4 配对 t 检验；设 3 => n=6 双检验（配对 t + Wilcoxon，p < 0.05）
 compliance_mode = "auto" # auto | makefun_strict | off
 max_ast_bloat_ratio = 0.25
 # 相对现任冠军允许的最大回退比例（如 0.25 表示延迟类指标最多允许慢 +25%，0.0 表示零容忍）
@@ -311,16 +323,19 @@ use_llm_feedback = false
 [prompt]
 diff_based_evolution = true
 full_rewrite_probability = 0.15
+# MCP `evolve_run_init` 默认将多文件工作区的 `max_code_length` 设为 262144 字节（256 KiB），
+# 可在此处或工具参数中显式覆盖。
+max_code_length = 262144
 ```
 
 ## CLI 命令参考
 
-全部 11 个子命令均支持全局参数 `--log-level <LEVEL>`（环境变量 `EVOLVE_LOG`，默认 `info`，严格输出至 `stderr`）：
+全部 15 个子命令均支持全局参数 `--log-level <LEVEL>`（环境变量 `EVOLVE_LOG`，默认 `info`，严格输出至 `stderr`）：
 
 | 命令 | 用途 | 关键参数 |
 | --- | --- | --- |
 | `evolve init [DIR]` | 生成 `evolve.toml` 与起步评测脚手架 | `--preset`、`--makefun`、`--name`、`--force` |
-| `evolve run [PROGRAM] [EVALUATOR]` | 执行全自动演化优化 | `-c/--config`、`-o/--output`、`-t/--target-score`、`--preset`、`--iterations`、`--concurrency`、`--resume`、`--run-id`、`--with-ui`、`--ui-bind`、`--provider`、`--model`、`--primary-model`、`--secondary-model`、`--api-base`、`--max-budget-usd`、`--max-total-tokens`、`--state-dir`、`--sandbox <local\|trusted-host\|docker>`、`--docker-image`、`--makefun-manifest`、`--candidate-files`、`--evaluator-args`、`--dry-run` |
+| `evolve run [PROGRAM] [EVALUATOR]` | 执行全自动演化优化 | `-c/--config`、`-o/--output`、`-t/--target-score`、`--preset`、`--iterations`、`--concurrency`、`--resume`、`--run-id`、`--with-ui`、`--ui-bind`、`--provider`、`--model`、`--primary-model`、`--secondary-model`、`--api-base`、`--max-budget-usd`、`--max-total-tokens`、`--state-dir`、`--sandbox <local\|trusted-host\|docker>`、`--docker-image`、`--makefun-manifest`、`--candidate-files`、`--evaluator-args`、`--enforce-change-manifest`、`--dry-run` |
 | `evolve tune <TARGET>` | 使用纯 Rust 扫描 `# EVOLVE-PARAM(...)` 可调常量 | `--eval-cmd`、`--algo <sobol\|tpe\|cmaes\|nsga2\|gp-ego>`、`--trials`、`--startup-trials`、`--objectives`、`--seed`、`--write-best`、`--json` |
 | `evolve bench --entry <PATH>` | `wait4` 净 CPU 基准、四阶段 Amdahl 拆解、Oracle 与 A/B 统计 | `--compare`、`--decompose`、`--input`、`--interpreter`、`--warmup`、`--repeats`、`--null-repeats`、`--timeout-secs`、`--oracle`、`--alpha`、`--sandbox <local\|trusted-host\|docker>`、`--docker-image`、`--makefun-manifest`、`--verify-compliance`、`--json` |
 | `evolve status` | 查看运行进度、存档精英与预算消耗 | `--state-dir`、`--run-id`、`--json` |
@@ -330,6 +345,7 @@ full_rewrite_probability = 0.15
 | `evolve mcp` | 启动 MCP 服务器（`stdio` 或 Streamable `http`） | `--transport <stdio\|http>`、`--state-dir`、`--bind`、`--with-ui`、`--stateless`、`--legacy-session-mode <true\|false>` |
 | `evolve ui` | 启动嵌入式实时 Web 控制台 | `--dir`、`--bind`、`--poll-ms`、`--run-id` |
 | `evolve init-skills` | 安装内置 `evolve-mcp` 技能并打印客户端配置片段 | `--target <all\|antigravity\|claude\|codex\|cursor>`、`--scope <global\|project>`、`--project-dir`、`--skills-dir` |
+| `evolve tools` / `call` / `resource` / `step` | 31 个 MCP 工具与 8 个 `evolve://` 资源的零 API Key 无头对等入口 | 工具名 / URI 与 JSON 参数 |
 
 ## LLM 后端支持
 

@@ -438,7 +438,7 @@ async fn autonomous_runner_multifile_ticket_diagnostics_novelty_and_dream_replay
                 text,
                 model: "mock-multifile".into(),
                 usage: Default::default(),
-                cost_usd: 0.001,
+                cost_usd: Some(0.001),
                 latency_ms: 5,
                 finish_reason: Some("stop".into()),
                 thought: None,
@@ -510,7 +510,7 @@ async fn autonomous_runner_multifile_ticket_diagnostics_novelty_and_dream_replay
                     .into(),
                 model: "mock-strategy".into(),
                 usage: Default::default(),
-                cost_usd: 0.001,
+                cost_usd: Some(0.001),
                 latency_ms: 2,
                 finish_reason: Some("stop".into()),
                 thought: None,
@@ -521,7 +521,7 @@ async fn autonomous_runner_multifile_ticket_diagnostics_novelty_and_dream_replay
 
     let dir = temp_test_dir("runner-multifile-dream");
     let ecfg = EvolutionConfig {
-        preset: evolve_core::Preset::Hybrid,
+        preset: evolve_core::Preset::Adaptive,
         state_dir: dir.clone(),
         workspace_dir: dir.clone(),
         max_iterations: 4,
@@ -904,7 +904,7 @@ async fn final_signoff_high1_autonomous_runner_halts_on_null_ablation_before_gep
     fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: dir.clone(),
         state_dir: dir.join("state"),
         run_name: Some("high1-runner-halt".into()),
@@ -1096,7 +1096,7 @@ async fn review_high1_concurrent_autonomous_runner_halt_prevents_late_worker_pol
     fs::create_dir_all(&dir).unwrap();
 
     let mut cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: dir.clone(),
         state_dir: dir.join("state"),
         run_name: Some("conc-halt-race".into()),
@@ -1256,5 +1256,113 @@ async fn branch_switch_does_not_inherit_stale_parent_paradigm() {
     assert_eq!(
         switched_prop.paradigm, None,
         "switching branches must leave paradigm unset so active_branch direction applies"
+    );
+}
+
+#[tokio::test]
+async fn gemini_pool_ideation_manifest_and_unknown_cost_propagation() {
+    use evolve_core::storage::CostBasis;
+    use evolve_core::{PromptConfig, SelectionPlan, VariationOperator};
+    use evolve_llm::{
+        DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, LlmResponse, LlmVariationOperator, PromptSampler,
+        default_gemini_model_pool, extract_change_manifest,
+    };
+
+    let pool = default_gemini_model_pool();
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool[0].name, DEFAULT_FAST_MODEL);
+    assert_eq!(pool[1].name, DEFAULT_DEEP_MODEL);
+    for ep in &pool {
+        assert_eq!(ep.provider.as_deref(), Some("gemini"));
+        assert!(!ep.name.to_ascii_lowercase().contains("claude"));
+    }
+
+    struct ManifestMockLlm;
+    #[async_trait::async_trait]
+    impl LlmProvider for ManifestMockLlm {
+        fn provider_name(&self) -> &str {
+            "mock-unknown"
+        }
+        fn default_model(&self) -> &str {
+            "custom-unpriced-model"
+        }
+        async fn generate(&self, _request: &LlmRequest) -> Result<LlmResponse> {
+            Ok(LlmResponse {
+                text: "CHANGE_MANIFEST: {\"target_phase_or_cluster\":\"phase:solve\",\"predicted_metric\":\"solve_net_ms\",\"predicted_direction\":\"decrease\",\"min_expected_delta_pct\":5.0,\"causal_mechanism\":\"Eliminates inner loop allocations via preallocated buffer\"}\n```python\ndef solve(x):\n    return x * 2\n```".to_owned(),
+                usage: evolve_llm::LlmUsage::new(100, 40, 0),
+                cost_usd: None,
+                model: "custom-unpriced-model".to_owned(),
+                finish_reason: Some("stop".to_owned()),
+                latency_ms: 5,
+                thought: None,
+                raw_metadata: BTreeMap::from([(
+                    "cost_basis".to_owned(),
+                    serde_json::json!(CostBasis::Unknown.as_str()),
+                )]),
+            })
+        }
+    }
+
+    let op = LlmVariationOperator::new(
+        Arc::new(ManifestMockLlm),
+        PromptSampler::new(&PromptConfig::default(), vec![], 7),
+        PromptConfig::default(),
+        "custom-unpriced-model",
+    );
+    let plan = SelectionPlan {
+        island_id: IslandId::new(0),
+        parent_id: None,
+        secondary_parents: Vec::new(),
+        inspirations: Vec::new(),
+        variation_op: VariationOpKind::FullRewrite,
+        prompt_context: BTreeMap::from([
+            ("ticket_phase".to_owned(), serde_json::json!("ideation")),
+            (
+                "enforce_change_manifest".to_owned(),
+                serde_json::json!(true),
+            ),
+            (
+                "bound_sketch".to_owned(),
+                serde_json::json!({
+                    "sketch_id": "sketch_1",
+                    "combined_plan": "Fuse pass and hoist invariant lookup"
+                }),
+            ),
+        ]),
+        tpe_trial: None,
+        strategy_id: None,
+        mcts_node_id: None,
+        branch_index: None,
+        heterogeneous_genesis: false,
+        operator_weights: BTreeMap::new(),
+    };
+    let prop = op
+        .propose(&plan, None, &[], None)
+        .await
+        .expect("propose with ideation and manifest");
+    assert_eq!(prop.cost_usd, None);
+    assert!(prop.require_structural_change);
+    assert_eq!(
+        prop.metadata.get("ticket_phase"),
+        Some(&serde_json::json!("ideation"))
+    );
+    assert_eq!(
+        prop.metadata.get("sketch_id"),
+        Some(&serde_json::json!("sketch_1"))
+    );
+    assert_eq!(
+        prop.metadata.get("cost_basis"),
+        Some(&serde_json::json!("unknown"))
+    );
+    let manifest_val = prop
+        .metadata
+        .get("change_manifest")
+        .expect("change_manifest extracted");
+    assert_eq!(manifest_val["predicted_metric"], "solve_net_ms");
+    assert!(
+        extract_change_manifest(
+            "```change_manifest\n{\"target_phase_or_cluster\":\"phase:a\",\"predicted_metric\":\"m\",\"causal_mechanism\":\"short\"}\n```"
+        )
+        .is_none()
     );
 }

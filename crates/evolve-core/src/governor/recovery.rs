@@ -39,11 +39,13 @@ use super::synthesis::{
     restore_portfolio, restore_primitive_bank,
 };
 use super::types::{
-    ACTIVE_TICKETS_KEY, ADAEVOLVE_STATE_KEY, ADAPTIVE_ARCH_KEY, ADAPTIVE_BOLTZMANN_KEY,
-    DREAM_ENGINE_KEY, EPROCESS_STATE_KEY, FAST_PROXY_YARDSTICK, FailedAttemptSummary,
-    GovernorAssembly, HardStopState, IssuedTicket, LEXICASE_STATE_KEY, MAX_RECENT_FAILURES,
-    MCTS_TREE_KEY, MERGE_TRACKER_KEY, PARADIGM_SCHEDULER_KEY, PHASE_BREAKDOWN_KEY,
-    SCHEDULER_STATE_KEY, WINDOW_MONITOR_KEY, WindowAccum, YARDSTICK_STATE_KEY,
+    ACTIVE_TICKETS_KEY, ADA_PARADIGM_POOL_KEY, ADAEVOLVE_STATE_KEY, ADAPTIVE_ARCH_KEY,
+    ADAPTIVE_BOLTZMANN_KEY, DNS_ARCHIVE_KEY, DREAM_ENGINE_KEY, E_DETECTOR_KEY, EPROCESS_STATE_KEY,
+    FAST_PROXY_YARDSTICK, FINAL_SIM_KEY, FailedAttemptSummary, GovernorAssembly,
+    HARD_STOP_STATE_KEY, HardStopState, IssuedTicket, LEXICASE_STATE_KEY, MAX_RECENT_FAILURES,
+    MAX_TRACE_HISTORY, MCTS_TREE_KEY, MERGE_TRACKER_KEY, ONLINE_FDR_KEY, PARADIGM_SCHEDULER_KEY,
+    PHASE_BREAKDOWN_KEY, PLAN_SEARCH_KEY, SCHEDULER_STATE_KEY, TASK_PROFILE_KEY, TRUE_SUPERNET_KEY,
+    WINDOW_MONITOR_KEY, WindowAccum, YARDSTICK_STATE_KEY,
 };
 
 impl Governor {
@@ -151,6 +153,14 @@ impl Governor {
                 verified_execution_hashes.insert(exec_h.to_owned(), prog.id);
             }
             if !prog.is_accepted() || is_inv {
+                if !prog.is_accepted() && !is_pregate_rej && !is_retest && !prog.migrant {
+                    let novelty_text = canonical_candidate_text(
+                        &prog.code,
+                        &prog.candidate_files,
+                        prog.entrypoint_path.as_deref(),
+                    );
+                    novelty_index.insert_exact(&novelty_text);
+                }
                 if !prog.migrant {
                     recent_failures.push(FailedAttemptSummary {
                         candidate_id: prog.id,
@@ -298,20 +308,7 @@ impl Governor {
         let eprocess = profile.use_eprocess_gate.then(|| {
             let mut ep = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
             if let Some(st) = bandit_states.get(EPROCESS_STATE_KEY) {
-                let t = st.get("t").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                let sum_z = st
-                    .get("sum_z_bits")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(f64::from_bits)
-                    .or_else(|| st.get("sum_z").and_then(serde_json::Value::as_f64))
-                    .unwrap_or(0.0);
-                let ev = st
-                    .get("e_value_bits")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(f64::from_bits)
-                    .or_else(|| st.get("e_value").and_then(serde_json::Value::as_f64))
-                    .unwrap_or(1.0);
-                ep.restore_state(t, sum_z, ev);
+                ep.restore_json(st);
             }
             ep
         });
@@ -356,11 +353,16 @@ impl Governor {
             parameters: BTreeMap::new(),
             score: None,
         });
-        if !strategy.operator_weights.is_empty() {
+        if persisted_strategy {
+            apply_strategy_parameters(
+                &mut selector,
+                &mut archive,
+                &mut dream_engine,
+                &strategy,
+                &config,
+            );
+        } else if !strategy.operator_weights.is_empty() {
             selector.set_operator_weights(strategy.operator_weights.clone());
-        }
-        if persisted_strategy && let Some(strat) = parse_parent_strategy(&strategy.name, &config) {
-            selector.set_strategy(strat);
         }
         if let Some(lex_val) = bandit_states.get(LEXICASE_STATE_KEY)
             && let Err(err) = selector.import_lexicase_state(lex_val)
@@ -390,13 +392,99 @@ impl Governor {
             .as_ref()
             .map_or(trace_history.len() as u64, |po| po.total_evaluations);
         adaptive_arch.sync_eval_counts(valid_non_migrant, restored_total_evals);
+        trim_trace_history(
+            &mut trace_history,
+            progress_override.as_ref().and_then(|p| p.best_candidate_id),
+        );
         let active_tickets: BTreeMap<String, IssuedTicket> = bandit_states
             .get(ACTIVE_TICKETS_KEY)
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        let dns_archive: crate::archive::DominatedNoveltyArchive = bandit_states
+            .get(DNS_ARCHIVE_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let plan_search: super::supernet::PlanSearchTree = bandit_states
+            .get(PLAN_SEARCH_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let task_profile: Option<super::supernet::TaskProfile> = bandit_states
+            .get(TASK_PROFILE_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let last_final_sim: Option<crate::eval::final_sim::FinalSimulationReport> = bandit_states
+            .get(FINAL_SIM_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let has_saved_supernet = bandit_states.contains_key(TRUE_SUPERNET_KEY);
+        let mut true_supernet: crate::supernet::TrueSupernetState = bandit_states
+            .get(TRUE_SUPERNET_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if !has_saved_supernet
+            && config.metrology.enable_supernet_priors
+            && let Err(err) = true_supernet.load_global_priors(&config.state_dir)
+        {
+            tracing::debug!(error = %err, "supernet global priors unavailable during restore");
+        }
+        let online_fdr: crate::eval::ELondController = bandit_states
+            .get(ONLINE_FDR_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| {
+                crate::eval::ELondController::new(crate::eval::ELondConfig {
+                    alpha: config.metrology.online_fdr_alpha,
+                    ..crate::eval::ELondConfig::default()
+                })
+            });
+        let (drift_sr, drift_cusum, anchor_ref_ms, anchor_champion_id) = bandit_states
+            .get(E_DETECTOR_KEY)
+            .map(|v| {
+                let sr = v
+                    .get("sr")
+                    .and_then(|x| serde_json::from_value(x.clone()).ok())
+                    .unwrap_or_else(|| {
+                        crate::eval::ShiryaevRobertsDetector::new(
+                            crate::eval::DriftDetectorConfig::default(),
+                        )
+                    });
+                let cusum =
+                    v.get("cusum")
+                        .and_then(|x| serde_json::from_value(x.clone()).ok())
+                        .unwrap_or_else(|| {
+                            crate::eval::CusumEDetector::new(
+                                crate::eval::DriftDetectorConfig::default(),
+                            )
+                        });
+                let anchor = v
+                    .get("anchor_ref_ms")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|a| a.is_finite() && *a > 0.0);
+                let anchor_id = v
+                    .get("anchor_champion_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| s.parse::<CandidateId>().ok());
+                (sr, cusum, anchor, anchor_id)
+            })
+            .unwrap_or_else(|| {
+                (
+                    crate::eval::ShiryaevRobertsDetector::new(
+                        crate::eval::DriftDetectorConfig::default(),
+                    ),
+                    crate::eval::CusumEDetector::new(crate::eval::DriftDetectorConfig::default()),
+                    None,
+                    None,
+                )
+            });
+        let ada_paradigm_pool: crate::selection::AdaParadigmPool = bandit_states
+            .get(ADA_PARADIGM_POOL_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
 
-        let champion_gate =
-            StatisticalPromoteGate::new(0.05, true, true, HardScalarRatchet::default());
+        let champion_gate = StatisticalPromoteGate::new(
+            config.metrology.hedged_eb_alpha,
+            true,
+            true,
+            HardScalarRatchet::default(),
+        )
+        .with_min_paired_samples(config.evaluator.min_paired_samples);
         let null_ablation_max_delta = profile.enable_null_ablation_gate.then_some(0.05);
         let integrity_gate = profile
             .enable_null_ablation_gate
@@ -441,6 +529,17 @@ impl Governor {
             counterexamples,
             primitive_bank,
             adaptive_arch,
+            dns_archive,
+            plan_search,
+            task_profile,
+            last_final_sim,
+            true_supernet,
+            online_fdr,
+            drift_sr,
+            drift_cusum,
+            anchor_ref_ms,
+            anchor_champion_id,
+            ada_paradigm_pool,
             evaluator_digest,
             uses_default_evaluator,
             trace_history,
@@ -461,6 +560,7 @@ impl Governor {
             null_ablation_max_delta,
             created_at,
             git_accepted_oid,
+            loaded_db_stamp: (0, 0, String::new()),
             win: WindowAccum::default(),
         })
     }
@@ -479,7 +579,7 @@ impl Governor {
         let profile = preset_profile(config.preset, &config);
         let git_accepted_oid =
             build_workspace_if_git(&config, &profile).and_then(|ws| ws.ensure_accepted_ref().ok());
-        let gov = Self::assemble(GovernorAssembly {
+        let mut gov = Self::assemble(GovernorAssembly {
             config,
             run_id: run_id.clone(),
             persistence,
@@ -508,6 +608,9 @@ impl Governor {
             .insert_strategy(run_id, gov.strategy.clone(), None)
             .await?;
         gov.hard_stops.save(&gov.run_dir())?;
+        if let Ok(stamp) = Self::query_db_stamp(&gov.persistence, &gov.run_id).await {
+            gov.loaded_db_stamp = stamp;
+        }
         Ok(gov)
     }
 
@@ -530,11 +633,81 @@ impl Governor {
         Self::load_with_persistence(state_dir, persistence, run_id).await
     }
 
+    /// Queries the committed `(run_control.revision, runs.total_evaluations, fingerprint)` stamp
+    /// covering `runs`, `bandit_states`, `strategy_history`, `insights`, `paradigm_ledger`, and
+    /// synthesis tables for reliable cross-process staleness detection.
+    pub(super) async fn query_db_stamp(
+        persistence: &PersistenceHandle,
+        run_id: &RunId,
+    ) -> Result<(u64, u64, String)> {
+        let rid = run_id.clone();
+        persistence
+            .query_store(move |store, _| {
+                let conn = store.connection();
+                let rev = crate::storage::sqlite_ledger::get_run_control(conn, &rid)?
+                    .map_or(0, |c| c.revision);
+                let (total_evals, updated_at) =
+                    store.get_run(&rid)?.map_or((0, String::new()), |r| {
+                        (r.total_evaluations, r.updated_at.to_rfc3339())
+                    });
+                let bandit_sig = bandit_states_stamp(conn, &rid)?;
+                let (strat_cnt, strat_max_id, strat_max_ts): (i64, i64, String) = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(created_at), '') FROM strategy_history WHERE run_id = ?1",
+                    )?
+                    .query_row(rusqlite::params![rid.as_str()], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                let (ins_cnt, ins_max_id, ins_max_ts): (i64, i64, String) = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), '') FROM insights WHERE run_id = ?1",
+                    )?
+                    .query_row(rusqlite::params![rid.as_str()], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                let para_sig = if sqlite_table_exists(conn, "paradigm_ledger")? {
+                    let (cnt, max_ts): (i64, String) = conn
+                        .prepare_cached(
+                            "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM paradigm_ledger WHERE run_id = ?1",
+                        )?
+                        .query_row(rusqlite::params![rid.as_str()], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                    format!("{cnt}:{max_ts}")
+                } else {
+                    "0:".to_owned()
+                };
+                let port_sig = synthesis_table_stamp(conn, "portfolio_specialists", &rid)?;
+                let ceg_sig = synthesis_table_stamp(conn, "counterexample_archive", &rid)?;
+                let prim_sig = synthesis_table_stamp(conn, "verified_primitives", &rid)?;
+                let tpe_sig = if sqlite_table_exists(conn, "tpe_trials")? {
+                    let (cnt, max_tid, state_len): (i64, i64, i64) = conn
+                        .prepare_cached(
+                            "SELECT COUNT(*), COALESCE(MAX(trial_id), -1), COALESCE(SUM(LENGTH(state)), 0) FROM tpe_trials WHERE run_id = ?1",
+                        )?
+                        .query_row(rusqlite::params![rid.as_str()], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?;
+                    format!("{cnt}:{max_tid}:{state_len}")
+                } else {
+                    "0:-1:0".to_owned()
+                };
+                let fingerprint = format!(
+                    "{updated_at}|b:{bandit_sig}|s:{strat_cnt}:{strat_max_id}:{strat_max_ts}|i:{ins_cnt}:{ins_max_id}:{ins_max_ts}|pl:{para_sig}|p:{port_sig}|c:{ceg_sig}|v:{prim_sig}|tpe:{tpe_sig}"
+                );
+                Ok((rev, total_evals, fingerprint))
+            })
+            .await
+    }
+
     pub(super) async fn load_with_persistence(
         state_dir: std::path::PathBuf,
         persistence: PersistenceHandle,
         run_id: RunId,
     ) -> Result<Self> {
+        let pre_load_stamp = Self::query_db_stamp(&persistence, &run_id)
+            .await
+            .unwrap_or_default();
         let mut record = persistence
             .get_run(run_id.clone())
             .await?
@@ -584,7 +757,26 @@ impl Governor {
         let run_dir = state_dir
             .join("runs")
             .join(sanitize_segment(run_id.as_str()));
-        let hard_stops = HardStopState::load(&run_dir);
+        let sql_hs = bandit_states
+            .get(HARD_STOP_STATE_KEY)
+            .and_then(|v| serde_json::from_value::<HardStopState>(v.clone()).ok());
+        let disk_hs = HardStopState::try_load(&run_dir);
+        let hard_stops = match (sql_hs, disk_hs) {
+            (Some(sql), Some(disk)) => {
+                let mut merged = if disk.iterations > sql.iterations {
+                    disk.clone()
+                } else {
+                    sql.clone()
+                };
+                merged.total_tokens = sql.total_tokens.max(disk.total_tokens);
+                merged.total_usd = sql.total_usd.max(disk.total_usd);
+                merged.check_token_limit(record.config.max_total_tokens);
+                merged
+            }
+            (Some(sql), None) => sql,
+            (None, Some(disk)) => disk,
+            (None, None) => HardStopState::default(),
+        };
         let progress = GlobalProgress {
             run_id: run_id.clone(),
             iteration: record.iteration,
@@ -618,6 +810,7 @@ impl Governor {
             primitive_bank,
         })?;
         gov.progress.islands = gov.archive.populations();
+        gov.loaded_db_stamp = pre_load_stamp;
         Ok(gov)
     }
 
@@ -649,17 +842,7 @@ impl Governor {
             Err(err) => tracing::warn!(error = %err, "failed serializing paradigm scheduler"),
         }
         if let Some(ref ep) = self.eprocess {
-            let (t, sum_z, e_value) = ep.state();
-            states.push((
-                EPROCESS_STATE_KEY.to_owned(),
-                serde_json::json!({
-                    "t": t,
-                    "sum_z": sum_z,
-                    "sum_z_bits": sum_z.to_bits(),
-                    "e_value": e_value,
-                    "e_value_bits": e_value.to_bits(),
-                }),
-            ));
+            states.push((EPROCESS_STATE_KEY.to_owned(), ep.export_json()));
         }
         if !self.active_phase_breakdown_ms.is_empty() || self.active_compile_tax_ms.is_some() {
             states.push((
@@ -716,6 +899,61 @@ impl Governor {
         match serde_json::to_value(&self.active_tickets) {
             Ok(v) => states.push((ACTIVE_TICKETS_KEY.to_owned(), v)),
             Err(err) => tracing::warn!(error = %err, "failed serializing active_tickets"),
+        }
+        match serde_json::to_value(&self.dns_archive) {
+            Ok(v) => states.push((DNS_ARCHIVE_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing DominatedNoveltyArchive"),
+        }
+        match serde_json::to_value(&self.plan_search) {
+            Ok(v) => states.push((PLAN_SEARCH_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing PlanSearchTree"),
+        }
+        if let Some(ref tp) = self.task_profile {
+            match serde_json::to_value(tp) {
+                Ok(v) => states.push((TASK_PROFILE_KEY.to_owned(), v)),
+                Err(err) => tracing::warn!(error = %err, "failed serializing TaskProfile"),
+            }
+        }
+        if let Some(ref sim) = self.last_final_sim {
+            match serde_json::to_value(sim) {
+                Ok(v) => states.push((FINAL_SIM_KEY.to_owned(), v)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed serializing FinalSimulationReport")
+                }
+            }
+        }
+        match serde_json::to_value(&self.true_supernet) {
+            Ok(v) => states.push((TRUE_SUPERNET_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing TrueSupernetState"),
+        }
+        match serde_json::to_value(&self.online_fdr) {
+            Ok(v) => states.push((ONLINE_FDR_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing ELondController"),
+        }
+        match (
+            serde_json::to_value(&self.drift_sr),
+            serde_json::to_value(&self.drift_cusum),
+        ) {
+            (Ok(sr), Ok(cusum)) => states.push((
+                E_DETECTOR_KEY.to_owned(),
+                serde_json::json!({
+                    "sr": sr,
+                    "cusum": cusum,
+                    "anchor_ref_ms": self.anchor_ref_ms,
+                    "anchor_champion_id": self.anchor_champion_id.map(|id| id.to_string()),
+                }),
+            )),
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!(error = %err, "failed serializing drift detectors");
+            }
+        }
+        match serde_json::to_value(&self.hard_stops) {
+            Ok(v) => states.push((HARD_STOP_STATE_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing HardStopState"),
+        }
+        match serde_json::to_value(&self.ada_paradigm_pool) {
+            Ok(v) => states.push((ADA_PARADIGM_POOL_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing AdaParadigmPool"),
         }
         match serde_json::to_value(&self.trust_state) {
             Ok(v) => states.push((MEASUREMENT_TRUST_KEY.to_owned(), v)),
@@ -790,9 +1028,13 @@ impl Governor {
         }
         self.selector
             .set_operator_weights(policy.operator_weights.clone());
-        if let Some(strat) = parse_parent_strategy(&policy.name, &self.config) {
-            self.selector.set_strategy(strat);
-        }
+        apply_strategy_parameters(
+            &mut self.selector,
+            &mut self.archive,
+            &mut self.dream_engine,
+            &policy,
+            &self.config,
+        );
         self.strategy = policy.clone();
         self.win = WindowAccum {
             start_iter: self.progress.iteration,
@@ -802,8 +1044,147 @@ impl Governor {
         if let Some(best) = self.progress.best_score {
             self.window_monitor.reset(best, iter);
         }
+        let _verdict = self
+            .true_supernet
+            .automaton
+            .observe_and_monitor("strategy:evolved", true);
         policy
     }
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> Result<bool> {
+    let exists: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?1")?
+        .query_row(rusqlite::params![table], |r| r.get(0))?;
+    Ok(exists > 0)
+}
+
+fn bandit_states_stamp(conn: &rusqlite::Connection, run_id: &RunId) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT name, state_json, updated_at FROM bandit_states WHERE run_id = ?1 ORDER BY name ASC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![run_id.as_str()])?;
+    let mut hasher = Sha256::new();
+    let mut count = 0u64;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let state_json: String = row.get(1)?;
+        let updated_at: String = row.get(2)?;
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((state_json.len() as u64).to_le_bytes());
+        hasher.update(state_json.as_bytes());
+        hasher.update((updated_at.len() as u64).to_le_bytes());
+        hasher.update(updated_at.as_bytes());
+        count += 1;
+    }
+    let mut out = String::with_capacity(80);
+    write!(out, "{count}:").expect("infallible String fmt");
+    for b in hasher.finalize() {
+        write!(out, "{b:02x}").expect("infallible String fmt");
+    }
+    Ok(out)
+}
+
+fn synthesis_table_stamp(
+    conn: &rusqlite::Connection,
+    table: &str,
+    run_id: &RunId,
+) -> Result<String> {
+    if !sqlite_table_exists(conn, table)? {
+        return Ok("0:0:".to_owned());
+    }
+    let sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(length(payload_json)), 0), COALESCE(MAX(updated_at), '') FROM {table} WHERE run_id = ?1"
+    );
+    let (cnt, sum_len, max_ts): (i64, i64, String) = conn
+        .prepare_cached(&sql)?
+        .query_row(rusqlite::params![run_id.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    Ok(format!("{cnt}:{sum_len}:{max_ts}"))
+}
+
+/// Applies persisted or live [`StrategyPolicy`] parameters across selector, archive, and branch grid.
+pub(super) fn apply_strategy_parameters(
+    selector: &mut UnifiedParentSelector,
+    archive: &mut CompositeArchiveIndex,
+    dream_engine: &mut DreamEngine,
+    policy: &StrategyPolicy,
+    config: &EvolutionConfig,
+) {
+    if !policy.operator_weights.is_empty() {
+        selector.set_operator_weights(policy.operator_weights.clone());
+    }
+    if let Some(strat) = parse_parent_strategy(&policy.name, config) {
+        selector.set_strategy(strat);
+    }
+    if let (Some(&expl), Some(&expt)) = (
+        policy.parameters.get("exploration_ratio"),
+        policy.parameters.get("exploitation_ratio"),
+    ) && expl.is_finite()
+        && expt.is_finite()
+        && (expl + expt) <= 1.0 + 1e-6
+        && expl >= 0.0
+        && expt >= 0.0
+    {
+        selector.set_strategy(crate::selection::ParentStrategyKind::ThreeWayRatio {
+            exploration_ratio: expl,
+            exploitation_ratio: expt,
+        });
+    }
+    if let Some(&mig) = policy.parameters.get("migration_rate")
+        && mig.is_finite()
+    {
+        archive.set_migration_rate(mig);
+    }
+    let branch_opt = policy
+        .parameters
+        .get("branch_count")
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map(|v| v.round() as usize);
+    let refine_opt = policy
+        .parameters
+        .get("refine_count")
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as usize);
+    if branch_opt.is_some() || refine_opt.is_some() {
+        dream_engine
+            .branch_grid_mut()
+            .set_grid_dimensions(branch_opt, refine_opt);
+    }
+}
+
+/// Bounds `trace_history` to `MAX_TRACE_HISTORY`, keeping seed index `0`, `best_candidate_id`,
+/// and the newest entries in original chronological order.
+pub(super) fn trim_trace_history(
+    history: &mut Vec<Program>,
+    best_candidate_id: Option<CandidateId>,
+) {
+    if history.len() <= MAX_TRACE_HISTORY {
+        return;
+    }
+    let best_idx = best_candidate_id.and_then(|bid| history.iter().position(|p| p.id == bid));
+    let mut pinned = vec![0usize];
+    if let Some(bi) = best_idx
+        && bi != 0
+    {
+        pinned.push(bi);
+    }
+    let tail_keep = MAX_TRACE_HISTORY.saturating_sub(pinned.len());
+    let tail_start = history.len().saturating_sub(tail_keep);
+    let mut keep = Vec::with_capacity(MAX_TRACE_HISTORY);
+    for (idx, prog) in history.drain(..).enumerate() {
+        if pinned.contains(&idx) || idx >= tail_start {
+            keep.push(prog);
+        }
+    }
+    *history = keep;
 }
 
 /// Strips large source blobs from a [`Program`] while retaining metadata needed by Dream-RSI traces.
@@ -869,4 +1250,584 @@ pub(super) fn program_primary_score(p: &Program) -> Option<f64> {
         .and_then(|r| r.primary_score)
         .or_else(|| p.metrics.get("combined_score").copied())
         .filter(|s| s.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AcceptanceState, IslandId};
+
+    fn make_trace_prog(iter: u64) -> Program {
+        Program {
+            id: CandidateId::new(),
+            run_id: RunId::from_slug("trim-unit"),
+            parent_id: None,
+            secondary_parent_ids: Vec::new(),
+            island_id: IslandId::new(0),
+            generation: 0,
+            iteration_found: iter,
+            code: String::new(),
+            language: "python".to_owned(),
+            code_hash: String::new(),
+            git_oid: None,
+            metrics: BTreeMap::new(),
+            features: BTreeMap::new(),
+            eval_report: None,
+            variation_op: None,
+            migrant: false,
+            offspring_count: 0,
+            candidate_files: BTreeMap::new(),
+            entrypoint_path: None,
+            paradigm: None,
+            search_mode: None,
+            branch_index: None,
+            acceptance: AcceptanceState::Pending,
+            tokens_used: None,
+            changes_description: None,
+            tpe_params: None,
+            migrated_from_island: None,
+            migration_reason: None,
+            metadata: BTreeMap::new(),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn trim_trace_history_pins_seed_champion_and_tail() {
+        let total = MAX_TRACE_HISTORY + 100;
+        let mut hist: Vec<Program> = (0..total as u64).map(make_trace_prog).collect();
+        let seed_id = hist[0].id;
+        let best_id = hist[10].id;
+        let newest_id = hist[total - 1].id;
+
+        trim_trace_history(&mut hist, Some(best_id));
+        assert_eq!(hist.len(), MAX_TRACE_HISTORY);
+        assert_eq!(hist[0].id, seed_id);
+        assert_eq!(hist[1].id, best_id);
+        assert_eq!(hist[MAX_TRACE_HISTORY - 1].id, newest_id);
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.0) {
+                tracing::debug!(error = %err, dir = %self.0.display(), "temp dir cleanup skipped");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hard_stop_sqlite_anchor_id_and_db_stamp_sync_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-recovery-sync-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg = EvolutionConfig {
+            state_dir: dir.clone(),
+            workspace_dir: dir.clone(),
+            run_name: Some("track-c-sync".to_owned()),
+            ..EvolutionConfig::default()
+        };
+
+        let handle = super::super::EngineHandle::init_run(cfg)
+            .await
+            .expect("init_run");
+        let run_id = handle.run_id().clone();
+        assert!(
+            !handle.sync_with_db_if_stale().await.expect("initial sync"),
+            "fresh run should match its loaded DB stamp"
+        );
+
+        let anchor_id = CandidateId::new();
+        {
+            let mut gov = handle.inner.lock().await;
+            gov.anchor_champion_id = Some(anchor_id);
+            gov.anchor_ref_ms = Some(12.5);
+            let states = gov.collect_persisted_states();
+            let ed = states
+                .iter()
+                .find(|(k, _)| k == E_DETECTOR_KEY)
+                .map(|(_, v)| v.clone())
+                .expect("e_detector_state persisted");
+            gov.persistence
+                .upsert_bandit_state(run_id.clone(), E_DETECTOR_KEY, ed)
+                .await
+                .expect("upsert e_detector_state");
+        }
+
+        // Persist budget spend via EngineHandle and verify SQLite + JSON stamp.
+        handle.sync_budget_usage(4200, 1.25).await;
+        assert!(
+            !handle
+                .sync_with_db_if_stale()
+                .await
+                .expect("post-budget sync"),
+            "sync_budget_usage should refresh loaded_db_stamp"
+        );
+
+        // Corrupt `.evolution_state.json` to prove SQLite wins on reopen.
+        let run_dir = dir.join("runs").join("track-c-sync");
+        let stale = HardStopState {
+            total_tokens: 1,
+            total_usd: 0.01,
+            ..HardStopState::default()
+        };
+        stale.save(&run_dir).expect("write stale file");
+
+        let reopened = Governor::open_run(&dir, run_id.clone())
+            .await
+            .expect("open_run");
+        assert_eq!(reopened.hard_stops.total_tokens, 4200);
+        assert!((reopened.hard_stops.total_usd - 1.25).abs() < 1e-12);
+        assert!((reopened.progress.total_cost_usd - 1.25).abs() < 1e-12);
+        assert_eq!(reopened.anchor_champion_id, Some(anchor_id));
+        assert_eq!(reopened.anchor_ref_ms, Some(12.5));
+
+        // Simulate an external process committing a newer DB update and verify stale detection.
+        let peer_handle = super::super::EngineHandle::open_run(&dir, run_id)
+            .await
+            .expect("peer open_run");
+        peer_handle.sync_budget_usage(9999, 2.5).await;
+        assert!(
+            handle.sync_with_db_if_stale().await.expect("stale sync"),
+            "external DB write must trigger reload"
+        );
+        let (tokens, cost) = handle.persisted_budget_usage().await;
+        assert_eq!(tokens, 9999);
+        assert!((cost - 2.5).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn track3_db_stamp_in_place_mcts_supernet_usage_drift_and_gap_refresh() {
+        use super::super::supernet::SupernetTier;
+        use crate::model::{ParadigmAttempt, ParadigmStatus};
+        use crate::supernet::{SupernetActionKind, SupernetActionRequest};
+
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-track3-regression-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg = EvolutionConfig {
+            state_dir: dir.clone(),
+            workspace_dir: dir.clone(),
+            run_name: Some("track3-reg".to_owned()),
+            max_cost_usd: Some(0.50),
+            ..EvolutionConfig::default()
+        };
+
+        let handle = super::super::EngineHandle::init_run(cfg)
+            .await
+            .expect("init_run");
+        let run_id = handle.run_id().clone();
+
+        // 1. Seed a legacy MctsTree containing JSON null for `best_child_q`, plus an active node.
+        let cid = CandidateId::new();
+        {
+            let mut tree = MctsTree::new(0.5, 1.0, 4);
+            let nid = tree.add_child(0, cid, "initial thought", f64::NEG_INFINITY);
+            let mut legacy_json = serde_json::to_value(&tree).expect("serialize MctsTree");
+            legacy_json["nodes"][0]["best_child_q"] = serde_json::Value::Null;
+            legacy_json["nodes"][nid]["best_child_q"] = serde_json::Value::Null;
+            handle
+                .persistence
+                .upsert_bandit_state(run_id.clone(), MCTS_TREE_KEY, legacy_json)
+                .await
+                .expect("persist legacy mcts");
+        }
+        let reopened_mcts = Governor::open_run(&dir, run_id.clone())
+            .await
+            .expect("open_run with legacy null MctsTree");
+        assert!(
+            reopened_mcts.selector.mcts().is_some(),
+            "MctsTree must restore cleanly despite null best_child_q"
+        );
+        let peer = super::super::EngineHandle::open_run(&dir, run_id.clone())
+            .await
+            .expect("peer handle");
+
+        // 2. MctsThoughtAlign persists both MCTS_TREE_KEY and TRUE_SUPERNET_KEY.
+        let align_receipt = peer
+            .execute_supernet_action(SupernetActionRequest {
+                action: SupernetActionKind::MctsThoughtAlign,
+                run_id: Some(run_id.as_str().to_owned()),
+                slot: None,
+                payload: serde_json::json!({
+                    "candidate_id": cid.to_string(),
+                    "thought": "aligned cross-process thought"
+                }),
+            })
+            .await
+            .expect("mcts_thought_align");
+        assert!(align_receipt.ok, "mcts_thought_align must hit active node");
+
+        // 3. CommitParadigm persists ADA_PARADIGM_POOL_KEY and TRUE_SUPERNET_KEY.
+        let attempt = ParadigmAttempt {
+            id: uuid::Uuid::now_v7().to_string(),
+            run_id: run_id.as_str().to_owned(),
+            paradigm: "bitboard_gf2".to_owned(),
+            search_mode: None,
+            hypothesis: "Replace DFS with Gaussian bitboard elimination".to_owned(),
+            candidate_id: Some(cid.to_string()),
+            status: ParadigmStatus::Won,
+            baseline_score: Some(1.0),
+            achieved_score: Some(2.0),
+            bottleneck_delta: None,
+            failure_reason: None,
+            evidence_summary: None,
+            created_at: Utc::now(),
+        };
+        let para_receipt = peer
+            .execute_supernet_action(SupernetActionRequest {
+                action: SupernetActionKind::CommitParadigm,
+                run_id: Some(run_id.as_str().to_owned()),
+                slot: None,
+                payload: serde_json::to_value(&attempt).expect("serialize attempt"),
+            })
+            .await
+            .expect("commit_paradigm");
+        assert!(para_receipt.ok);
+
+        let reopened_after_actions = Governor::open_run(&dir, run_id.clone())
+            .await
+            .expect("reopen after supernet actions");
+        let restored_tree = reopened_after_actions
+            .selector
+            .mcts()
+            .expect("persisted MctsTree");
+        let restored_nid = restored_tree
+            .node_id_for_candidate(cid)
+            .expect("active node present");
+        assert_eq!(
+            restored_tree.nodes()[restored_nid].algorithm_desc,
+            "aligned cross-process thought"
+        );
+        assert!(
+            reopened_after_actions
+                .ada_paradigm_pool
+                .entries
+                .iter()
+                .any(|e| e.idea == "bitboard_gf2"),
+            "CommitParadigm must persist ADA_PARADIGM_POOL_KEY"
+        );
+        assert!(
+            reopened_after_actions
+                .true_supernet
+                .automaton
+                .pos_counts
+                .values()
+                .any(|m| m.contains_key("diagnose:ok")),
+            "MctsThoughtAlign must persist TRUE_SUPERNET_KEY"
+        );
+
+        // 4. query_db_stamp detects same-row-count, same-length in-place bandit_states updates.
+        let s1 = Governor::query_db_stamp(&handle.persistence, &run_id)
+            .await
+            .expect("stamp1");
+        handle
+            .persistence
+            .upsert_bandit_state(
+                run_id.clone(),
+                "custom_probe",
+                serde_json::json!({ "flag": 1 }),
+            )
+            .await
+            .expect("probe 1");
+        let s2 = Governor::query_db_stamp(&handle.persistence, &run_id)
+            .await
+            .expect("stamp2");
+        assert_ne!(s1, s2);
+        handle
+            .persistence
+            .upsert_bandit_state(
+                run_id.clone(),
+                "custom_probe",
+                serde_json::json!({ "flag": 2 }),
+            )
+            .await
+            .expect("probe 2");
+        let s3 = Governor::query_db_stamp(&handle.persistence, &run_id)
+            .await
+            .expect("stamp3");
+        assert_ne!(
+            s2, s3,
+            "in-place equal-length bandit_states edit must alter stamp"
+        );
+
+        // 5. record_usage persists runs.total_cost_usd and triggers max_cost_usd hard stop.
+        let _usage = peer
+            .record_usage(super::super::RecordUsageRequest {
+                request_id: None,
+                usage_id: "u-cost-1".to_owned(),
+                source: "external".to_owned(),
+                candidate_id: Some(cid),
+                attempt_id: None,
+                model: Some("test-model".to_owned()),
+                input_tokens: Some(100),
+                output_tokens: Some(50),
+                total_tokens: Some(150),
+                actual_cost_usd: Some(0.60),
+                list_cost_usd: None,
+                cost_basis: None,
+                missing_reason: None,
+                execution_ms: Some(10),
+                credibility: None,
+            })
+            .await
+            .expect("record_usage");
+        let run_row = peer
+            .persistence
+            .get_run(run_id.clone())
+            .await
+            .expect("get_run")
+            .expect("run row exists");
+        assert!((run_row.total_cost_usd - 0.60).abs() < 1e-12);
+        assert_eq!(run_row.status, "halted");
+        assert!(peer.is_halted().await);
+
+        // 6. ASG prefix priors, drift detector non-overwrite of best_score, and gap_ratio_eta refresh.
+        {
+            let mut gov = reopened_after_actions;
+            gov.true_supernet
+                .automaton
+                .pos_counts
+                .entry("init".to_owned())
+                .or_default()
+                .insert("refine:win".to_owned(), 4.0);
+            gov.true_supernet
+                .automaton
+                .neg_counts
+                .entry("init".to_owned())
+                .or_default()
+                .insert("refine:stag".to_owned(), 1.0);
+            let priors = gov.compute_fsm_prefix_priors("init");
+            let refine_prior = priors.get("refine").copied().expect("prefix key 'refine'");
+            let expected = (5.0_f64 / 2.0_f64).ln().clamp(-2.0, 2.0);
+            assert!((refine_prior - expected).abs() < 1e-12);
+            assert!(!priors.contains_key("refine:win"));
+
+            // Drift detector must never overwrite progress.best_score.
+            gov.config.metrology.enable_drift_detector = true;
+            gov.progress.best_score = Some(10.0);
+            gov.anchor_ref_ms = Some(10.0);
+            gov.anchor_champion_id = Some(cid);
+            let mut saw_drift = false;
+            for _ in 0..10 {
+                if gov.check_baseline_drift_on_commit_for_champion(
+                    super::super::supernet_ops::DriftAnchorCheck {
+                        paired_baseline_samples: &[14.5, 14.6],
+                        candidate_samples: &[],
+                        prev_best_id: Some(cid),
+                        champion_promoted: false,
+                        current_best_id: Some(cid),
+                        is_time_metric: true,
+                    },
+                ) {
+                    saw_drift = true;
+                }
+            }
+            assert!(saw_drift, "expected drift recalibration");
+            assert_eq!(gov.progress.best_score, Some(10.0));
+            assert!(gov.anchor_ref_ms.unwrap() > 14.0);
+
+            // Promoting a faster champion updates task_profile.gap_ratio_eta and saturation reason.
+            gov.task_profile = Some(super::super::supernet::TaskProfile {
+                incumbent_steady_ms: Some(1665.5),
+                target_steady_ms: Some(50.0),
+                gap_ratio_eta: Some(33.31),
+                supernet_tier: SupernetTier::ConceptDiscovery,
+                notes: vec!["gap_ratio_eta=33.31x routed to concept_discovery".to_owned()],
+                ..Default::default()
+            });
+            gov.adaptive_arch.saturation.valid_evals_since_champion = 4;
+            gov.adaptive_arch.saturation.reason =
+                "gap_ratio_eta=33.31x > 1.35x: algorithm gap remains open".to_owned();
+            gov.update_true_supernet_on_commit(super::super::supernet_ops::SupernetCommitUpdate {
+                slot: 0,
+                parent_id: None,
+                child_id: cid,
+                op_used: None,
+                supernet_context: None,
+                paradigm_label: "test",
+                compile_tax_pct: 5.0,
+                bitwise_density: 0.2,
+                accepted: true,
+                champion_promoted: true,
+                improved_parent: true,
+                novel_niche: false,
+                valid_measurement: true,
+                rel_gain: 0.5,
+                cost_usd: 0.01,
+                runtime_ms: 46.76,
+                pregate_rejected: false,
+            });
+            let tp = gov.task_profile.as_ref().expect("task_profile present");
+            assert!((tp.gap_ratio_eta.unwrap() - (46.76 / 50.0)).abs() < 1e-6);
+            assert_eq!(tp.supernet_tier, SupernetTier::LockDefense);
+            assert!(
+                !gov.adaptive_arch.saturation.reason.contains("33.31"),
+                "stale eta must not linger in saturation.reason: {}",
+                gov.adaptive_arch.saturation.reason
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_budget_usage_enforces_max_cost_preserves_terminal_status_and_tracks_tpe_stamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-track-c-budget-tpe-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg = EvolutionConfig {
+            state_dir: dir.clone(),
+            workspace_dir: dir.clone(),
+            max_cost_usd: Some(5.0),
+            run_name: Some("budget-tpe".to_owned()),
+            ..EvolutionConfig::default()
+        };
+        let handle = super::super::EngineHandle::init_run(cfg)
+            .await
+            .expect("init_run");
+        let (run_id, persistence) = {
+            let gov = handle.inner.lock().await;
+            (gov.run_id().clone(), gov.persistence.clone())
+        };
+
+        // 1. Preserve "completed" and "paused" terminal/non-running statuses when below budget cap.
+        for preserved in ["completed", "paused"] {
+            let mut rec = persistence
+                .get_run(run_id.clone())
+                .await
+                .expect("get_run")
+                .expect("run exists");
+            rec.status = preserved.to_owned();
+            persistence.upsert_run(rec).await.expect("set status");
+            handle.sync_budget_usage(100, 1.0).await;
+            let after = persistence
+                .get_run(run_id.clone())
+                .await
+                .expect("get_run")
+                .expect("run exists");
+            assert_eq!(
+                after.status, preserved,
+                "sync_budget_usage must preserve {preserved} status"
+            );
+        }
+
+        // 2. query_db_stamp must reflect tpe_trials insert and state update.
+        let stamp_before = Governor::query_db_stamp(&persistence, &run_id)
+            .await
+            .expect("stamp before tpe");
+        assert!(stamp_before.2.contains("|tpe:0:-1:0"));
+        persistence
+            .upsert_tpe_trial(
+                run_id.clone(),
+                crate::model::TpeTrial {
+                    trial_id: 0,
+                    params: BTreeMap::new(),
+                    score: None,
+                    state: crate::model::EvalStatus::Pending,
+                },
+                None,
+            )
+            .await
+            .expect("insert tpe trial");
+        let stamp_inserted = Governor::query_db_stamp(&persistence, &run_id)
+            .await
+            .expect("stamp after tpe insert");
+        assert_ne!(stamp_before, stamp_inserted);
+        assert!(stamp_inserted.2.contains("|tpe:1:0:7"));
+
+        persistence
+            .upsert_tpe_trial(
+                run_id.clone(),
+                crate::model::TpeTrial {
+                    trial_id: 0,
+                    params: BTreeMap::new(),
+                    score: Some(1.0),
+                    state: crate::model::EvalStatus::TimedOut,
+                },
+                None,
+            )
+            .await
+            .expect("update tpe trial");
+        let stamp_updated = Governor::query_db_stamp(&persistence, &run_id)
+            .await
+            .expect("stamp after tpe update");
+        assert_ne!(stamp_inserted, stamp_updated);
+        assert!(stamp_updated.2.contains("|tpe:1:0:9"));
+
+        // 3. Exceeding max_cost_usd trips hard stop and transitions run status to "halted".
+        handle.sync_budget_usage(150, 5.0).await;
+        let halted_rec = persistence
+            .get_run(run_id.clone())
+            .await
+            .expect("get_run")
+            .expect("run exists");
+        assert_eq!(halted_rec.status, "halted");
+        let inner = handle.inner.lock().await;
+        assert!(inner.hard_stops.halted);
+        assert!(
+            inner
+                .hard_stops
+                .halt_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("max_cost_usd reached"))
+        );
+    }
+
+    #[tokio::test]
+    async fn drift_guard_skips_dimensionless_maximize_scores() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-track-c-drift-guard-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _guard = TempDirGuard(dir.clone());
+        let mut cfg = EvolutionConfig {
+            state_dir: dir.clone(),
+            workspace_dir: dir,
+            ..EvolutionConfig::default()
+        };
+        cfg.metrology.enable_drift_detector = true;
+        let mut gov = Governor::init_run(cfg).await.expect("init_run");
+        let cid = CandidateId::new();
+
+        let score_only = crate::model::MeasurementTensor {
+            scalar_scores: BTreeMap::from([("combined_score".to_owned(), 0.92)]),
+            paired_baseline_samples: vec![0.85, 0.86],
+            runtime_ms: None,
+            ..Default::default()
+        };
+        assert!(!super::super::supernet_ops::has_time_dimensioned_metric(
+            &score_only
+        ));
+        assert!(!gov.check_baseline_drift_on_commit_for_champion(
+            super::super::supernet_ops::DriftAnchorCheck {
+                paired_baseline_samples: &score_only.paired_baseline_samples,
+                candidate_samples: &[],
+                prev_best_id: Some(cid),
+                champion_promoted: false,
+                current_best_id: Some(cid),
+                is_time_metric: false,
+            }
+        ));
+        assert!(
+            gov.anchor_ref_ms.is_none(),
+            "dimensionless score evaluator must not populate anchor_ref_ms"
+        );
+
+        let timed = crate::model::MeasurementTensor {
+            scalar_scores: BTreeMap::from([("net_cpu_us".to_owned(), 1200.0)]),
+            ..Default::default()
+        };
+        assert!(super::super::supernet_ops::has_time_dimensioned_metric(
+            &timed
+        ));
+    }
 }

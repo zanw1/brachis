@@ -172,7 +172,7 @@ async fn init_standard_run(
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some(run_name.to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("puzzle15.py".to_owned()),
             feature_dimensions: vec!["complexity".to_owned()],
             num_islands: Some(2),
@@ -313,8 +313,10 @@ async fn e01_repeated_branch_prefix_and_missing_branch_file_never_fallback_to_ro
 async fn e02_and_e03_runtime_manifest_mismatch_quarantine_and_same_artifact_retest_isolation() {
     let (ws, _wg) = temp_dir("e02-ws");
     let (st, _sg) = temp_dir("e02-st");
-    let (ext_good, _gg) = temp_dir("e02-pdb-good");
-    let (ext_wrong, _bg) = temp_dir("e02-pdb-wrong");
+    let ext_good = ws.join("runtime_pdb_good");
+    let ext_wrong = ws.join("runtime_pdb_wrong");
+    fs::create_dir_all(&ext_good).unwrap();
+    fs::create_dir_all(&ext_wrong).unwrap();
 
     fs::write(ext_good.join("pdb.txt"), b"EXPECTED_CORNER_FRINGE_PDB_DATA").unwrap();
     fs::write(ext_wrong.join("pdb.txt"), b"WRONG_STALE_PDB_TABLE_BYTES").unwrap();
@@ -558,7 +560,8 @@ async fn e04_false_champion_invalidation_shadow_rebuild_and_idempotent_replay() 
         "trusted comparison baseline must immediately fall back to valid #5"
     );
 
-    let (exp_dir, _eg) = temp_dir("e04-exp");
+    let exp_dir = st.join("e04-exp");
+    fs::create_dir_all(&exp_dir).unwrap();
     assert!(
         backend
             .export_champion(ExportChampionParams {
@@ -1104,6 +1107,8 @@ async fn e07_and_e08_dual_client_lease_arbitration_stale_archive_and_unknown_asy
             candidate_id: Some(seed_cid),
             source_hash: Some("sha_async_src".to_owned()),
             expected_execution_hash: Some("sha_async_exec".to_owned()),
+            client_id: Some("client-beta".to_owned()),
+            lease_epoch: Some(3),
             ..Default::default()
         })
         .await
@@ -1117,6 +1122,8 @@ async fn e07_and_e08_dual_client_lease_arbitration_stale_archive_and_unknown_asy
             job_id: Some("remote_kvm_job_77".to_owned()),
             job_status: Some(ExternalJobStateArg::Running),
             settle: false,
+            client_id: Some("client-beta".to_owned()),
+            lease_epoch: Some(3),
             ..Default::default()
         })
         .await
@@ -1157,6 +1164,8 @@ async fn e07_and_e08_dual_client_lease_arbitration_stale_archive_and_unknown_asy
             job_id: Some("remote_kvm_job_77".to_owned()),
             job_status: Some(ExternalJobStateArg::Succeeded),
             settle: true,
+            client_id: Some("client-beta".to_owned()),
+            lease_epoch: Some(3),
             ..Default::default()
         })
         .await
@@ -1493,8 +1502,10 @@ guard_metrics = { max_mem_mb = 0.10 }
 async fn e12_and_e13_external_pairing_no_extra_abba_verified_pdb_export_and_usage_ledger() {
     let (ws, _wg) = temp_dir("e12-ws");
     let (st, _sg) = temp_dir("e12-st");
-    let (pdb_empty, _peg) = temp_dir("e12-pdb-missing");
-    let (pdb_ready, _prg) = temp_dir("e12-pdb-ready");
+    let pdb_empty = ws.join("e12-pdb-missing");
+    let pdb_ready = ws.join("e12-pdb-ready");
+    fs::create_dir_all(&pdb_empty).unwrap();
+    fs::create_dir_all(&pdb_ready).unwrap();
     fs::write(pdb_ready.join("pdb.txt"), b"VERIFIED_EXTERNAL_PDB_555").unwrap();
 
     fs::write(
@@ -1550,7 +1561,8 @@ min_paired_samples = 4
     );
 
     // 1. Export requiring `pdb.txt` when `pdb.txt` is missing -> MUST block release (`E12`)!
-    let (target_missing, _tmg) = temp_dir("e12-out-missing");
+    let target_missing = st.join("e12-out-missing");
+    fs::create_dir_all(&target_missing).unwrap();
     let missing_err = backend
         .export_champion(ExportChampionParams {
             run_id: init.run_id.clone(),
@@ -1567,7 +1579,8 @@ min_paired_samples = 4
     );
 
     // 2. Non-empty target dir with `require_isolated_target_dir = true` -> MUST block without overwriting!
-    let (occupied_dir, _odg) = temp_dir("e12-occupied");
+    let occupied_dir = st.join("e12-occupied");
+    fs::create_dir_all(&occupied_dir).unwrap();
     fs::write(occupied_dir.join("existing_release.py"), "KEEP_ME\n").unwrap();
     assert!(
         backend
@@ -1628,7 +1641,11 @@ min_paired_samples = 4
         .unwrap();
     assert!(u_unknown.newly_recorded);
     assert_eq!(u_unknown.resolved_cost_basis, "unknown");
-    assert_eq!(u_unknown.summary.unknown_cost_events, 1);
+    assert_eq!(
+        u_unknown.summary.by_source["codex_cli"].unknown_cost_events,
+        1
+    );
+    assert!(u_unknown.summary.unknown_cost_events >= 1);
     assert_eq!(u_unknown.summary.zero_cost_events, 0);
 
     let u_zero = backend
@@ -1645,7 +1662,10 @@ min_paired_samples = 4
         .unwrap();
     assert_eq!(u_zero.resolved_cost_basis, "zero");
     assert_eq!(u_zero.summary.zero_cost_events, 1);
-    assert_eq!(u_zero.summary.unknown_cost_events, 1);
+    assert_eq!(
+        u_zero.summary.unknown_cost_events,
+        u_unknown.summary.unknown_cost_events
+    );
 
     let u_failed = backend
         .record_usage(RecordUsageParams {

@@ -4,7 +4,10 @@
 
 mod acceptance;
 pub mod adaptive_arch;
+pub mod attribution;
 mod branches;
+pub mod bytecode_audit;
+pub mod cleanroom;
 mod commit;
 mod eval_plan;
 pub mod external_eval;
@@ -17,6 +20,8 @@ mod presets;
 mod recovery;
 pub mod recovery_machine;
 mod schedule;
+pub mod supernet;
+mod supernet_ops;
 mod synthesis;
 mod types;
 
@@ -54,6 +59,17 @@ pub use self::adaptive_arch::{
     ArchTransition, IslandRole, PesSummaryDto, ProblemRegime, RegimeSignals, SaturationAdvice,
     SaturationStatus,
 };
+pub use self::attribution::{
+    AttributionOutcome, AttributionVerdict, ChangeManifest, PredictedDirection, VoiStoppingInput,
+    compute_roi_ms_per_usd, evaluate_voi_stop, extract_manifest_metric, verify_change_manifest,
+};
+pub use self::bytecode_audit::{
+    BytecodeAuditReport, BytecodePolicy, BytecodeVerdict, FunctionBytecodeStats,
+    audit_python_sources, evaluate_bytecode_policy,
+};
+pub use self::cleanroom::{
+    CleanroomFunctionQuota, CleanroomSpecArtifact, CleanroomSpecInput, compile_cleanroom_spec,
+};
 pub use self::commit::SettlementBuilder;
 pub use self::eval_plan::build_default_evaluator;
 pub use self::external_eval::{
@@ -73,6 +89,13 @@ pub use self::recovery_machine::{
     RecoveryJudgmentGroup, RecoveryNextStepGroup, RecoveryResourceGroup, RecoveryStateQuery,
     RecoveryStateSnapshot, RecoveryUnprocessedGroup, SetLifecycleReceipt, SetLifecycleRequest,
 };
+pub use self::supernet::{
+    ALGORITHMIC_GAP_THRESHOLD, CompositeSketch, FirstOrderObservation, LOCK_DEFENSE_THRESHOLD,
+    MIN_FIRST_ORDER_OBSERVATIONS, PlanSearchTree, ProgressiveDisclosureContext, SemanticDelta,
+    SupernetTier, TaskProfile, TaskProfileInput, TicketPhase, build_progressive_disclosure,
+    build_task_profile, compute_gap_ratio_eta, route_supernet_tier,
+};
+pub use self::supernet_ops::{PrecheckOutput, ProfileTaskOutput, ProfileTaskRequest};
 pub use self::synthesis::{
     ExportChampionOutput, ExportChampionRequest, ExportKind, ExportedFileEntry,
     ExtractPrimitivesBundle, collect_instance_costs, extract_instance_features,
@@ -81,6 +104,17 @@ pub use self::types::{
     BranchCheckoutRequest, BranchCheckoutResult, CommitResult, FailedAttemptSummary,
     HARD_STOP_FILENAME, HardStopState, IssuedTicket, MAX_HANDOFF_BRIEF_BYTES, TaskTicket,
 };
+
+/// Runtime configuration overrides applied when resuming a run.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeConfigOverrides {
+    pub max_iterations: Option<u64>,
+    pub target_score: Option<f64>,
+    pub early_stopping_patience: Option<u64>,
+    pub max_code_length: Option<usize>,
+    pub guard_metrics: Option<BTreeMap<String, f64>>,
+    pub enforce_change_manifest: Option<bool>,
+}
 
 /// Deterministic 8-step evolutionary governor unifying `core-algo` and `core-infra`.
 pub struct Governor {
@@ -105,6 +139,17 @@ pub struct Governor {
     counterexamples: CounterexampleArchive,
     primitive_bank: VerifiedPrimitiveBank,
     adaptive_arch: AdaptiveArchController,
+    dns_archive: crate::archive::DominatedNoveltyArchive,
+    plan_search: supernet::PlanSearchTree,
+    task_profile: Option<supernet::TaskProfile>,
+    last_final_sim: Option<crate::eval::final_sim::FinalSimulationReport>,
+    true_supernet: crate::supernet::TrueSupernetState,
+    online_fdr: crate::eval::ELondController,
+    drift_sr: crate::eval::ShiryaevRobertsDetector,
+    drift_cusum: crate::eval::CusumEDetector,
+    anchor_ref_ms: Option<f64>,
+    anchor_champion_id: Option<CandidateId>,
+    ada_paradigm_pool: crate::selection::AdaParadigmPool,
     evaluator_digest: Option<EvaluatorContractDigest>,
     uses_default_evaluator: bool,
     trace_history: Vec<Program>,
@@ -125,6 +170,7 @@ pub struct Governor {
     null_ablation_max_delta: Option<f64>,
     created_at: DateTime<Utc>,
     git_accepted_oid: Option<GitOid>,
+    loaded_db_stamp: (u64, u64, String),
     win: WindowAccum,
 }
 
@@ -164,6 +210,70 @@ impl Governor {
     #[must_use]
     pub fn scheduler(&self) -> &dyn ArmScheduler<IslandId> {
         self.scheduler.as_ref()
+    }
+
+    /// Returns the zero-grid Dominated Novelty Search (`DNS`) archive.
+    #[must_use]
+    pub fn dns_archive(&self) -> &crate::archive::DominatedNoveltyArchive {
+        &self.dns_archive
+    }
+
+    /// Returns the `PlanSearch` two-level observation tree.
+    #[must_use]
+    pub fn plan_search(&self) -> &supernet::PlanSearchTree {
+        &self.plan_search
+    }
+
+    /// Mutably borrows the `PlanSearch` two-level observation tree.
+    pub fn plan_search_mut(&mut self) -> &mut supernet::PlanSearchTree {
+        &mut self.plan_search
+    }
+
+    /// Returns the active [`TaskProfile`], if profiled.
+    #[must_use]
+    pub fn task_profile(&self) -> Option<&supernet::TaskProfile> {
+        self.task_profile.as_ref()
+    }
+
+    /// Stores a fresh [`TaskProfile`] and updates adaptive controller context.
+    pub fn set_task_profile(&mut self, profile: supernet::TaskProfile) {
+        self.task_profile = Some(profile);
+    }
+
+    /// Returns the latest Final-regime simulation report, if computed.
+    #[must_use]
+    pub fn last_final_sim(&self) -> Option<&crate::eval::final_sim::FinalSimulationReport> {
+        self.last_final_sim.as_ref()
+    }
+
+    /// Returns the unified true supernet state (EBR, ASG automaton, MaAS DAG policy, strategy space).
+    #[must_use]
+    pub fn true_supernet(&self) -> &crate::supernet::TrueSupernetState {
+        &self.true_supernet
+    }
+
+    /// Returns the online FDR (`e-LOND`) controller state.
+    #[must_use]
+    pub fn online_fdr(&self) -> &crate::eval::ELondController {
+        &self.online_fdr
+    }
+
+    /// Returns the Shiryaev-Roberts baseline drift e-detector.
+    #[must_use]
+    pub fn drift_sr(&self) -> &crate::eval::ShiryaevRobertsDetector {
+        &self.drift_sr
+    }
+
+    /// Returns the CUSUM baseline drift e-detector.
+    #[must_use]
+    pub fn drift_cusum(&self) -> &crate::eval::CusumEDetector {
+        &self.drift_cusum
+    }
+
+    /// Returns the persisted AdaEvolve paradigm pool.
+    #[must_use]
+    pub fn ada_paradigm_pool(&self) -> &crate::selection::AdaParadigmPool {
+        &self.ada_paradigm_pool
     }
 
     /// Returns the AdaEvolve adaptive controller.
@@ -322,6 +432,100 @@ impl Governor {
             self.hard_stops.save(&self.run_dir())?;
         }
         Ok(true)
+    }
+
+    /// Validates and applies runtime resume overrides, returning `true` if any setting changed.
+    pub fn apply_resume_overrides(&mut self, overrides: &ResumeConfigOverrides) -> Result<bool> {
+        if let Some(target) = overrides.target_score
+            && !target.is_finite()
+        {
+            return Err(EvolveError::Validation(
+                "target_score must be finite".to_owned(),
+            ));
+        }
+        if let Some(ref metrics) = overrides.guard_metrics {
+            for (metric, &tol) in metrics {
+                if !tol.is_finite() || tol < 0.0 {
+                    return Err(EvolveError::Validation(format!(
+                        "evaluator.guard_metrics[{metric}] must be finite and non-negative"
+                    )));
+                }
+            }
+        }
+        let mut changed = false;
+        if let Some(max_iter) = overrides.max_iterations
+            && max_iter > self.config.max_iterations
+        {
+            changed |= self.extend_max_iterations(max_iter)?;
+        }
+        if let Some(target) = overrides.target_score
+            && self.config.target_score != Some(target)
+        {
+            self.config.target_score = Some(target);
+            changed = true;
+        }
+        if let Some(patience) = overrides.early_stopping_patience
+            && self.config.early_stopping_patience != Some(patience)
+        {
+            self.config.early_stopping_patience = Some(patience);
+            changed = true;
+        }
+        if let Some(limit) = overrides.max_code_length
+            && self.config.prompt.max_code_length != limit
+        {
+            self.config.prompt.max_code_length = limit;
+            changed = true;
+        }
+        if let Some(ref metrics) = overrides.guard_metrics
+            && self.config.evaluator.guard_metrics != *metrics
+        {
+            self.config.evaluator.guard_metrics = metrics.clone();
+            changed = true;
+        }
+        if let Some(enforce) = overrides.enforce_change_manifest
+            && self.config.metrology.enforce_change_manifest != enforce
+        {
+            self.config.metrology.enforce_change_manifest = enforce;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Resolves `runs.status` preserving paused, completed, cancelled, or halted states unless
+    /// `self.hard_stops.halted` is active (which always yields `"halted"`).
+    pub(super) async fn effective_run_status(&self) -> &'static str {
+        if self.hard_stops.halted {
+            return "halted";
+        }
+        let rid = self.run_id.clone();
+        let (existing_status, lifecycle) = self
+            .persistence
+            .query_store(move |store, _| {
+                let st = store.get_run(&rid)?.map(|r| r.status);
+                let lc = crate::storage::sqlite_ledger::get_run_control(store.connection(), &rid)?
+                    .map(|c| c.lifecycle_state);
+                Ok((st, lc))
+            })
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "failed reading run status for preservation");
+                (None, None)
+            });
+        match existing_status.as_deref() {
+            Some("completed") => "completed",
+            Some("paused") => "paused",
+            Some("cancelled") => "cancelled",
+            Some("halted") => "halted",
+            _ => match lifecycle {
+                Some(crate::storage::sqlite_ledger::RunLifecycleState::Completed) => "completed",
+                Some(
+                    crate::storage::sqlite_ledger::RunLifecycleState::Paused
+                    | crate::storage::sqlite_ledger::RunLifecycleState::Draining,
+                ) => "paused",
+                Some(crate::storage::sqlite_ledger::RunLifecycleState::Cancelled) => "cancelled",
+                _ => "running",
+            },
+        }
     }
 
     /// Updates MCTS-AHD `ThoughtAlign` rationale on the node owning `candidate_id`.

@@ -36,6 +36,15 @@ pub struct PortfolioMember {
     pub per_instance_cost_ms: BTreeMap<String, f64>,
 }
 
+/// Normalizes instance keys by stripping optional `dev:`, `syn:`, or `synth:` prefixes.
+#[must_use]
+pub fn canonical_instance_key(raw: &str) -> &str {
+    raw.strip_prefix("dev:")
+        .or_else(|| raw.strip_prefix("synth:"))
+        .or_else(|| raw.strip_prefix("syn:"))
+        .unwrap_or(raw)
+}
+
 impl PortfolioMember {
     /// Constructs a [`PortfolioMember`], deriving a deterministic identifier slug from `candidate_id`.
     #[must_use]
@@ -54,10 +63,21 @@ impl PortfolioMember {
         }
     }
 
-    /// Returns a validated finite, strictly positive runtime cost for `instance_id`, if present.
+    /// Returns a validated finite, strictly positive runtime cost for `instance_id`, if present
+    /// (falling back to prefix-stripped matching for `dev:`/`syn:`/`synth:` alignment).
     #[must_use]
     pub fn cost_on(&self, instance_id: &str) -> Option<f64> {
-        let raw = *self.per_instance_cost_ms.get(instance_id)?;
+        let raw = self
+            .per_instance_cost_ms
+            .get(instance_id)
+            .copied()
+            .or_else(|| {
+                let target = canonical_instance_key(instance_id);
+                self.per_instance_cost_ms
+                    .iter()
+                    .find(|(k, _)| canonical_instance_key(k) == target)
+                    .map(|(_, &v)| v)
+            })?;
         (raw.is_finite() && raw > 0.0).then_some(raw)
     }
 }
@@ -434,7 +454,7 @@ impl HydraPortfolio {
     /// When admitting into a full portfolio (`|P| == max_size`), the existing member with the
     /// smallest marginal submodular loss (tie-broken by smallest Shapley value, then `candidate_id`)
     /// is evicted only if total `F(P)` strictly improves.
-    pub fn try_admit(&mut self, candidate: PortfolioMember) -> AdmissionOutcome {
+    pub fn try_admit(&mut self, mut candidate: PortfolioMember) -> AdmissionOutcome {
         let utility_before = self.submodular_utility();
         if self
             .members
@@ -476,13 +496,16 @@ impl HydraPortfolio {
         let (abs_gain, rel_gain, won_instances) = self.marginal_vbs_gain(&candidate);
         if self.members.is_empty() {
             if self.baseline_costs_ms.is_empty() {
+                // Anchor initial single-member baseline at 1.25x its cost so initial Shapley reflects
+                // positive baseline credit instead of collapsing to ln(1.0) = 0.0.
                 self.baseline_costs_ms = candidate
                     .per_instance_cost_ms
                     .iter()
                     .filter(|(_, c)| c.is_finite() && **c > 0.0)
-                    .map(|(k, &v)| (k.clone(), v))
+                    .map(|(k, &v)| (k.clone(), v * 1.25))
                     .collect();
             }
+            self.ensure_unique_member_slug(&mut candidate);
             self.members.push(candidate);
             let utility_after = self.submodular_utility();
             return AdmissionOutcome {
@@ -514,6 +537,7 @@ impl HydraPortfolio {
         }
 
         if self.members.len() < self.max_size {
+            self.ensure_unique_member_slug(&mut candidate);
             self.members.push(candidate);
             let utility_after = self.submodular_utility();
             return AdmissionOutcome {
@@ -568,6 +592,7 @@ impl HydraPortfolio {
             && utility_after > utility_before + EPS
         {
             let evicted = self.members.remove(evict_idx);
+            self.ensure_unique_member_slug(&mut candidate);
             self.members.push(candidate);
             return AdmissionOutcome {
                 admitted: true,
@@ -601,7 +626,7 @@ impl HydraPortfolio {
     /// Unconditionally inserts or refreshes a promoted global champion in the portfolio,
     /// expanding `baseline_costs_ms` for any newly observed positive instances so a global
     /// champion is never rejected for small marginal VBS deltas.
-    pub fn upsert_champion(&mut self, champion: PortfolioMember) -> AdmissionOutcome {
+    pub fn upsert_champion(&mut self, mut champion: PortfolioMember) -> AdmissionOutcome {
         let utility_before = self.submodular_utility();
         let valid_costs: BTreeMap<String, f64> = champion
             .per_instance_cost_ms
@@ -648,6 +673,7 @@ impl HydraPortfolio {
         }
 
         if self.members.len() < self.max_size {
+            self.ensure_unique_member_slug(&mut champion);
             self.members.push(champion);
             let utility_after = self.submodular_utility();
             return AdmissionOutcome {
@@ -697,6 +723,7 @@ impl HydraPortfolio {
         }
         let evict_idx = best_evict.map_or(0, |(idx, _, _)| idx);
         let evicted = self.members.remove(evict_idx);
+        self.ensure_unique_member_slug(&mut champion);
         self.members.push(champion);
         let utility_after = self.submodular_utility();
         AdmissionOutcome {
@@ -716,7 +743,7 @@ impl HydraPortfolio {
 
     /// Admits an explicit caller-supplied member, expanding `baseline_costs_ms` across any
     /// newly observed instance keys so ad-hoc custom portfolios never drop members on key mismatch.
-    pub fn admit_explicit(&mut self, candidate: PortfolioMember) -> AdmissionOutcome {
+    pub fn admit_explicit(&mut self, mut candidate: PortfolioMember) -> AdmissionOutcome {
         let utility_before = self.submodular_utility();
         let valid_costs: BTreeMap<String, f64> = candidate
             .per_instance_cost_ms
@@ -761,6 +788,7 @@ impl HydraPortfolio {
         }
         let (abs_gain, rel_gain, won_instances) = self.marginal_vbs_gain(&candidate);
         if self.members.len() < self.max_size {
+            self.ensure_unique_member_slug(&mut candidate);
             self.members.push(candidate);
             let utility_after = self.submodular_utility();
             return AdmissionOutcome {
@@ -775,6 +803,15 @@ impl HydraPortfolio {
             };
         }
         self.try_admit(candidate)
+    }
+
+    fn ensure_unique_member_slug(&self, member: &mut PortfolioMember) {
+        let mut slugs: Vec<String> = self.members.iter().map(|m| m.slug.clone()).collect();
+        slugs.push(member.slug.clone());
+        deduplicate_slug_strings(&mut slugs);
+        if let Some(unique) = slugs.pop() {
+            member.slug = unique;
+        }
     }
 }
 
@@ -849,6 +886,31 @@ fn exact_shapley_for_slice(
         result.insert(member.candidate_id.clone(), phi);
     }
     result
+}
+
+/// Deduplicates colliding sanitized slugs deterministically (`cand_a`, `cand_a_1`, `cand_a_2`, ...).
+pub(crate) fn deduplicate_slug_strings(slugs: &mut [String]) {
+    let mut used = std::collections::BTreeSet::new();
+    for slug in slugs.iter_mut() {
+        let base = if slug.is_empty() {
+            "default".to_owned()
+        } else {
+            slug.clone()
+        };
+        if used.insert(base.clone()) {
+            *slug = base;
+            continue;
+        }
+        let mut suffix = 1usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if used.insert(candidate.clone()) {
+                *slug = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
 }
 
 /// Sanitizes an arbitrary identifier into a lowercase ASCII identifier slug.

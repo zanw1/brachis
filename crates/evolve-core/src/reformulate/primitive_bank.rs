@@ -254,7 +254,14 @@ impl VerifiedPrimitiveBank {
             let first = group[0];
             let body_size = first.tree.size();
             let arity = first.param_types.len();
-            let utility = mdl_compression_utility(body_size, arity, cands.len());
+            let raw_utility = mdl_compression_utility(body_size, arity, cands.len());
+            // Penalize tiny Python `def` wrappers inside hot loops to favor zero-frame inline kernels.
+            let call_frame_penalty = if lang == SourceLang::Python && body_size < 10 {
+                4
+            } else {
+                0
+            };
+            let utility = raw_utility - call_frame_penalty;
             if utility < self.config.min_utility {
                 continue;
             }

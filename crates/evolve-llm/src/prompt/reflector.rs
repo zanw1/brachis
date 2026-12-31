@@ -12,6 +12,7 @@ use crate::prompt::templates::{
 use crate::traits::{LlmProvider, LlmRequest, Mutator};
 use async_trait::async_trait;
 use chrono::Utc;
+use evolve_core::governor::{FirstOrderObservation, TaskTicket};
 use evolve_core::selection::evox::{RhaiPolicySandbox, StrategyPolicyIr, validate_policy_ir};
 use evolve_core::{
     AdaptiveSignal, CandidateId, EvalReport, EvolveError, GlobalProgress, InsightSnapshot,
@@ -68,17 +69,83 @@ impl LlmMetaReflector {
     }
 
     async fn ask(&self, sys: Option<&str>, user: String) -> Result<String> {
+        self.ask_for_tier(sys, user, None).await
+    }
+
+    async fn ask_for_tier(
+        &self,
+        sys: Option<&str>,
+        user: String,
+        tier: Option<&str>,
+    ) -> Result<String> {
         Ok(self
             .provider
-            .generate(&LlmRequest::single_turn(
-                &self.model,
-                sys.map(str::to_owned),
-                user,
-            ))
+            .generate_for_tier(
+                &LlmRequest::single_turn(&self.model, sys.map(str::to_owned), user),
+                tier,
+            )
             .await?
             .text
             .trim()
             .to_owned())
+    }
+
+    /// Prompts the LLM (deep compute tier when available) for at least 3 distinct first-order
+    /// mathematical, algorithmic, or VM observations to seed `PlanSearch` ideation.
+    pub async fn propose_observations(
+        &self,
+        ticket: &TaskTicket,
+        language: &str,
+    ) -> Result<Vec<FirstOrderObservation>> {
+        let bottlenecks = if ticket.bottleneck_attribution.is_empty() {
+            "(none)".to_owned()
+        } else {
+            ticket
+                .bottleneck_attribution
+                .iter()
+                .take(4)
+                .map(|b| format!("{}: {:.1}% ({:.1}ms)", b.name, b.pct, b.ms))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let dead_ends = if ticket.dead_ends.is_empty() {
+            "(none)".to_owned()
+        } else {
+            ticket
+                .dead_ends
+                .iter()
+                .take(4)
+                .map(|d| d.paradigm.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let asg_hint = ticket
+            .supernet_ext
+            .as_ref()
+            .map(|e| e.asg_minimal.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("(none)");
+        let morphism = ticket
+            .recommended_morphism
+            .as_ref()
+            .map(|m| format!("{}: {}", m.blueprint.direction_id, m.blueprint.title))
+            .unwrap_or_else(|| "(none)".to_owned());
+        let parent_snippet = ticket
+            .parent
+            .as_ref()
+            .map(|p| SecurityFilter::cap_bytes(&SecurityFilter::redact(&p.code), 1_600))
+            .unwrap_or_default();
+        let prompt = format!(
+            "Language: {language}\nBottlenecks: {bottlenecks}\nAvoid dead ends: {dead_ends}\nRecommended morphism: {morphism}\nTrace summary: {asg_hint}\nCurrent code:\n```{language}\n{parent_snippet}\n```\n\nReturn ONLY a JSON array of 3 to 5 distinct first-order observations (each statement >= 12 chars):\n[{{\"id\":\"obs_1\",\"statement\":\"...\",\"algebraic_basis\":\"...\"}}]"
+        );
+        let raw = self
+            .ask_for_tier(
+                Some("Formulate concise, orthogonal first-order mathematical, data-structure, or VM execution observations in strict JSON."),
+                prompt,
+                Some("deep"),
+            )
+            .await?;
+        Ok(parse_observations_json(&raw))
     }
 
     /// Runs a concise 3-sentence post-code MCTS-AHD `ThoughtAlign` pass against the evaluated report.
@@ -103,7 +170,13 @@ impl LlmMetaReflector {
                 ("artifacts", &artifacts),
             ],
         );
-        let text = self.ask(Some("Respond in at most 3 concise sentences aligning the algorithm thought with the code and evaluation result."), prompt).await?;
+        let text = self
+            .ask_for_tier(
+                Some("Respond in at most 3 concise sentences aligning the algorithm thought with the code and evaluation result."),
+                prompt,
+                Some("deep"),
+            )
+            .await?;
         Ok(SecurityFilter::cap_bytes(&text, 1_200))
     }
 
@@ -127,7 +200,7 @@ impl LlmMetaReflector {
             .map_or_else(|| "N/A".to_owned(), |s| format!("{s:.6}"));
         let stag = progress.stagnation_steps.to_string();
         let raw = self
-            .ask(
+            .ask_for_tier(
                 Some(ADAEVOLVE_L3_PARADIGM_SYSTEM),
                 render_template(
                     ADAEVOLVE_L3_PARADIGM_USER,
@@ -137,6 +210,7 @@ impl LlmMetaReflector {
                         ("individual_summaries", &summaries),
                     ],
                 ),
+                Some("deep"),
             )
             .await?;
         extract_json_value(&raw).ok_or_else(|| {
@@ -438,11 +512,14 @@ impl StrategyEvolver for LlmStrategyEvolver {
         );
         let resp = self
             .provider
-            .generate(&LlmRequest::single_turn(
-                &self.model,
-                Some(EVOX_STRATEGY_MUTATION_SYSTEM.to_owned()),
-                prompt,
-            ))
+            .generate_for_tier(
+                &LlmRequest::single_turn(
+                    &self.model,
+                    Some(EVOX_STRATEGY_MUTATION_SYSTEM.to_owned()),
+                    prompt,
+                ),
+                Some("deep"),
+            )
             .await?;
         let val = extract_json_value(&resp.text).ok_or_else(|| {
             EvolveError::Llm("EvoX strategy evolver returned no valid JSON policy".into())
@@ -570,7 +647,11 @@ impl Mutator for LlmVariationOperator {
         req.temperature = self.temperature;
         req.max_tokens = self.max_tokens;
         req.enable_prompt_cache = true;
-        let resp = self.provider.generate(&req).await?;
+        let compute_tier = plan
+            .prompt_context
+            .get("recommended_compute_tier")
+            .and_then(serde_json::Value::as_str);
+        let resp = self.provider.generate_for_tier(&req, compute_tier).await?;
         let lang = parent.map_or("python", |p| p.language.as_str());
         let base_code = parent.map_or("", |p| p.code.as_str());
         let ExtractedProposalFiles {
@@ -603,10 +684,38 @@ impl Mutator for LlmVariationOperator {
             .map(str::to_owned);
 
         let toks = resp.usage.effective_total_tokens();
-        let metadata = BTreeMap::from([(
+        let is_ideation = plan
+            .prompt_context
+            .get("ticket_phase")
+            .and_then(serde_json::Value::as_str)
+            == Some("ideation");
+        let mut metadata = BTreeMap::from([(
             "template_variant".to_owned(),
             serde_json::json!(rendered.template_variant),
         )]);
+        if let Some(phase_val) = plan.prompt_context.get("ticket_phase") {
+            metadata.insert("ticket_phase".to_owned(), phase_val.clone());
+        }
+        if let Some(sketch_id) = plan
+            .prompt_context
+            .get("bound_sketch")
+            .and_then(|s| s.get("sketch_id"))
+        {
+            metadata.insert("sketch_id".to_owned(), sketch_id.clone());
+        }
+        if let Some(basis) = resp.raw_metadata.get("cost_basis") {
+            metadata.insert("cost_basis".to_owned(), basis.clone());
+        }
+        if let Some(manifest) = extract_change_manifest(&resp.text)
+            && let Ok(val) = serde_json::to_value(&manifest)
+        {
+            metadata.insert("change_manifest".to_owned(), val);
+        }
+        if let Some(delta) = extract_semantic_delta(&resp.text)
+            && let Ok(val) = serde_json::to_value(&delta)
+        {
+            metadata.insert("semantic_delta".to_owned(), val);
+        }
         let mut prop = Proposal {
             id: CandidateId::new(),
             parent_id: plan.parent_id,
@@ -618,7 +727,7 @@ impl Mutator for LlmVariationOperator {
             rationale: extract_changes_description(&resp.text),
             thought: resp.thought,
             model: Some(resp.model),
-            cost_usd: Some(resp.cost_usd),
+            cost_usd: resp.cost_usd,
             latency_ms: Some(resp.latency_ms),
             tpe_trial: plan.tpe_trial.clone(),
             candidate_files,
@@ -631,7 +740,8 @@ impl Mutator for LlmVariationOperator {
             tpe_trial_id: plan.tpe_trial.as_ref().map(|t| t.trial_id),
             tokens_used: Some(toks),
             require_structural_change: search_mode
-                == Some(evolve_core::SearchMode::ArchitecturalPivot),
+                == Some(evolve_core::SearchMode::ArchitecturalPivot)
+                || is_ideation,
             metadata,
         };
         forward_mcts_context(plan, &mut prop);
@@ -847,6 +957,128 @@ fn extract_json_value(text: &str) -> Option<serde_json::Value> {
             let (s, e) = (text.find('{')?, text.rfind('}')?);
             (e > s).then(|| serde_json::from_str(&text[s..=e]).ok())?
         })
+        .or_else(|| {
+            let (s, e) = (text.find('[')?, text.rfind(']')?);
+            (e > s).then(|| serde_json::from_str(&text[s..=e]).ok())?
+        })
+}
+
+/// Parses `FirstOrderObservation` entries from JSON array or `{"observations": [...]}` payloads.
+pub(crate) fn parse_observations_json(raw: &str) -> Vec<FirstOrderObservation> {
+    let Some(val) = extract_json_value(raw) else {
+        return Vec::new();
+    };
+    let arr = match val {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(mut map) => map
+            .remove("observations")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Ok(obs) = serde_json::from_value::<FirstOrderObservation>(item.clone()) {
+            if obs.statement.trim().len() >= 12 {
+                out.push(obs);
+            }
+            continue;
+        }
+        if let Some(stmt) = item
+            .as_str()
+            .or_else(|| item.get("statement").and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|s| s.len() >= 12)
+        {
+            let id = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| format!("obs_{}", out.len() + 1), str::to_owned);
+            let basis = item
+                .get("algebraic_basis")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("structural reformulation")
+                .trim()
+                .to_owned();
+            out.push(FirstOrderObservation {
+                id,
+                statement: stmt.to_owned(),
+                algebraic_basis: basis,
+            });
+        }
+    }
+    out
+}
+
+/// Extracts and validates an optional AHE `ChangeManifest` from a `CHANGE_MANIFEST:` JSON object
+/// or a fenced ```` ```change_manifest ```` block in an LLM response.
+#[must_use]
+pub fn extract_change_manifest(text: &str) -> Option<evolve_core::ChangeManifest> {
+    let raw_json = if let Some(idx) = text.find("```change_manifest") {
+        let rest = &text[idx + "```change_manifest".len()..];
+        let body = rest.split("```").next()?;
+        slice_json_object(body)
+    } else if let Some(idx) = text.find("CHANGE_MANIFEST:") {
+        slice_json_object(&text[idx + "CHANGE_MANIFEST:".len()..])
+    } else {
+        None
+    }?;
+    let manifest: evolve_core::ChangeManifest = serde_json::from_str(raw_json).ok()?;
+    manifest.validate().ok()?;
+    Some(manifest)
+}
+
+/// Extracts and validates a structured `SemanticDelta` from a `SEMANTIC_DELTA:` JSON line
+/// or a fenced ```` ```semantic_delta ```` block in an LLM response.
+pub(crate) fn extract_semantic_delta(text: &str) -> Option<evolve_core::SemanticDelta> {
+    let raw_json = if let Some(idx) = text.find("```semantic_delta") {
+        let rest = &text[idx + "```semantic_delta".len()..];
+        let body = rest.split("```").next()?;
+        slice_json_object(body)
+    } else if let Some(idx) = text.find("SEMANTIC_DELTA:") {
+        slice_json_object(&text[idx + "SEMANTIC_DELTA:".len()..])
+    } else {
+        None
+    }?;
+    let delta: evolve_core::SemanticDelta = serde_json::from_str(raw_json).ok()?;
+    if !delta.is_valid_structural() || delta.algebraic_invariant.trim().is_empty() {
+        return None;
+    }
+    Some(delta)
+}
+
+fn slice_json_object(input: &str) -> Option<&str> {
+    let start = input.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in input[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let end = start + offset + ch.len_utf8();
+                    return Some(&input[start..end]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn extract_changes_description(text: &str) -> Option<String> {
@@ -897,5 +1129,25 @@ fn parse_numbered_list(text: &str, max_items: usize) -> Vec<String> {
         vec![text.trim().to_owned()]
     } else {
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_semantic_delta_validates_structural_fields() {
+        let valid = r#"SEMANTIC_DELTA: {"from_mechanism":"naive_loop","to_mechanism":"fenwick_tree","algebraic_invariant":"prefix sums match elementwise sum"}"#;
+        let parsed = extract_semantic_delta(valid).expect("valid delta");
+        assert_eq!(parsed.from_mechanism, "naive_loop");
+        assert_eq!(parsed.to_mechanism, "fenwick_tree");
+
+        let same = r#"SEMANTIC_DELTA: {"from_mechanism":"naive","to_mechanism":"NAIVE","algebraic_invariant":"unchanged"}"#;
+        assert!(extract_semantic_delta(same).is_none());
+
+        let missing_inv =
+            r#"SEMANTIC_DELTA: {"from_mechanism":"a","to_mechanism":"b","algebraic_invariant":""}"#;
+        assert!(extract_semantic_delta(missing_inv).is_none());
     }
 }

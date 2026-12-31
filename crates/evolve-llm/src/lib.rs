@@ -7,6 +7,7 @@ pub mod judge;
 pub mod prompt;
 pub mod providers;
 pub mod runner;
+mod supernet_driver;
 pub mod traits;
 
 pub use judge::{OE_EVALUATION_USER_TEMPLATE, OE_EVALUATOR_SYSTEM_MESSAGE, ProviderLlmJudge};
@@ -14,7 +15,8 @@ pub use judge::{OE_EVALUATION_USER_TEMPLATE, OE_EVALUATOR_SYSTEM_MESSAGE, Provid
 pub use prompt::{
     LlmMetaReflector, LlmStrategyEvolver, LlmVariationOperator, MULTIFILE_EDIT_INSTRUCTIONS,
     MetaReflectionMode, PromptContextInput, PromptSampler, RenderedPrompt, SecurityFilter,
-    TemplateLibrary, apply_search_replace_blocks, extract_fenced_code, parse_search_replace_blocks,
+    TemplateLibrary, apply_search_replace_blocks, extract_change_manifest, extract_fenced_code,
+    parse_search_replace_blocks,
 };
 pub use providers::{
     AnthropicConfig, AnthropicProvider, BudgetGuard, BudgetLimits, BudgetReservation,
@@ -28,6 +30,8 @@ pub use runner::{
     cosine_similarity,
 };
 pub use traits::{
+    DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, DEFAULT_GEMINI_API_BASE, DEFAULT_GEMINI_API_KEY_ENV,
     EmbeddingProvider, EnsembleProvider, LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmRole,
-    LlmUsage, Mutator, ProviderKind, ProviderSpec, backoff_delay, is_retryable_status,
+    LlmUsage, Mutator, ProviderKind, ProviderSpec, backoff_delay, default_gemini_model_pool,
+    is_retryable_status,
 };

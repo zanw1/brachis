@@ -300,9 +300,14 @@ impl ParadigmStatus {
     }
 }
 
+fn default_paradigm_attempt_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
 /// Forensic record of an algorithmic paradigm hypothesis and its empirical outcome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParadigmAttempt {
+    #[serde(default = "default_paradigm_attempt_id")]
     pub id: String,
     pub run_id: String,
     pub paradigm: String,
@@ -322,6 +327,7 @@ pub struct ParadigmAttempt {
     pub failure_reason: Option<String>,
     #[serde(default)]
     pub evidence_summary: Option<String>,
+    #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -918,6 +924,27 @@ pub struct StrategyPolicy {
     #[serde(default)]
     pub parameters: BTreeMap<String, f64>,
     pub score: Option<f64>,
+}
+
+impl StrategyPolicy {
+    /// Returns the effective `prune_ratio` from `parameters`, clamped to `[0.0, 0.9]`.
+    #[must_use]
+    pub fn effective_prune_ratio(&self) -> f64 {
+        self.parameters
+            .get("prune_ratio")
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.9)
+    }
+
+    /// Sets the `prune_ratio` parameter clamped to `[0.0, 0.9]`.
+    pub fn set_prune_ratio(&mut self, ratio: f64) {
+        if ratio.is_finite() {
+            self.parameters
+                .insert("prune_ratio".to_owned(), ratio.clamp(0.0, 0.9));
+        }
+    }
 }
 
 /// Calibration report comparing low-fidelity and high-fidelity evaluation tiers.

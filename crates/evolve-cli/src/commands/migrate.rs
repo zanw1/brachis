@@ -339,7 +339,7 @@ async fn import_openevolve_checkpoint(checkpoint_dir: &Path, out_dir: &Path) -> 
         state_dir: out_dir.to_path_buf(),
         ..EvolutionConfig::default()
     };
-    cfg.apply_preset(Preset::OpenEvolve);
+    cfg.apply_preset(Preset::Adaptive);
     let max_island = imported
         .iter()
         .map(|(p, _)| p.island_id.index())

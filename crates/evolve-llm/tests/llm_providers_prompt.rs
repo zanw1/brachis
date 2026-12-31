@@ -111,7 +111,7 @@ async fn openai_chat_responses_embeddings_and_anthropic_work_against_mock_server
         .await
         .expect("chat ok");
     assert!(resp.text.contains("def solve()"));
-    assert!(resp.cost_usd > 0.0);
+    assert!(resp.cost_usd.is_some_and(|c| c > 0.0));
     assert_eq!(state.chat_calls.load(Ordering::SeqCst), 2);
 
     // 2. Embeddings
@@ -164,7 +164,7 @@ async fn openai_chat_responses_embeddings_and_anthropic_work_against_mock_server
     assert_eq!(aresp.text, "anthropic-ok");
     assert_eq!(aresp.thought.as_deref(), Some("cache=true,think=true"));
     assert_eq!(aresp.usage.cache_read_tokens, 40);
-    assert!(aresp.cost_usd > 0.0);
+    assert!(aresp.cost_usd.is_some_and(|c| c > 0.0));
 
     // 5. MetaReflector (L3) & StrategyEvolver (EvoX)
     let reflector = LlmMetaReflector::new(
@@ -263,7 +263,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"claude-cli-ok","total
         .await
         .expect("claude ok");
     assert_eq!(cres.text, "claude-cli-ok");
-    assert!((cres.cost_usd - 0.025).abs() < 1e-9);
+    assert!(cres.cost_usd.is_some_and(|c| (c - 0.025).abs() < 1e-9));
     assert_eq!(cres.usage.total_tokens, 22);
 
     // Mock codex exec --json CLI
@@ -701,7 +701,7 @@ async fn wired_mechanisms_gepa_template_hotspots_mcts_align_and_evox_validation(
     // 5. AutonomousRunner::run_engine executes MCTS-AHD end-to-end with ThoughtAlign.
     let dir = temp_test_dir("run-engine-mcts");
     let mut ecfg = EvolutionConfig::default();
-    ecfg.apply_preset(Preset::MctsAhd);
+    ecfg.apply_preset(Preset::Breakthrough);
     ecfg.state_dir = dir.clone();
     ecfg.workspace_dir = dir.clone();
     ecfg.max_iterations = 3;

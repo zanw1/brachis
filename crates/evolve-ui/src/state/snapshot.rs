@@ -12,6 +12,7 @@ use evolve_core::{
 use serde_json::Value;
 
 use super::dtos::{CandidateSummaryDto, CurvePointDto, IslandDto, RunSnapshotDto, RunSummaryDto};
+use super::evolve_next::{canonical_preset_name, resolve_evolve_next_telemetry};
 use super::{
     SqliteUiDataSource, UiError, cand_view, compute_budget, enum_label, finite_opt, finite_zero,
     gate_label,
@@ -158,6 +159,15 @@ pub(super) fn build_snapshot(
         &phase_breakdown_ms,
         blobs.as_ref(),
     )?;
+    let bandits = store.list_bandit_states(&run.id)?;
+    let active_compile_tax_ms = bandits
+        .iter()
+        .find(|b| b.name == PHASE_BREAKDOWN_KEY)
+        .and_then(|b| b.state.get("compile_tax_ms"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let next_tel =
+        resolve_evolve_next_telemetry(&run, &candidates, &bandits, active_compile_tax_ms);
 
     Ok(RunSnapshotDto {
         run: summary,
@@ -178,6 +188,20 @@ pub(super) fn build_snapshot(
         search_mode,
         phase_breakdown_ms,
         compile_tax_pct,
+        available_presets: next_tel.available_presets,
+        task_profile: next_tel.task_profile,
+        supernet_tier: next_tel.supernet_tier,
+        gap_ratio_eta: next_tel.gap_ratio_eta,
+        final_win_prob: next_tel.final_win_prob,
+        roi_ms_per_usd: next_tel.roi_ms_per_usd,
+        attribution: next_tel.attribution,
+        saturation_status: next_tel.saturation_status,
+        supernet_summary: next_tel.supernet_summary,
+        online_fdr_discoveries: next_tel.online_fdr_discoveries,
+        online_fdr_alpha_t: next_tel.online_fdr_alpha_t,
+        online_fdr_tests_run: next_tel.online_fdr_tests_run,
+        drift_triggers: next_tel.drift_triggers,
+        anchor_ref_ms: next_tel.anchor_ref_ms,
     })
 }
 
@@ -321,7 +345,7 @@ pub(super) fn run_to_summary(r: &RunRecord, db_path: String) -> RunSummaryDto {
     RunSummaryDto {
         id: r.id.as_str().into(),
         name: r.name.clone(),
-        preset: r.preset.clone(),
+        preset: canonical_preset_name(&r.preset, r.config.preset),
         status: r.status.clone(),
         baseline_score: finite_opt(r.baseline_score),
         best_score: finite_opt(r.best_score),

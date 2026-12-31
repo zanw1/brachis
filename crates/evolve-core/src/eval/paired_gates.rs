@@ -278,7 +278,7 @@ fn exact_signed_rank_counts(m: usize) -> Vec<f64> {
 /// vs. maximize metrics automatically.
 ///
 /// Each entry `(metric, max_regression_tol)` rejects promotion when the oriented candidate
-/// score drops below `oriented_incumbent - oriented_incumbent.abs().max(1.0) * tol`
+/// score drops below `oriented_incumbent - oriented_incumbent.abs().max(1e-9) * tol`
 /// (with `tol == 0.0` prohibiting any regression).
 pub fn check_guard_metrics(
     candidate_scalars: &BTreeMap<String, f64>,
@@ -309,7 +309,7 @@ pub fn check_guard_metrics(
         let floor = if tol == 0.0 {
             inc_o
         } else {
-            inc_o - inc_o.abs().max(1.0) * tol
+            inc_o - inc_o.abs().max(1e-9) * tol
         };
         if cand_o < floor - 1e-12 {
             return Err(format!(

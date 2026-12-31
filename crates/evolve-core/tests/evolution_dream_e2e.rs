@@ -144,7 +144,7 @@ fn make_proposal(
 async fn two_peak_fitness_valley_escape_three_layer_gates_and_stat_promotion() {
     let tmp = TempDir::new("valley-escape");
     let cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::MicroKernel,
         workspace_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().join("state"),
         database: DatabaseConfig {
@@ -370,7 +370,7 @@ async fn two_peak_fitness_valley_escape_three_layer_gates_and_stat_promotion() {
 async fn dream_rsi_offline_replay_strict_promotion_and_direction_catalog() {
     let tmp = TempDir::new("dream-replay");
     let cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().join("state"),
         dream: DreamConfig {
@@ -592,7 +592,7 @@ async fn physical_branch_worktrees_atomic_commit_and_full_restart_recovery() {
     init_git_repo(&repo_dir);
 
     let cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: repo_dir.clone(),
         state_dir: tmp.path().join("state"),
         database: DatabaseConfig {
@@ -814,7 +814,7 @@ async fn tuner_sobol_advances_across_pending_trials_and_gepa_merge_persists_trac
     // 2. Multi-file + block-free GEPA merge with persistent MergeTracker (no repeated triplets).
     let tmp = TempDir::new("gepa-merge-tracker");
     let cfg = EvolutionConfig {
-        preset: Preset::Gepa,
+        preset: Preset::Portfolio,
         workspace_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().join("state"),
         dream: DreamConfig {
@@ -1023,7 +1023,7 @@ async fn decompose_invalid_subprocess_mutually_exclusive_amdahl_python_dedup_and
     // 4. PreGate enforces ScopePolicy::{max_changed_lines, max_diff_ratio},
     //    structural_change_ratio on ArchitecturalPivot, and anti-version-identifier rule.
     let gov_cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().join("pregate_state"),
         scope: ScopePolicy {
@@ -1192,7 +1192,7 @@ async fn archive_purity_rejects_polluting_candidates_open_run_fidelity_and_custo
     let tmp = TempDir::new("archive-purity-custom-db");
     let custom_db = tmp.path().join("custom_nested").join("my_custom.sqlite");
     let cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().join("state"),
         database: DatabaseConfig {
@@ -1493,7 +1493,7 @@ async fn cross_run_shared_trace_pool_pure_rhai_dream_promotion_and_negative_scor
 
     // Run 2 starts completely fresh with its own state_dir and shares ONLY `shared_pool_dir`.
     let cfg2 = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().join("run2_state"),
         dream: DreamConfig {
@@ -1557,7 +1557,7 @@ async fn concurrent_multi_worker_branch_grid_git_worktrees_and_ticket_pregate_bi
     init_git_repo(tmp.path());
 
     let cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().join("state"),
         database: DatabaseConfig {
@@ -1690,7 +1690,7 @@ async fn concurrent_multi_worker_branch_grid_git_worktrees_and_ticket_pregate_bi
             prop.ticket_id = Some(ticket.ticket_id.clone());
             prop.branch_index = Some(worker);
             let cid = prop.id;
-            let score = 15.0 + worker as f64 * 5.0;
+            let score = 27.0 + worker as f64;
             let rep = make_report(cid, EvalTier::Full, score, &[score; 4], BTreeMap::new());
             let out = eng
                 .evaluate_and_commit_with_tier(prop, Some(rep), Some(EvalTier::Full))
@@ -1702,14 +1702,21 @@ async fn concurrent_multi_worker_branch_grid_git_worktrees_and_ticket_pregate_bi
             );
             let admitted =
                 out.acceptance.stepping_stone_admitted || out.acceptance.champion_promoted;
-            (worker, checkout.worktree_path, admitted)
+            let diag = format!(
+                "worker={worker} score={score} pre_gate={:?} decision={:?} acceptance={:?}",
+                out.pre_gate, out.decision, out.acceptance
+            );
+            (worker, checkout.worktree_path, admitted, diag)
         }));
     }
 
     let mut worktrees = std::collections::BTreeSet::new();
     for handle in tasks {
-        let (_worker, wt, accepted) = handle.await.expect("worker join");
-        assert!(accepted, "concurrent worker candidate must be accepted");
+        let (_worker, wt, accepted, diag) = handle.await.expect("worker join");
+        assert!(
+            accepted,
+            "concurrent worker candidate must be accepted: {diag}"
+        );
         worktrees.insert(wt);
     }
     assert_eq!(

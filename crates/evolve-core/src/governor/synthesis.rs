@@ -72,6 +72,9 @@ pub struct ExportChampionRequest {
     /// Export mode (`VerifiedDeployment` vs `ResearchSnapshot`).
     #[serde(default)]
     pub export_kind: ExportKind,
+    /// Deliverable format: `"verified_files"` (default), `"cleanroom_spec"`, or `"both"`.
+    #[serde(default = "default_export_mode")]
+    pub export_mode: String,
     /// Optional explicit candidate ID (allowed ONLY for `ExportKind::ResearchSnapshot`).
     #[serde(default)]
     pub candidate_id: Option<CandidateId>,
@@ -113,6 +116,16 @@ pub struct ExportChampionOutput {
     pub export_receipt_id: Option<String>,
     #[serde(default)]
     pub receipt_status: Option<String>,
+    #[serde(default)]
+    pub cleanroom_spec_markdown: Option<String>,
+    #[serde(default)]
+    pub cleanroom_spec_sha256: Option<String>,
+    #[serde(default)]
+    pub cleanroom_zero_source_leak: Option<bool>,
+}
+
+fn default_export_mode() -> String {
+    "verified_files".to_owned()
 }
 
 /// Combined digest, ranked reformulation blueprints, and MDL primitive extraction output.
@@ -126,6 +139,8 @@ pub struct ExtractPrimitivesBundle {
     pub sibling_tabu: Vec<String>,
     #[serde(default)]
     pub diagnostics: crate::reformulate::PrimitiveExtractionStats,
+    #[serde(default)]
+    pub global_kb_cards: Vec<crate::reformulate::MicroKernelCard>,
 }
 
 /// Restores a [`HydraPortfolio`] losslessly from SQLite `portfolio_specialists` rows.
@@ -229,8 +244,8 @@ pub(super) fn serialize_primitive_rows(
     rows
 }
 
-/// Extracts strictly positive finite per-instance runtime costs from an [`EvalReport`],
-/// falling back to `costs_from_task_scores` when only higher-is-better task scores exist.
+/// Extracts strictly positive finite per-instance runtime costs from an [`EvalReport`]
+/// using only independent `per_instance_cost_ms` or `per_task_scores` measurements.
 #[must_use]
 pub fn collect_instance_costs(report: &EvalReport) -> Option<BTreeMap<String, f64>> {
     let direct: BTreeMap<String, f64> = report
@@ -371,14 +386,20 @@ impl Governor {
         program: &Program,
         report: &EvalReport,
     ) -> Option<AdmissionOutcome> {
+        const MIN_HYDRA_VBS_REL_GAIN: f64 = 0.015;
         if self.portfolio.is_empty() {
             return None;
         }
         let costs = collect_instance_costs(report)?;
+        if costs.len() < 2 {
+            return None;
+        }
         let member = PortfolioMember::new(program.id.to_string(), candidate_label(program), costs);
         let mut scratch = self.portfolio.clone();
         let outcome = scratch.try_admit(member);
-        (outcome.admitted && outcome.won_instances > 0 && outcome.vbs_rel_gain_ratio > 0.0)
+        (outcome.admitted
+            && outcome.won_instances > 0
+            && outcome.vbs_rel_gain_ratio >= MIN_HYDRA_VBS_REL_GAIN)
             .then_some(outcome)
     }
 
@@ -775,6 +796,21 @@ impl EngineHandle {
                 &extra_keywords,
             );
             let total_primitives = gov.primitive_bank.primitives().len();
+            let global_kb_cards = match crate::reformulate::GlobalPrimitiveStore::open_default() {
+                Ok(store) => {
+                    if let Err(err) = store.seed_builtin_cards() {
+                        tracing::debug!(error = %err, "global KB seed skipped");
+                    }
+                    let lang = gov.config.language.as_deref().unwrap_or("python");
+                    store
+                        .query_matching(&extra_keywords, lang, 6)
+                        .unwrap_or_default()
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "global KB unavailable");
+                    Vec::new()
+                }
+            };
             (
                 ExtractPrimitivesBundle {
                     evaluator_digest: gov.evaluator_digest.clone(),
@@ -784,6 +820,7 @@ impl EngineHandle {
                     candidates_scanned,
                     sibling_tabu,
                     diagnostics,
+                    global_kb_cards,
                 },
                 rows,
             )
@@ -811,6 +848,7 @@ impl EngineHandle {
         let (
             target_cid,
             workspace_dir,
+            state_dir,
             guard_metrics,
             required_metrics,
             eval_basename,
@@ -849,6 +887,7 @@ impl EngineHandle {
             (
                 cid,
                 gov.config.workspace_dir.clone(),
+                gov.config.state_dir.clone(),
                 gov.config.evaluator.guard_metrics.clone(),
                 gov.config.evaluator.required_metrics.clone(),
                 eval_base,
@@ -905,7 +944,25 @@ impl EngineHandle {
             }
         }
 
+        let managed_roots = [workspace_dir.clone(), state_dir.clone()];
         let target_dir = req.target_dir.unwrap_or(workspace_dir.clone());
+        let is_managed_target = is_path_within_any(&managed_roots, &target_dir);
+        if req.clean_unlisted_modules {
+            let marker = target_dir.join(EXPORT_MANIFEST_MARKER);
+            let has_valid_marker = marker
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file())
+                && target_dir
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|c| verify_contained_or_safe_path(&c, &marker).is_ok());
+            if !is_managed_target && !has_valid_marker {
+                return Err(EvolveError::InvalidState(format!(
+                    "clean_unlisted_modules refused for unmanaged target_dir '{}': must be within workspace_dir/state_dir or contain {EXPORT_MANIFEST_MARKER}",
+                    target_dir.display()
+                )));
+            }
+        }
         if req.require_isolated_target_dir
             && target_dir.exists()
             && fs::read_dir(&target_dir)
@@ -942,10 +999,16 @@ impl EngineHandle {
                     })
                     .filter(|e| !e.is_empty())
             });
-        let ext_root = req
+        let ext_root_raw = req
             .external_artifact_dir
             .clone()
             .unwrap_or_else(|| workspace_dir.clone());
+        let ext_root = verify_contained_in_any(&managed_roots, &ext_root_raw).map_err(|_| {
+            EvolveError::Validation(format!(
+                "external_artifact_dir '{}' escapes managed workspace_dir/state_dir roots",
+                ext_root_raw.display()
+            ))
+        })?;
         let mut staged_external_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         if !is_research {
             let mut needed_externals: BTreeSet<String> = req
@@ -965,7 +1028,8 @@ impl EngineHandle {
             }
             for ext_rel in needed_externals {
                 let safe_rel = validate_candidate_rel_path(&ext_rel)?;
-                let src_path = ext_root.join(&safe_rel);
+                let candidate_src = ext_root.join(&safe_rel);
+                let src_path = verify_contained_or_safe_path(&ext_root, &candidate_src)?;
                 if !src_path.is_file() {
                     return Err(EvolveError::InvalidState(format!(
                         "missing required runtime artifact '{safe_rel}' in '{}'; release blocked",
@@ -990,6 +1054,8 @@ impl EngineHandle {
         }
 
         fs::create_dir_all(&target_dir).map_err(|e| EvolveError::io_path(&target_dir, e))?;
+        let target_dir_canon =
+            fs::canonicalize(&target_dir).map_err(|e| EvolveError::io_path(&target_dir, e))?;
 
         let mut export_map: BTreeMap<String, String> = BTreeMap::new();
         if !prog.candidate_files.is_empty() {
@@ -1006,58 +1072,187 @@ impl EngineHandle {
             export_map.insert(safe, prog.code.clone());
         }
 
-        let mut written_entries = Vec::with_capacity(export_map.len());
+        let mode = req.export_mode.trim().to_ascii_lowercase();
+        let write_files = mode != "cleanroom_spec";
+        let emit_cleanroom = mode == "cleanroom_spec" || mode == "both";
+        let mut written_entries =
+            Vec::with_capacity(export_map.len() + usize::from(emit_cleanroom));
         let mut manifest_buf = String::new();
         let mut touched_dirs = BTreeSet::new();
         touched_dirs.insert(target_dir.clone());
 
-        for (rel, content) in &export_map {
-            let dest = target_dir.join(rel);
-            let parent = dest.parent().unwrap_or(&target_dir);
-            fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
-            touched_dirs.insert(parent.to_path_buf());
-            let tmp = parent.join(format!(
-                ".{}.evolve_tmp_{}",
-                dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                Uuid::now_v7().simple()
-            ));
-            fs::write(&tmp, content).map_err(|e| EvolveError::io_path(&tmp, e))?;
-            fs::rename(&tmp, &dest).map_err(|e| EvolveError::io_path(&dest, e))?;
+        if write_files {
+            for (rel, content) in &export_map {
+                let dest = target_dir_canon.join(rel);
+                let parent = dest.parent().unwrap_or(&target_dir_canon);
+                verify_contained_or_safe_path(&target_dir_canon, parent)?;
+                fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+                let safe_dest = verify_write_path_within_target(&target_dir_canon, &dest)?;
+                touched_dirs.insert(parent.to_path_buf());
+                let tmp = parent.join(format!(
+                    ".{}.evolve_tmp_{}",
+                    safe_dest
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file"),
+                    Uuid::now_v7().simple()
+                ));
+                let safe_tmp = verify_write_path_within_target(&target_dir_canon, &tmp)?;
+                fs::write(&safe_tmp, content).map_err(|e| EvolveError::io_path(&safe_tmp, e))?;
+                fs::rename(&safe_tmp, &safe_dest)
+                    .map_err(|e| EvolveError::io_path(&safe_dest, e))?;
 
-            let on_disk = fs::read(&dest).map_err(|e| EvolveError::io_path(&dest, e))?;
-            let expected_sha = sha256_bytes_hex(content.as_bytes());
-            let disk_sha = sha256_bytes_hex(&on_disk);
-            if disk_sha != expected_sha {
-                return Err(EvolveError::Internal(format!(
-                    "SHA-256 verification failed for exported file {rel}: expected {expected_sha}, got {disk_sha}"
-                )));
+                let on_disk =
+                    fs::read(&safe_dest).map_err(|e| EvolveError::io_path(&safe_dest, e))?;
+                let expected_sha = sha256_bytes_hex(content.as_bytes());
+                let disk_sha = sha256_bytes_hex(&on_disk);
+                if disk_sha != expected_sha {
+                    return Err(EvolveError::Internal(format!(
+                        "SHA-256 verification failed for exported file {rel}: expected {expected_sha}, got {disk_sha}"
+                    )));
+                }
+                manifest_buf.push_str(rel);
+                manifest_buf.push('\0');
+                manifest_buf.push_str(&on_disk.len().to_string());
+                manifest_buf.push('\0');
+                manifest_buf.push_str(&disk_sha);
+                manifest_buf.push('\n');
+                written_entries.push(ExportedFileEntry {
+                    relative_path: rel.clone(),
+                    bytes: on_disk.len(),
+                    sha256: disk_sha,
+                });
             }
-            manifest_buf.push_str(rel);
-            manifest_buf.push('\0');
-            manifest_buf.push_str(&on_disk.len().to_string());
-            manifest_buf.push('\0');
-            manifest_buf.push_str(&disk_sha);
-            manifest_buf.push('\n');
-            written_entries.push(ExportedFileEntry {
-                relative_path: rel.clone(),
-                bytes: on_disk.len(),
-                sha256: disk_sha,
-            });
         }
 
+        let (cleanroom_spec_markdown, cleanroom_spec_sha256, cleanroom_zero_source_leak) =
+            if emit_cleanroom {
+                let py_bin = {
+                    let gov = self.inner.lock().await;
+                    gov.config
+                        .evaluator
+                        .python_bin
+                        .clone()
+                        .unwrap_or_else(|| "python3".to_owned())
+                };
+                let py_files: BTreeMap<String, String> = export_map
+                    .iter()
+                    .filter(|(k, _)| k.ends_with(".py"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let mut function_quotas = Vec::new();
+                let mut bytecode_summary = None;
+                let mut total_ast_nodes = 0usize;
+                if !py_files.is_empty() {
+                    let audit = super::bytecode_audit::audit_python_sources(
+                        &py_files,
+                        &py_bin,
+                        std::time::Duration::from_secs(5),
+                    );
+                    total_ast_nodes = audit.total_ast_nodes;
+                    let total_lfc: usize = audit
+                        .functions
+                        .iter()
+                        .map(|f| f.load_fast_check_count)
+                        .sum();
+                    bytecode_summary = Some(format!(
+                        "files={} bytes={} ast={} load_fast_check={} raw_split={}",
+                        py_files.len(),
+                        audit.total_source_bytes,
+                        audit.total_ast_nodes,
+                        total_lfc,
+                        audit.raw_split_sites.len()
+                    ));
+                    for f in audit.functions.iter().take(12) {
+                        function_quotas.push(super::cleanroom::CleanroomFunctionQuota {
+                            name: f.name.clone(),
+                            max_locals: f.co_nlocals.min(16),
+                            max_load_fast_check: 0,
+                            role_summary: if f.is_hot_candidate {
+                                "hot_loop_kernel".to_owned()
+                            } else {
+                                "helper".to_owned()
+                            },
+                        });
+                    }
+                }
+                let total_bytes: usize = export_map.values().map(String::len).sum();
+                let spec_input = super::cleanroom::CleanroomSpecInput {
+                    run_id: self.run_id.to_string(),
+                    champion_id: target_cid.to_string(),
+                    language: prog.language.clone(),
+                    problem_summary: prog
+                        .paradigm
+                        .clone()
+                        .or_else(|| prog.effective_changes_description().map(str::to_owned))
+                        .unwrap_or_else(|| "Verified algorithmic evolution champion".to_owned()),
+                    algebraic_recurrences: Vec::new(),
+                    domain_invariants: vec![
+                        "Preserve exact output equivalence across reference and edge inputs."
+                            .to_owned(),
+                    ],
+                    allowed_layouts: vec![
+                        "Flat primitive arrays, integer bitmasks, and bounded-slot inner loops."
+                            .to_owned(),
+                    ],
+                    forbidden_layouts: vec![
+                        "Avoid heap-heavy raw.split() token arrays and co_nlocals > 16 hot kernels."
+                            .to_owned(),
+                    ],
+                    function_quotas,
+                    max_total_bytes: total_bytes.max(1),
+                    max_total_ast_nodes: total_ast_nodes.max(1),
+                    oracle_command: None,
+                    bytecode_audit_summary: bytecode_summary,
+                };
+                let src_lines: Vec<&str> = export_map.values().flat_map(|s| s.lines()).collect();
+                let artifact = super::cleanroom::compile_cleanroom_spec(&spec_input, &src_lines);
+                let spec_rel = "CLEANROOM_SPEC.md".to_owned();
+                let dest = verify_write_path_within_target(
+                    &target_dir_canon,
+                    &target_dir_canon.join(&spec_rel),
+                )?;
+                fs::write(&dest, &artifact.markdown).map_err(|e| EvolveError::io_path(&dest, e))?;
+                let bytes = artifact.markdown.len();
+                manifest_buf.push_str(&spec_rel);
+                manifest_buf.push('\0');
+                manifest_buf.push_str(&bytes.to_string());
+                manifest_buf.push('\0');
+                manifest_buf.push_str(&artifact.sha256);
+                manifest_buf.push('\n');
+                written_entries.push(ExportedFileEntry {
+                    relative_path: spec_rel,
+                    bytes,
+                    sha256: artifact.sha256.clone(),
+                });
+                (
+                    Some(artifact.markdown),
+                    Some(artifact.sha256),
+                    Some(!artifact.contains_source_literals),
+                )
+            } else {
+                (None, None, None)
+            };
+
         for (ext_rel, raw_bytes) in &staged_external_bytes {
-            let dest = target_dir.join(ext_rel);
-            let parent = dest.parent().unwrap_or(&target_dir);
+            let dest = target_dir_canon.join(ext_rel);
+            let parent = dest.parent().unwrap_or(&target_dir_canon);
+            verify_contained_or_safe_path(&target_dir_canon, parent)?;
             fs::create_dir_all(parent).map_err(|e| EvolveError::io_path(parent, e))?;
+            let safe_dest = verify_write_path_within_target(&target_dir_canon, &dest)?;
             touched_dirs.insert(parent.to_path_buf());
             let tmp = parent.join(format!(
                 ".{}.evolve_tmp_{}",
-                dest.file_name().and_then(|n| n.to_str()).unwrap_or("blob"),
+                safe_dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("blob"),
                 Uuid::now_v7().simple()
             ));
-            fs::write(&tmp, raw_bytes).map_err(|e| EvolveError::io_path(&tmp, e))?;
-            fs::rename(&tmp, &dest).map_err(|e| EvolveError::io_path(&dest, e))?;
-            let on_disk = fs::read(&dest).map_err(|e| EvolveError::io_path(&dest, e))?;
+            let safe_tmp = verify_write_path_within_target(&target_dir_canon, &tmp)?;
+            fs::write(&safe_tmp, raw_bytes).map_err(|e| EvolveError::io_path(&safe_tmp, e))?;
+            fs::rename(&safe_tmp, &safe_dest).map_err(|e| EvolveError::io_path(&safe_dest, e))?;
+            let on_disk = fs::read(&safe_dest).map_err(|e| EvolveError::io_path(&safe_dest, e))?;
             let disk_sha = sha256_bytes_hex(&on_disk);
             manifest_buf.push_str(ext_rel);
             manifest_buf.push('\0');
@@ -1097,10 +1292,16 @@ impl EngineHandle {
                 };
                 for entry in read_dir.flatten() {
                     let path = entry.path();
-                    if !path.is_file() {
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                         continue;
                     }
-                    let Ok(rel_path) = path.strip_prefix(&target_dir) else {
+                    let Ok(rel_path) = path
+                        .strip_prefix(&target_dir_canon)
+                        .or_else(|_| path.strip_prefix(&target_dir))
+                    else {
                         continue;
                     };
                     let rel_str = rel_path.to_string_lossy().replace('\\', "/");
@@ -1118,7 +1319,8 @@ impl EngineHandle {
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| clean_exts.contains(&e.to_ascii_lowercase()));
                     if ext_match {
-                        fs::remove_file(&path).map_err(|e| EvolveError::io_path(&path, e))?;
+                        let safe_rm = verify_contained_or_safe_path(&target_dir_canon, &path)?;
+                        fs::remove_file(&safe_rm).map_err(|e| EvolveError::io_path(&safe_rm, e))?;
                         removed_files.push(rel_str);
                     }
                 }
@@ -1127,10 +1329,11 @@ impl EngineHandle {
         }
 
         let deployment_verified = !is_research
+            && write_files
             && (!staged_external_bytes.is_empty()
                 || expected_runtime_entries.is_some()
                 || req.required_runtime_files.is_empty());
-        if !is_research {
+        if !is_research && write_files {
             let rid_chk = self.run_id.clone();
             let is_ext_run = self
                 .persistence
@@ -1175,6 +1378,20 @@ impl EngineHandle {
         }
 
         let manifest_sha256 = sha256_bytes_hex(manifest_buf.as_bytes());
+        if write_files && (req.clean_unlisted_modules || is_managed_target) {
+            let marker_path = verify_write_path_within_target(
+                &target_dir_canon,
+                &target_dir_canon.join(EXPORT_MANIFEST_MARKER),
+            )?;
+            let marker_json = serde_json::json!({
+                "run_id": self.run_id.as_str(),
+                "candidate_id": target_cid.to_string(),
+                "manifest_sha256": manifest_sha256,
+                "files": written_entries.iter().map(|e| &e.relative_path).collect::<Vec<_>>(),
+            });
+            fs::write(&marker_path, serde_json::to_vec_pretty(&marker_json)?)
+                .map_err(|e| EvolveError::io_path(&marker_path, e))?;
+        }
         let export_receipt_id = format!("exprec_{}", Uuid::now_v7().simple());
         let export_kind_str = match req.export_kind {
             ExportKind::VerifiedDeployment => "verified_deployment",
@@ -1220,6 +1437,111 @@ impl EngineHandle {
             deployment_verified,
             export_receipt_id: Some(export_receipt_id),
             receipt_status: Some("valid".to_owned()),
+            cleanroom_spec_markdown,
+            cleanroom_spec_sha256,
+            cleanroom_zero_source_leak,
         })
     }
+}
+
+const EXPORT_MANIFEST_MARKER: &str = ".evolve_export_manifest.json";
+
+/// Verifies that `target` resolves strictly inside `root` without `..` traversal or escaping
+/// symlinks, canonicalizing the deepest existing ancestor of `target` and rejoining remaining
+/// normal path components.
+pub fn verify_contained_or_safe_path(root: &Path, target: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(EvolveError::Validation(format!(
+            "path '{}' contains parent directory traversal ('..')",
+            target.display()
+        )));
+    }
+    let canon_root = fs::canonicalize(root).map_err(|e| {
+        EvolveError::Validation(format!(
+            "failed canonicalizing containment root '{}': {e}",
+            root.display()
+        ))
+    })?;
+    let candidate = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        canon_root.join(target)
+    };
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur: &Path = candidate.as_path();
+    let canon_anc = loop {
+        if cur.symlink_metadata().is_ok() {
+            break fs::canonicalize(cur).map_err(|e| {
+                EvolveError::Validation(format!(
+                    "failed canonicalizing path ancestor '{}' (possibly dangling symlink): {e}",
+                    cur.display()
+                ))
+            })?;
+        }
+        let Some(name) = cur.file_name() else {
+            return Err(EvolveError::Validation(format!(
+                "no existing ancestor found for '{}'",
+                target.display()
+            )));
+        };
+        remainder.push(name.to_os_string());
+        cur = cur.parent().ok_or_else(|| {
+            EvolveError::Validation(format!(
+                "path '{}' escaped filesystem root",
+                target.display()
+            ))
+        })?;
+    };
+    if !canon_anc.starts_with(&canon_root) {
+        return Err(EvolveError::Validation(format!(
+            "path '{}' resolves to '{}' outside allowed root '{}'",
+            target.display(),
+            canon_anc.display(),
+            canon_root.display()
+        )));
+    }
+    let mut resolved = canon_anc;
+    for comp in remainder.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
+}
+
+fn verify_contained_in_any(roots: &[PathBuf], target: &Path) -> Result<PathBuf> {
+    let mut last_err = None;
+    for root in roots {
+        if !root.exists() {
+            continue;
+        }
+        match verify_contained_or_safe_path(root, target) {
+            Ok(p) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        EvolveError::Validation(format!(
+            "path '{}' is outside all managed roots",
+            target.display()
+        ))
+    }))
+}
+
+fn is_path_within_any(roots: &[PathBuf], target: &Path) -> bool {
+    verify_contained_in_any(roots, target).is_ok()
+}
+
+fn verify_write_path_within_target(target_dir_canon: &Path, path: &Path) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(EvolveError::Validation(format!(
+            "refusing to write through symlink '{}'",
+            path.display()
+        )));
+    }
+    verify_contained_or_safe_path(target_dir_canon, path)
 }

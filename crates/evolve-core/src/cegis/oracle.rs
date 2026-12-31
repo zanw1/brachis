@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{EvolveError, Result};
-use crate::eval::timing::{ProcessSpec, TimedOutput, run_timed_process_blocking};
+use crate::eval::sandbox::SandboxProfile;
+use crate::eval::timing::{ProcessSpec, RlimitConfig, TimedOutput, run_timed_process_blocking};
 
 /// Minimum anytime timeout floor mandated by the CEGIS oracle contract (50 ms).
 const ANYTIME_FLOOR_MS: u64 = 50;
@@ -20,7 +21,7 @@ const ANYTIME_FLOOR_MS: u64 = 50;
 const STDERR_EXCERPT_BYTES: usize = 240;
 
 /// Serializable specification for launching a seed, candidate, or certificate verifier process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandTarget {
     /// Executable program path or name resolved via `PATH`.
     pub program: String,
@@ -30,7 +31,53 @@ pub struct CommandTarget {
     pub cwd: Option<PathBuf>,
     /// Extra environment variable pairs appended to the child process environment.
     pub env: Vec<(String, String)>,
+    /// Optional OS sandbox profile enforced when executing this command.
+    #[serde(skip)]
+    pub sandbox: Option<SandboxProfile>,
+    /// Optional POSIX resource limits enforced in child `pre_exec`.
+    #[serde(skip)]
+    pub rlimits: Option<RlimitConfig>,
 }
+
+fn sandbox_eq(a: &Option<SandboxProfile>, b: &Option<SandboxProfile>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.enabled == y.enabled
+                && x.writable_dirs == y.writable_dirs
+                && x.allow_network == y.allow_network
+                && x.strict == y.strict
+                && x.allow_unix_sockets == y.allow_unix_sockets
+        }
+        _ => false,
+    }
+}
+
+fn rlimits_eq(a: &Option<RlimitConfig>, b: &Option<RlimitConfig>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.cpu_secs == y.cpu_secs
+                && x.nofile == y.nofile
+                && x.nproc == y.nproc
+                && x.address_space_bytes == y.address_space_bytes
+        }
+        _ => false,
+    }
+}
+
+impl PartialEq for CommandTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.args == other.args
+            && self.cwd == other.cwd
+            && self.env == other.env
+            && sandbox_eq(&self.sandbox, &other.sandbox)
+            && rlimits_eq(&self.rlimits, &other.rlimits)
+    }
+}
+
+impl Eq for CommandTarget {}
 
 impl CommandTarget {
     /// Creates a minimal command specification with default cwd and empty extra environment.
@@ -41,6 +88,8 @@ impl CommandTarget {
             args,
             cwd: None,
             env: Vec::new(),
+            sandbox: None,
+            rlimits: None,
         }
     }
 
@@ -60,6 +109,10 @@ impl CommandTarget {
         spec.timeout = timeout;
         spec.grace_period = grace_period;
         spec.max_capture_bytes = max_capture_bytes;
+        spec.sandbox = self.sandbox.clone();
+        if let Some(ref rl) = self.rlimits {
+            spec.rlimits = rl.clone();
+        }
         spec
     }
 }
@@ -451,6 +504,29 @@ impl DualOracleVerifier {
                 },
             })
         }
+    }
+
+    /// Runs an isolated CPython 3.12+ PEP 669 `sys.monitoring` complexity profiling pass
+    /// (`ComplexityCounts`) for PerfFuzz-style adversarial back-edge/branch maximization.
+    #[must_use]
+    pub fn profile_python_complexity(
+        &self,
+        script_path: &std::path::Path,
+        input_path: Option<&std::path::Path>,
+        python_bin: &str,
+    ) -> crate::eval::Pep669ProfileReport {
+        crate::eval::run_pep669_profile(&crate::eval::Pep669ProfileRequest {
+            script_path: script_path.to_path_buf(),
+            input_path: input_path.map(std::path::Path::to_path_buf),
+            args: Vec::new(),
+            python_bin: python_bin.to_owned(),
+            timeout: self.config.hard_timeout,
+            mode: crate::eval::Pep669Mode::ComplexityCounts,
+            max_hot_edges: 64,
+            env: Vec::new(),
+            sandbox: None,
+            rlimits: None,
+        })
     }
 }
 

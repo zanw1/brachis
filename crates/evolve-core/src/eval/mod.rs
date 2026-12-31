@@ -2,23 +2,43 @@
 pub(crate) mod bridge_telemetry;
 pub mod contract;
 pub mod docker;
+pub mod e_detectors;
+pub mod final_sim;
 pub mod gates;
+pub mod isolation;
 pub mod llm_judge;
 pub mod makefun;
 pub mod manifest;
+pub mod online_fdr;
 pub mod paired_gates;
+pub mod pep669_profiler;
 pub mod profiler;
 pub mod protocol;
 pub mod python_bridge;
 pub mod sandbox;
+pub mod sequential_cs;
 pub mod timing;
 pub mod yardstick;
 pub use docker::{DockerEvalConfig, DockerEvaluator, docker_available, docker_available_async};
+pub use e_detectors::{
+    CusumEDetector, DriftDetectorConfig, DriftDetectorKind, DriftRecalibrationAction,
+    EValuatorConfig, EValuatorMonitor, EValuatorVerdict, ShiryaevRobertsDetector,
+    sub_gaussian_mixture_e_value,
+};
+pub use final_sim::{
+    DecomposedTiming, FinalRegimeSpec, FinalSimulationReport, simulate_final_regime,
+};
 pub use gates::{
     CompositeGate, EProcessStep, FixedSampleWelch, HardScalarRatchet, InfoClockEProcess,
     MannWhitneyResult, MannWhitneyUGate, MeasurementValidity, NullModelAblationGate,
     StatisticalPromoteGate, WelchResult, evaluate_measurement_validity, is_champion_eligible_tier,
     mann_whitney_u, welch_ttest,
+};
+pub use isolation::{
+    DockerResourceFlags, GlobalBenchmarkLease, HardwarePerfSnapshot, HostLoadSnapshot,
+    IsolationConfig, detect_cgroup_partition, docker_resource_args, probe_docker_cpuset_support,
+    resolve_lock_path, sample_hardware_perf, sample_host_load, unsupported_perf_snapshot,
+    wait_for_host_load,
 };
 pub use llm_judge::{
     BUILTIN_LLM_SCORE_BOUNDS, LlmFeedbackEvaluator, LlmFeedbackJudge, LlmJudgeOutput,
@@ -30,8 +50,15 @@ pub use makefun::{
     MakefunRunner, audit_code_authorship_and_blobs, check_compliance, compute_sample_stats,
     harmonic_mean, harmonic_mean_clamped, verify_compliance,
 };
+pub use online_fdr::{
+    DEFAULT_CALIBRATOR_KAPPA, ELondConfig, ELondController, ELordWealthConfig,
+    ELordWealthController, OnlineFdrDecision, p_value_to_conservative_e_value,
+};
 pub use paired_gates::{
     PairedTestResult, WilcoxonResult, check_guard_metrics, paired_ttest, wilcoxon_signed_rank,
+};
+pub use pep669_profiler::{
+    HotEdge, Pep669Mode, Pep669ProfileReport, Pep669ProfileRequest, run_pep669_profile,
 };
 pub use profiler::{
     HotspotEntry, ProfileSummary, parse_staged_json_hotspots, profile_python_script,
@@ -42,6 +69,10 @@ pub use python_bridge::{PYTHON_BRIDGE_SCRIPT, PythonBridgeEvaluator};
 pub use sandbox::{
     SandboxProfile, query_process_memory_bytes, render_sbpl_profile, seatbelt_available,
     wrap_command,
+};
+pub use sequential_cs::{
+    HedgedEbConfig, HedgedEbDecision, HedgedEbSequence, HedgedEbSnapshot, YuenPairedResult,
+    hodges_lehmann_shift, yuen_paired_trimmed_ttest,
 };
 pub use timing::{
     BoundedTimingRunner, DecomposeOptions, DecomposeReport, NullCalibrator, ProcessSpec,

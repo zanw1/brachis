@@ -398,18 +398,80 @@ impl EngineHandle {
             "\n- Detail URI: `evolve://runs/{}/summary` (next_event_seq=`{}`)\n",
             p.run_id, rec.cursors.next_event_seq
         );
-        let mut combined = head;
-        let budget = MAX_HANDOFF_BRIEF_BYTES.saturating_sub(combined.len() + footer.len() + 20);
-        if out.len() > budget {
-            let mut cut = budget;
-            while !out.is_char_boundary(cut) && cut > 0 {
-                cut -= 1;
-            }
-            out.truncate(cut);
-            out.push_str("\n…[truncated]");
+        Ok(truncate_handoff_brief(
+            &head,
+            &out,
+            &footer,
+            MAX_HANDOFF_BRIEF_BYTES,
+        ))
+    }
+}
+
+/// Strictly bounds the rendered handoff brief to `<= max_bytes` on UTF-8 char boundaries,
+/// preserving `head` and `footer` first and only truncating `head` if `head + footer` exceeds
+/// `max_bytes`.
+fn truncate_handoff_brief(head: &str, body: &str, footer: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "\n…[truncated]";
+    if head.len() + body.len() + footer.len() <= max_bytes {
+        let mut combined = String::with_capacity(head.len() + body.len() + footer.len());
+        combined.push_str(head);
+        combined.push_str(body);
+        combined.push_str(footer);
+        return combined;
+    }
+    fn floor_char(s: &str, limit: usize) -> &str {
+        let mut cut = limit.min(s.len());
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
         }
-        combined.push_str(&out);
-        combined.push_str(&footer);
-        Ok(combined)
+        &s[..cut]
+    }
+    if head.len() + footer.len() + MARKER.len() <= max_bytes {
+        let body_budget = max_bytes - head.len() - footer.len() - MARKER.len();
+        let mut combined = String::with_capacity(max_bytes);
+        combined.push_str(head);
+        combined.push_str(floor_char(body, body_budget));
+        combined.push_str(MARKER);
+        combined.push_str(footer);
+        return combined;
+    }
+    if footer.len() + MARKER.len() <= max_bytes {
+        let head_budget = max_bytes - footer.len() - MARKER.len();
+        let mut combined = String::with_capacity(max_bytes);
+        combined.push_str(floor_char(head, head_budget));
+        combined.push_str(MARKER);
+        combined.push_str(footer);
+        return combined;
+    }
+    let mut raw = String::with_capacity(head.len() + body.len() + footer.len());
+    raw.push_str(head);
+    raw.push_str(body);
+    raw.push_str(footer);
+    floor_char(&raw, max_bytes).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_brief_never_exceeds_max_bytes_even_with_oversized_head() {
+        let normal_head = "head\n";
+        let big_body = "中".repeat(2000);
+        let footer = "\n- Detail URI: `evolve://runs/r1/summary`\n";
+        let res = truncate_handoff_brief(normal_head, &big_body, footer, MAX_HANDOFF_BRIEF_BYTES);
+        assert!(res.len() <= MAX_HANDOFF_BRIEF_BYTES);
+        assert!(res.starts_with(normal_head));
+        assert!(res.ends_with(footer));
+
+        let huge_head = "H".repeat(MAX_HANDOFF_BRIEF_BYTES + 800);
+        let res_huge =
+            truncate_handoff_brief(&huge_head, &big_body, footer, MAX_HANDOFF_BRIEF_BYTES);
+        assert!(
+            res_huge.len() <= MAX_HANDOFF_BRIEF_BYTES,
+            "oversized head must still stay <= {MAX_HANDOFF_BRIEF_BYTES} bytes, got {}",
+            res_huge.len()
+        );
+        assert!(res_huge.ends_with(footer));
     }
 }

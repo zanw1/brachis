@@ -24,6 +24,9 @@ use crate::selection::{BottleneckItem, SearchModeDirective, SpecialistPair};
 use crate::storage::actor::PersistenceHandle;
 
 use super::adaptive_arch::{IslandRole, PesSummaryDto, ProblemRegime, SaturationStatus};
+use super::attribution::{AttributionVerdict, ChangeManifest};
+use super::supernet::{CompositeSketch, ProgressiveDisclosureContext, TaskProfile, TicketPhase};
+use crate::eval::final_sim::FinalSimulationReport;
 
 /// Default filename storing persistent circuit-breaker state per run.
 pub const HARD_STOP_FILENAME: &str = ".evolution_state.json";
@@ -44,9 +47,19 @@ pub(super) const LEXICASE_STATE_KEY: &str = "lexicase_state";
 pub(super) const ADAPTIVE_BOLTZMANN_KEY: &str = "adaptive_boltzmann";
 pub(super) const ADAPTIVE_ARCH_KEY: &str = "adaptive_arch";
 pub(super) const ACTIVE_TICKETS_KEY: &str = "active_tickets_state";
+pub(super) const PLAN_SEARCH_KEY: &str = "plan_search_state";
+pub(super) const DNS_ARCHIVE_KEY: &str = "dns_archive_state";
+pub(super) const TASK_PROFILE_KEY: &str = "task_profile_state";
+pub(super) const TRUE_SUPERNET_KEY: &str = "true_supernet_state";
+pub(super) const ONLINE_FDR_KEY: &str = "online_fdr_state";
+pub(super) const E_DETECTOR_KEY: &str = "e_detector_state";
+pub(super) const FINAL_SIM_KEY: &str = "final_sim_state";
+pub(super) const ADA_PARADIGM_POOL_KEY: &str = "ada_paradigm_pool_state";
+pub(super) const HARD_STOP_STATE_KEY: &str = "hard_stop_state";
 pub(super) const FAST_PROXY_YARDSTICK: &str = "fast-proxy";
 pub(super) const MAX_ACTIVE_TICKETS: usize = 64;
 pub(super) const MAX_RECENT_FAILURES: usize = 32;
+pub(super) const MAX_TRACE_HISTORY: usize = 512;
 
 mod exact_opt_f64 {
     use serde::{Deserialize, Deserializer, Serializer, de};
@@ -94,13 +107,18 @@ pub struct HardStopState {
 }
 
 impl HardStopState {
-    /// Loads hard-stop state from `<run_dir>/.evolution_state.json`, returning defaults if absent.
+    /// Attempts to load hard-stop state from `<run_dir>/.evolution_state.json`.
     #[must_use]
-    pub fn load(run_dir: &Path) -> Self {
+    pub fn try_load(run_dir: &Path) -> Option<Self> {
         fs::read_to_string(run_dir.join(HARD_STOP_FILENAME))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    }
+
+    /// Loads hard-stop state from `<run_dir>/.evolution_state.json`, returning defaults if absent.
+    #[must_use]
+    pub fn load(run_dir: &Path) -> Self {
+        Self::try_load(run_dir).unwrap_or_default()
     }
 
     /// Atomically persists hard-stop state via temporary file + rename.
@@ -242,6 +260,18 @@ pub struct IssuedTicket {
     pub mcts_node_id: Option<usize>,
     pub recommended_tier: EvalTier,
     pub issued_at_iter: u64,
+    #[serde(default)]
+    pub pregate_retries: u32,
+    #[serde(default)]
+    pub phase: TicketPhase,
+    #[serde(default)]
+    pub bound_sketch: Option<CompositeSketch>,
+    #[serde(default)]
+    pub supernet_operator: Option<crate::supernet::OperatorNode>,
+    #[serde(default)]
+    pub supernet_slot: Option<usize>,
+    #[serde(default)]
+    pub supernet_context: Option<crate::supernet::SupernetContext>,
 }
 
 /// Request to materialize or switch a physical exploration branch (`b0..b{W-1}`).
@@ -320,6 +350,18 @@ pub struct TaskTicket {
     pub island_role: IslandRole,
     #[serde(default)]
     pub saturation_status: SaturationStatus,
+    #[serde(default)]
+    pub phase: TicketPhase,
+    #[serde(default)]
+    pub bound_sketch: Option<CompositeSketch>,
+    #[serde(default)]
+    pub task_profile: Option<TaskProfile>,
+    #[serde(default)]
+    pub progressive_disclosure: Option<ProgressiveDisclosureContext>,
+    #[serde(default)]
+    pub bytecode_quotas_active: bool,
+    #[serde(default)]
+    pub supernet_ext: Option<crate::supernet::SupernetTicketExt>,
 }
 
 /// Complete outcome emitted by Steps 4–8 (`PreGate -> Evaluate -> AcceptGate -> Commit -> MetaHooks`).
@@ -343,6 +385,14 @@ pub struct CommitResult {
     pub saturation_status: SaturationStatus,
     #[serde(default)]
     pub pes_summary: Option<PesSummaryDto>,
+    #[serde(default)]
+    pub attribution: Option<AttributionVerdict>,
+    #[serde(default)]
+    pub final_sim: Option<FinalSimulationReport>,
+    #[serde(default)]
+    pub roi_ms_per_usd: Option<f64>,
+    #[serde(default)]
+    pub pregate_retries_remaining: Option<u32>,
 }
 
 #[derive(Default)]
@@ -384,6 +434,7 @@ pub(super) struct ProposalCommitMeta {
     pub(super) mcts_node_id: Option<usize>,
     pub(super) variation_op: VariationOpKind,
     pub(super) search_mode: Option<SearchMode>,
+    pub(super) change_manifest: Option<ChangeManifest>,
 }
 
 pub(super) struct GitCommitContext<'a> {

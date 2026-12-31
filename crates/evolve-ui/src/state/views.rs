@@ -14,6 +14,7 @@ use super::dtos::{
     BanditArmDto, BanditStateDto, FeatureBoundDto, HotspotDto, LineageTreeDto, MapEliteCellDto,
     MapElitesDto, MeasurementRowDto, MigrationEventDto, ProgramDetailDto, TreeEdgeDto, TreeNodeDto,
 };
+use super::evolve_next::attribution_from_program;
 use super::{
     cand_cpu, cand_status, cand_view, enum_label, finite_opt, finite_zero, gate_label,
     sanitize_f64_map, truncate_utf8,
@@ -191,6 +192,7 @@ pub(super) fn build_map_elites_dto(
 /// Builds the full candidate inspection DTO including source, multi-file map, logs, and hotspots.
 pub(super) fn build_program_detail(
     p: &Program,
+    baseline: Option<&Program>,
     measurements: Vec<MeasurementRowDto>,
 ) -> ProgramDetailDto {
     let ((score, cpu_us, status, accepted), rep) = (cand_view(p), p.eval_report.as_ref());
@@ -270,6 +272,7 @@ pub(super) fn build_program_detail(
         trace_summary: rep.and_then(|r| r.evidence.trace_summary.clone()),
         hotspots: rep.map(extract_hotspots).unwrap_or_default(),
         measurements,
+        attribution: attribution_from_program(p, baseline),
         created_at: p.created_at,
     }
 }

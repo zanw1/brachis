@@ -257,6 +257,31 @@ pub struct MatchedFailureDto {
     pub match_reasons: Vec<String>,
 }
 
+/// Tracked algorithmic paradigm attempt entry in `RecoveryJudgmentDto`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ParadigmAttemptDto {
+    pub id: String,
+    pub run_id: String,
+    pub paradigm: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_mode: Option<String>,
+    pub hypothesis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub achieved_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottleneck_delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_summary: Option<String>,
+    pub created_at: String,
+}
+
 /// Judgment basis field group in `RecoveryStateOutput`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecoveryJudgmentDto {
@@ -270,6 +295,8 @@ pub struct RecoveryJudgmentDto {
     pub comparison_baseline_score: Option<f64>,
     pub distribution_specialists: Vec<String>,
     pub matched_failures: Vec<MatchedFailureDto>,
+    #[serde(default)]
+    pub paradigm_attempts: Vec<ParadigmAttemptDto>,
 }
 
 /// Usage accounting summary DTO (`E13`, `R14`).

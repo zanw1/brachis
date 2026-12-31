@@ -269,6 +269,9 @@ paired_abba_repeats = 0
             },
             include_shared_pool: false,
             archive_current_trace: true,
+            client_id: None,
+            lease_epoch: None,
+            request_id: None,
         })
         .await
         .expect("dream_replay");
@@ -280,12 +283,9 @@ paired_abba_repeats = 0
     // D3: Brand-new EngineMcpBackend (simulating MCP server restart) transparently auto-resumes
     // `toml-run` on `status` and surfaces persisted runs in `list_sessions`.
     let backend_two = EngineMcpBackend::new(&st);
-    let listed = backend_two
-        .compat_list_sessions()
-        .await
-        .expect("list_sessions");
+    let listed = backend_two.list_runs().await.expect("list_runs");
     assert!(
-        listed.sessions.iter().any(|s| s.session_id == "toml-run"),
+        listed.runs.iter().any(|s| s.run_id == "toml-run"),
         "persisted run must appear after fresh server restart"
     );
     let status = backend_two
@@ -347,7 +347,7 @@ async fn d2_portfolio_dispatch_isolates_custom_members_when_include_archive_fals
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("iso-port".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("main.py".to_owned()),
             evaluator_path: Some("eval.py".to_owned()),
             evaluate_seed: Some(true),
@@ -395,6 +395,7 @@ async fn d2_portfolio_dispatch_isolates_custom_members_when_include_archive_fals
             ],
             instance_features: feats,
             feature_cost_ms: BTreeMap::new(),
+            compile_tax_per_extra_member_ms: None,
             max_depth: Some(2),
             lambda_leaf: Some(1.0),
             min_leaf_support: Some(2),
@@ -402,6 +403,8 @@ async fn d2_portfolio_dispatch_isolates_custom_members_when_include_archive_fals
             emit_to_branch: None,
             emit_filename: None,
             include_archive_members: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("isolated portfolio_dispatch must not fail on archive key mismatch");
@@ -416,6 +419,8 @@ async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
             expr: "(a & ~b)".to_owned(),
+            source_path: None,
+            function_name: None,
             target: CostTargetArg::CpythonBigint,
             non_negative_inputs: true,
             positive_vars: Vec::new(),
@@ -433,6 +438,8 @@ async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
             expr: "(x & -x)".to_owned(),
+            source_path: None,
+            function_name: None,
             target: CostTargetArg::NativeWord64,
             non_negative_inputs: true,
             positive_vars: Vec::new(),
@@ -508,6 +515,9 @@ os._exit(0)
             io_protocol: Some(ProbeIoProtocolArg::MakefunDir),
             env: BTreeMap::new(),
             python_bin: None,
+            complexity_fuzz: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("cegis makefun_dir with os._exit(0)");
@@ -671,6 +681,9 @@ paired_abba_repeats = 0
             policy: policy.clone(),
             include_shared_pool: false,
             archive_current_trace: true,
+            client_id: None,
+            lease_epoch: None,
+            request_id: None,
         })
         .await
         .expect("replay 1");
@@ -680,6 +693,9 @@ paired_abba_repeats = 0
             policy,
             include_shared_pool: false,
             archive_current_trace: true,
+            client_id: None,
+            lease_epoch: None,
+            request_id: None,
         })
         .await
         .expect("replay 2");
@@ -877,6 +893,7 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
             ],
             instance_features: feats,
             feature_cost_ms: BTreeMap::new(),
+            compile_tax_per_extra_member_ms: None,
             max_depth: Some(2),
             lambda_leaf: None,
             min_leaf_support: Some(3),
@@ -884,6 +901,8 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
             emit_to_branch: None,
             emit_filename: None,
             include_archive_members: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("sub-ms portfolio_dispatch");
@@ -916,6 +935,8 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
             max_primitives: 10,
             max_blueprints: 5,
             max_body_size: Some(240),
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("extract_primitives");
@@ -930,6 +951,8 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
             expr: "((1 << v) ^ ((1 << v) | mask))".into(),
+            source_path: None,
+            function_name: None,
             target: CostTargetArg::CpythonBigint,
             non_negative_inputs: true,
             positive_vars: Vec::new(),
@@ -1115,6 +1138,8 @@ def evaluate(path):
             max_primitives: 8,
             max_blueprints: 5,
             max_body_size: None,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("extract_primitives sorted");
@@ -1158,6 +1183,7 @@ def evaluate(path):
             members,
             instance_features: feats,
             feature_cost_ms: BTreeMap::new(),
+            compile_tax_per_extra_member_ms: None,
             max_depth: Some(3),
             lambda_leaf: None,
             min_leaf_support: Some(2),
@@ -1165,6 +1191,8 @@ def evaluate(path):
             emit_to_branch: None,
             emit_filename: None,
             include_archive_members: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("4-specialist isolated portfolio_dispatch");
@@ -1258,6 +1286,9 @@ os._exit(0)
             io_protocol: Some(ProbeIoProtocolArg::MakefunDir),
             env: BTreeMap::new(),
             python_bin: None,
+            complexity_fuzz: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("cegis branch_index=0");
@@ -1295,6 +1326,8 @@ os._exit(0)
             failure_reason: None,
             baseline_score: None,
             achieved_score: None,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("probe branch default script");
@@ -1329,6 +1362,8 @@ os._exit(0)
             failure_reason: None,
             baseline_score: None,
             achieved_score: None,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("probe absolute target_path");
@@ -1365,7 +1400,7 @@ async fn cross_dataset_re_evaluation_mints_distinct_measurement_ids_and_preserve
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("cross-dataset-isolation".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             feature_dimensions: vec!["complexity".to_owned()],
             execution_mode: Some(ExecutionModeArg::External),
             external_run_id: Some("ops-xds".to_owned()),

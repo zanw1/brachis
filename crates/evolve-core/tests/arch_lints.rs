@@ -202,7 +202,7 @@ fn repo_hygiene_gitignore_and_tracked() {
 
 #[test]
 fn preset_and_config_bijection() {
-    assert_eq!(Preset::all().len(), 12);
+    assert_eq!(Preset::all().len(), 4);
     for &preset in Preset::all() {
         assert_eq!(
             Preset::from_str(&preset.to_string()).expect("round-trip"),
@@ -294,9 +294,9 @@ fn strategy_names_consistent_across_evox_and_governor() {
     for strat in known {
         // Pick a base preset whose default variant differs from `strat` so silent `_ => {}` fallthrough fails.
         let base_preset = if strat == "pareto_frequency" {
-            Preset::Hybrid
+            Preset::Adaptive
         } else {
-            Preset::Gepa
+            Preset::Portfolio
         };
         let base_default = preset_profile(
             base_preset,

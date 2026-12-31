@@ -113,6 +113,10 @@ impl JsonProtocolEvaluator {
 
 #[async_trait]
 impl EvalPipeline for JsonProtocolEvaluator {
+    fn requires_global_benchmark_lease(&self) -> bool {
+        true
+    }
+
     async fn evaluate(
         &self,
         proposal: &Proposal,

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[command(
     name = "evolve",
     version,
-    about = "Native Rust evolutionary algorithm discovery and synthesis engine with CLI, 37-tool MCP server, and live Web UI"
+    about = "Native Rust evolutionary algorithm discovery and synthesis engine with CLI, 31-tool MCP server, and live Web UI"
 )]
 struct Cli {
     /// Tracing verbosity level (written strictly to stderr).
@@ -43,6 +43,14 @@ enum Commands {
     Ui(commands::ui::UiArgs),
     /// Install the evolve-rs MCP workflow skill across agent clients.
     InitSkills(commands::init_skills::InitSkillsArgs),
+    /// List registered MCP tools and optionally emit their JSON input schemas.
+    Tools(commands::agent::ToolsArgs),
+    /// Invoke any registered MCP tool in-process with zero API key required.
+    Call(commands::agent::CallArgs),
+    /// Read any `evolve://` resource directly from local state without an LLM key.
+    Resource(commands::agent::ResourceArgs),
+    /// Fetch the next evolution task ticket for a run/island.
+    Step(commands::agent::StepArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -75,8 +83,20 @@ struct McpArgs {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    use std::io::IsTerminal;
     let cli = Cli::parse();
-    evolve_mcp::init_stderr_tracing(&cli.log_level);
+    let default_spec = format!("{},egglog=warn", cli.log_level);
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_spec));
+    if tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .try_init()
+        .is_err()
+    {
+        tracing::debug!("tracing subscriber already initialized");
+    }
     match cli.command {
         Commands::Init(a) => commands::init::exec(a).await,
         Commands::Run(a) => commands::run::exec(*a).await,
@@ -89,6 +109,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Mcp(a) => exec_mcp(a).await,
         Commands::Ui(a) => commands::ui::exec(a).await,
         Commands::InitSkills(a) => commands::init_skills::exec(a).await,
+        Commands::Tools(a) => commands::agent::exec_tools(a).await,
+        Commands::Call(a) => commands::agent::exec_call(a).await,
+        Commands::Resource(a) => commands::agent::exec_resource(a).await,
+        Commands::Step(a) => commands::agent::exec_step(a).await,
     }
 }
 
@@ -110,10 +134,15 @@ async fn exec_mcp(args: McpArgs) -> anyhow::Result<()> {
             evolve_mcp::run_stdio(backend).await
         }
         McpTransport::Http => {
+            let addr: std::net::SocketAddr = args
+                .bind
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid --bind '{}': {e}", args.bind))?;
             let http_cfg = evolve_mcp::HttpConfig {
                 legacy_session_mode: args.legacy_session_mode.unwrap_or(!args.stateless),
                 ..evolve_mcp::HttpConfig::default()
-            };
+            }
+            .with_bind_addr(addr);
             if args.with_ui {
                 evolve_ui::serve_with_extra(
                     evolve_ui::UiState::from_state_dir(&args.state_dir),
@@ -122,10 +151,6 @@ async fn exec_mcp(args: McpArgs) -> anyhow::Result<()> {
                 )
                 .await
             } else {
-                let addr = args
-                    .bind
-                    .parse()
-                    .map_err(|e| anyhow::anyhow!("invalid --bind '{}': {e}", args.bind))?;
                 evolve_mcp::run_http(backend, addr, http_cfg).await
             }
         }

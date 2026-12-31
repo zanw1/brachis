@@ -1,5 +1,6 @@
 //! Subcommand modules and shared helpers owned by `evolve-cli`.
 
+pub mod agent;
 pub mod bench;
 pub mod init;
 pub mod init_skills;
@@ -38,12 +39,81 @@ impl From<SandboxArg> for SandboxMode {
     }
 }
 
-/// Opens `<state_dir>/evolve.db` read-only and resolves `run_id` (or the latest run).
+/// Discovers candidate SQLite DB files under `<state_dir>/evolve.db` and `<state_dir>/runs/*/evolve.db`.
+pub(crate) fn discover_sqlite_dbs(state_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let shared = state_dir.join("evolve.db");
+    if shared.is_file() {
+        found.push(shared);
+    }
+    let mut per_run = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(state_dir.join("runs")) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("evolve.db");
+            if candidate.is_file() {
+                per_run.push(candidate);
+            }
+        }
+    }
+    per_run.sort();
+    found.extend(per_run);
+    found
+}
+
+/// Opens `<state_dir>/evolve.db` (or scans `<state_dir>/runs/*/evolve.db`) read-only
+/// and resolves `run_id` (or the most recently updated run across discovered DBs).
 pub(crate) fn open_sqlite_run(
     state_dir: &Path,
     run_id: Option<&str>,
 ) -> Result<(SqliteStore, RunRecord)> {
-    open_sqlite_run_at(&state_dir.join("evolve.db"), run_id)
+    let dbs = discover_sqlite_dbs(state_dir);
+    if dbs.is_empty() {
+        return open_sqlite_run_at(&state_dir.join("evolve.db"), run_id);
+    }
+    if let Some(id) = run_id {
+        let target = RunId::from_slug(id);
+        let mut last_err = None;
+        for db in &dbs {
+            match SqliteStore::open_read_only(db) {
+                Ok(store) => {
+                    if let Ok(Some(run)) = store.get_run(&target) {
+                        return Ok((store, run));
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err).with_context(|| {
+                format!("searching for run '{id}' under {}", state_dir.display())
+            });
+        }
+        anyhow::bail!("no matching run '{id}' found under {}", state_dir.display());
+    }
+    let mut best: Option<(SqliteStore, RunRecord)> = None;
+    let mut last_err = None;
+    for db in &dbs {
+        match open_sqlite_run_at(db, None) {
+            Ok((store, run)) => {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(_, prev)| run.updated_at >= prev.updated_at);
+                if replace {
+                    best = Some((store, run));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if let Some(pair) = best {
+        return Ok(pair);
+    }
+    Err(last_err
+        .unwrap_or_else(|| anyhow::anyhow!("no matching run found under {}", state_dir.display())))
 }
 
 /// Opens an explicit SQLite DB path read-only and resolves `run_id` (or the latest run).
@@ -227,5 +297,51 @@ mod tests {
             "last_json_object took too long on 2MB noisy stdout: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn open_sqlite_run_scans_per_run_directories_when_shared_db_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-cli-discover-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let run_dir = dir.join("runs").join("alpha");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let db = run_dir.join("evolve.db");
+        let store = SqliteStore::open(&db).expect("create db");
+        let rid = RunId::from_slug("alpha");
+        let cfg = evolve_core::EvolutionConfig::default();
+        let now = chrono::Utc::now();
+        store
+            .upsert_run(&evolve_core::storage::sqlite::RunRecord {
+                id: rid.clone(),
+                name: Some(rid.as_str().to_owned()),
+                preset: "adaptive".to_owned(),
+                status: "running".to_owned(),
+                config: cfg,
+                workspace_dir: ".".to_owned(),
+                baseline_score: None,
+                best_score: None,
+                best_candidate_id: None,
+                iteration: 0,
+                max_iterations: 10,
+                total_evaluations: 0,
+                accepted_count: 0,
+                rejected_count: 0,
+                stagnation_steps: 0,
+                total_cost_usd: 0.0,
+                git_accepted_oid: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("create run");
+        drop(store);
+
+        let (_s1, r1) = open_sqlite_run(&dir, Some("alpha")).expect("find by id");
+        assert_eq!(r1.id.as_str(), "alpha");
+        let (_s2, r2) = open_sqlite_run(&dir, None).expect("find latest");
+        assert_eq!(r2.id.as_str(), "alpha");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

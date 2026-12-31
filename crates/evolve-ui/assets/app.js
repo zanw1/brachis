@@ -49,6 +49,52 @@
     refreshTimer: null,
   };
 
+  const CANONICAL_PRESETS = ["adaptive", "breakthrough", "micro_kernel", "portfolio"];
+  const PRESET_ALIASES = {
+    adaptive: "adaptive",
+    hybrid: "adaptive",
+    openevolve: "adaptive",
+    open_evolve: "adaptive",
+    shinka: "adaptive",
+    shinkaevolve: "adaptive",
+    shinka_evolve: "adaptive",
+    adaevolve: "adaptive",
+    ada_evolve: "adaptive",
+    evox: "adaptive",
+    evo_x: "adaptive",
+    skyopt: "adaptive",
+    sky_opt: "adaptive",
+    breakthrough: "breakthrough",
+    eoh: "breakthrough",
+    eo_h: "breakthrough",
+    reevo: "breakthrough",
+    re_evo: "breakthrough",
+    mcts_ahd: "breakthrough",
+    mctsahd: "breakthrough",
+    micro_kernel: "micro_kernel",
+    microkernel: "micro_kernel",
+    autoresearch: "micro_kernel",
+    auto_research: "micro_kernel",
+    evolution_kernel: "micro_kernel",
+    evolutionkernel: "micro_kernel",
+    portfolio: "portfolio",
+    gepa: "portfolio",
+  };
+
+  function normalizePreset(raw) {
+    if (!raw) return null;
+    const norm = String(raw).trim().toLowerCase().replace(/-/g, "_");
+    return PRESET_ALIASES[norm] || norm;
+  }
+
+  function presetLabel(raw) {
+    const norm = normalizePreset(raw);
+    if (!norm) return "—";
+    const key = "preset_" + norm;
+    const translated = t(key);
+    return translated === key ? norm : translated;
+  }
+
   function t(key, vars) { return i18n.translate(state.lang, key, vars); }
   function statusText(raw) { return i18n.statusText(state.lang, raw); }
   function deadEndStatusInfo(raw) { return i18n.deadEndStatusInfo(state.lang, raw); }
@@ -84,6 +130,14 @@
     themeBtn.setAttribute("title", t("theme_title"));
     document.getElementById("kpiStrip").setAttribute("aria-label", t("kpi_strip_aria"));
     document.getElementById("tabNav").setAttribute("aria-label", t("tabs_aria"));
+    const modeStrip = document.getElementById("modeStrip");
+    if (modeStrip) modeStrip.setAttribute("aria-label", t("mode_strip_aria"));
+    const modesLabel = document.getElementById("modesLabel");
+    if (modesLabel) modesLabel.textContent = t("mode_strip_label");
+    for (const pill of document.querySelectorAll("#modePills .mode-pill")) {
+      const p = pill.dataset.preset;
+      if (p) pill.textContent = presetLabel(p);
+    }
 
     const tabKeys = {
       overview: "tab_overview",
@@ -324,14 +378,75 @@
     const presetEl = document.getElementById("presetBadge");
     const statusEl = document.getElementById("statusBadge");
     const modeEl = document.getElementById("searchModeBadge");
+    const supernetEl = document.getElementById("supernetBadge");
+    const activePreset = run ? normalizePreset(run.preset) : null;
+    const recPreset = snap && snap.task_profile && snap.task_profile.recommended_mode
+      ? normalizePreset(snap.task_profile.recommended_mode)
+      : null;
+
+    for (const pill of document.querySelectorAll("#modePills .mode-pill")) {
+      const p = pill.dataset.preset;
+      const isActive = activePreset === p;
+      const isRec = !isActive && recPreset === p;
+      pill.classList.toggle("active", isActive);
+      pill.classList.toggle("recommended", isRec);
+      pill.textContent = presetLabel(p);
+      pill.setAttribute("title", isRec ? t("preset_rec_tip") : presetLabel(p));
+    }
+
+    const modeTelemetry = document.getElementById("modeTelemetry");
+    if (modeTelemetry) {
+      const chips = [];
+      if (snap) {
+        const tierInfo = archViews.supernetTierInfo(t, snap.supernet_tier);
+        const eta = snap.gap_ratio_eta;
+        if (tierInfo || (eta !== null && eta !== undefined)) {
+          const parts = [];
+          if (tierInfo) parts.push(tierInfo.label);
+          if (eta !== null && eta !== undefined) parts.push("η " + archViews.fmtEta(eta));
+          chips.push(el("span", { class: "tag " + (tierInfo ? tierInfo.cls : "info") }, parts.join(" · ")));
+        }
+        if (snap.final_win_prob !== null && snap.final_win_prob !== undefined && Number.isFinite(Number(snap.final_win_prob))) {
+          const wp = Number(snap.final_win_prob);
+          chips.push(el("span", { class: "tag " + (wp >= 0.96 ? "ok" : wp >= 0.75 ? "info" : "warn") },
+            t("enext_win_prob") + " " + fmtPct(wp)));
+        }
+        const attrInfo = archViews.attributionInfo(t, snap.attribution);
+        if (attrInfo) {
+          chips.push(el("span", { class: "tag " + attrInfo.cls, title: snap.attribution.reason || "" }, attrInfo.label));
+        }
+        if (snap.roi_ms_per_usd !== null && snap.roi_ms_per_usd !== undefined && Number.isFinite(Number(snap.roi_ms_per_usd))) {
+          const roi = Number(snap.roi_ms_per_usd);
+          chips.push(el("span", { class: "tag " + (roi > 0 ? "ok" : "warn") }, archViews.fmtRoi(roi)));
+        }
+        const sn = snap.supernet_summary;
+        if (sn && sn.last_active_operator) {
+          chips.push(el("span", { class: "tag info", title: t("enext_true_supernet") },
+            "MaAS: " + String(sn.last_active_operator).replace(/_/g, " ")));
+        }
+        if (snap.online_fdr_discoveries !== null && snap.online_fdr_discoveries !== undefined
+          && snap.online_fdr_tests_run !== null && snap.online_fdr_tests_run !== undefined) {
+          chips.push(el("span", { class: "tag info" },
+            t("enext_fdr_badge", { disc: snap.online_fdr_discoveries, tests: snap.online_fdr_tests_run })));
+        }
+        if (snap.drift_triggers !== null && snap.drift_triggers !== undefined) {
+          const trig = Number(snap.drift_triggers);
+          chips.push(el("span", { class: "tag " + (trig > 0 ? "warn" : "ok") },
+            t("enext_drift_badge", { n: trig })));
+        }
+      }
+      modeTelemetry.replaceChildren(...chips);
+    }
+
     if (!run) {
       presetEl.classList.add("hidden");
       statusEl.classList.add("hidden");
       modeEl.classList.add("hidden");
+      if (supernetEl) supernetEl.classList.add("hidden");
       return;
     }
-    presetEl.textContent = run.preset;
-    presetEl.setAttribute("title", t("preset_tip", { preset: run.preset }));
+    presetEl.textContent = presetLabel(run.preset);
+    presetEl.setAttribute("title", t("preset_tip", { preset: activePreset || run.preset }));
     presetEl.classList.remove("hidden");
     statusEl.textContent = statusText(run.status);
     statusEl.className = "tag " + (
@@ -351,6 +466,20 @@
       modeEl.className = "tag" + (meta && meta.cls ? " " + meta.cls : "");
     } else {
       modeEl.classList.add("hidden");
+    }
+
+    if (supernetEl) {
+      const tierInfo = snap ? archViews.supernetTierInfo(t, snap.supernet_tier) : null;
+      const eta = snap ? snap.gap_ratio_eta : null;
+      if (tierInfo || (eta !== null && eta !== undefined)) {
+        const parts = [];
+        if (tierInfo) parts.push(tierInfo.label);
+        if (eta !== null && eta !== undefined) parts.push("η=" + archViews.fmtEta(eta));
+        supernetEl.textContent = parts.join(" · ");
+        supernetEl.className = "tag " + (tierInfo ? tierInfo.cls : "info");
+      } else {
+        supernetEl.classList.add("hidden");
+      }
     }
   }
 
@@ -442,6 +571,7 @@
   // ---------- View 1: Overview & Curves ----------
   function renderOverview(snap) {
     const ctx = chartCtx();
+    const nextCard = archViews.renderEvolveNextCard(snap, ctx);
     const phaseCard = renderPhaseBreakdownCard(snap, ctx);
     if (!snap.curve || snap.curve.length === 0) {
       const empty = renderEmptyState(
@@ -449,7 +579,8 @@
         t("empty_awaiting_sub"),
         "run=" + snap.run.id + " · preset=" + snap.run.preset
       );
-      return phaseCard ? el("div", { class: "stack" }, phaseCard, empty) : empty;
+      const cards = [nextCard, phaseCard, empty].filter(Boolean);
+      return cards.length > 1 ? el("div", { class: "stack" }, cards) : empty;
     }
     const fitChart = buildCurveChart(snap.curve, "score", t("ov_fitness_aria"), false, ctx);
     const hasCpu = snap.curve.some((p) => p.cpu_us !== null);
@@ -506,6 +637,7 @@
         )
       ),
       phaseCard,
+      nextCard,
       el("div", { class: "panel" },
         el("div", { class: "panel-head" },
           el("span", { class: "panel-title" }, t("ov_top_candidates")),

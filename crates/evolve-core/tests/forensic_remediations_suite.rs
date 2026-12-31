@@ -124,7 +124,7 @@ fn mk_config(root: &Path, preset: Preset) -> EvolutionConfig {
 #[tokio::test]
 async fn d1_d4_incubation_floor_pareto_escape_and_champion_locked_trackers() {
     let dir = temp_dir("d1-d4");
-    let mut cfg = mk_config(&dir, Preset::Hybrid);
+    let mut cfg = mk_config(&dir, Preset::Adaptive);
     cfg.dream.stepping_stone_min_score_ratio = 0.85;
     cfg.dream.pareto_rel_margin = 0.005;
     cfg.database.feature_dimensions = vec!["complexity".to_owned(), "runtime_ms".to_owned()];
@@ -412,7 +412,7 @@ async fn d5_d6_tpe_bypass_diff_novelty_and_pregate_rejected_isolation() {
 
     // TPE trial bypasses BOTH structural change ratio and novelty gates in PreGate.
     let dir = temp_dir("d5-d6");
-    let mut cfg = mk_config(&dir, Preset::Hybrid);
+    let mut cfg = mk_config(&dir, Preset::Adaptive);
     cfg.dream.min_structural_change_ratio = 0.50;
     let mut gov = Governor::init_run(cfg).await.expect("governor");
     let seed = mk_proposal(None, &large_parent, VariationOpKind::Seed, None, Some(0));
@@ -539,7 +539,7 @@ async fn d7_d8_branch_reset_dirty_git_worktree_and_direction_inheritance() {
     git_ok(&["add", "-A"]);
     git_ok(&["commit", "-m", "init"]);
 
-    let mut cfg = mk_config(&dir, Preset::Hybrid);
+    let mut cfg = mk_config(&dir, Preset::Adaptive);
     cfg.dream.refine_steps = 1;
     let mut gov = Governor::init_run(cfg).await.expect("governor");
 
@@ -968,7 +968,7 @@ async fn sqlite_synthesis_tables_and_actor_roundtrip() {
     let db_path = dir.join("evolve.db");
     let run_id = RunId::from_slug("synth-run");
     let now = Utc::now();
-    let cfg = mk_config(&dir, Preset::Hybrid);
+    let cfg = mk_config(&dir, Preset::Adaptive);
     let run = RunRecord {
         id: run_id.clone(),
         name: Some("synth".into()),

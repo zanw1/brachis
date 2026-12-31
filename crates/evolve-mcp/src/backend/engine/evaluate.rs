@@ -13,7 +13,9 @@ use evolve_core::code::params::{is_valid_param_identifier, parse_evolve_params};
 use evolve_core::eval::manifest::{
     ArtifactManifest, ManifestEntry, normalize_strict_relative_path, sha256_hex,
 };
-use evolve_core::governor::{CommitResult, EngineHandle, SettlementBuilder};
+use evolve_core::governor::{
+    CommitResult, EngineHandle, MEASUREMENT_TRUST_KEY, MeasurementTrustState, SettlementBuilder,
+};
 use evolve_core::model::*;
 use evolve_core::selection::compute_amdahl_attribution;
 use evolve_core::storage::actor::{LedgerSettlementCommit, PendingReceiptCommit};
@@ -129,6 +131,16 @@ fn build_evaluate_output_from_commit(
         || has_manifest_diff
         || is_artifact_retest;
 
+    let compile_tax_warning =
+        ctx.compile_tax_warning || compile_tax_pct.is_some_and(|pct| pct >= 18.0);
+    let sequential_e_value = res
+        .report
+        .measurements
+        .scalar_scores
+        .get("sequential_e_value")
+        .copied()
+        .filter(|v| v.is_finite());
+
     let output = EvaluateOutput {
         diff_uri: format!("evolve://runs/{}/programs/{cid}/diff", ctx.run_id),
         profile_uri: format!("evolve://runs/{}/programs/{cid}/profile", ctx.run_id),
@@ -149,7 +161,7 @@ fn build_evaluate_output_from_commit(
         metrics: top_eval_scalars(&res.report.measurements.scalar_scores),
         top_bottlenecks: bottleneck_dtos(&bottlenecks, MAX_BOTTLENECKS),
         compile_tax_pct: compile_tax_pct.map(|v| round_dp(v, 1)),
-        compile_tax_warning: ctx.compile_tax_warning,
+        compile_tax_warning,
         file_count: ctx.file_count,
         code_kb: ctx.code_kb,
         main_kb: ctx.main_kb,
@@ -201,6 +213,12 @@ fn build_evaluate_output_from_commit(
         committed_revision: None,
         resolved_tpe_trial_id: ctx.resolved_tpe_trial_id,
         tpe_param_rebound: ctx.tpe_param_rebound,
+        attribution: res.attribution.as_ref().map(AttributionMcpDto::from),
+        final_sim: res.final_sim.as_ref().map(FinalSimMcpDto::from),
+        roi_ms_per_usd: res.roi_ms_per_usd.map(|v| round_dp(v, 2)),
+        sequential_e_value,
+        gap_ratio_eta: None,
+        pregate_retries_remaining: res.pregate_retries_remaining,
     };
     (output, actual_execution_hash, is_artifact_retest)
 }
@@ -220,15 +238,27 @@ struct EvalParadigmContext<'a> {
 /// Selects up to [`MAX_EVAL_SCALARS`] finite non-size metrics for inline `EvaluateOutput`.
 fn top_eval_scalars(scores: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
     let skip = ["code_bytes", "code_kb", "main_kb", "file_count"];
+    let priority = [
+        "combined_score",
+        "sequential_e_value",
+        "online_fdr_e_value",
+        "online_fdr_threshold",
+        "e_value",
+    ];
     let mut out = BTreeMap::new();
-    if let Some(&cs) = scores.get("combined_score").filter(|v| v.is_finite()) {
-        out.insert("combined_score".to_owned(), round_dp(cs, 4));
+    for key in priority {
+        if out.len() >= MAX_EVAL_SCALARS {
+            break;
+        }
+        if let Some(&v) = scores.get(key).filter(|v| v.is_finite()) {
+            out.insert(key.to_owned(), round_dp(v, 4));
+        }
     }
     for (k, &v) in scores {
         if out.len() >= MAX_EVAL_SCALARS {
             break;
         }
-        if k == "combined_score" || skip.contains(&k.as_str()) || !v.is_finite() {
+        if priority.contains(&k.as_str()) || skip.contains(&k.as_str()) || !v.is_finite() {
             continue;
         }
         out.insert(k.clone(), round_dp(v, 4));
@@ -423,12 +453,26 @@ impl EngineMcpBackend {
             }
         }
 
-        // 2. Check write-lease ownership, stale `lease_epoch`, and `expected_revision` (`E07`, `5.2`).
+        // 2. Check write-lease ownership, stale `lease_epoch`, `expected_revision`, and suspect quarantine (`E07`, `5.2`).
         let rid_ctrl = run.handle.run_id().clone();
-        let ctrl_opt = run
+        let (ctrl_opt, has_suspect) = run
             .handle
             .persistence()
-            .query_store(move |s, _| get_run_control(s.connection(), &rid_ctrl))
+            .query_store(move |s, _| {
+                let ctrl = get_run_control(s.connection(), &rid_ctrl)?;
+                let suspect = s
+                    .list_bandit_states(&rid_ctrl)
+                    .ok()
+                    .and_then(|rows| {
+                        rows.into_iter()
+                            .find(|r| r.name == MEASUREMENT_TRUST_KEY)
+                            .and_then(|r| {
+                                serde_json::from_value::<MeasurementTrustState>(r.state).ok()
+                            })
+                    })
+                    .is_some_and(|ts| !ts.suspect_candidates.is_empty());
+                Ok((ctrl, suspect))
+            })
             .await?;
         if let Some(ref ctrl) = ctrl_opt {
             let now = Utc::now();
@@ -440,15 +484,24 @@ impl EngineMcpBackend {
                     ctrl.pause_reason
                 )));
             }
-            if let (Some(caller), Some(owner)) =
-                (params.client_id.as_deref(), ctrl.lease_owner.as_deref())
-                && caller != owner
+            if let Some(owner) = ctrl.lease_owner.as_deref()
                 && ctrl.lease_expires_at.is_some_and(|exp| exp > now)
             {
-                return Err(BackendError::InvalidInput(format!(
-                    "write_lease_denied: active write lease belongs to '{owner}' (epoch {})",
-                    ctrl.lease_epoch
-                )));
+                match params.client_id.as_deref() {
+                    Some(caller) if caller == owner => {}
+                    Some(caller) => {
+                        return Err(BackendError::InvalidInput(format!(
+                            "write_lease_denied: active write lease belongs to '{owner}' (epoch {}), got '{caller}'",
+                            ctrl.lease_epoch
+                        )));
+                    }
+                    None => {
+                        return Err(BackendError::InvalidInput(format!(
+                            "write_lease_denied: client_id is required while active write lease belongs to '{owner}' (epoch {})",
+                            ctrl.lease_epoch
+                        )));
+                    }
+                }
             }
             if let Some(ref owner) = ctrl.lease_owner
                 && ctrl.lease_expires_at.is_some_and(|exp| exp <= now)
@@ -583,6 +636,12 @@ impl EngineMcpBackend {
                     committed_revision: Some(committed_rev),
                     resolved_tpe_trial_id: None,
                     tpe_param_rebound: false,
+                    attribution: None,
+                    final_sim: None,
+                    roi_ms_per_usd: None,
+                    sequential_e_value: None,
+                    gap_ratio_eta: None,
+                    pregate_retries_remaining: None,
                 });
             }
             if let Some(exp_rev) = params.expected_revision
@@ -593,6 +652,18 @@ impl EngineMcpBackend {
                     ctrl.revision
                 )));
             }
+        } else if let Some(exp_rev) = params.expected_revision
+            && exp_rev > 0
+        {
+            return Err(BackendError::InvalidInput(format!(
+                "revision_conflict: expected_revision={exp_rev}, actual_revision=0"
+            )));
+        }
+        if has_suspect {
+            return Err(BackendError::InvalidInput(
+                "suspect_measurement_quarantine: unresolved suspect measurements exist; call evolve_review_measurement first"
+                    .to_owned(),
+            ));
         }
 
         // 3. Strict candidate path normalization BEFORE acquiring benchmark locks or touching FS (`E01`).
@@ -719,9 +790,14 @@ impl EngineMcpBackend {
         // Compute `expected_execution_manifest` (incorporating external runtime artifacts like `pdb.txt` if staged).
         let expected_execution_manifest = if let Some(ref ext_dir_raw) = params.external_runtime_dir
         {
-            let ext_dir = Path::new(ext_dir_raw);
+            let allowed_roots = vec![run.workspace_dir.clone(), run.output_dir.clone()];
+            let ext_dir = super::synthesis::resolve_contained_dir_in_roots(
+                &allowed_roots,
+                Path::new(ext_dir_raw),
+                "external_runtime_dir",
+            )?;
             let ext_manifest =
-                ArtifactManifest::scan_runtime_directory(ext_dir, None).map_err(|e| {
+                ArtifactManifest::scan_runtime_directory(&ext_dir, None).map_err(|e| {
                     BackendError::InvalidInput(format!(
                         "pre_gate_rejected: failed scanning external_runtime_dir {}: {e}",
                         ext_dir.display()
@@ -888,6 +964,8 @@ impl EngineMcpBackend {
         let parent_main_kb = parent.as_ref().map(|p| {
             compute_code_size_metrics(&p.code, &p.candidate_files, p.entrypoint_path.as_deref()).2
         });
+        // Warn on either substantial entrypoint growth (>2 KiB) or measured compile-tax >= 18%
+        // (combined in `build_evaluate_output_from_commit`).
         let compile_tax_warning = parent_main_kb.is_some_and(|pm| main_kb_raw - pm > 2.0);
 
         let tier_override = params.tier.map(TierArg::into_eval_tier);
@@ -949,6 +1027,41 @@ impl EngineMcpBackend {
         }
         if let Some(ref th) = params.thought {
             metadata.insert("thought".to_owned(), Value::String(th.clone()));
+        }
+        if let Some(ref cm) = params.change_manifest {
+            let valid = cm
+                .clone()
+                .into_core_with_polarity(true)
+                .map_err(|e| BackendError::InvalidInput(format!("pre_gate_rejected: {e}")))?;
+            if let Ok(v) = serde_json::to_value(valid) {
+                metadata.insert("change_manifest".to_owned(), v);
+            }
+        }
+        if let Some(ref sd) = params.semantic_delta
+            && let Ok(v) = serde_json::to_value(sd.clone().into_core())
+        {
+            metadata.insert("semantic_delta".to_owned(), v);
+        }
+        if let Some(ref raw_op) = params.executed_operator {
+            let trimmed = raw_op.trim();
+            let parsed = evolve_core::supernet::ALL_OPERATORS
+                .iter()
+                .copied()
+                .find(|op| op.as_str() == trimmed)
+                .ok_or_else(|| {
+                    let valid: Vec<&str> = evolve_core::supernet::ALL_OPERATORS
+                        .iter()
+                        .map(evolve_core::supernet::OperatorNode::as_str)
+                        .collect();
+                    BackendError::InvalidInput(format!(
+                        "pre_gate_rejected: unknown executed_operator {trimmed:?}; valid operators: {}",
+                        valid.join(", ")
+                    ))
+                })?;
+            metadata.insert(
+                "executed_supernet_operator".to_owned(),
+                Value::String(parsed.as_str().to_owned()),
+            );
         }
         metadata.insert(
             "source_hash".to_owned(),
@@ -1141,6 +1254,13 @@ impl EngineMcpBackend {
         if include_revision {
             output.committed_revision = Some(bundle_receipt.committed_revision);
         }
+        output.gap_ratio_eta = run
+            .handle
+            .task_profile_snapshot()
+            .await
+            .and_then(|tp| tp.gap_ratio_eta)
+            .filter(|v| v.is_finite())
+            .map(|v| round_dp(v, 3));
 
         let cid = output.candidate_id.clone();
         let post_grid = run.handle.branch_grid_state().await;

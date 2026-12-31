@@ -132,7 +132,8 @@ proptest! {
         scores in prop::collection::vec((-100.0f64..100.0, -100.0f64..100.0), 1..12),
         seed in any::<u64>(),
     ) {
-        let mut arch = ParetoArchive::new(FrontierType::Objective);
+        // Test exact zero-margin Pareto dominance; noise-margin gating is covered separately.
+        let mut arch = ParetoArchive::new(FrontierType::Objective).with_rel_margin(0.0);
         let mut ids = Vec::new();
         for (i, (a, b)) in scores.iter().enumerate() {
             let id = CandidateId::from_uuid(Uuid::from_u128((i + 1) as u128));

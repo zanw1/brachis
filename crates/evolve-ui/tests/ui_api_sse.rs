@@ -127,6 +127,11 @@ async fn rest_api_serves_all_ten_endpoints_from_per_run_and_shared_wal_dbs() {
         .await
         .unwrap();
     assert_eq!(snap["run"]["id"], "run-alpha");
+    assert_eq!(snap["run"]["preset"], "adaptive");
+    assert_eq!(
+        snap["available_presets"],
+        json!(["adaptive", "breakthrough", "micro_kernel", "portfolio"])
+    );
     assert_eq!(snap["curve"].as_array().unwrap().len(), 4);
     assert_eq!(snap["budget"]["total_tokens"], 5700);
     assert_eq!(snap["budget"]["max_total_tokens"], 10000);
@@ -471,6 +476,12 @@ fn embedded_html_is_self_contained_and_free_of_xss_sinks() {
     assert!(html.contains("Lineage &amp; Diff"));
     assert!(html.contains("Islands &amp; Migrations"));
     assert!(html.contains("Bandit &amp; Insights"));
+    for preset_label in ["Adaptive", "Breakthrough", "MicroKernel", "Portfolio"] {
+        assert!(
+            html.contains(preset_label),
+            "embedded index.html missing 4-mode preset label {preset_label}"
+        );
+    }
 
     assert_asset_free_of_xss_and_external_urls("index.html", &html);
 }
@@ -515,9 +526,37 @@ async fn index_html_exposes_bilingual_toggle_and_strict_csp_headers() {
         "missing EN/中文 toggle button"
     );
     assert!(
-        html.contains("evolve_ui_lang"),
-        "missing localStorage key evolve_ui_lang"
+        html.contains(r#"src="/assets/boot.js""#),
+        "missing external /assets/boot.js script tag"
     );
+    assert!(
+        !html.contains("<script>"),
+        "index.html must not contain inline <script> blocks"
+    );
+    let csp = resp_csp_str(&base).await;
+    assert!(
+        !csp.contains("'unsafe-inline'") || !csp.contains("script-src 'self' 'unsafe-inline'"),
+        "CSP must forbid unsafe-inline scripts: {csp}"
+    );
+    let boot_resp = reqwest::get(format!("{base}/assets/boot.js"))
+        .await
+        .expect("GET /assets/boot.js");
+    assert_eq!(boot_resp.status(), 200);
+    assert_strict_security_headers(boot_resp.headers());
+    let boot_js = boot_resp.text().await.expect("read boot.js");
+    assert!(
+        boot_js.contains("evolve_ui_lang"),
+        "missing localStorage key evolve_ui_lang in /assets/boot.js"
+    );
+}
+
+async fn resp_csp_str(base: &str) -> String {
+    let r = reqwest::get(format!("{base}/")).await.expect("GET /");
+    r.headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned()
 }
 
 #[tokio::test]
@@ -740,6 +779,13 @@ async fn architecture_endpoint_exposes_adaptive_regime_roles_branches_and_synthe
         .await
         .expect("parse architecture");
     assert_eq!(arch["active_regime"], "heterogeneous_portfolio");
+    assert_eq!(arch["preset"], "adaptive");
+    assert_eq!(
+        arch["available_presets"],
+        json!(["adaptive", "breakthrough", "micro_kernel", "portfolio"])
+    );
+    assert!(arch["saturation_status"].is_object());
+    assert_eq!(arch["saturation_status"]["advice"], "continue");
     assert_eq!(arch["regime_transitions"].as_array().unwrap().len(), 1);
     assert_eq!(
         arch["last_pes_summary"]["outcome_nature"],
@@ -771,4 +817,68 @@ async fn architecture_endpoint_exposes_adaptive_regime_roles_branches_and_synthe
             .contains("paired ABBA")
     );
     assert_eq!(prog["per_instance_cost_ms"]["sparse_tree"], 4.2);
+}
+
+#[tokio::test]
+async fn dns_rebinding_guard_blocks_untrusted_host_and_origin_headers() {
+    let tmp = TestDir::new("evolve-ui-dns-guard");
+    let db = tmp.path().join("evolve.db");
+    let _ = seed_wal_db(&db, tmp.path(), "run-dns");
+
+    let base = spawn_server(router(UiState::from_state_dir(tmp.path()))).await;
+    let client = reqwest::Client::new();
+
+    for path in ["/api/runs", "/events"] {
+        let evil_host = client
+            .get(format!("{base}{path}"))
+            .header("host", "evil.example:8787")
+            .send()
+            .await
+            .expect("send evil host");
+        assert_eq!(
+            evil_host.status(),
+            403,
+            "expected 403 for evil Host on {path}"
+        );
+        assert_strict_security_headers(evil_host.headers());
+
+        let evil_origin = client
+            .get(format!("{base}{path}"))
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .expect("send evil origin");
+        assert_eq!(
+            evil_origin.status(),
+            403,
+            "expected 403 for evil Origin on {path}"
+        );
+
+        let userinfo_origin = client
+            .get(format!("{base}{path}"))
+            .header("origin", "http://localhost@evil.example")
+            .send()
+            .await
+            .expect("send userinfo origin");
+        assert_eq!(
+            userinfo_origin.status(),
+            403,
+            "expected 403 for userinfo Origin on {path}"
+        );
+    }
+
+    for (host, origin) in [
+        ("127.0.0.1:8787", "http://127.0.0.1:8787"),
+        ("localhost:8787", "http://localhost:8787"),
+        ("[::1]:8787", "http://[::1]:8787"),
+    ] {
+        let ok = client
+            .get(format!("{base}/api/runs"))
+            .header("host", host)
+            .header("origin", origin)
+            .send()
+            .await
+            .expect("send valid loopback host/origin");
+        assert_eq!(ok.status(), 200, "expected 200 for {host} / {origin}");
+    }
 }

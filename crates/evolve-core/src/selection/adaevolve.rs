@@ -335,7 +335,28 @@ impl AdaEvolveController {
         self.states[idx].receive_external_improvement(fitness)
     }
 
-    /// Computes per-island DecayedMagnitudeUCB scores for `total_iterations`.
+    /// Selects the next island enforcing `min_visits` warmup before UCB argmax.
+    #[must_use]
+    pub fn select_island(&self, total_iterations: u64) -> IslandId {
+        let warmup = self.min_visits.max(1);
+        for (idx, &v) in self.raw_visits.iter().enumerate() {
+            if v < warmup {
+                return IslandId::new(idx);
+            }
+        }
+        let ucb = self.ucb_scores(total_iterations);
+        let mut best_idx = 0usize;
+        let mut best_val = f64::NEG_INFINITY;
+        for (idx, &score) in ucb.iter().enumerate() {
+            if score > best_val {
+                best_val = score;
+                best_idx = idx;
+            }
+        }
+        IslandId::new(best_idx)
+    }
+
+    /// Computes per-island DecayedMagnitudeUCB scores for `total_iterations` (matching SkyDiscover golden vectors).
     #[must_use]
     pub fn ucb_scores(&self, total_iterations: u64) -> Vec<f64> {
         let ln_n = ((total_iterations as f64) + 1.0).ln().max(0.0);
@@ -596,6 +617,125 @@ impl AdaEvolveController {
                 arr.iter().filter_map(serde_json::Value::as_bool).collect();
         }
         Ok(())
+    }
+}
+
+/// Single paradigm guidance entry tracked inside [`AdaParadigmPool`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdaParadigmEntry {
+    /// Short stable paradigm identifier.
+    pub idea: String,
+    /// Iteration at which this paradigm was inserted.
+    pub inserted_at_iter: u64,
+    /// Remaining attempts before expiry.
+    pub remaining_uses: u32,
+    /// Whether this paradigm produced a verified improvement.
+    pub succeeded: bool,
+    /// Optional numeric outcome score recorded when tried.
+    pub last_score: Option<f64>,
+}
+
+/// Serializable paradigm pool replacing process-local in-memory state in `evolve-llm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdaParadigmPool {
+    /// Entries queued or recently evaluated for Level-3 guidance.
+    pub entries: Vec<AdaParadigmEntry>,
+    /// Minimum iterations between consecutive Level-3 paradigm generations.
+    pub cooldown_iters: u64,
+    /// Maximum age (in iterations) before an unused entry expires.
+    pub ttl_iters: u64,
+    /// Last iteration at which guidance was issued or refreshed.
+    pub last_refresh_iter: Option<u64>,
+}
+
+impl Default for AdaParadigmPool {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            cooldown_iters: 4,
+            ttl_iters: 24,
+            last_refresh_iter: None,
+        }
+    }
+}
+
+impl AdaParadigmPool {
+    /// Creates an empty paradigm pool with default TTL and cooldown bounds.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when cooldown has elapsed since the previous refresh.
+    #[must_use]
+    pub fn can_refresh(&self, current_iter: u64) -> bool {
+        self.last_refresh_iter
+            .is_none_or(|prev| current_iter.saturating_sub(prev) >= self.cooldown_iters)
+    }
+
+    /// Drops expired or exhausted paradigm entries.
+    pub fn prune_expired(&mut self, current_iter: u64) {
+        let ttl = self.ttl_iters;
+        self.entries.retain(|e| {
+            e.remaining_uses > 0 && current_iter.saturating_sub(e.inserted_at_iter) <= ttl
+        });
+    }
+
+    /// Enqueues a new paradigm idea (deduplicated case-insensitively) and stamps cooldown.
+    pub fn enqueue(&mut self, idea: impl Into<String>, current_iter: u64, max_uses: u32) {
+        let cleaned = idea.into().trim().to_owned();
+        if cleaned.is_empty() {
+            return;
+        }
+        self.prune_expired(current_iter);
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.idea.eq_ignore_ascii_case(&cleaned))
+        {
+            existing.remaining_uses = existing.remaining_uses.max(max_uses.max(1));
+            existing.inserted_at_iter = current_iter;
+        } else {
+            self.entries.push(AdaParadigmEntry {
+                idea: cleaned,
+                inserted_at_iter: current_iter,
+                remaining_uses: max_uses.max(1),
+                succeeded: false,
+                last_score: None,
+            });
+        }
+        while self.entries.len() > 16 {
+            self.entries.remove(0);
+        }
+        self.last_refresh_iter = Some(current_iter);
+    }
+
+    /// Selects the highest-priority active paradigm idea without consuming it.
+    #[must_use]
+    pub fn active_idea(&self, current_iter: u64) -> Option<&str> {
+        let ttl = self.ttl_iters;
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.remaining_uses > 0 && current_iter.saturating_sub(e.inserted_at_iter) <= ttl
+            })
+            .map(|e| e.idea.as_str())
+    }
+
+    /// Records an attempt result against an existing paradigm entry.
+    pub fn record_outcome(&mut self, idea: &str, improved: bool, score: Option<f64>) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.idea.eq_ignore_ascii_case(idea.trim()))
+        {
+            entry.remaining_uses = entry.remaining_uses.saturating_sub(1);
+            entry.succeeded |= improved;
+            if let Some(s) = score.filter(|v| v.is_finite()) {
+                entry.last_score = Some(s);
+            }
+        }
     }
 }
 

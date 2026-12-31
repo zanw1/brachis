@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::Utc;
 use evolve_core::eval::contract::{
     canonical_payload_hash, engine_build_metadata, runtime_process_identity,
 };
@@ -13,9 +14,10 @@ use evolve_core::governor::{
     MeasurementTrustState,
 };
 use evolve_core::storage::{
-    UsageLedgerSummary, VerifiedWriteAccess, WriteAccessCategory, WriteAccessRequest,
-    get_run_control, get_run_external_binding, list_run_events_since, lookup_receipt_flexible,
-    verify_run_write_access,
+    RequestReceiptRow, UsageLedgerSummary, VerifiedWriteAccess, WriteAccessCategory,
+    WriteAccessRequest, ensure_run_control, get_run_control, get_run_external_binding,
+    insert_request_receipt, list_run_events_since, lookup_or_verify_receipt,
+    lookup_receipt_flexible, verify_run_write_access,
 };
 
 use super::{EngineMcpBackend, ManagedRun, read_workspace_files};
@@ -130,6 +132,66 @@ impl EngineMcpBackend {
                         lease_epoch,
                         expected_revision,
                         has_suspect_measurements: has_suspect,
+                    },
+                )
+            })
+            .await
+            .map_err(|e| BackendError::InvalidInput(e.to_string()))
+    }
+
+    /// Looks up a previously committed receipt for `request_id`, verifying payload hash parity.
+    pub(super) async fn try_replay_receipt<T: serde::de::DeserializeOwned>(
+        run: &ManagedRun,
+        request_id: &str,
+        request_hash: &str,
+    ) -> Result<Option<T>, BackendError> {
+        let rid = run.handle.run_id().clone();
+        let req_id_cl = request_id.to_owned();
+        let req_h_cl = request_hash.to_owned();
+        let existing = run
+            .handle
+            .persistence()
+            .query_store(move |s, _| {
+                lookup_or_verify_receipt(s.connection(), &rid, &req_id_cl, &req_h_cl)
+            })
+            .await
+            .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+        match existing {
+            Some(receipt) => {
+                let decoded = serde_json::from_value(receipt.response)
+                    .map_err(|e| BackendError::Internal(e.to_string()))?;
+                Ok(Some(decoded))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Persists a committed tool output receipt keyed by `request_id` for idempotent retries.
+    pub(super) async fn persist_receipt<T: serde::Serialize>(
+        run: &ManagedRun,
+        request_id: String,
+        caller_id: Option<String>,
+        request_hash: String,
+        response: &T,
+    ) -> Result<(), BackendError> {
+        let rid = run.handle.run_id().clone();
+        let response_json =
+            serde_json::to_value(response).map_err(|e| BackendError::Internal(e.to_string()))?;
+        run.handle
+            .persistence()
+            .execute_tx(move |store, _| {
+                let conn = store.connection();
+                let ctrl = ensure_run_control(conn, &rid)?;
+                insert_request_receipt(
+                    conn,
+                    &RequestReceiptRow {
+                        run_id: rid,
+                        request_id,
+                        caller_id,
+                        request_hash,
+                        response: response_json,
+                        committed_revision: ctrl.revision,
+                        created_at: Utc::now(),
                     },
                 )
             })

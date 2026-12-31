@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use common::{TestDir, seed_wal_db, spawn_server};
 use evolve_core::ParadigmScheduler;
-use evolve_core::config::EvolutionConfig;
+use evolve_core::config::{EvolutionConfig, Preset};
 use evolve_core::model::{
     AcceptanceState, CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks,
     IslandId, MeasurementTensor, ParadigmAttempt, ParadigmStatus, Program, RunId, SearchMode,
@@ -17,6 +17,10 @@ use evolve_core::model::{
 };
 use evolve_core::storage::blobs::BlobStore;
 use evolve_core::storage::sqlite::{ParetoRow, RunRecord, SqliteStore};
+use evolve_core::{
+    AttributionOutcome, AttributionVerdict, ChangeManifest, FinalRegimeSpec, PredictedDirection,
+    SupernetTier, TaskProfile,
+};
 use evolve_ui::{UiState, router};
 use serde_json::{Value, json};
 
@@ -408,7 +412,7 @@ async fn remediation_ui_blobstore_champion_curve_pareto_bandits_and_budget() {
         .upsert_run(&RunRecord {
             id: run_id.clone(),
             name: Some(run_slug.into()),
-            preset: "hybrid".into(),
+            preset: "hybrid".into(), // legacy alias must normalize to "adaptive"
             status: "running".into(),
             config: cfg,
             workspace_dir: tmp.path().display().to_string(),
@@ -596,6 +600,7 @@ async fn remediation_ui_blobstore_champion_curve_pareto_bandits_and_budget() {
         .json()
         .await
         .unwrap();
+    assert_eq!(snap["run"]["preset"], "adaptive");
     assert_eq!(snap["budget"]["max_total_tokens"], 50_000);
     assert_eq!(snap["budget"]["total_tokens"], 2_000);
     let curve = snap["curve"].as_array().unwrap();
@@ -700,7 +705,7 @@ async fn failed_crash_candidate_never_evicts_valid_pareto_frontier_winner() {
         .upsert_run(&RunRecord {
             id: run_id.clone(),
             name: Some(run_slug.into()),
-            preset: "hybrid".into(),
+            preset: Preset::MicroKernel.to_string(),
             status: "running".into(),
             config: EvolutionConfig::default(),
             workspace_dir: tmp.path().display().to_string(),
@@ -924,5 +929,433 @@ async fn failed_crash_candidate_never_evicts_valid_pareto_frontier_winner() {
     assert!(
         !rec_winners.contains(&crash_id.to_string().as_str()),
         "persisted crash candidate must be evicted: {reconciled:?}"
+    );
+}
+
+#[tokio::test]
+async fn four_presets_and_evolve_next_telemetry_surface_in_snapshot_and_architecture() {
+    let tmp = TestDir::new("evolve-ui-next");
+    let client = reqwest::Client::new();
+
+    // Verify all 4 canonical Preset variants round-trip cleanly through RunSummaryDto & ArchitectureViewDto.
+    for (idx, preset) in Preset::all().iter().enumerate() {
+        let slug = format!("preset-run-{idx}");
+        let db_path = tmp.path().join("runs").join(&slug).join("evolve.db");
+        let store = SqliteStore::open(&db_path).expect("open preset sqlite");
+        let run_id = RunId::from_slug(&slug);
+        let now = Utc::now();
+        let mut cfg = EvolutionConfig::default();
+        cfg.apply_preset(*preset);
+        store
+            .upsert_run(&RunRecord {
+                id: run_id,
+                name: Some(slug),
+                preset: preset.to_string(),
+                status: "running".into(),
+                config: cfg,
+                workspace_dir: tmp.path().display().to_string(),
+                baseline_score: None,
+                best_score: None,
+                best_candidate_id: None,
+                iteration: 0,
+                max_iterations: 10,
+                total_evaluations: 0,
+                accepted_count: 0,
+                rejected_count: 0,
+                stagnation_steps: 0,
+                total_cost_usd: 0.0,
+                git_accepted_oid: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("upsert preset run");
+    }
+
+    // Seed a rich Evolve-Next run with TaskProfile, FinalRegimeSpec, ChangeManifest, and AdaptiveArchController.
+    let next_slug = "run-evolve-next";
+    let next_db = tmp.path().join("runs").join(next_slug).join("evolve.db");
+    let store = SqliteStore::open(&next_db).expect("open next sqlite");
+    let run_id = RunId::from_slug(next_slug);
+    let now = Utc::now();
+
+    let mut cfg = EvolutionConfig::default();
+    cfg.apply_preset(Preset::Breakthrough);
+    cfg.metrology.final_regime = Some(FinalRegimeSpec {
+        dev_invocations: 1,
+        dev_instances_per_file: 10,
+        final_invocations: 10,
+        final_instances_per_file: 10,
+        gvisor_multiplier: 1.0,
+        ..FinalRegimeSpec::default()
+    });
+    cfg.metrology.rival_steady_ms = Some(1000.0);
+    cfg.metrology.rival_submitted_earlier = false;
+
+    let base_id = CandidateId::new();
+    let best_id = CandidateId::new();
+
+    store
+        .upsert_run(&RunRecord {
+            id: run_id.clone(),
+            name: Some("Evolve Next Demo".into()),
+            preset: Preset::Breakthrough.to_string(),
+            status: "running".into(),
+            config: cfg,
+            workspace_dir: tmp.path().display().to_string(),
+            baseline_score: Some(1.0),
+            best_score: Some(2.5),
+            best_candidate_id: Some(best_id),
+            iteration: 2,
+            max_iterations: 20,
+            total_evaluations: 2,
+            accepted_count: 2,
+            rejected_count: 0,
+            stagnation_steps: 0,
+            total_cost_usd: 0.25,
+            git_accepted_oid: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .expect("upsert next run");
+
+    let base_prog = Program {
+        id: base_id,
+        run_id: run_id.clone(),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        generation: 0,
+        iteration_found: 0,
+        code: "def solve(x): return x\n".into(),
+        language: "python".into(),
+        code_hash: "base-next".into(),
+        git_oid: None,
+        metrics: BTreeMap::from([
+            ("combined_score".into(), 1.0),
+            ("solve_net_ms".into(), 120.0),
+        ]),
+        features: BTreeMap::new(),
+        eval_report: Some(EvalReport {
+            candidate_id: base_id,
+            status: EvalStatus::Passed,
+            tier: EvalTier::Full,
+            primary_score: Some(1.0),
+            measurements: MeasurementTensor {
+                scalar_scores: BTreeMap::from([("solve_net_ms".into(), 120.0)]),
+                phase_breakdown_ms: BTreeMap::from([("solve_net_ms".into(), 120.0)]),
+                runtime_ms: Some(150.0),
+                compile_tax_ms: Some(30.0),
+                cost_usd: Some(0.10),
+                ..MeasurementTensor::default()
+            },
+            evidence: EvalEvidence::default(),
+            integrity: IntegrityChecks::default(),
+            duration_ms: 150,
+            evaluated_at: now,
+            error_message: None,
+        }),
+        variation_op: Some(VariationOpKind::Seed),
+        migrant: false,
+        offspring_count: 1,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: None,
+        paradigm: None,
+        search_mode: Some(SearchMode::Diagnose),
+        branch_index: None,
+        acceptance: AcceptanceState::Champion,
+        tokens_used: None,
+        changes_description: None,
+        tpe_params: None,
+        migrated_from_island: None,
+        migration_reason: None,
+        metadata: BTreeMap::new(),
+        created_at: now,
+    };
+
+    let manifest = ChangeManifest {
+        target_phase_or_cluster: "phase:solve_net_ms".into(),
+        predicted_metric: "solve_net_ms".into(),
+        predicted_direction: PredictedDirection::Decrease,
+        min_expected_delta_pct: 20.0,
+        causal_mechanism: "Replace O(n^2) scan with GF(2) bitboard shifts".into(),
+    };
+    let best_prog = Program {
+        id: best_id,
+        parent_id: Some(base_id),
+        generation: 1,
+        iteration_found: 1,
+        code_hash: "best-next".into(),
+        metrics: BTreeMap::from([
+            ("combined_score".into(), 2.5),
+            ("solve_net_ms".into(), 45.0),
+        ]),
+        eval_report: Some(EvalReport {
+            candidate_id: best_id,
+            status: EvalStatus::Passed,
+            tier: EvalTier::Full,
+            primary_score: Some(2.5),
+            measurements: MeasurementTensor {
+                scalar_scores: BTreeMap::from([("solve_net_ms".into(), 45.0)]),
+                phase_breakdown_ms: BTreeMap::from([("solve_net_ms".into(), 45.0)]),
+                runtime_ms: Some(55.0),
+                compile_tax_ms: Some(10.0),
+                cost_usd: Some(0.15),
+                ..MeasurementTensor::default()
+            },
+            evidence: EvalEvidence::default(),
+            integrity: IntegrityChecks::default(),
+            duration_ms: 55,
+            evaluated_at: now,
+            error_message: None,
+        }),
+        variation_op: Some(VariationOpKind::Diff),
+        offspring_count: 0,
+        search_mode: Some(SearchMode::ArchitecturalPivot),
+        metadata: BTreeMap::from([(
+            "change_manifest".into(),
+            serde_json::to_value(&manifest).expect("serialize manifest"),
+        )]),
+        ..base_prog.clone()
+    };
+
+    store
+        .upsert_candidate(&base_prog, None)
+        .expect("upsert base");
+    store
+        .upsert_candidate(&best_prog, None)
+        .expect("upsert best");
+
+    let task_profile = TaskProfile {
+        problem_keywords: vec!["gf2".into(), "grid".into()],
+        compile_tax_pct: 18.2,
+        instance_count: 10,
+        instance_cost_cv: 0.2,
+        is_grid_or_gf2: true,
+        is_sparse_graph: false,
+        max_integer_bits: 64,
+        incumbent_steady_ms: Some(55.0),
+        target_steady_ms: Some(100.0),
+        gap_ratio_eta: Some(0.55),
+        supernet_tier: SupernetTier::LockDefense,
+        recommended_mode: "breakthrough".into(),
+        matched_card_ids: vec!["card_gf2".into()],
+        notes: vec!["bitboard shift active".into()],
+    };
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "task_profile_state",
+            &serde_json::to_value(&task_profile).expect("serialize task_profile"),
+        )
+        .expect("upsert task_profile");
+
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "adaptive_arch",
+            &json!({
+                "enabled": true,
+                "active_regime": "bitwise_numeric_kernel",
+                "saturation": {
+                    "valid_evals_since_champion": 1,
+                    "pregate_rejected_streak": 0,
+                    "valid_evaluations": 2,
+                    "total_evaluations": 2,
+                    "effective_eval_ratio": 1.0,
+                    "recent_best_rel_gain": 1.5,
+                    "advice": "continue",
+                    "reason": "strong causal gain"
+                }
+            }),
+        )
+        .expect("upsert adaptive_arch");
+
+    let mut supernet = evolve_core::supernet::TrueSupernetState::new();
+    supernet.ebr.updates_applied = 7;
+    supernet.ebr.delta_conv = 0.042;
+    supernet.ebr.sxm_assigned_niches.insert("niche_a".into());
+    supernet.ebr.sxm_assigned_niches.insert("niche_b".into());
+    supernet.automaton.states.insert("eqsat:win".into());
+    supernet.automaton.recent_trace.push("eqsat:win".into());
+    supernet.dag_policy.updates_applied = 5;
+    supernet.last_sampled = Some(evolve_core::supernet::SampledOperatorDag {
+        active_operator: evolve_core::supernet::OperatorNode::AegraphEqSatSynthesize,
+        ordered_nodes: vec![evolve_core::supernet::OperatorNode::AegraphEqSatSynthesize],
+        edge_density: 0.0,
+        early_exit_eligible: false,
+        recommended_compute_tier: "fast".into(),
+        action_probs: BTreeMap::new(),
+        log_prob: 0.0,
+    });
+    supernet.strategy_space.descriptors.insert(
+        best_id,
+        evolve_core::supernet::StrategyDescriptor::new(
+            "bitwise_stall",
+            "aegraph_rewrite",
+            "equality_saturation",
+        ),
+    );
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "true_supernet_state",
+            &serde_json::to_value(&supernet).expect("serialize true_supernet_state"),
+        )
+        .expect("upsert true_supernet_state");
+
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "online_fdr_state",
+            &json!({
+                "config": { "alpha": 0.05, "alpha_max": 0.25, "gamma_exponent": 1.6 },
+                "gamma_normalizer": 0.5,
+                "state": {
+                    "tests_run": 6,
+                    "discoveries": 2,
+                    "last_alpha_t": 0.015,
+                    "last_e_value": 120.0,
+                    "last_rejected": true,
+                    "history_summary": []
+                }
+            }),
+        )
+        .expect("upsert online_fdr_state");
+
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "e_detector_state",
+            &json!({
+                "sr": { "state": { "triggers_count": 1 } },
+                "cusum": { "state": { "triggers_count": 2 } },
+                "anchor_ref_ms": 12.5
+            }),
+        )
+        .expect("upsert e_detector_state");
+
+    store
+        .upsert_bandit_state(
+            &run_id,
+            "final_sim_state",
+            &json!({
+                "local_dev_total_ms": 55.0,
+                "local_final_total_ms": 550.0,
+                "est_cloud_dev_ms": 55.0,
+                "est_cloud_final_ms": 550.0,
+                "est_cloud_dev_single_proc_ms": 55.0,
+                "dev_compile_tax_pct": 18.2,
+                "final_compile_tax_pct": 1.8,
+                "dev_k100_trigger_prob": 0.0,
+                "rival_cloud_ms": 1000.0,
+                "rival_submitted_earlier": false,
+                "final_win_prob": 0.98,
+                "meets_confidence_gate": true,
+                "warnings": []
+            }),
+        )
+        .expect("upsert final_sim_state");
+    drop(store);
+
+    let base = spawn_server(router(UiState::from_state_dir(tmp.path()))).await;
+
+    let runs: Vec<Value> = client
+        .get(format!("{base}/api/runs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for preset in Preset::all() {
+        let p_str = preset.to_string();
+        assert!(
+            runs.iter().any(|r| r["preset"] == p_str),
+            "expected preset {p_str} in /api/runs: {runs:?}"
+        );
+    }
+
+    let snap: Value = client
+        .get(format!("{base}/api/runs/{next_slug}/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["run"]["preset"], "breakthrough");
+    assert_eq!(snap["supernet_tier"], "lock_defense");
+    assert!((snap["gap_ratio_eta"].as_f64().unwrap() - 0.55).abs() < 1e-6);
+    assert!(snap["final_win_prob"].as_f64().unwrap() > 0.9);
+    assert!(snap["roi_ms_per_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(snap["attribution"]["outcome"], "confirmed_win");
+    assert_eq!(snap["saturation_status"]["advice"], "continue");
+    assert_eq!(snap["task_profile"]["is_grid_or_gf2"], true);
+    assert_eq!(snap["supernet_summary"]["ebr_updates"], 7);
+    assert!((snap["supernet_summary"]["ebr_delta_conv"].as_f64().unwrap() - 0.042).abs() < 1e-6);
+    assert_eq!(snap["supernet_summary"]["asg_state_count"], 2);
+    assert_eq!(snap["supernet_summary"]["asg_last_state"], "eqsat:win");
+    assert_eq!(snap["supernet_summary"]["dag_policy_updates"], 5);
+    assert_eq!(
+        snap["supernet_summary"]["last_active_operator"],
+        "aegraph_eq_sat_synthesize"
+    );
+    assert_eq!(snap["supernet_summary"]["strategy_candidate_count"], 1);
+    assert_eq!(snap["supernet_summary"]["sxm_assigned_count"], 2);
+    assert_eq!(snap["online_fdr_discoveries"], 2);
+    assert!((snap["online_fdr_alpha_t"].as_f64().unwrap() - 0.015).abs() < 1e-6);
+    assert_eq!(snap["online_fdr_tests_run"], 6);
+    assert_eq!(snap["drift_triggers"], 3);
+    assert!((snap["anchor_ref_ms"].as_f64().unwrap() - 12.5).abs() < 1e-6);
+
+    let arch: Value = client
+        .get(format!("{base}/api/runs/{next_slug}/architecture"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(arch["preset"], "breakthrough");
+    assert_eq!(arch["supernet_tier"], "lock_defense");
+    assert!((arch["gap_ratio_eta"].as_f64().unwrap() - 0.55).abs() < 1e-6);
+    assert!(arch["final_win_prob"].as_f64().unwrap() > 0.9);
+    assert!(arch["roi_ms_per_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(arch["attribution"]["outcome"], "confirmed_win");
+    assert_eq!(arch["saturation_status"]["advice"], "continue");
+    assert_eq!(arch["task_profile"]["max_integer_bits"], 64);
+    assert_eq!(arch["supernet_summary"]["ebr_updates"], 7);
+    assert_eq!(
+        arch["supernet_summary"]["last_active_operator"],
+        "aegraph_eq_sat_synthesize"
+    );
+    assert_eq!(arch["online_fdr_discoveries"], 2);
+    assert_eq!(arch["online_fdr_tests_run"], 6);
+    assert_eq!(arch["drift_triggers"], 3);
+    assert!((arch["anchor_ref_ms"].as_f64().unwrap() - 12.5).abs() < 1e-6);
+
+    let prog: Value = client
+        .get(format!("{base}/api/runs/{next_slug}/programs/{best_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prog["attribution"]["outcome"], "confirmed_win");
+    assert_eq!(
+        AttributionOutcome::ConfirmedWin,
+        serde_json::from_value::<AttributionVerdict>(json!({
+            "outcome": prog["attribution"]["outcome"],
+            "score_improved": prog["attribution"]["score_improved"],
+            "prediction_hit": prog["attribution"]["prediction_hit"],
+            "observed_metric": prog["attribution"]["observed_metric"],
+            "baseline_value": prog["attribution"]["baseline_value"],
+            "candidate_value": prog["attribution"]["candidate_value"],
+            "observed_delta_pct": prog["attribution"]["observed_delta_pct"],
+            "reason": prog["attribution"]["reason"],
+        }))
+        .unwrap()
+        .outcome
     );
 }

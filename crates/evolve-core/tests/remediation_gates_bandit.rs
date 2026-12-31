@@ -33,7 +33,9 @@ async fn n1_m6_info_clock_eprocess_defers_promotes_and_roundtrips_sum_z() {
         run_name: Some("eproc-test".to_owned()),
         ..EvolutionConfig::default()
     };
-    cfg.apply_preset(Preset::SkyOpt);
+    cfg.apply_preset(Preset::MicroKernel);
+    // Isolate InfoClockEProcess Ville threshold (1/alpha = 20.0) from multi-hypothesis e-LOND.
+    cfg.metrology.enable_online_fdr = false;
 
     let mut gov = Governor::init_run(cfg).await.expect("init sky_opt");
     let run_id = gov.run_id().clone();
@@ -135,7 +137,9 @@ async fn n1_eprocess_sample_stats_direction_and_consecutive_3sample_accumulation
         run_name: Some("eproc-samples".to_owned()),
         ..EvolutionConfig::default()
     };
-    cfg.apply_preset(Preset::SkyOpt);
+    cfg.apply_preset(Preset::MicroKernel);
+    // Isolate InfoClockEProcess Ville threshold (1/alpha = 20.0) from multi-hypothesis e-LOND.
+    cfg.metrology.enable_online_fdr = false;
     let mut gov = Governor::init_run(cfg).await.expect("init sky_opt");
 
     let mk_stats = |samples: Vec<f64>| {
@@ -552,7 +556,7 @@ async fn c2_yardstick_fast_to_full_escalation_and_target_score_champion_only() {
         target_score: Some(8.0),
         ..EvolutionConfig::default()
     };
-    cfg.apply_preset(Preset::Hybrid);
+    cfg.apply_preset(Preset::Adaptive);
     let engine = EngineHandle::init_run(cfg).await.expect("init");
     let full_calls = Arc::new(AtomicUsize::new(0));
     engine
@@ -815,7 +819,7 @@ async fn final_signoff_medium1_makefun_python_bin_and_low2_escalation() {
 
     let tiers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let esc_cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: dir.clone(),
         state_dir: dir.join("esc-state"),
         run_name: Some("low2-esc".to_owned()),
@@ -846,7 +850,7 @@ async fn final_signoff_medium1_makefun_python_bin_and_low2_escalation() {
 async fn final_signoff_high1_anti_cheat_hard_stop_and_no_pollution() {
     let dir = temp_dir("high1-anticheat");
     let mut cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         state_dir: dir.clone(),
         workspace_dir: dir.clone(),
         run_name: Some("high1-anticheat".to_owned()),
@@ -1002,7 +1006,7 @@ async fn final_signoff_high1_anti_cheat_hard_stop_and_no_pollution() {
 async fn review_high1_anti_cheat_no_downstream_pollution_and_post_halt_commit_rejected() {
     let dir = temp_dir("review-high1-downstream");
     let mut cfg = EvolutionConfig {
-        preset: Preset::SkyOpt,
+        preset: Preset::Adaptive,
         state_dir: dir.clone(),
         workspace_dir: dir.clone(),
         run_name: Some("review-high1-downstream".to_owned()),

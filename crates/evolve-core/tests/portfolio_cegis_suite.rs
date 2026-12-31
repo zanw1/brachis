@@ -373,6 +373,7 @@ fn dispatcher_bimodal_achieves_over_three_x_speedup_and_valid_emitted_code() {
     let synth = DispatcherSynthesizer::new(DispatcherConfig {
         max_depth: 3,
         lambda_leaf: 1.0,
+        compile_tax_per_extra_member_ms: 0.0,
         feature_cost_ms: BTreeMap::new(),
         min_leaf_support_override: None,
     });
@@ -471,6 +472,7 @@ fn dispatcher_loo_cv_and_joint_paid_feature_cost() {
     let synth = DispatcherSynthesizer::new(DispatcherConfig {
         max_depth: 2,
         lambda_leaf: 1.0,
+        compile_tax_per_extra_member_ms: 0.0,
         feature_cost_ms: feature_map(&[("cheap_signal", 0.5), ("expensive_signal", 50.0)]),
         min_leaf_support_override: Some(3),
     });
@@ -518,6 +520,7 @@ fn dispatcher_cv_rejects_random_noise_features() {
     let synth = DispatcherSynthesizer::new(DispatcherConfig {
         max_depth: 3,
         lambda_leaf: 0.5,
+        compile_tax_per_extra_member_ms: 0.0,
         feature_cost_ms: BTreeMap::new(),
         min_leaf_support_override: None,
     });

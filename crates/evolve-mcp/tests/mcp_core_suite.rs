@@ -87,15 +87,15 @@ impl EvalPipeline for TestEvaluator {
 }
 
 #[test]
-fn tool_catalog_has_all_37_tools_schemas_and_annotations() {
+fn tool_catalog_has_all_31_tools_schemas_and_annotations() {
     let catalog = tools::list_tools();
     assert_eq!(
         catalog.len(),
-        37,
-        "expected 26 core (incl. capabilities/external-evidence/synthesis/export/recovery/review/usage) + 11 compat tools"
+        31,
+        "expected 31 pure Workspace-First MCP tools"
     );
     let expected = [
-        // 26 Core (including external_evidence_v1, Dream-RSI, physical branch, synthesis, export & recovery/usage tools)
+        // 31 pure Workspace-First MCP tools
         "evolve_capabilities",
         "evolve_freeze_proposal",
         "evolve_commit_external_result",
@@ -122,18 +122,11 @@ fn tool_catalog_has_all_37_tools_schemas_and_annotations() {
         "evolve_recovery_state",
         "evolve_review_measurement",
         "evolve_record_usage",
-        // 11 stateful session & checkpoint primitives (plus shared evolve_status)
-        "evolve_init",
-        "evolve_propose",
-        "evolve_commit",
-        "evolve_apply_diff",
-        "evolve_migrate",
-        "evolve_checkpoint",
-        "evolve_resume",
-        "evolve_best",
-        "evolve_inspect_program",
-        "evolve_list_sessions",
-        "evolve_close",
+        "evolve_list_runs",
+        "evolve_profile_task",
+        "evolve_precheck",
+        "evolve_submit_observations",
+        "evolve_supernet",
     ];
     for name in expected {
         let tool = catalog
@@ -170,8 +163,10 @@ fn tool_catalog_has_all_37_tools_schemas_and_annotations() {
     let init_schema =
         serde_json::to_string(&*tools::get_tool("evolve_run_init").unwrap().input_schema).unwrap();
     for tok in [
-        "hybrid",
-        "evolution_kernel",
+        "adaptive",
+        "breakthrough",
+        "micro_kernel",
+        "portfolio",
         "trusted_host",
         "docker",
         "local",
@@ -212,7 +207,7 @@ fn tool_catalog_has_all_37_tools_schemas_and_annotations() {
             "evolve_probe schema missing {tok}: {probe_schema}"
         );
     }
-    assert_eq!(list_resource_templates().len(), 7);
+    assert_eq!(list_resource_templates().len(), 8);
 }
 
 #[tokio::test]
@@ -1303,22 +1298,23 @@ async fn audit_regressions_single_file_diff_tpe_guard_and_compat_custom_dims() {
         "evolve_tpe_suggest must reject empty categorical choices"
     );
 
-    // 4. compat_init with custom feature_dimensions and omitted seed_metrics avoids MAP-Elites crash.
-    let (compat_val, _, compat_err) = invoke(
+    // 4. verify evolve_run_init with custom feature_dimensions and omitted seed_metrics avoids MAP-Elites crash.
+    let (init_val, _, init_err) = invoke(
         &backend,
         &tasks,
-        "evolve_init",
+        "evolve_run_init",
         json!({
-            "initial_program_path": ws.join("seed.py").display().to_string(),
+            "workspace_dir": ws.display().to_string(),
+            "initial_program_path": "seed.py",
             "feature_dimensions": ["code_kb", "custom_latency_ms"],
-            "session_name": "compat-custom-dims-no-seed"
+            "run_name": "custom-dims-no-seed"
         }),
         false,
     )
     .await;
     assert!(
-        !compat_err,
-        "compat_init with custom feature_dimensions and omitted seed_metrics must not crash: {compat_val}"
+        !init_err,
+        "run_init with custom feature_dimensions and omitted seed_metrics must not crash: {init_val}"
     );
 
     let _ = fs::remove_dir_all(&ws);

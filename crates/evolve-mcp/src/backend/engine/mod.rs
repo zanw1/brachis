@@ -1,7 +1,6 @@
 //! [`McpBackend`] backed directly by `evolve_core::governor::EngineHandle` (SQLite WAL +
 //! JSONL forensic ledger + Git worktree DAG + sandboxed evaluator + profiler + TPE tuner).
 
-mod compat;
 mod dream;
 mod evaluate;
 mod external_ops;
@@ -10,6 +9,7 @@ mod next_task;
 mod probe_docker;
 mod probe_tpe;
 mod recovery_ops;
+mod supernet_ops;
 mod synthesis;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,6 +126,38 @@ pub(super) fn round_dp(val: f64, places: i32) -> f64 {
     (val * factor).round() / factor
 }
 
+/// Returns `true` for dynamic-loader, Python startup, or shell hook env keys forbidden in tool runs.
+pub(super) fn is_dangerous_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("BASH_FUNC_")
+        || matches!(
+            upper.as_str(),
+            "PYTHONSTARTUP" | "PYTHONHOME" | "PYTHONPATH" | "BASH_ENV" | "ENV"
+        )
+}
+
+/// Validates user-supplied environment variable entries against injection and startup hijack keys.
+pub(super) fn validate_user_env_vars(
+    env: &BTreeMap<String, String>,
+    tool_name: &str,
+) -> Result<(), BackendError> {
+    for key in env.keys() {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(BackendError::InvalidInput(format!(
+                "invalid environment variable key {key:?} in {tool_name}"
+            )));
+        }
+        if is_dangerous_env_key(key) {
+            return Err(BackendError::InvalidInput(format!(
+                "disallowed environment variable {key:?} in {tool_name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Extracts the human-readable reason string from any [`GateDecision`] variant.
 pub(super) fn gate_reason(decision: &GateDecision) -> String {
     match decision {
@@ -150,20 +182,220 @@ pub(super) fn bottleneck_dtos(items: &[BottleneckItem], limit: usize) -> Vec<Bot
         .collect()
 }
 
-/// Reads workspace-relative files from `ws` without modifying any file on disk.
+/// Reads workspace-relative files from `ws` without modifying any file on disk,
+/// rejecting NUL bytes, absolute paths, `..` traversal, symlinks in any prefix component,
+/// and canonical escapes outside `ws`.
 pub(super) fn read_workspace_files(
     ws: &Path,
     paths: &[String],
 ) -> Result<BTreeMap<String, String>, BackendError> {
+    let ws_canon = fs::canonicalize(ws).map_err(|e| {
+        BackendError::InvalidInput(format!(
+            "failed canonicalizing workspace {}: {e}",
+            ws.display()
+        ))
+    })?;
     let mut files = BTreeMap::new();
     for rel in paths {
-        let full = ws.join(rel);
-        let content = fs::read_to_string(&full).map_err(|e| {
-            BackendError::InvalidInput(format!("failed to read {}: {e}", full.display()))
+        if rel.contains('\0') {
+            return Err(BackendError::InvalidInput(format!(
+                "NUL byte rejected in workspace path {rel:?}"
+            )));
+        }
+        if Path::new(rel).is_absolute() {
+            return Err(BackendError::InvalidInput(format!(
+                "absolute path rejected in workspace path {rel:?}"
+            )));
+        }
+        let clean = sanitize_relative_path(rel).map_err(BackendError::InvalidInput)?;
+        let mut cur = ws_canon.clone();
+        for comp in Path::new(&clean).components() {
+            match comp {
+                std::path::Component::CurDir => continue,
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                        BackendError::InvalidInput(format!(
+                            "failed to inspect {}: {e}",
+                            cur.display()
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(BackendError::InvalidInput(format!(
+                            "symlink rejected in workspace path {rel:?}: {}",
+                            cur.display()
+                        )));
+                    }
+                }
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(BackendError::InvalidInput(format!(
+                        "invalid path component rejected in workspace path {rel:?}"
+                    )));
+                }
+            }
+        }
+        if cur == ws_canon {
+            return Err(BackendError::InvalidInput(format!(
+                "workspace path {rel:?} must reference a file"
+            )));
+        }
+        let full_canon = fs::canonicalize(&cur).map_err(|e| {
+            BackendError::InvalidInput(format!("failed to canonicalize {}: {e}", cur.display()))
+        })?;
+        if !full_canon.starts_with(&ws_canon) {
+            return Err(BackendError::InvalidInput(format!(
+                "workspace path {rel:?} escapes workspace root"
+            )));
+        }
+        let content = fs::read_to_string(&full_canon).map_err(|e| {
+            BackendError::InvalidInput(format!("failed to read {}: {e}", full_canon.display()))
         })?;
         files.insert(rel.clone(), content);
     }
     Ok(files)
+}
+
+/// Returns canonical root directories allowed for workspace/worktree path containment:
+/// active branch worktree (if any), run `workspace_dir`, and remaining materialized worktrees.
+pub(super) async fn contained_roots(run: &ManagedRun) -> Vec<PathBuf> {
+    let grid = run.handle.branch_grid_state().await;
+    let mut roots = Vec::new();
+    let active_idx = grid.active_branch();
+    if let Some(idx) = active_idx
+        && let Some(wt) = grid.get(idx).and_then(|s| s.worktree_path.clone())
+    {
+        roots.push(wt);
+    }
+    roots.push(run.workspace_dir.clone());
+    for (&idx, slot) in grid.branches().iter().rev() {
+        if Some(idx) == active_idx {
+            continue;
+        }
+        if let Some(ref wt) = slot.worktree_path {
+            roots.push(wt.clone());
+        }
+    }
+    roots
+}
+
+/// Resolves `raw` inside a single explicit root directory (`workspace_dir` or branch worktree),
+/// rejecting NUL bytes, `..` traversal, out-of-root absolute paths, and symlink escapes.
+pub(super) fn resolve_contained_path_in_root(
+    root: &Path,
+    raw: &str,
+    label: &str,
+) -> Result<PathBuf, BackendError> {
+    if raw.contains('\0') {
+        return Err(BackendError::InvalidInput(format!(
+            "NUL byte rejected in {label}"
+        )));
+    }
+    let root_canon = fs::canonicalize(root).map_err(|e| {
+        BackendError::InvalidInput(format!(
+            "failed canonicalizing root {}: {e}",
+            root.display()
+        ))
+    })?;
+    let p = PathBuf::from(raw);
+    let candidate = if p.is_absolute() {
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(BackendError::InvalidInput(format!(
+                "path traversal '..' rejected in {label}"
+            )));
+        }
+        p
+    } else {
+        let rel = sanitize_relative_path(raw).map_err(BackendError::InvalidInput)?;
+        root.join(rel)
+    };
+    if !candidate.is_file() {
+        return Err(BackendError::InvalidInput(format!(
+            "{label} {raw:?} not found in {}",
+            root.display()
+        )));
+    }
+    let cand_canon = fs::canonicalize(&candidate).map_err(|e| {
+        BackendError::InvalidInput(format!("failed canonicalizing {label} {raw:?}: {e}"))
+    })?;
+    if !cand_canon.starts_with(&root_canon) {
+        return Err(BackendError::InvalidInput(format!(
+            "{label} {raw:?} escapes workspace root"
+        )));
+    }
+    Ok(cand_canon)
+}
+
+/// Resolves a relative or absolute file path against the run workspace or materialized branch
+/// worktrees, verifying canonical containment so `..`, absolute escapes, and symlinks are blocked.
+pub(super) async fn resolve_contained_source_path(
+    run: &ManagedRun,
+    raw: &str,
+    label: &str,
+) -> Result<PathBuf, BackendError> {
+    if raw.contains('\0') {
+        return Err(BackendError::InvalidInput(format!(
+            "NUL byte rejected in {label}"
+        )));
+    }
+    let roots = contained_roots(run).await;
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(BackendError::InvalidInput(format!(
+                "path traversal '..' rejected in {label}"
+            )));
+        }
+        if !p.is_file() {
+            return Err(BackendError::InvalidInput(format!(
+                "{label} {raw:?} not found: {}",
+                p.display()
+            )));
+        }
+        let cand_canon = fs::canonicalize(&p).map_err(|e| {
+            BackendError::InvalidInput(format!("failed canonicalizing {label} {raw:?}: {e}"))
+        })?;
+        for root in &roots {
+            if let Ok(root_canon) = fs::canonicalize(root)
+                && cand_canon.starts_with(&root_canon)
+            {
+                return Ok(cand_canon);
+            }
+        }
+        return Err(BackendError::InvalidInput(format!(
+            "{label} {raw:?} escapes workspace root"
+        )));
+    }
+    let rel = sanitize_relative_path(raw).map_err(BackendError::InvalidInput)?;
+    for root in roots {
+        let candidate = root.join(&rel);
+        if !candidate.is_file() {
+            continue;
+        }
+        let root_canon = fs::canonicalize(&root).map_err(|e| {
+            BackendError::InvalidInput(format!(
+                "failed canonicalizing root {}: {e}",
+                root.display()
+            ))
+        })?;
+        let cand_canon = fs::canonicalize(&candidate).map_err(|e| {
+            BackendError::InvalidInput(format!("failed canonicalizing {label} {rel:?}: {e}"))
+        })?;
+        if !cand_canon.starts_with(&root_canon) {
+            return Err(BackendError::InvalidInput(format!(
+                "{label} {rel:?} escapes workspace root"
+            )));
+        }
+        return Ok(cand_canon);
+    }
+    Err(BackendError::InvalidInput(format!(
+        "{label} {rel:?} not found in workspace or materialized branch worktrees"
+    )))
 }
 
 impl EngineMcpBackend {
@@ -261,6 +493,7 @@ impl EngineMcpBackend {
     /// `<state_dir>/evolve.db` across MCP server restarts (unless explicitly closed).
     pub(super) async fn get_run(&self, id: &str) -> Result<ManagedRun, BackendError> {
         if let Some(existing) = self.runs.read().await.get(id).cloned() {
+            let _synced = existing.handle.sync_with_db_if_stale().await?;
             return Ok(existing);
         }
         if self.closed_runs.read().await.contains(id) {
@@ -645,78 +878,33 @@ impl McpBackend for EngineMcpBackend {
         self.handoff_brief_impl(params).await
     }
 
-    async fn compat_init(
-        &self,
-        params: CompatInitParams,
-    ) -> Result<CompatInitOutput, BackendError> {
-        self.compat_init_impl(params).await
+    async fn list_runs(&self) -> Result<ListRunsOutput, BackendError> {
+        self.list_runs_impl().await
     }
 
-    async fn compat_propose(
+    async fn profile_task(
         &self,
-        params: CompatProposeParams,
-    ) -> Result<CompatProposeOutput, BackendError> {
-        self.compat_propose_impl(params).await
+        params: ProfileTaskParams,
+    ) -> Result<ProfileTaskOutput, BackendError> {
+        self.profile_task_impl(params).await
     }
 
-    async fn compat_commit(
-        &self,
-        params: CompatCommitParams,
-    ) -> Result<CompatCommitOutput, BackendError> {
-        self.compat_commit_impl(params).await
+    async fn precheck(&self, params: PrecheckParams) -> Result<PrecheckOutput, BackendError> {
+        self.precheck_impl(params).await
     }
 
-    async fn compat_apply_diff(
+    async fn submit_observations(
         &self,
-        params: CompatApplyDiffParams,
-    ) -> Result<CompatApplyDiffOutput, BackendError> {
-        self.compat_apply_diff_impl(params).await
+        params: SubmitObservationsParams,
+    ) -> Result<SubmitObservationsOutput, BackendError> {
+        self.submit_observations_impl(params).await
     }
 
-    async fn compat_migrate(
+    async fn supernet(
         &self,
-        params: CompatMigrateParams,
-    ) -> Result<CompatMigrateOutput, BackendError> {
-        self.compat_migrate_impl(params).await
-    }
-
-    async fn compat_checkpoint(
-        &self,
-        params: CompatCheckpointParams,
-    ) -> Result<CompatCheckpointOutput, BackendError> {
-        self.compat_checkpoint_impl(params).await
-    }
-
-    async fn compat_resume(
-        &self,
-        params: CompatResumeParams,
-    ) -> Result<CompatResumeOutput, BackendError> {
-        self.compat_resume_impl(params).await
-    }
-
-    async fn compat_best(
-        &self,
-        params: CompatBestParams,
-    ) -> Result<CompatBestOutput, BackendError> {
-        self.compat_best_impl(params).await
-    }
-
-    async fn compat_inspect_program(
-        &self,
-        params: CompatInspectProgramParams,
-    ) -> Result<CompatInspectProgramOutput, BackendError> {
-        self.compat_inspect_program_impl(params).await
-    }
-
-    async fn compat_list_sessions(&self) -> Result<ListSessionsOutput, BackendError> {
-        self.compat_list_sessions_impl().await
-    }
-
-    async fn compat_close(
-        &self,
-        params: CompatCloseParams,
-    ) -> Result<CompatCloseOutput, BackendError> {
-        self.compat_close_impl(params).await
+        params: SupernetToolParams,
+    ) -> Result<SupernetToolOutput, BackendError> {
+        self.supernet_impl(params).await
     }
 
     async fn read_resource(&self, uri: &str) -> Result<(String, String), BackendError> {

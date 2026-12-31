@@ -1,6 +1,6 @@
 {
   "name": "evolve-rs",
-  "description": "evolve-rs v0.2: Workspace-First evolutionary optimization engine with a 21-tool zero-pollution stdio/HTTP MCP server (7 evolve:// resources, 3 prompts), diagnostic-first scheduling, hardened Docker/trusted_host execution, and the evolve-mcp skill.",
+  "description": "evolve-rs: Workspace-First evolutionary optimization engine with a 31-tool zero-pollution stdio/HTTP MCP server (8 evolve:// resources, 3 prompts), headless CLI parity, unified True Supernet scheduling, hardened Docker/trusted_host execution, and the evolve-mcp skill.",
   "version": "0.1.0",
   "license": "Apache-2.0",
   "skills": "./skills/",

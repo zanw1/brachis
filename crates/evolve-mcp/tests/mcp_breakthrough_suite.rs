@@ -86,7 +86,7 @@ impl EvalPipeline for FileCountScoreEval {
 
 #[tokio::test]
 async fn list_tools_reports_37_and_status_exposes_binary_staleness_field() {
-    assert_eq!(tools::list_tools().len(), 37);
+    assert_eq!(tools::list_tools().len(), 31);
     let (ws, _wg) = temp_dir("stale-ws");
     let (st, _sg) = temp_dir("stale-st");
     let backend = EngineMcpBackend::new(&st);
@@ -96,7 +96,7 @@ async fn list_tools_reports_37_and_status_exposes_binary_staleness_field() {
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("stale-check".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("main.py".to_owned()),
             candidate_paths: Vec::new(),
             evaluator_path: None,
@@ -155,7 +155,7 @@ async fn portfolio_dispatch_synthesizes_cv_passing_bimodal_dispatcher_and_persis
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("portfolio-run".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("main.py".to_owned()),
             candidate_paths: Vec::new(),
             evaluator_path: None,
@@ -229,6 +229,7 @@ async fn portfolio_dispatch_synthesizes_cv_passing_bimodal_dispatcher_and_persis
             ],
             instance_features: feats,
             feature_cost_ms: BTreeMap::new(),
+            compile_tax_per_extra_member_ms: None,
             max_depth: Some(2),
             lambda_leaf: Some(1.0),
             min_leaf_support: Some(2),
@@ -236,6 +237,8 @@ async fn portfolio_dispatch_synthesizes_cv_passing_bimodal_dispatcher_and_persis
             emit_to_branch: None,
             emit_filename: None,
             include_archive_members: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("portfolio_dispatch");
@@ -273,7 +276,7 @@ async fn adversarial_cegis_catches_wrong_output_and_timeout_and_persists() {
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("cegis-run".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("seed.py".to_owned()),
             candidate_paths: Vec::new(),
             evaluator_path: None,
@@ -327,6 +330,9 @@ async fn adversarial_cegis_catches_wrong_output_and_timeout_and_persists() {
             io_protocol: None,
             env: BTreeMap::new(),
             python_bin: None,
+            complexity_fuzz: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("cegis wrong");
@@ -354,6 +360,9 @@ async fn adversarial_cegis_catches_wrong_output_and_timeout_and_persists() {
             io_protocol: None,
             env: BTreeMap::new(),
             python_bin: None,
+            complexity_fuzz: false,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("cegis loop");
@@ -390,7 +399,7 @@ def evaluate_stage2(path):
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("prim-run".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("main.py".to_owned()),
             candidate_paths: Vec::new(),
             evaluator_path: Some("eval.py".to_owned()),
@@ -450,6 +459,8 @@ def evaluate_stage2(path):
             max_primitives: 10,
             max_blueprints: 5,
             max_body_size: None,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("extract_primitives");
@@ -477,6 +488,8 @@ async fn eqsat_optimize_rewrites_and_not_and_falsifies_unsound_rule() {
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
             expr: "(and a (not b))".to_owned(),
+            source_path: None,
+            function_name: None,
             target: CostTargetArg::CpythonBigint,
             non_negative_inputs: true,
             positive_vars: Vec::new(),
@@ -504,7 +517,8 @@ async fn eqsat_optimize_rewrites_and_not_and_falsifies_unsound_rule() {
 async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromoted() {
     let (ws, _wg) = temp_dir("exp-ws");
     let (st, _sg) = temp_dir("exp-st");
-    let (out_dir, _og) = temp_dir("exp-out");
+    let out_dir = st.join("exp-out");
+    fs::create_dir_all(&out_dir).unwrap();
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
     let backend = EngineMcpBackend::new(&st);
 
@@ -513,7 +527,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("no-champ".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("main.py".to_owned()),
             candidate_paths: Vec::new(),
             evaluator_path: None,
@@ -567,7 +581,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("with-champ".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: None,
             candidate_paths: vec!["main.py".to_owned(), "helper_a.py".to_owned()],
             evaluator_path: None,
@@ -629,7 +643,8 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
 #[tokio::test]
 async fn probe_supports_branch_candidate_and_makefun_dir_without_path_jail_error() {
     let (ws, _wg) = temp_dir("prb-ws");
-    let (ext_in, _ig) = temp_dir("prb-ext-in");
+    let ext_in = ws.join("prb-ext-in");
+    fs::create_dir_all(&ext_in).unwrap();
     let (st, _sg) = temp_dir("prb-st");
     let script = r#"
 import os, pathlib
@@ -647,7 +662,7 @@ print(int(text) * 3)
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("probe-makefun".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: Some("solver.py".to_owned()),
             candidate_paths: Vec::new(),
             evaluator_path: None,
@@ -729,6 +744,8 @@ print(int(text) * 3)
             failure_reason: None,
             baseline_score: None,
             achieved_score: None,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("probe decompose branch + makefun_dir");
@@ -763,6 +780,8 @@ print(int(text) * 3)
             failure_reason: None,
             baseline_score: None,
             achieved_score: None,
+            client_id: None,
+            lease_epoch: None,
         })
         .await
         .expect("probe ab_bench branch vs candidate_id");
@@ -783,7 +802,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some("dyn-run".to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             initial_program_path: None,
             candidate_paths: vec!["main.py".to_owned(), "mod_a.py".to_owned()],
             evaluator_path: Some("eval.py".to_owned()),
@@ -951,4 +970,259 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
         task.sibling_tabu
     );
     assert!(task.recommended_morphism.is_some());
+}
+
+#[tokio::test]
+async fn cegis_argv_protocol_passes_sys_argv1_and_blocks_path_escapes() {
+    let (ws, _wg) = temp_dir("argv-ws");
+    let (outside, _og) = temp_dir("argv-outside");
+    let (st, _sg) = temp_dir("argv-st");
+
+    let seed_py = "import sys\nprint(int(sys.argv[1].strip()) * 2)\n";
+    let buggy_py =
+        "import sys\nn = int(sys.argv[1].strip())\nprint(n * 2 + 1 if n == 42 else n * 2)\n";
+    let outside_py = outside.join("secret.py");
+    fs::write(ws.join("seed.py"), seed_py).unwrap();
+    fs::write(ws.join("buggy.py"), buggy_py).unwrap();
+    fs::write(&outside_py, seed_py).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_py, ws.join("escape_link.py")).unwrap();
+
+    let backend = EngineMcpBackend::new(&st);
+    let init = backend
+        .run_init(RunInitParams {
+            workspace_dir: ws.to_string_lossy().into_owned(),
+            run_name: Some("argv-jail-test".to_owned()),
+            initial_program_path: Some("seed.py".to_owned()),
+            evaluate_seed: Some(false),
+            sandbox_mode: Some(SandboxModeArg::TrustedHost),
+            ..RunInitParams::default()
+        })
+        .await
+        .expect("run_init");
+
+    // 1. io_protocol="argv" genuinely delivers input in sys.argv[1] (no IndexError).
+    let out = backend
+        .adversarial_cegis(AdversarialCegisParams {
+            run_id: init.run_id.clone(),
+            candidate_id: None,
+            branch_index: None,
+            target_path: Some("buggy.py".to_owned()),
+            seed_candidate_id: None,
+            seed_path: Some("seed.py".to_owned()),
+            inputs: vec!["5".to_owned(), "42".to_owned()],
+            input_files: Vec::new(),
+            generator_path: None,
+            generator_args: Vec::new(),
+            hard_timeout_secs: 5,
+            anytime_mult: 4.0,
+            max_shrink_evals: 16,
+            preserve_exact_failure_kind: true,
+            io_protocol: Some(ProbeIoProtocolArg::Argv),
+            env: BTreeMap::new(),
+            python_bin: None,
+            complexity_fuzz: true,
+            client_id: None,
+            lease_epoch: None,
+        })
+        .await
+        .expect("cegis argv");
+    assert_eq!(out.verdict_kind, "wrong_output");
+    assert_eq!(out.verified_count, 1);
+    assert_eq!(out.counterexample_count, 1);
+    assert_eq!(
+        out.shrunk_counterexample
+            .as_ref()
+            .expect("shrunk")
+            .input_preview
+            .trim(),
+        "42"
+    );
+
+    // 2. Out-of-workspace absolute path, '..', and symlink escape are rejected across CEGIS, TPE, and Probe.
+    let outside_str = outside_py.to_string_lossy().into_owned();
+    let mut bad_paths = vec![outside_str, "../secret.py".to_owned()];
+    #[cfg(unix)]
+    bad_paths.push("escape_link.py".to_owned());
+
+    for bad in bad_paths {
+        let cegis_err = backend
+            .adversarial_cegis(AdversarialCegisParams {
+                run_id: init.run_id.clone(),
+                candidate_id: None,
+                branch_index: None,
+                target_path: Some(bad.clone()),
+                seed_candidate_id: None,
+                seed_path: Some("seed.py".to_owned()),
+                inputs: vec!["1".to_owned()],
+                input_files: Vec::new(),
+                generator_path: None,
+                generator_args: Vec::new(),
+                hard_timeout_secs: 3,
+                anytime_mult: 4.0,
+                max_shrink_evals: 8,
+                preserve_exact_failure_kind: true,
+                io_protocol: Some(ProbeIoProtocolArg::Argv),
+                env: BTreeMap::new(),
+                python_bin: None,
+                complexity_fuzz: false,
+                client_id: None,
+                lease_epoch: None,
+            })
+            .await
+            .expect_err("cegis must block escaped target_path");
+        assert!(
+            cegis_err.to_string().contains("escapes")
+                || cegis_err.to_string().contains("traversal")
+                || cegis_err.to_string().contains("not found"),
+            "unexpected cegis error for {bad}: {cegis_err}"
+        );
+
+        let tpe_err = backend
+            .tpe_suggest(TpeSuggestParams {
+                run_id: init.run_id.clone(),
+                source_path: Some(bad.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("tpe_suggest must block escaped source_path");
+        assert!(
+            tpe_err.to_string().contains("escapes")
+                || tpe_err.to_string().contains("traversal")
+                || tpe_err.to_string().contains("not found"),
+            "unexpected tpe error for {bad}: {tpe_err}"
+        );
+
+        let probe_err = backend
+            .probe(ProbeParams {
+                run_id: init.run_id.clone(),
+                mode: ProbeModeArg::Decompose,
+                target_path: Some(bad.clone()),
+                compare_path: None,
+                target_branch_index: None,
+                compare_branch_index: None,
+                target_candidate_id: None,
+                compare_candidate_id: None,
+                input_path: None,
+                input_dir: None,
+                io_protocol: Some(ProbeIoProtocolArg::Argv),
+                env: BTreeMap::new(),
+                docker_image: None,
+                platforms: Vec::new(),
+                warmup: None,
+                repeats: Some(1),
+                null_repeats: None,
+                alpha: None,
+                timeout_secs: Some(3),
+                persist_breakdown: Some(false),
+                paradigm: None,
+                status: None,
+                hypothesis: None,
+                evidence_summary: None,
+                failure_reason: None,
+                baseline_score: None,
+                achieved_score: None,
+                client_id: None,
+                lease_epoch: None,
+            })
+            .await
+            .expect_err("probe must block escaped target_path");
+        assert!(
+            probe_err.to_string().contains("escapes")
+                || probe_err.to_string().contains("traversal")
+                || probe_err.to_string().contains("not found"),
+            "unexpected probe error for {bad}: {probe_err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn export_kind_is_snake_case_portfolio_rejects_orphan_emit_filename_and_insights_resource() {
+    let (ws, _wg) = temp_dir("snake-ws");
+    let (st, _sg) = temp_dir("snake-st");
+    let export_dir = st.join("snake-exp");
+    fs::create_dir_all(&export_dir).unwrap();
+    fs::write(ws.join("solver.py"), "def solve(x):\n    return x\n").unwrap();
+    fs::write(ws.join("helper.py"), "def helper(x):\n    return x\n").unwrap();
+
+    let backend = EngineMcpBackend::new(&st);
+    let init = backend
+        .run_init(RunInitParams {
+            workspace_dir: ws.to_string_lossy().into_owned(),
+            run_name: Some("snake-test".to_owned()),
+            candidate_paths: vec!["solver.py".to_owned(), "helper.py".to_owned()],
+            evaluate_seed: Some(false),
+            seed_metrics: Some(BTreeMap::from([("combined_score".to_owned(), 10.0)])),
+            ..RunInitParams::default()
+        })
+        .await
+        .expect("run_init");
+    let seed_id = init.seed_id.expect("seed_id");
+
+    let exported = backend
+        .export_champion(ExportChampionParams {
+            run_id: init.run_id.clone(),
+            target_dir: Some(export_dir.to_string_lossy().into_owned()),
+            export_kind: Some(ExportKindArg::ResearchSnapshot),
+            candidate_id: Some(seed_id.clone()),
+            require_isolated_target_dir: true,
+            ..Default::default()
+        })
+        .await
+        .expect("research_snapshot export");
+    assert_eq!(exported.export_kind.as_deref(), Some("research_snapshot"));
+
+    let pf_err = backend
+        .portfolio_dispatch(PortfolioDispatchParams {
+            run_id: init.run_id.clone(),
+            members: vec![PortfolioMemberInput {
+                candidate_id: "m1".to_owned(),
+                label: Some("m1".to_owned()),
+                per_instance_cost_ms: BTreeMap::from([("i1".to_owned(), 10.0)]),
+                per_task_scores: BTreeMap::new(),
+            }],
+            instance_features: BTreeMap::new(),
+            feature_cost_ms: BTreeMap::new(),
+            compile_tax_per_extra_member_ms: None,
+            max_depth: None,
+            lambda_leaf: None,
+            min_leaf_support: None,
+            target_lang: DispatchTargetLangArg::Python,
+            emit_to_branch: None,
+            emit_filename: Some("orphan.py".to_owned()),
+            include_archive_members: false,
+            client_id: None,
+            lease_epoch: None,
+        })
+        .await
+        .expect_err("emit_filename without emit_to_branch must fail");
+    assert!(pf_err.to_string().contains("emit_to_branch"));
+
+    let (mime_ins, body_ins) = backend
+        .read_resource(&format!("evolve://runs/{}/insights", init.run_id))
+        .await
+        .expect("insights resource");
+    assert_eq!(mime_ins, "application/json");
+    assert!(body_ins.contains("\"insights\""));
+    assert!(body_ins.contains("\"dead_ends\""));
+
+    let (mime_src, body_src) = backend
+        .read_resource(&format!(
+            "evolve://runs/{}/programs/{seed_id}/source",
+            init.run_id
+        ))
+        .await
+        .expect("multi-file source");
+    assert_eq!(mime_src, "text/plain");
+    assert!(body_src.contains("=== FILE: solver.py ==="));
+    assert!(body_src.contains("=== FILE: helper.py ==="));
+
+    let (_, single_src) = backend
+        .read_resource(&format!(
+            "evolve://runs/{}/programs/{seed_id}/source?path=helper.py",
+            init.run_id
+        ))
+        .await
+        .expect("single file source?path=");
+    assert_eq!(single_src.trim(), "def helper(x):\n    return x");
 }

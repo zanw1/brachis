@@ -192,12 +192,44 @@ impl LlmUsage {
     }
 }
 
+/// Default fast-tier model used for autonomous Gemini routing.
+pub const DEFAULT_FAST_MODEL: &str = "gemini-2.5-flash";
+/// Default deep-tier model used for autonomous Gemini routing.
+pub const DEFAULT_DEEP_MODEL: &str = "gemini-2.5-pro";
+/// Default OpenAI-compatible Gemini endpoint.
+pub const DEFAULT_GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+/// Default environment variable holding the Gemini API key.
+pub const DEFAULT_GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
+
+/// Builds the default two-tier Gemini model pool (fast `gemini-2.5-flash`, deep `gemini-2.5-pro`).
+#[must_use]
+pub fn default_gemini_model_pool() -> Vec<ModelEndpointConfig> {
+    vec![
+        ModelEndpointConfig {
+            name: DEFAULT_FAST_MODEL.to_owned(),
+            weight: 0.7,
+            provider: Some("gemini".to_owned()),
+            api_base: Some(DEFAULT_GEMINI_API_BASE.to_owned()),
+            api_key_env: Some(DEFAULT_GEMINI_API_KEY_ENV.to_owned()),
+            ..ModelEndpointConfig::default()
+        },
+        ModelEndpointConfig {
+            name: DEFAULT_DEEP_MODEL.to_owned(),
+            weight: 0.3,
+            provider: Some("gemini".to_owned()),
+            api_base: Some(DEFAULT_GEMINI_API_BASE.to_owned()),
+            api_key_env: Some(DEFAULT_GEMINI_API_KEY_ENV.to_owned()),
+            ..ModelEndpointConfig::default()
+        },
+    ]
+}
+
 /// Structured response returned by all [`LlmProvider`] backends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmResponse {
     pub text: String,
     pub usage: LlmUsage,
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
     pub model: String,
     pub finish_reason: Option<String>,
     pub latency_ms: u64,
@@ -208,13 +240,13 @@ pub struct LlmResponse {
 }
 
 impl LlmResponse {
-    /// Constructs a minimal plain-text response with zero usage and cost.
+    /// Constructs a minimal plain-text response with zero usage and unknown cost.
     #[must_use]
     pub fn plain(model: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             usage: LlmUsage::default(),
-            cost_usd: 0.0,
+            cost_usd: None,
             model: model.into(),
             finish_reason: Some("stop".to_owned()),
             latency_ms: 0,
@@ -292,6 +324,14 @@ pub trait LlmProvider: Send + Sync {
     fn provider_name(&self) -> &str;
     fn default_model(&self) -> &str;
     async fn generate(&self, request: &LlmRequest) -> Result<LlmResponse>;
+    /// Generates a completion routed by optional compute tier (`"fast"` or `"deep"`).
+    async fn generate_for_tier(
+        &self,
+        request: &LlmRequest,
+        _tier: Option<&str>,
+    ) -> Result<LlmResponse> {
+        self.generate(request).await
+    }
     async fn health_check(&self) -> Result<()> {
         Ok(())
     }
@@ -361,27 +401,77 @@ impl EnsembleProvider {
             rng: tokio::sync::Mutex::new(ChaCha8Rng::seed_from_u64(seed)),
         })
     }
+    async fn pick_from_positive(
+        &self,
+        candidates: &[&(Arc<dyn LlmProvider>, f64)],
+    ) -> Option<Arc<dyn LlmProvider>> {
+        let total: f64 = candidates.iter().map(|(_, w)| *w).sum();
+        if !total.is_finite() || total <= 0.0 || candidates.is_empty() {
+            return None;
+        }
+        let draw = self.rng.lock().await.random_range(0.0..total);
+        let mut acc = 0.0;
+        let mut last = None;
+        for (p, w) in candidates {
+            last = Some(p);
+            acc += *w;
+            if draw <= acc {
+                return Some(Arc::clone(p));
+            }
+        }
+        last.map(Arc::clone)
+    }
+
     async fn pick(&self) -> Arc<dyn LlmProvider> {
-        let total: f64 = self
+        let positive: Vec<&(Arc<dyn LlmProvider>, f64)> = self
             .members
             .iter()
             .filter(|(_, w)| w.is_finite() && *w > 0.0)
-            .map(|(_, w)| *w)
-            .sum();
-        let draw = self.rng.lock().await.random_range(0.0..total);
-        let mut acc = 0.0;
-        let mut last_pos = None;
-        for (p, w) in &self.members {
-            if !w.is_finite() || *w <= 0.0 {
-                continue;
-            }
-            last_pos = Some(p);
-            acc += *w;
-            if draw <= acc {
-                return Arc::clone(p);
-            }
+            .collect();
+        self.pick_from_positive(&positive)
+            .await
+            .unwrap_or_else(|| Arc::clone(&self.members[self.members.len() - 1].0))
+    }
+
+    /// Picks a positive-weight member matching `tier` (`"fast"` prefers `flash`/`lite`,
+    /// `"deep"` prefers `pro`/`reason`/`thinking`), falling back seamlessly to [`Self::pick`].
+    pub async fn pick_for_compute_tier(&self, tier: Option<&str>) -> Arc<dyn LlmProvider> {
+        let Some(norm) = tier
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase)
+        else {
+            return self.pick().await;
+        };
+        let matching: Vec<&(Arc<dyn LlmProvider>, f64)> = self
+            .members
+            .iter()
+            .filter(|(p, w)| {
+                w.is_finite() && *w > 0.0 && model_matches_tier(p.default_model(), &norm)
+            })
+            .collect();
+        if matching.is_empty() {
+            self.pick().await
+        } else {
+            self.pick_from_positive(&matching)
+                .await
+                .unwrap_or_else(|| Arc::clone(&matching[matching.len() - 1].0))
         }
-        Arc::clone(last_pos.unwrap_or(&self.members[self.members.len() - 1].0))
+    }
+
+    /// Routes `request` to a tier-matched member via [`Self::pick_for_compute_tier`].
+    pub async fn generate_for_tier(
+        &self,
+        request: &LlmRequest,
+        tier: Option<&str>,
+    ) -> Result<LlmResponse> {
+        let chosen = self.pick_for_compute_tier(tier).await;
+        let mut req = request.clone();
+        let member_model = chosen.default_model();
+        if !member_model.is_empty() {
+            req.model = member_model.to_owned();
+        }
+        chosen.generate(&req).await
     }
 
     /// Sequentially invokes every positive-weight member in order, returning `(weight, result)` pairs.
@@ -422,6 +512,22 @@ impl LlmProvider for EnsembleProvider {
             req.model = member_model.to_owned();
         }
         chosen.generate(&req).await
+    }
+    async fn generate_for_tier(
+        &self,
+        request: &LlmRequest,
+        tier: Option<&str>,
+    ) -> Result<LlmResponse> {
+        EnsembleProvider::generate_for_tier(self, request, tier).await
+    }
+}
+
+fn model_matches_tier(model: &str, tier: &str) -> bool {
+    let low = model.to_ascii_lowercase();
+    match tier {
+        "fast" => low.contains("flash") || low.contains("lite"),
+        "deep" => low.contains("pro") || low.contains("reason") || low.contains("thinking"),
+        _ => false,
     }
 }
 

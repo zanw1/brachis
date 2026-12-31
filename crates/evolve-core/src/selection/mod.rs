@@ -8,7 +8,7 @@ pub mod evox;
 pub mod paradigm;
 pub mod parent;
 
-pub use adaevolve::{AdaEvolveController, AdaptiveIslandState};
+pub use adaevolve::{AdaEvolveController, AdaParadigmEntry, AdaParadigmPool, AdaptiveIslandState};
 pub use bandit::{
     AsymmetricUcb, BanditCore, BanditStateCodec, DecayedMagnitudeUcb, FixedWeighted,
     ReliabilityTracker, ThompsonSampler, logadd, logdiffexp, logexpm1,

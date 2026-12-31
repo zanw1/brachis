@@ -1,11 +1,23 @@
-//! Target cost models, shared-subexpression DAG extraction, and Python/Rust code lowering.
+//! Target cost models (`egglog::extract::CostModel<u64>`), deterministic Bellman-Ford DAG
+//! extraction, and re-exports of code lowering / 16-slot CSE scheduling.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use egg::{EGraph, Id, Language, RecExpr};
+use egglog::extract::CostModel;
+use egglog::prelude::EGraph;
+use egglog::{ArcSort, Enode, Function, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::eqsat::ir::{KernelAnalysis, KernelLang};
+use crate::eqsat::codegen::count_python_eval_uses;
+pub use crate::eqsat::codegen::{
+    CPYTHON_FAST_LOCAL_SLOTS, LivenessSchedule, estimate_peak_locals, render_python,
+    render_python_cse, render_python_cse_with_quota, render_rust, render_sexpr,
+};
+use crate::eqsat::ir::{KernelExpr, KernelLang};
+use crate::eqsat::rules::{EXPR_CTORS, value_to_string};
+
+/// Fixed-point multiplier mapping fractional costs (`1.6`) into exact integer millicost (`1_600`).
+pub const MILLICOST_SCALE: f64 = 1_000.0;
 
 /// Target execution runtime used to price `KernelLang` expressions and lower code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -27,52 +39,86 @@ impl CostTarget {
     }
 }
 
+/// Exact integer millicost `egglog::extract::CostModel<u64>` avoiding float NaNs and ordering drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelCostModel {
+    target: CostTarget,
+}
+
+impl KernelCostModel {
+    /// Creates a target-specific `egglog` cost model priced in integer millicost units.
+    #[must_use]
+    pub const fn new(target: CostTarget) -> Self {
+        Self { target }
+    }
+}
+
+impl CostModel<u64> for KernelCostModel {
+    fn fold(&self, head: &str, children_cost: &[u64], head_cost: u64) -> u64 {
+        if head == "Loop" && children_cost.len() == 3 {
+            // Weight loop body by conservative trip factor so LICM hoisting strictly wins.
+            return head_cost
+                .saturating_add(children_cost[0])
+                .saturating_add(children_cost[1])
+                .saturating_add(children_cost[2].saturating_mul(4));
+        }
+        children_cost
+            .iter()
+            .fold(head_cost, |acc, &c| acc.saturating_add(c))
+    }
+
+    fn enode_cost(&self, _egraph: &EGraph, func: &Function, _enode: &Enode<'_>) -> u64 {
+        ctor_base_millicost(func.name(), self.target)
+    }
+
+    fn base_value_cost(&self, _egraph: &EGraph, _sort: &ArcSort, _value: Value) -> u64 {
+        0
+    }
+}
+
 /// Computes the exact shared-subexpression DAG cost of `expr` under `target`.
 #[must_use]
-pub fn dag_cost(expr: &RecExpr<KernelLang>, target: CostTarget) -> f64 {
-    let nodes = expr.as_ref();
-    let mut memo: BTreeMap<String, f64> = BTreeMap::new();
+pub fn dag_cost(expr: &KernelExpr, target: CostTarget) -> f64 {
+    let nodes = expr.nodes();
+    let mut memo: BTreeMap<String, u64> = BTreeMap::new();
     let mut keys: Vec<String> = Vec::with_capacity(nodes.len());
-    let mut total = 0.0_f64;
-
+    let mut total = 0_u64;
     for node in nodes {
         let key = node_canonical_key(node, &keys);
         if memo.contains_key(&key) {
             keys.push(key);
             continue;
         }
-        let step_cost = local_pattern_cost(node, nodes, &keys, target);
-        memo.insert(key.clone(), step_cost);
-        total += step_cost;
+        let step = local_pattern_millicost(node, nodes, &keys, target);
+        memo.insert(key.clone(), step);
+        total = total.saturating_add(step);
         keys.push(key);
     }
-    total
+    let loop_extra = loop_body_extra_millicost(nodes, &keys, &memo);
+    (total.saturating_add(loop_extra) as f64) / MILLICOST_SCALE
 }
 
-/// Computes the un-CSE'd syntactic tree cost of `expr` under `target` by adding duplicate
-/// evaluation cost for compound subexpressions evaluated `>= 2` times unconditionally.
+/// Computes the un-CSE'd syntactic tree cost of `expr` under `target`.
 #[must_use]
-pub fn tree_cost(expr: &RecExpr<KernelLang>, target: CostTarget) -> f64 {
-    let nodes = expr.as_ref();
+pub fn tree_cost(expr: &KernelExpr, target: CostTarget) -> f64 {
+    let nodes = expr.nodes();
     if nodes.is_empty() {
         return 0.0;
     }
-    let mut memo: BTreeMap<String, f64> = BTreeMap::new();
+    let mut memo: BTreeMap<String, u64> = BTreeMap::new();
     let mut keys: Vec<String> = Vec::with_capacity(nodes.len());
-    let mut dag_total = 0.0_f64;
-
+    let mut dag_total = 0_u64;
     for node in nodes {
         let key = node_canonical_key(node, &keys);
         if memo.contains_key(&key) {
             keys.push(key);
             continue;
         }
-        let step_cost = local_pattern_cost(node, nodes, &keys, target);
-        memo.insert(key.clone(), step_cost);
-        dag_total += step_cost;
+        let step = local_pattern_millicost(node, nodes, &keys, target);
+        memo.insert(key.clone(), step);
+        dag_total = dag_total.saturating_add(step);
         keys.push(key);
     }
-
     let mut uncond_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_counts: BTreeMap<String, usize> = BTreeMap::new();
     count_python_eval_uses(
@@ -83,52 +129,116 @@ pub fn tree_cost(expr: &RecExpr<KernelLang>, target: CostTarget) -> f64 {
         &mut uncond_counts,
         &mut total_counts,
     );
-
-    let mut extra = 0.0_f64;
+    let mut extra = 0_u64;
     for (key, total) in total_counts {
         if total >= 2 && uncond_counts.get(&key).copied().unwrap_or(0) >= 1 {
-            extra += ((total - 1) as f64) * memo.get(&key).copied().unwrap_or(0.0);
+            extra = extra.saturating_add(
+                ((total - 1) as u64).saturating_mul(memo.get(&key).copied().unwrap_or(0)),
+            );
         }
     }
-    dag_total + extra
+    let loop_extra = loop_body_extra_millicost(nodes, &keys, &memo);
+    (dag_total.saturating_add(extra).saturating_add(loop_extra) as f64) / MILLICOST_SCALE
 }
 
-/// Extracts the lowest-cost expression from `root` in `egraph` using pattern-aware costs.
-#[must_use]
-pub fn extract_best_dag(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    root: Id,
-    target: CostTarget,
-) -> (RecExpr<KernelLang>, f64) {
-    let root = egraph.find(root);
-    let mut best_cost: BTreeMap<Id, f64> = BTreeMap::new();
-    let mut best_node: BTreeMap<Id, KernelLang> = BTreeMap::new();
-
-    // Iterative Bellman-Ford-style fixed point so pattern-aware costs converge deterministically.
-    for _ in 0..(egraph.number_of_classes() + 4).min(64) {
-        let mut changed = false;
-        for class in egraph.classes() {
-            let cid = egraph.find(class.id);
-            let mut cur_best = best_cost.get(&cid).copied().unwrap_or(f64::INFINITY);
-            let mut cur_node = best_node.get(&cid).cloned();
-            for node in &class.nodes {
-                let Some(cost) = eclass_node_total_cost(egraph, node, &best_cost, target) else {
+fn loop_body_extra_millicost(
+    nodes: &[KernelLang],
+    keys: &[String],
+    memo: &BTreeMap<String, u64>,
+) -> u64 {
+    let mut extra = 0_u64;
+    for node in nodes {
+        if let KernelLang::Loop([_, _, body]) = node {
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![*body];
+            while let Some(idx) = stack.pop() {
+                if !seen.insert(keys[idx].clone()) {
                     continue;
-                };
-                let prefer = cost < cur_best - 1e-9
-                    || ((cost - cur_best).abs() <= 1e-9
-                        && cur_node.as_ref().is_some_and(|prev| {
-                            node_tie_rank(egraph, node) < node_tie_rank(egraph, prev)
-                        }));
-                if prefer {
-                    cur_best = cost;
-                    cur_node = Some(node.clone());
-                    changed = true;
+                }
+                extra = extra
+                    .saturating_add(memo.get(&keys[idx]).copied().unwrap_or(0).saturating_mul(3));
+                for &c in nodes[idx].children() {
+                    stack.push(c);
                 }
             }
-            if let Some(n) = cur_node {
-                best_cost.insert(cid, cur_best);
-                best_node.insert(cid, n);
+        }
+    }
+    extra
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RawEnode {
+    eclass: Value,
+    ctor: &'static str,
+    children: Vec<Value>,
+}
+
+/// Deterministically extracts the minimum-cost DAG from `root` in an `egglog` e-graph using
+/// integer millicosts and canonical lexicographic tie-breaking.
+#[must_use]
+pub fn extract_best_dag(egraph: &EGraph, root: Value, target: CostTarget) -> (KernelExpr, f64) {
+    let mut all_enodes: Vec<RawEnode> = Vec::new();
+    for &ctor in EXPR_CTORS {
+        if egraph.get_function(ctor).is_none() {
+            continue;
+        }
+        let mut rows = Vec::new();
+        if egraph
+            .constructor_enodes(ctor, |enode| {
+                if !enode.subsumed {
+                    rows.push(RawEnode {
+                        eclass: enode.eclass,
+                        ctor,
+                        children: enode.children.to_vec(),
+                    });
+                }
+            })
+            .is_ok()
+        {
+            rows.sort();
+            all_enodes.extend(rows);
+        }
+    }
+    all_enodes.sort();
+
+    let mut by_class: BTreeMap<Value, Vec<&RawEnode>> = BTreeMap::new();
+    for node in &all_enodes {
+        by_class.entry(node.eclass).or_default().push(node);
+    }
+
+    let mut best_cost: BTreeMap<Value, u64> = BTreeMap::new();
+    let mut best_rank: BTreeMap<Value, (u8, String)> = BTreeMap::new();
+    let mut best_node: BTreeMap<Value, &RawEnode> = BTreeMap::new();
+    let mut topo_rank: BTreeMap<Value, usize> = BTreeMap::new();
+    let mut rank_seq = 0_usize;
+
+    let max_iters = (by_class.len() + 4).min(64);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for enode in &all_enodes {
+            let Some(cost) = egraph_enode_millicost(egraph, enode, &by_class, &best_cost, target)
+            else {
+                continue;
+            };
+            let child_topo = max_child_topo(enode, &topo_rank);
+            let tie = enode_tie_key(egraph, enode, &by_class, &best_rank);
+            let replace = match (best_cost.get(&enode.eclass), best_rank.get(&enode.eclass)) {
+                (None, _) => true,
+                (Some(&prev_c), Some(prev_tie)) => {
+                    cost < prev_c || (cost == prev_c && &tie < prev_tie)
+                }
+                (Some(&prev_c), None) => cost < prev_c,
+            };
+            if replace {
+                let prev_cost = best_cost.insert(enode.eclass, cost);
+                best_rank.insert(enode.eclass, tie);
+                best_node.insert(enode.eclass, enode);
+                // Advance topo rank only on initial discovery or strict cost drop so ties terminate.
+                if prev_cost.is_none_or(|p| cost < p) {
+                    rank_seq += 1;
+                    topo_rank.insert(enode.eclass, rank_seq.max(child_topo + 1));
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -136,219 +246,328 @@ pub fn extract_best_dag(
         }
     }
 
-    let mut expr = RecExpr::default();
-    let mut built: BTreeMap<Id, Id> = BTreeMap::new();
-    let mut visiting: BTreeSet<Id> = BTreeSet::new();
-    build_expr(
+    let mut chosen: BTreeMap<Value, &RawEnode> = BTreeMap::new();
+    for (&cid, nodes) in &by_class {
+        let Some(&opt_c) = best_cost.get(&cid) else {
+            continue;
+        };
+        let t_rnk = topo_rank.get(&cid).copied().unwrap_or(usize::MAX);
+        let mut winner: Option<((u8, String), &RawEnode)> = None;
+        for &n in nodes {
+            let Some(c) = egraph_enode_millicost(egraph, n, &by_class, &best_cost, target) else {
+                continue;
+            };
+            if c != opt_c {
+                continue;
+            }
+            if max_child_topo(n, &topo_rank) >= t_rnk && !is_leaf_ctor(n.ctor) {
+                continue;
+            }
+            let key = enode_tie_key(egraph, n, &by_class, &best_rank);
+            if winner.as_ref().is_none_or(|(wk, _)| key < *wk) {
+                winner = Some((key, n));
+            }
+        }
+        if let Some((_, wn)) =
+            winner.or_else(|| best_node.get(&cid).map(|n| ((1, String::new()), *n)))
+        {
+            chosen.insert(cid, wn);
+        }
+    }
+
+    let mut expr = KernelExpr::new();
+    let mut built: BTreeMap<Value, usize> = BTreeMap::new();
+    let mut visiting: BTreeSet<Value> = BTreeSet::new();
+    reconstruct_expr(
         egraph,
         root,
-        &best_node,
+        &by_class,
+        &chosen,
         &mut built,
         &mut visiting,
         &mut expr,
     );
-    let final_cost = dag_cost(&expr, target);
-    (expr, final_cost)
+    let cost = dag_cost(&expr, target);
+    (expr, cost)
 }
 
-fn build_expr(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    id: Id,
-    best_node: &BTreeMap<Id, KernelLang>,
-    built: &mut BTreeMap<Id, Id>,
-    visiting: &mut BTreeSet<Id>,
-    out: &mut RecExpr<KernelLang>,
-) -> Id {
-    let cid = egraph.find(id);
+fn is_leaf_ctor(ctor: &str) -> bool {
+    ctor == "Const" || ctor == "Var"
+}
+
+fn max_child_topo(enode: &RawEnode, topo_rank: &BTreeMap<Value, usize>) -> usize {
+    let start = usize::from(enode.ctor == "Let");
+    if is_leaf_ctor(enode.ctor) {
+        return 0;
+    }
+    enode.children[start..].iter().fold(0, |acc, c| {
+        acc.max(topo_rank.get(c).copied().unwrap_or(usize::MAX))
+    })
+}
+
+fn reconstruct_expr(
+    egraph: &EGraph,
+    cid: Value,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    chosen: &BTreeMap<Value, &RawEnode>,
+    built: &mut BTreeMap<Value, usize>,
+    visiting: &mut BTreeSet<Value>,
+    out: &mut KernelExpr,
+) -> usize {
     if let Some(&done) = built.get(&cid) {
         return done;
     }
     if !visiting.insert(cid) {
-        // Guard against hypothetical cycles by picking any leaf in the e-class.
-        let fallback = egraph[cid]
-            .nodes
-            .iter()
-            .find(|n| n.is_leaf())
-            .cloned()
+        let leaf = by_class
+            .get(&cid)
+            .and_then(|ns| ns.iter().find(|n| is_leaf_ctor(n.ctor)))
+            .map(|n| decode_leaf(egraph, n))
             .unwrap_or(KernelLang::Const(0));
-        let added = out.add(fallback);
-        built.insert(cid, added);
-        return added;
+        let idx = out.add(leaf);
+        built.insert(cid, idx);
+        return idx;
     }
-    let chosen = best_node
+    let Some(node) = chosen
         .get(&cid)
-        .cloned()
-        .or_else(|| egraph[cid].nodes.first().cloned())
-        .unwrap_or(KernelLang::Const(0));
-    let mapped =
-        chosen.map_children(|child| build_expr(egraph, child, best_node, built, visiting, out));
-    visiting.remove(&cid);
-    let added = out.add(mapped);
-    built.insert(cid, added);
-    added
-}
-
-fn eclass_node_total_cost(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    node: &KernelLang,
-    best_cost: &BTreeMap<Id, f64>,
-    target: CostTarget,
-) -> Option<f64> {
-    let mut child_sum = 0.0_f64;
-    for child in node.children() {
-        child_sum += best_cost.get(&egraph.find(*child)).copied()?;
-    }
-
-    if target == CostTarget::CPythonBigInt {
-        // Detect fused CPython BigInt idioms directly in the e-graph so extraction picks them
-        // even though naive bottom-up costs hide multi-node penalties.
-        if let KernelLang::And([a, b]) = node {
-            let ca = egraph.find(*a);
-            let cb = egraph.find(*b);
-            if class_is_not(egraph, ca) || class_is_not(egraph, cb) {
-                return Some(22.0 + child_sum_without_not(egraph, ca, cb, best_cost));
-            }
-            if class_is_negation_of(egraph, cb, ca) || class_is_negation_of(egraph, ca, cb) {
-                let x = if class_is_negation_of(egraph, cb, ca) {
-                    ca
-                } else {
-                    cb
-                };
-                return Some(12.0 + best_cost.get(&x).copied().unwrap_or(0.0));
-            }
-        }
-        if let KernelLang::Xor([a, b]) = node {
-            let ca = egraph.find(*a);
-            let cb = egraph.find(*b);
-            if let Some(base) = class_or_partner_cost(egraph, ca, cb, best_cost)
-                .or_else(|| class_or_partner_cost(egraph, cb, ca, best_cost))
-            {
-                return Some(3.2 + base);
-            }
-            if let Some(base) = class_and_partner_cost(egraph, ca, cb, best_cost)
-                .or_else(|| class_and_partner_cost(egraph, cb, ca, best_cost))
-            {
-                return Some(3.6 + base);
-            }
-        }
-        if let KernelLang::Sub([a, b]) = node {
-            let ca = egraph.find(*a);
-            let cb = egraph.find(*b);
-            if let Some(base) = class_or_partner_cost(egraph, ca, cb, best_cost) {
-                return Some(3.6 + base);
-            }
-        }
-        if let KernelLang::BitLen(inner) = node {
-            let ci = egraph.find(*inner);
-            if let Some(x_cost) = class_xor_sub_one_cost(egraph, ci, best_cost) {
-                return Some(3.0 + x_cost);
-            }
-        }
-    }
-
-    Some(base_op_cost(node, target) + child_sum)
-}
-
-fn child_sum_without_not(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    ca: Id,
-    cb: Id,
-    best_cost: &BTreeMap<Id, f64>,
-) -> f64 {
-    let strip = |cid: Id| -> f64 {
-        for n in &egraph[cid].nodes {
-            if let KernelLang::Not(inner) = n
-                && let Some(&c) = best_cost.get(&egraph.find(*inner))
-            {
-                return c;
-            }
-        }
-        best_cost.get(&cid).copied().unwrap_or(0.0)
+        .copied()
+        .or_else(|| by_class.get(&cid).and_then(|ns| ns.first().copied()))
+    else {
+        visiting.remove(&cid);
+        let idx = out.add(KernelLang::Const(0));
+        built.insert(cid, idx);
+        return idx;
     };
-    strip(ca) + strip(cb)
-}
-
-fn class_is_not(egraph: &EGraph<KernelLang, KernelAnalysis>, cid: Id) -> bool {
-    egraph[cid]
-        .nodes
-        .iter()
-        .any(|n| matches!(n, KernelLang::Not(_)))
-}
-
-fn class_is_negation_of(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    neg_cid: Id,
-    x_cid: Id,
-) -> bool {
-    egraph[neg_cid].nodes.iter().any(|n| match n {
-        KernelLang::Neg(y) => egraph.find(*y) == x_cid,
-        KernelLang::Sub([z, y]) => {
-            egraph.find(*y) == x_cid
-                && egraph[egraph.find(*z)]
-                    .nodes
-                    .iter()
-                    .any(|zn| matches!(zn, KernelLang::Const(0)))
+    let lang = if is_leaf_ctor(node.ctor) {
+        decode_leaf(egraph, node)
+    } else if node.ctor == "Let" {
+        let name = value_to_string(egraph, node.children[0]);
+        let val = reconstruct_expr(
+            egraph,
+            node.children[1],
+            by_class,
+            chosen,
+            built,
+            visiting,
+            out,
+        );
+        let body = reconstruct_expr(
+            egraph,
+            node.children[2],
+            by_class,
+            chosen,
+            built,
+            visiting,
+            out,
+        );
+        KernelLang::Let(name, [val, body])
+    } else {
+        let mut kids = Vec::with_capacity(node.children.len());
+        for &ch in &node.children {
+            kids.push(reconstruct_expr(
+                egraph, ch, by_class, chosen, built, visiting, out,
+            ));
         }
-        _ => false,
+        KernelLang::from_op(ctor_to_op_name(node.ctor), &kids).unwrap_or(KernelLang::Const(0))
+    };
+    visiting.remove(&cid);
+    let idx = out.add(lang);
+    built.insert(cid, idx);
+    idx
+}
+
+fn decode_leaf(egraph: &EGraph, node: &RawEnode) -> KernelLang {
+    if node.ctor == "Const" {
+        KernelLang::Const(i128::from(egraph.value_to_base::<i64>(node.children[0])))
+    } else {
+        KernelLang::Var(value_to_string(egraph, node.children[0]))
+    }
+}
+
+fn ctor_to_op_name(ctor: &str) -> &'static str {
+    match ctor {
+        "And" => "and",
+        "Or" => "or",
+        "Xor" => "xor",
+        "Not" => "not",
+        "Neg" => "neg",
+        "Shl" => "shl",
+        "Shr" => "shr",
+        "Popcnt" => "popcnt",
+        "Tzcnt" => "tzcnt",
+        "WordPopcnt" => "word_popcnt",
+        "WordTzcnt" => "word_tzcnt",
+        "BitLen" => "bit_len",
+        "ClearLsb" => "clear_lsb",
+        "IsolateLsb" => "isolate_lsb",
+        "LsbIndexPlus1" => "lsb_index_plus1",
+        "Add" => "add",
+        "Sub" => "sub",
+        "Mul" => "mul",
+        "Div" => "div",
+        "Rem" => "rem",
+        "FloorDiv" => "floordiv",
+        "FloorMod" => "floormod",
+        "Min" => "min",
+        "Max" => "max",
+        "AbsDiff" => "abs_diff",
+        "Select" => "select",
+        "PackTriple" => "pack_triple",
+        "Loop" => "loop",
+        "Gamma" => "gamma",
+        _ => "const",
+    }
+}
+
+fn egraph_enode_millicost(
+    egraph: &EGraph,
+    node: &RawEnode,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    best_cost: &BTreeMap<Value, u64>,
+    target: CostTarget,
+) -> Option<u64> {
+    if is_leaf_ctor(node.ctor) {
+        return Some(0);
+    }
+    let expr_start = usize::from(node.ctor == "Let");
+    let mut child_costs = [0_u64; 3];
+    let expr_kids = &node.children[expr_start..];
+    for (i, ch) in expr_kids.iter().enumerate() {
+        child_costs[i] = *best_cost.get(ch)?;
+    }
+    if node.ctor == "Loop" && expr_kids.len() == 3 {
+        let model = KernelCostModel::new(target);
+        return Some(model.fold(
+            "Loop",
+            &child_costs[..3],
+            ctor_base_millicost("Loop", target),
+        ));
+    }
+    if target == CostTarget::CPythonBigInt {
+        if node.ctor == "And" {
+            let (a, b) = (expr_kids[0], expr_kids[1]);
+            if class_has_ctor(by_class, a, "Not") || class_has_ctor(by_class, b, "Not") {
+                let strip = |cid: Value| -> u64 {
+                    by_class
+                        .get(&cid)
+                        .and_then(|ns| {
+                            ns.iter()
+                                .find(|n| n.ctor == "Not")
+                                .and_then(|n| best_cost.get(&n.children[0]).copied())
+                        })
+                        .unwrap_or_else(|| best_cost.get(&cid).copied().unwrap_or(0))
+                };
+                return Some(22_000_u64.saturating_add(strip(a)).saturating_add(strip(b)));
+            }
+            if class_is_negation_of(egraph, by_class, b, a) {
+                return Some(12_000_u64.saturating_add(child_costs[0]));
+            }
+            if class_is_negation_of(egraph, by_class, a, b) {
+                return Some(12_000_u64.saturating_add(child_costs[1]));
+            }
+        }
+        if node.ctor == "Xor" {
+            let (a, b) = (expr_kids[0], expr_kids[1]);
+            if let Some(base) = class_partner_cost(by_class, a, b, "Or", best_cost)
+                .or_else(|| class_partner_cost(by_class, b, a, "Or", best_cost))
+            {
+                return Some(3_200_u64.saturating_add(base));
+            }
+            if let Some(base) = class_partner_cost(by_class, a, b, "And", best_cost)
+                .or_else(|| class_partner_cost(by_class, b, a, "And", best_cost))
+            {
+                return Some(3_600_u64.saturating_add(base));
+            }
+        }
+        if node.ctor == "Sub"
+            && let Some(base) =
+                class_partner_cost(by_class, expr_kids[0], expr_kids[1], "Or", best_cost)
+        {
+            return Some(3_600_u64.saturating_add(base));
+        }
+        if node.ctor == "BitLen"
+            && let Some(xc) = class_xor_sub_one_cost(egraph, by_class, expr_kids[0], best_cost)
+        {
+            return Some(3_000_u64.saturating_add(xc));
+        }
+    }
+    let child_sum = child_costs[..expr_kids.len()]
+        .iter()
+        .fold(0_u64, |acc, &c| acc.saturating_add(c));
+    Some(ctor_base_millicost(node.ctor, target).saturating_add(child_sum))
+}
+
+fn class_has_ctor(by_class: &BTreeMap<Value, Vec<&RawEnode>>, cid: Value, ctor: &str) -> bool {
+    by_class
+        .get(&cid)
+        .is_some_and(|ns| ns.iter().any(|n| n.ctor == ctor))
+}
+
+fn class_has_const(
+    egraph: &EGraph,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    cid: Value,
+    v: i64,
+) -> bool {
+    by_class.get(&cid).is_some_and(|ns| {
+        ns.iter()
+            .any(|n| n.ctor == "Const" && egraph.value_to_base::<i64>(n.children[0]) == v)
     })
 }
 
-fn class_or_partner_cost(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    or_cid: Id,
-    partner_cid: Id,
-    best_cost: &BTreeMap<Id, f64>,
-) -> Option<f64> {
-    for n in &egraph[or_cid].nodes {
-        if let KernelLang::Or([x, y]) = n {
-            let cx = egraph.find(*x);
-            let cy = egraph.find(*y);
-            if cx == partner_cid || cy == partner_cid {
-                let other = if cx == partner_cid { cy } else { cx };
-                return Some(
-                    best_cost.get(&other).copied()? + best_cost.get(&partner_cid).copied()?,
-                );
-            }
-        }
-    }
-    None
+fn class_is_negation_of(
+    egraph: &EGraph,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    neg_cid: Value,
+    x_cid: Value,
+) -> bool {
+    by_class.get(&neg_cid).is_some_and(|ns| {
+        ns.iter().any(|n| {
+            (n.ctor == "Neg" && n.children[0] == x_cid)
+                || (n.ctor == "Sub"
+                    && n.children[1] == x_cid
+                    && class_has_const(egraph, by_class, n.children[0], 0))
+        })
+    })
 }
 
-fn class_and_partner_cost(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    and_cid: Id,
-    partner_cid: Id,
-    best_cost: &BTreeMap<Id, f64>,
-) -> Option<f64> {
-    for n in &egraph[and_cid].nodes {
-        if let KernelLang::And([x, y]) = n {
-            let cx = egraph.find(*x);
-            let cy = egraph.find(*y);
-            if cx == partner_cid || cy == partner_cid {
-                let other = if cx == partner_cid { cy } else { cx };
-                return Some(
-                    best_cost.get(&other).copied()? + best_cost.get(&partner_cid).copied()?,
-                );
-            }
+fn class_partner_cost(
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    op_cid: Value,
+    partner: Value,
+    op_ctor: &str,
+    best_cost: &BTreeMap<Value, u64>,
+) -> Option<u64> {
+    for n in by_class.get(&op_cid)? {
+        if n.ctor == op_ctor && (n.children[0] == partner || n.children[1] == partner) {
+            let other = if n.children[0] == partner {
+                n.children[1]
+            } else {
+                n.children[0]
+            };
+            return Some(
+                best_cost
+                    .get(&other)?
+                    .saturating_add(*best_cost.get(&partner)?),
+            );
         }
     }
     None
 }
 
 fn class_xor_sub_one_cost(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    xor_cid: Id,
-    best_cost: &BTreeMap<Id, f64>,
-) -> Option<f64> {
-    for n in &egraph[xor_cid].nodes {
-        if let KernelLang::Xor([a, b]) = n {
-            let ca = egraph.find(*a);
-            let cb = egraph.find(*b);
-            if class_is_sub_one_of(egraph, cb, ca) {
-                return best_cost.get(&ca).copied();
+    egraph: &EGraph,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    xor_cid: Value,
+    best_cost: &BTreeMap<Value, u64>,
+) -> Option<u64> {
+    for n in by_class.get(&xor_cid)? {
+        if n.ctor == "Xor" {
+            let (a, b) = (n.children[0], n.children[1]);
+            if class_is_sub_one_of(egraph, by_class, b, a) {
+                return best_cost.get(&a).copied();
             }
-            if class_is_sub_one_of(egraph, ca, cb) {
-                return best_cost.get(&cb).copied();
+            if class_is_sub_one_of(egraph, by_class, a, b) {
+                return best_cost.get(&b).copied();
             }
         }
     }
@@ -356,182 +575,40 @@ fn class_xor_sub_one_cost(
 }
 
 fn class_is_sub_one_of(
-    egraph: &EGraph<KernelLang, KernelAnalysis>,
-    sub_cid: Id,
-    x_cid: Id,
+    egraph: &EGraph,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    sub_cid: Value,
+    x_cid: Value,
 ) -> bool {
-    egraph[sub_cid].nodes.iter().any(|n| {
-        if let KernelLang::Sub([x, one]) = n {
-            egraph.find(*x) == x_cid
-                && egraph[egraph.find(*one)]
-                    .nodes
-                    .iter()
-                    .any(|cn| matches!(cn, KernelLang::Const(1)))
-        } else {
-            false
-        }
+    by_class.get(&sub_cid).is_some_and(|ns| {
+        ns.iter().any(|n| {
+            n.ctor == "Sub"
+                && n.children[0] == x_cid
+                && class_has_const(egraph, by_class, n.children[1], 1)
+        })
     })
 }
 
-fn local_pattern_cost(
-    node: &KernelLang,
-    nodes: &[KernelLang],
-    keys: &[String],
-    target: CostTarget,
-) -> f64 {
-    if target == CostTarget::CPythonBigInt {
-        match node {
-            KernelLang::And([a, b]) => {
-                let na = &nodes[usize::from(*a)];
-                let nb = &nodes[usize::from(*b)];
-                if matches!(na, KernelLang::Not(_)) || matches!(nb, KernelLang::Not(_)) {
-                    // Replace child `Not` penalty so total `(and a (not b))` charges 22.0.
-                    return 22.0 - 14.0;
-                }
-                if is_expr_negation_of(nb, *a, nodes, keys)
-                    || is_expr_negation_of(na, *b, nodes, keys)
-                {
-                    return 12.0 - 1.2;
-                }
-            }
-            KernelLang::Xor([a, b]) => {
-                if expr_is_and_partner(*a, *b, nodes, keys)
-                    || expr_is_and_partner(*b, *a, nodes, keys)
-                {
-                    return 2.0; // 1.6 (and) + 2.0 = 3.6
-                }
-            }
-            KernelLang::Sub([a, b]) if expr_is_or_partner(*a, *b, nodes, keys) => {
-                return 2.0; // 1.6 (or) + 2.0 = 3.6
-            }
-            _ => {}
-        }
-    }
-    base_op_cost(node, target)
-}
-
-fn is_expr_negation_of(node: &KernelLang, x: Id, nodes: &[KernelLang], keys: &[String]) -> bool {
-    matches!(
-        node,
-        KernelLang::Neg(y) if keys[usize::from(*y)] == keys[usize::from(x)]
-    ) || matches!(
-        node,
-        KernelLang::Sub([z, y])
-            if matches!(nodes[usize::from(*z)], KernelLang::Const(0))
-                && keys[usize::from(*y)] == keys[usize::from(x)]
-    )
-}
-
-fn expr_is_or_partner(or_id: Id, partner: Id, nodes: &[KernelLang], keys: &[String]) -> bool {
-    matches!(
-        &nodes[usize::from(or_id)],
-        KernelLang::Or([x, y])
-            if keys[usize::from(*x)] == keys[usize::from(partner)]
-                || keys[usize::from(*y)] == keys[usize::from(partner)]
-    )
-}
-
-fn expr_is_and_partner(and_id: Id, partner: Id, nodes: &[KernelLang], keys: &[String]) -> bool {
-    matches!(
-        &nodes[usize::from(and_id)],
-        KernelLang::And([x, y])
-            if keys[usize::from(*x)] == keys[usize::from(partner)]
-                || keys[usize::from(*y)] == keys[usize::from(partner)]
-    )
-}
-
-fn base_op_cost(op: &KernelLang, target: CostTarget) -> f64 {
-    match target {
-        CostTarget::CPythonBigInt => match op {
-            KernelLang::Const(_) | KernelLang::Var(_) => 0.0,
-            KernelLang::And(_) | KernelLang::Or(_) | KernelLang::Xor(_) => 1.6,
-            KernelLang::Not(_) => 14.0,
-            KernelLang::Neg(_) => 1.2,
-            KernelLang::Shl(_) | KernelLang::Shr(_) => 2.0,
-            KernelLang::Add(_) | KernelLang::Sub(_) => 1.2,
-            KernelLang::BitLen(_) => 0.2,
-            KernelLang::ClearLsb(_) => 2.8,
-            KernelLang::IsolateLsb(_) => 12.0,
-            KernelLang::Popcnt(_) => 2.2,
-            KernelLang::Tzcnt(_) => 5.0,
-            KernelLang::LsbIndexPlus1(_) => 4.0,
-            KernelLang::Mul(_) => 40.0,
-            KernelLang::Div(_) | KernelLang::Rem(_) => 45.0,
-            KernelLang::Min(_) | KernelLang::Max(_) => 3.5,
-            KernelLang::AbsDiff(_) => 4.5,
-            KernelLang::Select(_) => 3.0,
-        },
-        CostTarget::NativeWord64 => match op {
-            KernelLang::Const(_) | KernelLang::Var(_) => 0.0,
-            KernelLang::And(_)
-            | KernelLang::Or(_)
-            | KernelLang::Xor(_)
-            | KernelLang::Not(_)
-            | KernelLang::Neg(_)
-            | KernelLang::Shl(_)
-            | KernelLang::Shr(_)
-            | KernelLang::Add(_)
-            | KernelLang::Sub(_) => 1.0,
-            KernelLang::Popcnt(_)
-            | KernelLang::Tzcnt(_)
-            | KernelLang::ClearLsb(_)
-            | KernelLang::IsolateLsb(_)
-            | KernelLang::Min(_)
-            | KernelLang::Max(_)
-            | KernelLang::Select(_) => 1.5,
-            KernelLang::BitLen(_) | KernelLang::AbsDiff(_) => 2.0,
-            KernelLang::LsbIndexPlus1(_) => 2.5,
-            KernelLang::Mul(_) => 3.0,
-            KernelLang::Div(_) | KernelLang::Rem(_) => 20.0,
-        },
-    }
-}
-
-fn node_canonical_key(node: &KernelLang, keys: &[String]) -> String {
-    let head = node.to_string();
-    let children = node.children();
-    if children.is_empty() {
-        head
-    } else {
-        let args = children
-            .iter()
-            .map(|c| keys[usize::from(*c)].as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("({head} {args})")
-    }
-}
-
-fn node_tie_rank(egraph: &EGraph<KernelLang, KernelAnalysis>, node: &KernelLang) -> (u8, String) {
-    // Prefer canonical operand order `(xor (or a b) b)` and `(bit_len (xor x (sub x 1)))` on ties.
-    let order_pref = match node {
-        KernelLang::Xor([a, b]) => {
-            let ca = egraph.find(*a);
-            let cb = egraph.find(*b);
-            let a_has_or = egraph[ca]
-                .nodes
-                .iter()
-                .any(|n| matches!(n, KernelLang::Or(_)));
-            let b_has_or = egraph[cb]
-                .nodes
-                .iter()
-                .any(|n| matches!(n, KernelLang::Or(_)));
-            let a_has_sub = egraph[ca]
-                .nodes
-                .iter()
-                .any(|n| matches!(n, KernelLang::Sub(_)));
-            let b_has_sub = egraph[cb]
-                .nodes
-                .iter()
-                .any(|n| matches!(n, KernelLang::Sub(_)));
-            if a_has_or && !b_has_or {
+fn enode_tie_key(
+    egraph: &EGraph,
+    node: &RawEnode,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    best_rank: &BTreeMap<Value, (u8, String)>,
+) -> (u8, String) {
+    let order_pref = match node.ctor {
+        "Xor" => {
+            let (a, b) = (node.children[0], node.children[1]);
+            let a_or = class_has_ctor(by_class, a, "Or");
+            let b_or = class_has_ctor(by_class, b, "Or");
+            let a_sub = class_has_ctor(by_class, a, "Sub");
+            let b_sub = class_has_ctor(by_class, b, "Sub");
+            if a_or && !b_or {
                 0
-            } else if !a_has_or && b_has_or {
+            } else if !a_or && b_or {
                 2
-            } else if !a_has_sub && b_has_sub {
-                // Keep `(xor x (sub x 1))` with `x` on the left.
+            } else if !a_sub && b_sub {
                 0
-            } else if a_has_sub && !b_has_sub {
+            } else if a_sub && !b_sub {
                 2
             } else {
                 1
@@ -539,550 +616,154 @@ fn node_tie_rank(egraph: &EGraph<KernelLang, KernelAnalysis>, node: &KernelLang)
         }
         _ => 1,
     };
-    (order_pref, node.to_string())
+    let label = if node.ctor == "Const" {
+        format!("Const({})", egraph.value_to_base::<i64>(node.children[0]))
+    } else if node.ctor == "Var" {
+        format!("Var({})", value_to_string(egraph, node.children[0]))
+    } else if node.ctor == "Let" {
+        let bname = value_to_string(egraph, node.children[0]);
+        let r1 = best_rank
+            .get(&node.children[1])
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("");
+        let r2 = best_rank
+            .get(&node.children[2])
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("");
+        format!("Let({bname},{r1},{r2})")
+    } else {
+        let kids = node
+            .children
+            .iter()
+            .map(|c| best_rank.get(c).map(|(_, s)| s.as_str()).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}({kids})", node.ctor)
+    };
+    (order_pref, label)
 }
 
-/// Renders `expr` as a canonical S-expression string.
-#[must_use]
-pub fn render_sexpr(expr: &RecExpr<KernelLang>) -> String {
-    expr.to_string()
-}
-
-/// Lowers `expr` to clean, dependency-free Python 3.13 code.
-#[must_use]
-pub fn render_python(expr: &RecExpr<KernelLang>) -> String {
-    let nodes = expr.as_ref();
-    let mut rendered: Vec<String> = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        let s = match node {
-            KernelLang::Const(c) => c.to_string(),
-            KernelLang::Var(sym) => sym.to_string(),
-            KernelLang::And([a, b]) => format!(
-                "({} & {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Or([a, b]) => format!(
-                "({} | {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Xor([a, b]) => format!(
-                "({} ^ {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Not(a) => format!("(~{})", rendered[usize::from(*a)]),
-            KernelLang::Neg(a) => format!("(-{})", rendered[usize::from(*a)]),
-            KernelLang::Shl([a, b]) => format!(
-                "({} << {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Shr([a, b]) => format!(
-                "({} >> {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Popcnt(a) => {
-                format!(
-                    "{}.bit_count()",
-                    wrap_for_method(&rendered[usize::from(*a)])
-                )
-            }
-            KernelLang::Tzcnt(a) => {
-                let x = wrap_for_method(&rendered[usize::from(*a)]);
-                format!("(({x} & -{x}).bit_length() - 1 if {x} else 64)")
-            }
-            KernelLang::BitLen(a) => {
-                format!(
-                    "{}.bit_length()",
-                    wrap_for_method(&rendered[usize::from(*a)])
-                )
-            }
-            KernelLang::ClearLsb(a) => {
-                let x = &rendered[usize::from(*a)];
-                format!("({x} & ({x} - 1))")
-            }
-            KernelLang::IsolateLsb(a) => {
-                let x = &rendered[usize::from(*a)];
-                format!("({x} & (-{x}))")
-            }
-            KernelLang::LsbIndexPlus1(a) => {
-                let x = &rendered[usize::from(*a)];
-                format!("(({x} & (-{x})).bit_length())")
-            }
-            KernelLang::Add([a, b]) => format!(
-                "({} + {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Sub([a, b]) => format!(
-                "({} - {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Mul([a, b]) => format!(
-                "({} * {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Div([a, b]) => format!(
-                "({} // {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Rem([a, b]) => format!(
-                "({} % {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Min([a, b]) => format!(
-                "min({}, {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Max([a, b]) => format!(
-                "max({}, {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::AbsDiff([a, b]) => format!(
-                "abs({} - {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Select([c, t, f]) => format!(
-                "({} if {} else {})",
-                rendered[usize::from(*t)],
-                rendered[usize::from(*c)],
-                rendered[usize::from(*f)]
-            ),
-        };
-        rendered.push(s);
-    }
-    rendered.pop().unwrap_or_default()
-}
-
-/// Lowers `expr` to Python 3.8+ walrus-CSE code when any compound subexpression repeats `>= 2`
-/// times unconditionally; returns `None` when no shared compound subexpression exists.
-#[must_use]
-pub fn render_python_cse(expr: &RecExpr<KernelLang>) -> Option<String> {
-    let nodes = expr.as_ref();
-    if nodes.is_empty() {
-        return None;
-    }
-    // Compute canonical key per node so structurally identical subexpressions are counted together.
-    let mut keys: Vec<String> = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        keys.push(node_canonical_key(node, &keys));
-    }
-
-    // Count unconditional evaluations of each compound canonical key from the root.
-    let mut unconditional_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut total_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let root = nodes.len() - 1;
-    count_python_eval_uses(
-        nodes,
-        &keys,
-        root,
-        true,
-        &mut unconditional_counts,
-        &mut total_counts,
-    );
-
-    let cse_keys: BTreeSet<String> = total_counts
-        .into_iter()
-        .filter(|(k, total)| *total >= 2 && unconditional_counts.get(k).copied().unwrap_or(0) >= 1)
-        .map(|(k, _)| k)
-        .collect();
-    if cse_keys.is_empty() {
-        return None;
-    }
-
-    let mut assigned: BTreeMap<String, String> = BTreeMap::new();
-    let mut next_idx = 0usize;
-    let out = render_python_node_cse(
-        nodes,
-        &keys,
-        root,
-        true,
-        &cse_keys,
-        &mut assigned,
-        &mut next_idx,
-    );
-    (!assigned.is_empty()).then_some(out)
-}
-
-fn is_compound_kernel_node(node: &KernelLang) -> bool {
-    !matches!(node, KernelLang::Const(_) | KernelLang::Var(_))
-}
-
-fn count_python_eval_uses(
+fn local_pattern_millicost(
+    node: &KernelLang,
     nodes: &[KernelLang],
     keys: &[String],
-    idx: usize,
-    unconditional: bool,
-    unconditional_counts: &mut BTreeMap<String, usize>,
-    total_counts: &mut BTreeMap<String, usize>,
-) {
-    let node = &nodes[idx];
-    if is_compound_kernel_node(node) {
-        let key = &keys[idx];
-        *total_counts.entry(key.clone()).or_insert(0) += 1;
-        if unconditional {
-            *unconditional_counts.entry(key.clone()).or_insert(0) += 1;
-        }
-    }
-    match node {
-        KernelLang::Select([c, t, f]) => {
-            count_python_eval_uses(
-                nodes,
-                keys,
-                usize::from(*c),
-                unconditional,
-                unconditional_counts,
-                total_counts,
-            );
-            count_python_eval_uses(
-                nodes,
-                keys,
-                usize::from(*t),
-                false,
-                unconditional_counts,
-                total_counts,
-            );
-            count_python_eval_uses(
-                nodes,
-                keys,
-                usize::from(*f),
-                false,
-                unconditional_counts,
-                total_counts,
-            );
-        }
-        KernelLang::ClearLsb(a)
-        | KernelLang::IsolateLsb(a)
-        | KernelLang::LsbIndexPlus1(a)
-        | KernelLang::Tzcnt(a) => {
-            // These Python templates evaluate child `a` multiple times inline.
-            let ai = usize::from(*a);
-            count_python_eval_uses(
-                nodes,
-                keys,
-                ai,
-                unconditional,
-                unconditional_counts,
-                total_counts,
-            );
-            count_python_eval_uses(
-                nodes,
-                keys,
-                ai,
-                unconditional,
-                unconditional_counts,
-                total_counts,
-            );
-        }
-        _ => {
-            for child in node.children() {
-                count_python_eval_uses(
-                    nodes,
-                    keys,
-                    usize::from(*child),
-                    unconditional,
-                    unconditional_counts,
-                    total_counts,
-                );
-            }
-        }
-    }
-}
-
-fn render_python_node_cse(
-    nodes: &[KernelLang],
-    keys: &[String],
-    idx: usize,
-    unconditional: bool,
-    cse_keys: &BTreeSet<String>,
-    assigned: &mut BTreeMap<String, String>,
-    next_idx: &mut usize,
-) -> String {
-    let key = &keys[idx];
-    if let Some(var) = assigned.get(key) {
-        return var.clone();
-    }
-    let node = &nodes[idx];
-    let mut rec = |child: Id, child_uncond: bool| -> String {
-        render_python_node_cse(
-            nodes,
-            keys,
-            usize::from(child),
-            child_uncond,
-            cse_keys,
-            assigned,
-            next_idx,
-        )
-    };
-    let expr_str = match node {
-        KernelLang::Const(c) => c.to_string(),
-        KernelLang::Var(sym) => sym.to_string(),
-        KernelLang::And([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} & {rhs})")
-        }
-        KernelLang::Or([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} | {rhs})")
-        }
-        KernelLang::Xor([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} ^ {rhs})")
-        }
-        KernelLang::Not(a) => format!("(~{})", rec(*a, unconditional)),
-        KernelLang::Neg(a) => format!("(-{})", rec(*a, unconditional)),
-        KernelLang::Shl([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} << {rhs})")
-        }
-        KernelLang::Shr([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} >> {rhs})")
-        }
-        KernelLang::Popcnt(a) => {
-            format!("{}.bit_count()", wrap_for_method(&rec(*a, unconditional)))
-        }
-        KernelLang::Tzcnt(a) => {
-            // Python evaluates the ternary condition before the true-branch body.
-            let cond_x = wrap_for_method(&rec(*a, unconditional));
-            let body_x = wrap_for_method(&rec(*a, unconditional));
-            format!("(({body_x} & -{body_x}).bit_length() - 1 if {cond_x} else 64)")
-        }
-        KernelLang::BitLen(a) => {
-            format!("{}.bit_length()", wrap_for_method(&rec(*a, unconditional)))
-        }
-        KernelLang::ClearLsb(a) => {
-            let x1 = rec(*a, unconditional);
-            let x2 = rec(*a, unconditional);
-            format!("({x1} & ({x2} - 1))")
-        }
-        KernelLang::IsolateLsb(a) => {
-            let x1 = rec(*a, unconditional);
-            let x2 = rec(*a, unconditional);
-            format!("({x1} & (-{x2}))")
-        }
-        KernelLang::LsbIndexPlus1(a) => {
-            let x1 = rec(*a, unconditional);
-            let x2 = rec(*a, unconditional);
-            format!("(({x1} & (-{x2})).bit_length())")
-        }
-        KernelLang::Add([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} + {rhs})")
-        }
-        KernelLang::Sub([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} - {rhs})")
-        }
-        KernelLang::Mul([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} * {rhs})")
-        }
-        KernelLang::Div([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} // {rhs})")
-        }
-        KernelLang::Rem([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("({lhs} % {rhs})")
-        }
-        KernelLang::Min([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("min({lhs}, {rhs})")
-        }
-        KernelLang::Max([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("max({lhs}, {rhs})")
-        }
-        KernelLang::AbsDiff([a, b]) => {
-            let lhs = rec(*a, unconditional);
-            let rhs = rec(*b, unconditional);
-            format!("abs({lhs} - {rhs})")
-        }
-        KernelLang::Select([c, t, f]) => {
-            // Evaluate condition first (Python evaluates `c` before `t` or `f`).
-            let cond = rec(*c, unconditional);
-            let then_v = rec(*t, false);
-            let else_v = rec(*f, false);
-            format!("({then_v} if {cond} else {else_v})")
-        }
-    };
-    if unconditional && cse_keys.contains(key) {
-        let var = format!("_cse{}", *next_idx);
-        *next_idx += 1;
-        assigned.insert(key.clone(), var.clone());
-        format!("({var} := {expr_str})")
-    } else {
-        expr_str
-    }
-}
-
-/// Lowers `expr` to clean, idiomatic Rust code operating on `u64`/`i64` values.
-#[must_use]
-pub fn render_rust(expr: &RecExpr<KernelLang>) -> String {
-    let nodes = expr.as_ref();
-    let mut rendered: Vec<String> = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        let s = match node {
-            KernelLang::Const(c) => c.to_string(),
-            KernelLang::Var(sym) => sym.to_string(),
-            KernelLang::And([a, b]) => format!(
-                "({} & {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Or([a, b]) => format!(
-                "({} | {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Xor([a, b]) => format!(
-                "({} ^ {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Not(a) => format!("(!{})", rendered[usize::from(*a)]),
-            KernelLang::Neg(a) => format!(
-                "({}.wrapping_neg())",
-                wrap_for_method(&rendered[usize::from(*a)])
-            ),
-            KernelLang::Shl([a, b]) => format!(
-                "({} << {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Shr([a, b]) => format!(
-                "({} >> {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Popcnt(a) => {
-                format!(
-                    "{}.count_ones()",
-                    wrap_for_method(&rendered[usize::from(*a)])
-                )
-            }
-            KernelLang::Tzcnt(a) => {
-                format!(
-                    "{}.trailing_zeros()",
-                    wrap_for_method(&rendered[usize::from(*a)])
-                )
-            }
-            KernelLang::BitLen(a) => {
-                let x = wrap_for_method(&rendered[usize::from(*a)]);
-                format!("(u64::BITS - {x}.leading_zeros())")
-            }
-            KernelLang::ClearLsb(a) => {
-                let x = &rendered[usize::from(*a)];
-                format!("({x} & {x}.wrapping_sub(1))")
-            }
-            KernelLang::IsolateLsb(a) => {
-                let x = &rendered[usize::from(*a)];
-                format!("({x} & {x}.wrapping_neg())")
-            }
-            KernelLang::LsbIndexPlus1(a) => {
-                let x = &rendered[usize::from(*a)];
-                format!("(if {x} == 0 {{ 0 }} else {{ {x}.trailing_zeros() + 1 }})")
-            }
-            KernelLang::Add([a, b]) => format!(
-                "({} + {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Sub([a, b]) => format!(
-                "({} - {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Mul([a, b]) => format!(
-                "({} * {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Div([a, b]) => format!(
-                "({} / {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Rem([a, b]) => format!(
-                "({} % {})",
-                rendered[usize::from(*a)],
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Min([a, b]) => format!(
-                "{}.min({})",
-                wrap_for_method(&rendered[usize::from(*a)]),
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Max([a, b]) => format!(
-                "{}.max({})",
-                wrap_for_method(&rendered[usize::from(*a)]),
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::AbsDiff([a, b]) => format!(
-                "{}.abs_diff({})",
-                wrap_for_method(&rendered[usize::from(*a)]),
-                rendered[usize::from(*b)]
-            ),
-            KernelLang::Select([c, t, f]) => format!(
-                "(if {} != 0 {{ {} }} else {{ {} }})",
-                rendered[usize::from(*c)],
-                rendered[usize::from(*t)],
-                rendered[usize::from(*f)]
-            ),
-        };
-        rendered.push(s);
-    }
-    rendered.pop().unwrap_or_default()
-}
-
-fn wrap_for_method(s: &str) -> String {
-    let is_atom = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if is_atom || is_single_paren_group(s) {
-        s.to_owned()
-    } else {
-        format!("({s})")
-    }
-}
-
-fn is_single_paren_group(s: &str) -> bool {
-    if !(s.starts_with('(') && s.ends_with(')')) {
-        return false;
-    }
-    let mut depth = 0isize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 && idx + ch.len_utf8() < s.len() {
-                    return false;
+    target: CostTarget,
+) -> u64 {
+    if target == CostTarget::CPythonBigInt {
+        match node {
+            KernelLang::And([a, b]) => {
+                if matches!(nodes[*a], KernelLang::Not(_))
+                    || matches!(nodes[*b], KernelLang::Not(_))
+                {
+                    return 22_000 - 14_000;
                 }
+                if is_expr_negation_of(&nodes[*b], *a, nodes, keys)
+                    || is_expr_negation_of(&nodes[*a], *b, nodes, keys)
+                {
+                    return 12_000 - 1_200;
+                }
+            }
+            KernelLang::Xor([a, b])
+                if expr_is_ctor_partner(*a, *b, nodes, keys, "and")
+                    || expr_is_ctor_partner(*b, *a, nodes, keys, "and") =>
+            {
+                return 2_000;
+            }
+            KernelLang::Sub([a, b]) if expr_is_ctor_partner(*a, *b, nodes, keys, "or") => {
+                return 2_000;
             }
             _ => {}
         }
     }
-    depth == 0
+    ctor_base_millicost(node.egglog_ctor(), target)
+}
+
+fn is_expr_negation_of(node: &KernelLang, x: usize, nodes: &[KernelLang], keys: &[String]) -> bool {
+    matches!(node, KernelLang::Neg(y) if keys[*y] == keys[x])
+        || matches!(
+            node,
+            KernelLang::Sub([z, y])
+                if matches!(nodes[*z], KernelLang::Const(0)) && keys[*y] == keys[x]
+        )
+}
+
+fn expr_is_ctor_partner(
+    op_id: usize,
+    partner: usize,
+    nodes: &[KernelLang],
+    keys: &[String],
+    kind: &str,
+) -> bool {
+    match (&nodes[op_id], kind) {
+        (KernelLang::Or([x, y]), "or") | (KernelLang::And([x, y]), "and") => {
+            keys[*x] == keys[partner] || keys[*y] == keys[partner]
+        }
+        _ => false,
+    }
+}
+
+/// Returns base integer millicost for one `egglog` constructor under `target`.
+pub(crate) fn ctor_base_millicost(ctor: &str, target: CostTarget) -> u64 {
+    match target {
+        CostTarget::CPythonBigInt => match ctor {
+            "Const" | "Var" => 0,
+            "And" | "Or" | "Xor" => 1_600,
+            "Not" => 14_000,
+            "Neg" | "Add" | "Sub" => 1_200,
+            "Shl" | "Shr" => 2_000,
+            "BitLen" => 200,
+            "ClearLsb" => 2_800,
+            "IsolateLsb" => 12_000,
+            "Popcnt" => 2_200,
+            "WordPopcnt" => 3_800,
+            "Tzcnt" => 5_000,
+            "WordTzcnt" => 7_000,
+            "LsbIndexPlus1" => 4_000,
+            "Mul" => 40_000,
+            "FloorDiv" | "FloorMod" => 44_000,
+            "Div" | "Rem" => 45_000,
+            "Min" | "Max" => 3_500,
+            "AbsDiff" => 4_500,
+            "Select" | "Gamma" => 3_000,
+            // Reward 64-bit packed sort key (`unsafe_long_compare` fast path) over shifts+ors.
+            "PackTriple" => 4_000,
+            "Let" => 400,
+            "Loop" => 1_000,
+            _ => 1_000,
+        },
+        CostTarget::NativeWord64 => match ctor {
+            "Const" | "Var" => 0,
+            "And" | "Or" | "Xor" | "Not" | "Neg" | "Shl" | "Shr" | "Add" | "Sub" => 1_000,
+            "Popcnt" | "Tzcnt" | "WordPopcnt" | "WordTzcnt" | "ClearLsb" | "IsolateLsb" | "Min"
+            | "Max" | "Select" | "Gamma" => 1_500,
+            "BitLen" | "AbsDiff" => 2_000,
+            "LsbIndexPlus1" => 2_500,
+            "Mul" | "PackTriple" => 3_000,
+            "Div" | "Rem" => 20_000,
+            "FloorDiv" | "FloorMod" => 22_000,
+            "Let" => 400,
+            "Loop" => 1_000,
+            _ => 1_000,
+        },
+    }
+}
+
+/// Builds a canonical structural key for `node` using previously built child keys.
+pub(crate) fn node_canonical_key(node: &KernelLang, keys: &[String]) -> String {
+    match node {
+        KernelLang::Const(v) => v.to_string(),
+        KernelLang::Var(s) => s.clone(),
+        KernelLang::Let(name, [val, body]) => {
+            format!("(let {name} {} {})", keys[*val], keys[*body])
+        }
+        other => {
+            let args = other
+                .children()
+                .iter()
+                .map(|&c| keys[c].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("({} {args})", other.op_name())
+        }
+    }
 }

@@ -12,6 +12,7 @@ use crate::providers::{
 };
 use crate::traits::{LlmProvider, LlmRequest, LlmResponse, LlmUsage};
 use async_trait::async_trait;
+use evolve_core::storage::CostBasis;
 use evolve_core::{EvolveError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,6 +109,16 @@ impl CodexProvider {
         }
     }
 
+    /// Validates Codex reasoning effort before emitting CLI config flags or RPC parameters.
+    fn validate_codex_reasoning_effort(effort: &str) -> Result<()> {
+        if !["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&effort) {
+            return Err(EvolveError::Config(format!(
+                "invalid codex reasoning_effort: {effort:?}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Explicitly terminates any running long-lived `app-server` child process.
     pub async fn shutdown(&self) {
         if let Some(mut sess) = self.session.lock().await.take() {
@@ -135,6 +146,7 @@ impl CodexProvider {
             .as_deref()
             .or(self.config.reasoning_effort.as_deref())
         {
+            CodexProvider::validate_codex_reasoning_effort(effort)?;
             args.push("-c".to_owned());
             args.push(format!("model_reasoning_effort=\"{effort}\""));
         }
@@ -148,7 +160,7 @@ impl CodexProvider {
         );
         let started = Instant::now();
         let mut acc = CodexExecAccumulator::default();
-        let (status, stderr) = run_cli_streaming(
+        let (status, stderr) = match run_cli_streaming(
             &self.config.binary,
             &args,
             self.config.worktree_dir.as_deref(),
@@ -157,17 +169,29 @@ impl CodexProvider {
             "codex exec",
             |l| acc.push_line(l),
         )
-        .await?;
-        check_cli_exit(status, &stderr, "codex exec")?;
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                self.record_failed_exec_usage(model, &acc.usage);
+                return Err(err);
+            }
+        };
+        if let Err(err) = check_cli_exit(status, &stderr, "codex exec") {
+            self.record_failed_exec_usage(model, &acc.usage);
+            return Err(err);
+        }
         if let Some(err) = acc.error {
+            self.record_failed_exec_usage(model, &acc.usage);
             return Err(EvolveError::Llm(format!("codex exec error: {err}")));
         }
-        let text = acc.final_text().ok_or_else(|| {
-            EvolveError::Llm(format!(
+        let Some(text) = acc.final_text() else {
+            self.record_failed_exec_usage(model, &acc.usage);
+            return Err(EvolveError::Llm(format!(
                 "empty output from codex exec (stderr: {})",
                 truncate_error(stderr.trim(), 300)
-            ))
-        })?;
+            )));
+        };
         let (cost_usd, cost_basis) = estimate_codex_cost(model, &acc.usage);
         Ok(LlmResponse {
             text,
@@ -179,9 +203,18 @@ impl CodexProvider {
             thought: (!acc.thoughts.is_empty()).then(|| acc.thoughts.join("\n")),
             raw_metadata: BTreeMap::from([(
                 "cost_basis".to_owned(),
-                Value::String(cost_basis.to_owned()),
+                Value::String(cost_basis.as_str().to_owned()),
             )]),
         })
+    }
+
+    fn record_failed_exec_usage(&self, model: &str, usage: &LlmUsage) {
+        if usage.effective_total_tokens() > 0 {
+            let (cost_usd, _) = estimate_codex_cost(model, usage);
+            self.config
+                .budget
+                .record_failed_attempt_usage(usage, cost_usd);
+        }
     }
 
     async fn run_app_server(&self, request: &LlmRequest, model: &str) -> Result<LlmResponse> {
@@ -222,7 +255,7 @@ impl CodexProvider {
                         ("thread_id".to_owned(), Value::String(thread_id)),
                         (
                             "cost_basis".to_owned(),
-                            Value::String(cost_basis.to_owned()),
+                            Value::String(cost_basis.as_str().to_owned()),
                         ),
                     ]),
                 })
@@ -254,7 +287,7 @@ impl LlmProvider for CodexProvider {
         let reservation = self
             .config
             .budget
-            .reserve(request.estimated_input_tokens(), 0.0)?;
+            .reserve(request.estimated_input_tokens(), None)?;
         let resp = match self.config.mode {
             CodexMode::ExecJson => self.run_exec_json(request, &model).await?,
             CodexMode::AppServer => self.run_app_server(request, &model).await?,
@@ -439,6 +472,7 @@ impl AppServerSession {
             .as_deref()
             .or(config.reasoning_effort.as_deref())
         {
+            CodexProvider::validate_codex_reasoning_effort(effort)?;
             turn_params["effort"] = json!(effort);
         }
         let _turn_resp = self.request("turn/start", turn_params, deadline).await?;
@@ -497,6 +531,10 @@ impl AppServerSession {
                         .and_then(Value::as_str)
                         && st != "completed"
                     {
+                        if usage.effective_total_tokens() > 0 {
+                            let (cost_usd, _) = estimate_codex_cost(model, &usage);
+                            config.budget.record_failed_attempt_usage(&usage, cost_usd);
+                        }
                         return Err(EvolveError::Llm(format!(
                             "codex app-server turn ended with status={st}"
                         )));
@@ -596,9 +634,9 @@ impl AppServerSession {
     }
 }
 
-/// Estimates list-price USD cost from `PricingTable::built_in()`, returning `("unknown")`
+/// Estimates list-price USD cost from `PricingTable::built_in()`, returning `(None, CostBasis::Unknown)`
 /// rather than a misleading `$0.00` when token counts are missing or the model is unpriced (`E13`).
-fn estimate_codex_cost(model: &str, usage: &LlmUsage) -> (f64, &'static str) {
+fn estimate_codex_cost(model: &str, usage: &LlmUsage) -> (Option<f64>, CostBasis) {
     let total = usage
         .input_tokens
         .saturating_add(usage.output_tokens)
@@ -606,13 +644,11 @@ fn estimate_codex_cost(model: &str, usage: &LlmUsage) -> (f64, &'static str) {
         .saturating_add(usage.cache_write_tokens)
         .saturating_add(usage.thinking_tokens);
     if total == 0 {
-        return (0.0, "unknown");
+        return (None, CostBasis::Unknown);
     }
-    let cost = PricingTable::built_in().calculate_cost(model, usage);
-    if cost > 0.0 {
-        (cost, "estimated")
-    } else {
-        (0.0, "unknown")
+    match PricingTable::built_in().calculate_cost(model, usage) {
+        Some(cost) if cost > 0.0 => (Some(cost), CostBasis::Estimated),
+        _ => (None, CostBasis::Unknown),
     }
 }
 
@@ -645,15 +681,32 @@ mod tests {
         let empty = LlmUsage::default();
         assert_eq!(
             estimate_codex_cost("gpt-5.3-codex", &empty),
-            (0.0, "unknown")
+            (None, CostBasis::Unknown)
         );
         let used = LlmUsage::new(1_000, 500, 0);
         let (est, basis) = estimate_codex_cost("gpt-5.3-codex", &used);
-        assert!(est > 0.0);
-        assert_eq!(basis, "estimated");
+        assert!(est.is_some_and(|c| c > 0.0));
+        assert_eq!(basis, CostBasis::Estimated);
         assert_eq!(
             estimate_codex_cost("unlisted-custom-model", &used),
-            (0.0, "unknown")
+            (None, CostBasis::Unknown)
         );
+    }
+
+    #[test]
+    fn codex_reasoning_effort_rejects_invalid_values() {
+        for valid in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert!(
+                CodexProvider::validate_codex_reasoning_effort(valid).is_ok(),
+                "expected valid effort {valid}"
+            );
+        }
+        for invalid in ["turbo", "high\";evil=\"1", ""] {
+            let err = CodexProvider::validate_codex_reasoning_effort(invalid)
+                .expect_err("expected invalid effort rejection");
+            assert!(
+                matches!(err, EvolveError::Config(msg) if msg.contains("invalid codex reasoning_effort"))
+            );
+        }
     }
 }

@@ -57,7 +57,7 @@ pub fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> Seeded
     let now = Utc::now();
 
     let mut cfg = EvolutionConfig::default();
-    cfg.apply_preset(Preset::Hybrid);
+    cfg.apply_preset(Preset::Adaptive);
     cfg.max_iterations = 50;
     cfg.max_cost_usd = Some(5.0);
     cfg.database.num_islands = 2;
@@ -72,7 +72,7 @@ pub fn seed_wal_db(db_path: &Path, ledger_root: &Path, run_slug: &str) -> Seeded
     let run = RunRecord {
         id: run_id.clone(),
         name: Some("Sprint Kernel".to_owned()),
-        preset: "hybrid".to_owned(),
+        preset: Preset::Adaptive.to_string(),
         status: "running".to_owned(),
         config: cfg,
         workspace_dir: "/tmp/ws".to_owned(),

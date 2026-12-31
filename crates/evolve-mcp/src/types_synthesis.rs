@@ -172,6 +172,8 @@ pub struct PortfolioDispatchParams {
     #[serde(default)]
     pub feature_cost_ms: BTreeMap<String, f64>,
     #[serde(default)]
+    pub compile_tax_per_extra_member_ms: Option<f64>,
+    #[serde(default)]
     pub max_depth: Option<usize>,
     #[serde(default)]
     pub lambda_leaf: Option<f64>,
@@ -185,6 +187,27 @@ pub struct PortfolioDispatchParams {
     pub emit_filename: Option<String>,
     #[serde(default = "default_true")]
     pub include_archive_members: bool,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub lease_epoch: Option<u64>,
+}
+
+/// Leave-One-Out cross-validation metrics returned when AutoFolio pairwise regret evaluation runs.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AutoFolioLoocvSummaryDto {
+    pub fold_count: usize,
+    pub member_count: usize,
+    pub vbs_cost_ms: f64,
+    pub single_best_cost_ms: f64,
+    pub raw_loocv_runtime_ms: f64,
+    pub total_feature_cost_ms: f64,
+    pub compile_tax_ms: f64,
+    pub loocv_cost_ms: f64,
+    pub beats_single_best: bool,
+    #[serde(default)]
+    pub used_specialists: Vec<String>,
+    pub selected_as_emitter: bool,
 }
 
 /// Portfolio VBS, Shapley, residual CART, CV verdict, and synthesized dispatcher output.
@@ -213,6 +236,14 @@ pub struct PortfolioDispatchOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emitted_path: Option<String>,
     pub emitted_code: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_tail_micro_specialist: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inlined_single_file_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofolio_loocv: Option<AutoFolioLoocvSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_tax_ms: Option<f64>,
     pub persisted: bool,
 }
 
@@ -253,6 +284,12 @@ pub struct AdversarialCegisParams {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub python_bin: Option<String>,
+    #[serde(default)]
+    pub complexity_fuzz: bool,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub lease_epoch: Option<u64>,
 }
 
 /// Shrunk counterexample entry persisted in `counterexample_archive`.
@@ -280,6 +317,8 @@ pub struct AdversarialCegisOutput {
     pub shrunk_counterexample: Option<CegisCounterexampleDto>,
     pub archive_size: usize,
     pub persisted_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_back_edge_hits: Option<u64>,
 }
 
 /// Optional extra candidate source submitted to `evolve_extract_primitives`.
@@ -307,6 +346,10 @@ pub struct ExtractPrimitivesParams {
     pub max_blueprints: usize,
     #[serde(default)]
     pub max_body_size: Option<usize>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub lease_epoch: Option<u64>,
 }
 
 /// Diagnostic filter counts explaining how archive helpers were accepted or pruned during extraction.
@@ -351,6 +394,8 @@ pub struct ExtractPrimitivesOutput {
     pub sibling_tabu: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<PrimitiveExtractionStatsDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_kb_cards: Vec<crate::types_supernet::MicroKernelCardDto>,
     pub persisted: bool,
 }
 
@@ -381,10 +426,15 @@ pub struct RuleFalsificationDto {
 pub struct EqSatOptimizeParams {
     #[serde(default, alias = "session_id")]
     pub run_id: Option<String>,
+    #[serde(default)]
     pub expr: String,
     #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub function_name: Option<String>,
+    #[serde(default)]
     pub target: CostTargetArg,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub non_negative_inputs: bool,
     #[serde(default)]
     pub positive_vars: Vec<String>,
@@ -421,6 +471,14 @@ pub struct EqSatOptimizeOutput {
     pub accepted_custom_rules: Vec<String>,
     #[serde(default)]
     pub rejected_custom_rules: Vec<RuleFalsificationDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aegraph_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimized_function_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_peak_locals: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_fault_warnings: Vec<String>,
 }
 
 /// Input parameters for `evolve_export_champion`.
@@ -438,6 +496,8 @@ pub struct ExportChampionParams {
     pub preserve_files: Vec<String>,
     #[serde(default)]
     pub export_kind: Option<crate::types_recovery::ExportKindArg>,
+    #[serde(default)]
+    pub export_mode: Option<String>,
     #[serde(default)]
     pub candidate_id: Option<String>,
     #[serde(default)]
@@ -478,4 +538,10 @@ pub struct ExportChampionOutput {
     pub export_receipt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanroom_spec_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanroom_spec_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanroom_zero_source_leak: Option<bool>,
 }

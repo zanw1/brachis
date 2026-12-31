@@ -11,20 +11,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use chrono::Utc;
 use evolve_core::code::canonical_candidate_text;
 use evolve_core::dream::BranchOrigin;
-use evolve_core::governor::BranchCheckoutRequest;
+use evolve_core::governor::{BranchCheckoutRequest, RecordUsageRequest};
+use evolve_core::storage::CostBasis;
+use evolve_core::supernet::OperatorNode;
 use evolve_core::{
     CandidateId, EngineHandle, EvolutionConfig, EvolveError, InsightSnapshot, MetaReflector,
-    Preset, Program, Result, RunId, StrategyEvolver, StrategyPolicy, TaskTicket, VariationOpKind,
+    Preset, Program, Proposal, Result, RunId, SearchMode, StrategyPolicy, TaskTicket,
+    VariationOpKind,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore, watch};
 use tracing::{info, warn};
 
-use crate::prompt::reflector::{
-    LlmMetaReflector, LlmStrategyEvolver, forward_mcts_context, validate_strategy_policy,
-};
+use crate::prompt::reflector::{LlmMetaReflector, LlmStrategyEvolver};
 use crate::prompt::templates::{SHINKA_NOVELTY_SYSTEM, SHINKA_NOVELTY_USER, render_template};
 use crate::providers::budget::BudgetGuard;
+use crate::supernet_driver::{
+    align_mcts_thought_action, bind_proposal_to_ticket, commit_gepa_merge_proposal,
+    ensure_engine_change_manifest, inject_supernet_ext_context, maybe_evolve_strategy,
+    precheck_and_repair_proposal, prepare_supernet_operator, release_ticket_action,
+    resolve_paradigm_guidance, submit_ideation_if_needed, try_gepa_merge_action,
+};
 use crate::traits::{EmbeddingProvider, LlmProvider, LlmRequest, Mutator};
 
 /// Runtime options supplied to [`AutonomousRunner`].
@@ -82,6 +89,10 @@ pub struct RunnerStats {
     pub best_candidate_id: Option<CandidateId>,
     pub spent_tokens: u64,
     pub spent_usd: f64,
+    #[serde(default)]
+    pub unknown_cost_calls: u64,
+    #[serde(default)]
+    pub cost_basis: CostBasis,
     pub stopped_by_budget: bool,
     pub stopped_by_signal: bool,
     pub checkpoint_path: PathBuf,
@@ -276,82 +287,125 @@ impl AutonomousRunner {
         let budget_stopped = Arc::new(AtomicBool::new(false));
         let evo_guard = Arc::new(Mutex::new(()));
         let branch_guard = Arc::new(Mutex::new(()));
-        let ada_paradigm_state = Arc::new(Mutex::new(AdaParadigmState::default()));
+        let initial_snap = self.options.budget.snapshot();
+        let initial_budget = (initial_snap.spent_tokens, initial_snap.spent_usd);
+        let budget_ledger = Arc::new(Mutex::new(RunnerBudgetLedger::default()));
+        let in_flight_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plan_search_populated = Arc::new(AtomicBool::new(false));
         let gepa_every = match cfg.preset {
-            Preset::Gepa => 2,
-            Preset::Hybrid => 3,
-            _ => 0,
+            Preset::Portfolio => 2,
+            Preset::Adaptive => 3,
+            Preset::Breakthrough | Preset::MicroKernel => 0,
         };
         let default_lang = cfg.language.clone().unwrap_or_else(|| "python".to_owned());
         let enable_dream_replay = cfg.dream.enable_dream_replay;
         let include_shared_pool = cfg.dream.shared_pool_enabled();
         let branch_width = cfg.dream.branch_width.max(1);
         let refinement_depth = cfg.dream.refine_steps.max(1);
+        let enforce_change_manifest = cfg.metrology.enforce_change_manifest;
+        let higher_is_better =
+            !evolve_core::archive::pareto::is_minimize_objective(&cfg.early_stopping_metric);
         let mut join_set = tokio::task::JoinSet::new();
 
-        while !*shutdown_rx.borrow()
-            && !self.options.budget.is_exhausted()
-            && !budget_stopped.load(Ordering::SeqCst)
-            && !halted.load(Ordering::SeqCst)
-            && next_iter.load(Ordering::SeqCst) < max_iters
-        {
-            tokio::select! {
-                _ = shutdown_rx.changed() => { if *shutdown_rx.borrow() { break; } }
-                permit = Arc::clone(&sem).acquire_owned() => {
-                    let Ok(permit) = permit else { break };
-                    if halted.load(Ordering::SeqCst)
-                        || budget_stopped.load(Ordering::SeqCst)
-                        || self.options.budget.is_exhausted()
-                    {
-                        drop(permit);
-                        break;
+        loop {
+            while !*shutdown_rx.borrow()
+                && !self.options.budget.is_exhausted()
+                && !budget_stopped.load(Ordering::SeqCst)
+                && !halted.load(Ordering::SeqCst)
+                && next_iter.load(Ordering::SeqCst) < max_iters
+            {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => { if *shutdown_rx.borrow() { break; } }
+                    permit = Arc::clone(&sem).acquire_owned() => {
+                        let Ok(permit) = permit else { break };
+                        if halted.load(Ordering::SeqCst)
+                            || budget_stopped.load(Ordering::SeqCst)
+                            || self.options.budget.is_exhausted()
+                        {
+                            drop(permit);
+                            break;
+                        }
+                        let cur = next_iter.fetch_add(1, Ordering::SeqCst);
+                        if cur >= max_iters {
+                            saturating_dec_atomic(&next_iter);
+                            drop(permit);
+                            break;
+                        }
+                        let seq = dispatch_seq.fetch_add(1, Ordering::SeqCst);
+                        let task = EngineWorkerTask {
+                            cur: seq,
+                            gepa_every,
+                            max_patch_attempts,
+                            enable_dream_replay,
+                            include_shared_pool,
+                            branch_width,
+                            refinement_depth,
+                            enforce_change_manifest,
+                            higher_is_better,
+                            effective_concurrency,
+                            max_non_eval_retries,
+                            lang: default_lang.clone(),
+                            engine: self.engine.clone(),
+                            mutator: Arc::clone(&self.options.mutator),
+                            reflector: self.options.reflector.clone(),
+                            evolver: self.options.evolver.clone(),
+                            novelty: Arc::clone(&novelty),
+                            budget: self.options.budget.clone(),
+                            initial_budget,
+                            budget_ledger: Arc::clone(&budget_ledger),
+                            in_flight_workers: Arc::clone(&in_flight_workers),
+                            evo_guard: Arc::clone(&evo_guard),
+                            branch_guard: Arc::clone(&branch_guard),
+                            plan_search_populated: Arc::clone(&plan_search_populated),
+                            next_iter: Arc::clone(&next_iter),
+                            non_eval_retries: Arc::clone(&non_eval_retries),
+                            patch_failures: Arc::clone(&patch_failures),
+                            novelty_rejections: Arc::clone(&novelty_rejections),
+                            halted: Arc::clone(&halted),
+                            budget_stopped: Arc::clone(&budget_stopped),
+                        };
+                        in_flight_workers.fetch_add(1, Ordering::SeqCst);
+                        join_set.spawn(async move {
+                            let _permit = permit;
+                            run_engine_iteration(task).await;
+                        });
                     }
-                    let cur = next_iter.fetch_add(1, Ordering::SeqCst);
-                    if cur >= max_iters {
-                        saturating_dec_atomic(&next_iter);
-                        drop(permit);
-                        break;
-                    }
-                    let seq = dispatch_seq.fetch_add(1, Ordering::SeqCst);
-                    let task = EngineWorkerTask {
-                        cur: seq,
-                        gepa_every,
-                        max_patch_attempts,
-                        enable_dream_replay,
-                        include_shared_pool,
-                        branch_width,
-                        refinement_depth,
-                        effective_concurrency,
-                        max_non_eval_retries,
-                        lang: default_lang.clone(),
-                        engine: self.engine.clone(),
-                        mutator: Arc::clone(&self.options.mutator),
-                        reflector: self.options.reflector.clone(),
-                        evolver: self.options.evolver.clone(),
-                        novelty: Arc::clone(&novelty),
-                        budget: self.options.budget.clone(),
-                        evo_guard: Arc::clone(&evo_guard),
-                        branch_guard: Arc::clone(&branch_guard),
-                        ada_paradigm_state: Arc::clone(&ada_paradigm_state),
-                        next_iter: Arc::clone(&next_iter),
-                        non_eval_retries: Arc::clone(&non_eval_retries),
-                        patch_failures: Arc::clone(&patch_failures),
-                        novelty_rejections: Arc::clone(&novelty_rejections),
-                        halted: Arc::clone(&halted),
-                        budget_stopped: Arc::clone(&budget_stopped),
-                    };
-                    join_set.spawn(async move {
-                        let _permit = permit;
-                        run_engine_iteration(task).await;
-                    });
                 }
             }
+            while join_set.join_next().await.is_some() {}
+            // Re-enter dispatch if a tail-wave worker refunded an iteration slot.
+            if *shutdown_rx.borrow()
+                || self.options.budget.is_exhausted()
+                || budget_stopped.load(Ordering::SeqCst)
+                || halted.load(Ordering::SeqCst)
+                || next_iter.load(Ordering::SeqCst) >= max_iters
+            {
+                break;
+            }
         }
-        while join_set.join_next().await.is_some() {}
+        let bsnap = self.options.budget.snapshot();
+        flush_auxiliary_usage(
+            &self.engine,
+            &self.options.budget,
+            &budget_ledger,
+            initial_budget,
+            None,
+            None,
+        )
+        .await;
+        self.engine
+            .sync_budget_usage(bsnap.spent_tokens, bsnap.spent_usd)
+            .await;
         self.engine.checkpoint().await?;
         let st = self.engine.status().await?;
-        let bsnap = self.options.budget.snapshot();
         let checkpoint_path = self.engine.persistence().db_path().to_path_buf();
+        let cost_basis = if bsnap.unknown_cost_calls > 0 {
+            CostBasis::Unknown
+        } else if bsnap.spent_usd > 0.0 {
+            CostBasis::Estimated
+        } else {
+            CostBasis::Zero
+        };
         Ok(RunnerStats {
             run_id: st.run_id,
             completed_iterations: st.iteration,
@@ -364,6 +418,8 @@ impl AutonomousRunner {
             best_candidate_id: st.best_candidate_id,
             spent_tokens: bsnap.spent_tokens,
             spent_usd: bsnap.spent_usd,
+            unknown_cost_calls: bsnap.unknown_cost_calls,
+            cost_basis,
             stopped_by_budget: self.options.budget.is_exhausted()
                 || budget_stopped.load(Ordering::SeqCst)
                 || bsnap.calls_rejected > 0,
@@ -373,39 +429,47 @@ impl AutonomousRunner {
     }
 }
 
-#[derive(Default)]
-struct AdaParadigmState {
-    paradigm: Option<serde_json::Value>,
-    uses_remaining: u32,
-    cooldown_until_eval: u64,
+/// Per-run ledger separating proposal spend already committed by `Governor::commit_evaluated`
+/// from auxiliary non-proposal LLM spend (ideation, reflection, strategy evolution, retries).
+#[derive(Debug, Default)]
+pub(crate) struct RunnerBudgetLedger {
+    committed_tokens: u64,
+    committed_usd: f64,
+    recorded_aux_tokens: u64,
+    recorded_aux_usd: f64,
 }
 
-struct EngineWorkerTask {
-    cur: u64,
-    gepa_every: u64,
-    max_patch_attempts: usize,
-    enable_dream_replay: bool,
-    include_shared_pool: bool,
-    branch_width: usize,
-    refinement_depth: usize,
-    effective_concurrency: usize,
-    max_non_eval_retries: u64,
-    lang: String,
-    engine: EngineHandle,
-    mutator: Arc<dyn Mutator>,
-    reflector: Option<Arc<LlmMetaReflector>>,
-    evolver: Option<Arc<LlmStrategyEvolver>>,
-    novelty: Arc<NoveltyFilter>,
-    budget: BudgetGuard,
-    evo_guard: Arc<Mutex<()>>,
-    branch_guard: Arc<Mutex<()>>,
-    ada_paradigm_state: Arc<Mutex<AdaParadigmState>>,
-    next_iter: Arc<AtomicU64>,
-    non_eval_retries: Arc<AtomicU64>,
-    patch_failures: Arc<AtomicU64>,
-    novelty_rejections: Arc<AtomicU64>,
-    halted: Arc<AtomicBool>,
-    budget_stopped: Arc<AtomicBool>,
+pub(crate) struct EngineWorkerTask {
+    pub(crate) cur: u64,
+    pub(crate) gepa_every: u64,
+    pub(crate) max_patch_attempts: usize,
+    pub(crate) enable_dream_replay: bool,
+    pub(crate) include_shared_pool: bool,
+    pub(crate) branch_width: usize,
+    pub(crate) refinement_depth: usize,
+    pub(crate) enforce_change_manifest: bool,
+    pub(crate) higher_is_better: bool,
+    pub(crate) effective_concurrency: usize,
+    pub(crate) max_non_eval_retries: u64,
+    pub(crate) lang: String,
+    pub(crate) engine: EngineHandle,
+    pub(crate) mutator: Arc<dyn Mutator>,
+    pub(crate) reflector: Option<Arc<LlmMetaReflector>>,
+    pub(crate) evolver: Option<Arc<LlmStrategyEvolver>>,
+    pub(crate) novelty: Arc<NoveltyFilter>,
+    pub(crate) budget: BudgetGuard,
+    pub(crate) initial_budget: (u64, f64),
+    pub(crate) budget_ledger: Arc<Mutex<RunnerBudgetLedger>>,
+    pub(crate) in_flight_workers: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) evo_guard: Arc<Mutex<()>>,
+    pub(crate) branch_guard: Arc<Mutex<()>>,
+    pub(crate) plan_search_populated: Arc<AtomicBool>,
+    pub(crate) next_iter: Arc<AtomicU64>,
+    pub(crate) non_eval_retries: Arc<AtomicU64>,
+    pub(crate) patch_failures: Arc<AtomicU64>,
+    pub(crate) novelty_rejections: Arc<AtomicU64>,
+    pub(crate) halted: Arc<AtomicBool>,
+    pub(crate) budget_stopped: Arc<AtomicBool>,
 }
 
 fn saturating_dec_atomic(counter: &AtomicU64) {
@@ -555,12 +619,101 @@ async fn ensure_dream_branch(
     }
 }
 
+/// Records auxiliary non-proposal usage only at quiescent points (zero concurrent workers in
+/// flight) so concurrent LLM calls are never attributed to a sibling worker or double-counted.
+async fn flush_auxiliary_usage(
+    engine: &EngineHandle,
+    budget: &BudgetGuard,
+    ledger_lock: &Arc<Mutex<RunnerBudgetLedger>>,
+    initial_budget: (u64, f64),
+    candidate_id: Option<CandidateId>,
+    iter_label: Option<u64>,
+) {
+    let (delta_tokens, delta_usd) = {
+        let mut ledger = ledger_lock.lock().await;
+        let bsnap = budget.snapshot();
+        let run_tokens = bsnap.spent_tokens.saturating_sub(initial_budget.0);
+        let run_usd = (bsnap.spent_usd - initial_budget.1).max(0.0);
+        let target_aux_tokens = run_tokens.saturating_sub(ledger.committed_tokens);
+        let target_aux_usd = (run_usd - ledger.committed_usd).max(0.0);
+        let dt = target_aux_tokens.saturating_sub(ledger.recorded_aux_tokens);
+        let du = (target_aux_usd - ledger.recorded_aux_usd).max(0.0);
+        ledger.recorded_aux_tokens = ledger.recorded_aux_tokens.saturating_add(dt);
+        ledger.recorded_aux_usd += du;
+        (dt, du)
+    };
+    if delta_tokens > 0 || delta_usd > 0.0 {
+        let has_usd = delta_usd.is_finite() && delta_usd > 0.0;
+        let label = iter_label.map_or_else(|| "final".to_owned(), |i| i.to_string());
+        let req = RecordUsageRequest {
+            request_id: None,
+            usage_id: format!("runner-aux-{label}-{}", uuid::Uuid::now_v7().simple()),
+            source: "llm_runner".to_owned(),
+            candidate_id,
+            attempt_id: None,
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: Some(delta_tokens),
+            actual_cost_usd: None,
+            list_cost_usd: has_usd.then_some(delta_usd),
+            cost_basis: Some(if has_usd {
+                CostBasis::Estimated
+            } else {
+                CostBasis::Unknown
+            }),
+            missing_reason: (!has_usd).then(|| "unpriced_or_zero_usd_delta".to_owned()),
+            execution_ms: None,
+            credibility: Some("engine_auto".to_owned()),
+        };
+        if let Err(err) = engine.record_usage(req).await {
+            warn!(error = %err, iter = ?iter_label, "failed recording auxiliary runner usage");
+        }
+    }
+}
+
+async fn persist_iteration_usage(
+    task: &EngineWorkerTask,
+    candidate_id: Option<CandidateId>,
+    already_committed: (u64, f64),
+) {
+    {
+        let mut ledger = task.budget_ledger.lock().await;
+        ledger.committed_tokens = ledger.committed_tokens.saturating_add(already_committed.0);
+        ledger.committed_usd += already_committed.1.max(0.0);
+    }
+    let remaining = task
+        .in_flight_workers
+        .fetch_sub(1, Ordering::SeqCst)
+        .saturating_sub(1);
+    if remaining == 0 {
+        flush_auxiliary_usage(
+            &task.engine,
+            &task.budget,
+            &task.budget_ledger,
+            task.initial_budget,
+            candidate_id,
+            Some(task.cur),
+        )
+        .await;
+    }
+    let bsnap = task.budget.snapshot();
+    task.engine
+        .sync_budget_usage(bsnap.spent_tokens, bsnap.spent_usd)
+        .await;
+}
+
 async fn run_engine_iteration(task: EngineWorkerTask) {
+    let (candidate_id, committed_tokens, committed_usd) = run_engine_iteration_inner(&task).await;
+    persist_iteration_usage(&task, candidate_id, (committed_tokens, committed_usd)).await;
+}
+
+async fn run_engine_iteration_inner(task: &EngineWorkerTask) -> (Option<CandidateId>, u64, f64) {
     if task.budget.is_exhausted()
         || task.budget_stopped.load(Ordering::SeqCst)
         || task.halted.load(Ordering::SeqCst)
     {
-        return;
+        return (None, 0, 0.0);
     }
     if let Err(err) = task.engine.precheck_hard_stops().await {
         if is_halt_error(&err) {
@@ -569,166 +722,212 @@ async fn run_engine_iteration(task: EngineWorkerTask) {
         } else {
             warn!(error = %err, "precheck_hard_stops rejected dispatch");
         }
-        return;
+        return (None, 0, 0.0);
     }
     if task.gepa_every > 0
         && task.cur > 0
         && task.cur.is_multiple_of(task.gepa_every)
-        && let Some(merge_prop) = task.engine.try_gepa_merge().await
+        && let Ok(Some(mut merge_prop)) = try_gepa_merge_action(&task.engine).await
     {
-        if let Err(err) = task.engine.evaluate_and_commit(merge_prop, None).await {
-            if is_halt_error(&err) {
-                info!(error = %err, "engine halted during GEPA 3-way merge; stopping dispatch loop");
-                task.halted.store(true, Ordering::SeqCst);
-            } else {
-                warn!(error = %err, "GEPA 3-way merge evaluation failed");
-            }
-        } else if task.engine.is_halted().await {
-            info!("engine halted after GEPA merge; stopping dispatch loop");
-            task.halted.store(true, Ordering::SeqCst);
+        let cid = merge_prop.id;
+        merge_prop.metadata.insert(
+            "executed_supernet_operator".to_owned(),
+            serde_json::Value::String(OperatorNode::GepaParetoMerge.as_str().to_owned()),
+        );
+        if task.enforce_change_manifest {
+            ensure_engine_change_manifest(
+                &mut merge_prop,
+                task.higher_is_better,
+                "operator:gepa_pareto_merge",
+                "GepaParetoMerge complementary Pareto frontier recombination",
+            );
         }
-        return;
+        commit_gepa_merge_proposal(task, merge_prop).await;
+        return (Some(cid), 0, 0.0);
     }
     let mut ticket = match task.engine.next_task().await {
         Ok(t) => t,
         Err(err) if is_halt_error(&err) => {
             info!(error = %err, "engine halted; stopping dispatch loop");
             task.halted.store(true, Ordering::SeqCst);
-            return;
+            return (None, 0, 0.0);
         }
         Err(err) => {
             warn!(error = %err, "next_task failed");
-            return;
+            return (None, 0, 0.0);
         }
     };
-    let active_branch = ensure_dream_branch(&task, &ticket).await;
+    let active_op = ticket.supernet_ext.as_ref().map(|e| e.active_operator);
+    if (active_op == Some(OperatorNode::GepaParetoMerge)
+        || ticket.search_mode_directive.mode == SearchMode::MergeSpecialists)
+        && let Ok(Some(mut merge_prop)) = try_gepa_merge_action(&task.engine).await
+    {
+        let _released = release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
+        let cid = merge_prop.id;
+        merge_prop.metadata.insert(
+            "executed_supernet_operator".to_owned(),
+            serde_json::Value::String(OperatorNode::GepaParetoMerge.as_str().to_owned()),
+        );
+        if task.enforce_change_manifest {
+            ensure_engine_change_manifest(
+                &mut merge_prop,
+                task.higher_is_better,
+                "operator:gepa_pareto_merge",
+                "GepaParetoMerge complementary Pareto frontier recombination",
+            );
+        }
+        commit_gepa_merge_proposal(task, merge_prop).await;
+        return (Some(cid), 0, 0.0);
+    }
+    let active_branch = ensure_dream_branch(task, &ticket).await;
     if let Some((idx, _)) = &active_branch {
         ticket.branch_index = Some(*idx);
         ticket.selection.branch_index = Some(*idx);
     }
-
-    // AdaEvolve L3 breakthrough paradigm synthesis with cooldown and usage cap to avoid LLM spam.
-    if ticket.ada_needs_meta_guidance
-        && let Some(ref refl) = task.reflector
-        && !task.budget.is_exhausted()
-        && let Ok(_g) = task.evo_guard.try_lock()
-        && let Ok(progress) = task.engine.status().await
-    {
-        let should_synthesize = {
-            let st = task.ada_paradigm_state.lock().await;
-            st.uses_remaining == 0 && progress.total_evaluations >= st.cooldown_until_eval
-        };
-        if should_synthesize {
-            let recent = task
-                .engine
-                .search_archive(evolve_core::storage::sqlite::CandidateQuery {
-                    limit: 6,
-                    ..Default::default()
-                })
-                .await
-                .unwrap_or_default();
-            match refl.propose_paradigm(&progress, &recent).await {
-                Ok(paradigm_val) => {
-                    let mut st = task.ada_paradigm_state.lock().await;
-                    st.paradigm = Some(paradigm_val);
-                    st.uses_remaining = 4;
-                    st.cooldown_until_eval = progress.total_evaluations.saturating_add(8);
-                }
-                Err(err) => {
-                    warn!(error = %err, "AdaEvolve L3 paradigm proposal failed");
-                    let mut st = task.ada_paradigm_state.lock().await;
-                    st.cooldown_until_eval = progress.total_evaluations.saturating_add(4);
-                }
-            }
-        }
-    }
-    let cached_paradigm = {
-        let mut st = task.ada_paradigm_state.lock().await;
-        if st.uses_remaining > 0 {
-            st.uses_remaining -= 1;
-            let val = st.paradigm.clone();
-            if st.uses_remaining == 0 {
-                st.paradigm = None;
-            }
-            val
-        } else {
-            None
-        }
-    };
-    inject_ticket_diagnostics(&mut ticket, cached_paradigm);
-
-    let insp_refs: Vec<&Program> = ticket.inspirations.iter().collect();
-    let mut last_err = None;
-    let mut prop = None;
-    for _ in 0..task.max_patch_attempts {
-        if task.budget.is_exhausted()
-            || task.budget_stopped.load(Ordering::SeqCst)
-            || task.halted.load(Ordering::SeqCst)
-        {
-            let _released = task.engine.release_ticket(&ticket.ticket_id, false).await;
-            return;
-        }
-        match task
-            .mutator
-            .mutate(
-                &ticket.selection,
-                ticket.parent.as_ref(),
-                &insp_refs,
-                ticket.insights.as_ref(),
-                last_err.as_deref(),
-            )
-            .await
-        {
-            Ok(p) => {
-                prop = Some(p);
-                break;
-            }
-            Err(EvolveError::Cancelled(msg)) => {
-                if msg.contains("budget") {
-                    task.budget_stopped.store(true, Ordering::SeqCst);
-                }
-                let _released = task.engine.release_ticket(&ticket.ticket_id, false).await;
-                return;
-            }
-            Err(e) => last_err = Some(e.to_string()),
-        }
-    }
-    let Some(mut proposal) = prop else {
-        task.patch_failures.fetch_add(1, Ordering::SeqCst);
-        let _released = task.engine.release_ticket(&ticket.ticket_id, true).await;
-        refund_iteration_slot(&task);
-        return;
-    };
-
-    // Bind issued ticket, branch, direction paradigm, search mode, and MCTS node linkage.
-    proposal.ticket_id = Some(ticket.ticket_id.clone());
-    if let Some((idx, _)) = &active_branch {
-        proposal.branch_index = Some(*idx);
-    } else if proposal.branch_index.is_none() {
-        proposal.branch_index = ticket.branch_index;
-    }
-    if proposal.paradigm.is_none() {
-        proposal.paradigm = active_branch
-            .as_ref()
-            .and_then(|(_, dir)| dir.clone())
-            .or_else(|| {
-                ticket
-                    .dream_candidates
-                    .first()
-                    .filter(|c| !c.id.trim().is_empty())
-                    .map(|c| c.id.clone())
-            });
-    }
-    if proposal.search_mode.is_none() {
-        proposal.search_mode = Some(ticket.search_mode_directive.mode);
-    }
-    forward_mcts_context(&ticket.selection, &mut proposal);
 
     let prop_lang = ticket
         .parent
         .as_ref()
         .map_or(task.lang.as_str(), |p| p.language.as_str())
         .to_owned();
+
+    // Forced two-stage PlanSearch ideation via LLM + graceful fallback observations.
+    let ideated = submit_ideation_if_needed(
+        &task.engine,
+        task.reflector.as_deref(),
+        &task.plan_search_populated,
+        &mut ticket,
+        &prop_lang,
+        task.budget.is_exhausted(),
+    )
+    .await;
+
+    // Dispatch all 14 supernet OperatorNodes explicitly before candidate mutation.
+    let op_prep = prepare_supernet_operator(task, &mut ticket, &prop_lang, ideated).await;
+    if op_prep.early_exit_stop {
+        let _released = release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
+        task.halted.store(true, Ordering::SeqCst);
+        info!(ticket_id = %ticket.ticket_id, "early_exit_converged released ticket and skipped LLM+eval");
+        return (None, 0, 0.0);
+    }
+
+    // AdaEvolve L3 paradigm guidance persisted via SupernetActionKind::CommitParadigm.
+    let cached_paradigm = resolve_paradigm_guidance(task, &ticket).await;
+    inject_ticket_diagnostics(&mut ticket, cached_paradigm, task.enforce_change_manifest);
+    inject_supernet_ext_context(&mut ticket);
+
+    let insp_refs: Vec<&Program> = ticket.inspirations.iter().collect();
+    let mut last_err = None;
+    let mut prop = None;
+    if let Some((ref trial, ref sub_code)) = op_prep.tpe_direct_code {
+        let (proposed_code, candidate_files, entrypoint_path) =
+            if let Some(parent) = ticket.parent.as_ref() {
+                let mut files = parent.candidate_files.clone();
+                let ep = parent.entrypoint_path.clone();
+                let proposed = if let Some(ref target_key) = op_prep.tpe_target_file {
+                    files.insert(target_key.clone(), sub_code.clone());
+                    if ep.as_deref() == Some(target_key.as_str()) {
+                        sub_code.clone()
+                    } else {
+                        parent.code.clone()
+                    }
+                } else {
+                    if let Some(ref ep_key) = ep
+                        && files.contains_key(ep_key)
+                    {
+                        files.insert(ep_key.clone(), sub_code.clone());
+                    }
+                    sub_code.clone()
+                };
+                (proposed, files, ep)
+            } else {
+                (sub_code.clone(), BTreeMap::new(), None)
+            };
+        let mut tpe_prop = Proposal {
+            id: CandidateId::new(),
+            parent_id: ticket.selection.parent_id,
+            secondary_parent_ids: Vec::new(),
+            island_id: ticket.island_id,
+            variation_op: VariationOpKind::TpeSample,
+            proposed_code,
+            diff_patch: None,
+            rationale: Some(format!(
+                "ParametricTpeSweep direct substitution for trial {}",
+                trial.trial_id
+            )),
+            thought: None,
+            model: None,
+            cost_usd: Some(0.0),
+            latency_ms: Some(0),
+            tpe_trial: Some(trial.clone()),
+            candidate_files,
+            entrypoint_path,
+            paradigm: None,
+            search_mode: Some(SearchMode::LocalTune),
+            ticket_id: Some(ticket.ticket_id.clone()),
+            branch_index: ticket.branch_index,
+            mcts_node_id: ticket.selection.mcts_node_id,
+            tpe_trial_id: Some(trial.trial_id),
+            tokens_used: Some(0),
+            require_structural_change: false,
+            metadata: BTreeMap::new(),
+        };
+        if task.enforce_change_manifest {
+            ensure_engine_change_manifest(
+                &mut tpe_prop,
+                task.higher_is_better,
+                "operator:parametric_tpe_sweep",
+                &format!(
+                    "ParametricTpeSweep direct parameter substitution for trial {}",
+                    trial.trial_id
+                ),
+            );
+        }
+        prop = Some(tpe_prop);
+    } else {
+        for _ in 0..task.max_patch_attempts {
+            if task.budget.is_exhausted()
+                || task.budget_stopped.load(Ordering::SeqCst)
+                || task.halted.load(Ordering::SeqCst)
+            {
+                let _released = release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
+                return (None, 0, 0.0);
+            }
+            match task
+                .mutator
+                .mutate(
+                    &ticket.selection,
+                    ticket.parent.as_ref(),
+                    &insp_refs,
+                    ticket.insights.as_ref(),
+                    last_err.as_deref(),
+                )
+                .await
+            {
+                Ok(p) => {
+                    prop = Some(p);
+                    break;
+                }
+                Err(EvolveError::Cancelled(msg)) => {
+                    if msg.contains("budget") {
+                        task.budget_stopped.store(true, Ordering::SeqCst);
+                    }
+                    let _released =
+                        release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
+                    return (None, 0, 0.0);
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+    }
+    let Some(mut proposal) = prop else {
+        task.patch_failures.fetch_add(1, Ordering::SeqCst);
+        let _released = release_ticket_action(&task.engine, &ticket.ticket_id, true).await;
+        refund_iteration_slot(task);
+        return (None, 0, 0.0);
+    };
+
+    bind_proposal_to_ticket(&mut proposal, &ticket, active_branch.as_ref(), &op_prep);
 
     // Enforce NoveltyFilter on canonicalized multi-file text (edit similarity + optional embeddings/LLM judge).
     let proposed_canonical = canonical_candidate_text(
@@ -762,16 +961,16 @@ async fn run_engine_iteration(task: EngineWorkerTask) {
         Ok(true) => {}
         Ok(false) => {
             task.novelty_rejections.fetch_add(1, Ordering::SeqCst);
-            let _released = task.engine.release_ticket(&ticket.ticket_id, false).await;
-            refund_iteration_slot(&task);
-            return;
+            let _released = release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
+            refund_iteration_slot(task);
+            return (None, 0, 0.0);
         }
         Err(EvolveError::Cancelled(msg)) => {
             if msg.contains("budget") {
                 task.budget_stopped.store(true, Ordering::SeqCst);
             }
-            let _released = task.engine.release_ticket(&ticket.ticket_id, false).await;
-            return;
+            let _released = release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
+            return (None, 0, 0.0);
         }
         Err(err) => warn!(error = %err, "novelty filter check failed open in engine mode"),
     }
@@ -781,11 +980,33 @@ async fn run_engine_iteration(task: EngineWorkerTask) {
         || task.engine.is_halted().await
     {
         task.halted.store(true, Ordering::SeqCst);
-        let _released = task.engine.release_ticket(&ticket.ticket_id, false).await;
-        return;
+        let _released = release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
+        return (None, 0, 0.0);
     }
 
+    // Zero-budget precheck loop with up to 2 repair retries before burning an evaluation.
+    let Some(proposal) = precheck_and_repair_proposal(
+        task,
+        &ticket,
+        active_branch.as_ref(),
+        &op_prep,
+        &insp_refs,
+        proposal,
+    )
+    .await
+    else {
+        task.patch_failures.fetch_add(1, Ordering::SeqCst);
+        let _released = release_ticket_action(&task.engine, &ticket.ticket_id, true).await;
+        refund_iteration_slot(task);
+        return (None, 0, 0.0);
+    };
+
     let prop_op = proposal.variation_op;
+    let committed_tokens = proposal.effective_tokens_used().unwrap_or(0);
+    let committed_usd = proposal
+        .cost_usd
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(0.0);
     let prop_snap = proposal.clone();
     let committed = match task
         .engine
@@ -796,109 +1017,50 @@ async fn run_engine_iteration(task: EngineWorkerTask) {
         Err(err) if is_halt_error(&err) => {
             info!(error = %err, "engine halted before commit completed; discarding late worker result");
             task.halted.store(true, Ordering::SeqCst);
-            return;
+            return (None, 0, 0.0);
         }
         Err(err) => {
             warn!(error = %err, "engine evaluate_and_commit failed");
-            return;
+            return (None, 0, 0.0);
         }
     };
+    let committed_id = Some(committed.candidate_id);
     let engine_halted = task.engine.is_halted().await;
     if engine_halted {
         info!("engine halted after commit; stopping dispatch loop");
         task.halted.store(true, Ordering::SeqCst);
         if !committed.acceptance.valid_measurement {
-            return;
+            return (committed_id, committed_tokens, committed_usd);
         }
     }
 
-    // MCTS-AHD post-code ThoughtAlign update.
-    if prop_op == VariationOpKind::MctsExpand
+    // MCTS-AHD post-code ThoughtAlign routed through the unified supernet protocol.
+    if (ticket.selection.mcts_node_id.is_some()
+        || prop_op == VariationOpKind::MctsExpand
+        || active_op == Some(OperatorNode::MctsThoughtAlign))
         && let Some(r) = &task.reflector
         && !task.budget.is_exhausted()
         && let Ok(aligned) = r
             .align_thought(&prop_snap, &committed.report, &prop_lang)
             .await
         && !aligned.trim().is_empty()
+        && let Err(err) =
+            align_mcts_thought_action(&task.engine, committed.candidate_id, &aligned).await
     {
-        let _updated = task
-            .engine
-            .update_mcts_thought(committed.candidate_id, &aligned)
-            .await;
+        warn!(error = %err, "supernet mcts_thought_align action failed");
     }
 
     if engine_halted {
-        return;
+        return (committed_id, committed_tokens, committed_usd);
     }
 
-    // EvoX + Dream-RSI offline replay gated strategy evolution (resets window monitor on reject).
-    if let Some(ev) = &task.evolver
-        && !task.budget.is_exhausted()
-        && task.engine.needs_strategy_evolution().await
-        && let Ok(_g) = task.evo_guard.try_lock()
-    {
-        let win = task.engine.current_window_metrics().await;
-        let cur_policy = ticket
-            .strategy_policy
-            .clone()
-            .unwrap_or_else(default_strategy_policy);
-        match ev
-            .evolve_strategy(&cur_policy, &win, ticket.insights.as_ref())
-            .await
-        {
-            Ok(next_pol) => {
-                match validate_strategy_policy(&next_pol, &ticket.adaptive_signal, &win) {
-                    Ok(()) => {
-                        if task.enable_dream_replay {
-                            match task
-                                .engine
-                                .promote_policy_via_dream(next_pol, task.include_shared_pool, false)
-                                .await
-                            {
-                                Ok((promoted, cmp)) => {
-                                    info!(
-                                        promoted,
-                                        delta = cmp.reward_delta,
-                                        traces = cmp.candidate.n_traces_scored,
-                                        reason = %cmp.reason,
-                                        "Dream-RSI offline replay strategy evaluation completed"
-                                    );
-                                    if !promoted
-                                        && let Err(err) = task.engine.reset_window_monitor().await
-                                    {
-                                        warn!(error = %err, "failed resetting window monitor after replay reject");
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, "Dream-RSI policy replay failed");
-                                    if let Err(reset_err) = task.engine.reset_window_monitor().await
-                                    {
-                                        warn!(error = %reset_err, "failed resetting window monitor after replay error");
-                                    }
-                                }
-                            }
-                        } else if let Err(err) =
-                            task.engine.record_strategy(next_pol, Some(win)).await
-                        {
-                            warn!(error = %err, "failed recording evolved strategy policy");
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "rejected invalid evolved strategy policy");
-                        if let Err(reset_err) = task.engine.reset_window_monitor().await {
-                            warn!(error = %reset_err, "failed resetting window monitor after policy rejection");
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(error = %err, "EvoX strategy evolution failed");
-                if let Err(reset_err) = task.engine.reset_window_monitor().await {
-                    warn!(error = %reset_err, "failed resetting window monitor after strategy error");
-                }
-            }
-        }
-    }
+    // EvoX + Dream-RSI offline replay gated strategy evolution via SupernetActionKind.
+    maybe_evolve_strategy(
+        task,
+        &ticket,
+        active_op == Some(OperatorNode::EvolveSearchStrategy),
+    )
+    .await;
 
     // Periodic meta-reflection.
     if let Some(r) = &task.reflector
@@ -925,14 +1087,45 @@ async fn run_engine_iteration(task: EngineWorkerTask) {
             Err(err) => warn!(error = %err, "meta-reflection failed"),
         }
     }
+    (committed_id, committed_tokens, committed_usd)
 }
 
-fn inject_ticket_diagnostics(ticket: &mut TaskTicket, cached_paradigm: Option<serde_json::Value>) {
+fn inject_ticket_diagnostics(
+    ticket: &mut TaskTicket,
+    cached_paradigm: Option<serde_json::Value>,
+    enforce_change_manifest: bool,
+) {
     let ctx = &mut ticket.selection.prompt_context;
     ctx.insert(
         "ticket_id".to_owned(),
         serde_json::Value::String(ticket.ticket_id.clone()),
     );
+    if let Ok(v) = serde_json::to_value(ticket.phase) {
+        ctx.insert("ticket_phase".to_owned(), v);
+    }
+    if let Some(ref tp) = ticket.task_profile {
+        ctx.insert(
+            "supernet_tier".to_owned(),
+            serde_json::Value::String(tp.supernet_tier.as_str().to_owned()),
+        );
+    }
+    if let Some(ref sketch) = ticket.bound_sketch
+        && let Ok(v) = serde_json::to_value(sketch)
+    {
+        ctx.insert("bound_sketch".to_owned(), v);
+    }
+    if ticket.bytecode_quotas_active {
+        ctx.insert(
+            "bytecode_quotas_active".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if enforce_change_manifest {
+        ctx.insert(
+            "enforce_change_manifest".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+    }
     if let Ok(v) = serde_json::to_value(&ticket.search_mode_directive) {
         ctx.insert("search_mode_directive".to_owned(), v);
     }
@@ -966,7 +1159,7 @@ fn inject_ticket_diagnostics(ticket: &mut TaskTicket, cached_paradigm: Option<se
     }
 }
 
-fn is_halt_error(err: &EvolveError) -> bool {
+pub(crate) fn is_halt_error(err: &EvolveError) -> bool {
     if let EvolveError::InvalidState(msg) = err {
         let low = msg.to_ascii_lowercase();
         return low.contains("target_score")
@@ -980,7 +1173,7 @@ fn is_halt_error(err: &EvolveError) -> bool {
     false
 }
 
-fn default_strategy_policy() -> StrategyPolicy {
+pub(crate) fn default_strategy_policy() -> StrategyPolicy {
     StrategyPolicy {
         id: "default".into(),
         name: "default".into(),

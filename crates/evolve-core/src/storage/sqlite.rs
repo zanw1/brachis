@@ -672,6 +672,57 @@ impl SqliteStore {
             .query_row(params![run_id.as_str()], |r| r.get::<_, i64>(0))? as u64)
     }
 
+    /// Atomically clears persisted `sample_stats` and `paired_baseline_samples` for
+    /// `(run_id, candidate_id)` across `candidates.eval_report_json` and `measurements.sample_stats_json`.
+    pub fn clear_candidate_sample_stats(
+        &self,
+        run_id: &RunId,
+        candidate_id: CandidateId,
+    ) -> Result<bool> {
+        let cid_str = candidate_id.to_string();
+        let mut cleared = false;
+        let eval_json_opt: Option<Option<String>> = self
+            .conn
+            .prepare_cached(
+                "SELECT eval_report_json FROM candidates WHERE run_id = ?1 AND id = ?2",
+            )?
+            .query_row(params![run_id.as_str(), cid_str], |r| r.get(0))
+            .optional()?;
+        if let Some(Some(raw)) = eval_json_opt {
+            let mut val: serde_json::Value = serde_json::from_str(&raw)?;
+            if let Some(meas) = val
+                .get_mut("measurements")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                let stats_nonempty = meas
+                    .get("sample_stats")
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|m| !m.is_empty());
+                let paired_nonempty = meas
+                    .get("paired_baseline_samples")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if stats_nonempty || paired_nonempty {
+                    meas.insert("sample_stats".to_owned(), serde_json::json!({}));
+                    meas.insert("paired_baseline_samples".to_owned(), serde_json::json!([]));
+                    let updated_json = serde_json::to_string(&val)?;
+                    self.exec_cached(
+                        "UPDATE candidates SET eval_report_json = ?3 WHERE run_id = ?1 AND id = ?2",
+                        params![run_id.as_str(), cid_str, updated_json],
+                    )?;
+                    cleared = true;
+                }
+            }
+        }
+        let meas_updated = self
+            .conn
+            .prepare_cached(
+                "UPDATE measurements SET sample_stats_json = '{}' WHERE run_id = ?1 AND candidate_id = ?2 AND sample_stats_json != '{}'",
+            )?
+            .execute(params![run_id.as_str(), cid_str])?;
+        Ok(cleared || meas_updated > 0)
+    }
+
     /// Lists measurement summaries for a candidate ordered by insertion sequence.
     pub fn list_measurements_for_candidate(
         &self,

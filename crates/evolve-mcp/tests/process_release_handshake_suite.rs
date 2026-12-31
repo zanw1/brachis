@@ -426,8 +426,8 @@ async fn p01_dual_010_legacy_process_vs_new_release_process_port_cutover_handsha
     let new_tools = client.list_tools().await;
     assert_eq!(
         new_tools.len(),
-        37,
-        "new evolve binary must expose all 37 tools"
+        31,
+        "new evolve binary must expose all 31 tools"
     );
 
     let (caps, is_err) = client
@@ -452,7 +452,7 @@ async fn p01_dual_010_legacy_process_vs_new_release_process_port_cutover_handsha
         "new evolve binary capabilities handshake failed: {caps}"
     );
     assert_eq!(caps["compatible"], true);
-    assert_eq!(caps["tool_count"], 37);
+    assert_eq!(caps["tool_count"], 31);
     assert_eq!(caps["process_pid"], expected_pid);
     assert_eq!(caps["executable_sha256"], new_bin_sha);
     if is_release {
@@ -557,7 +557,7 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
     let _ = rpc("notifications/initialized", None, true);
 
     let tools_resp = rpc("tools/list", Some(json!({})), false);
-    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 31);
 
     let mut call_tool = |name: &str, args: Value| -> Value {
         let resp = rpc(

@@ -815,21 +815,33 @@ impl ParentSelector for UnifiedParentSelector {
                 })
                 .map(|v| v as usize)
         });
-        if let Some(tree) = &mut self.mcts
-            && let Some(node_id) = resolved_node
-            && node_id < tree.nodes().len()
-        {
-            tree.release_virtual_visit(node_id);
-            if report.status == crate::model::EvalStatus::Passed
+        if let Some(tree) = &mut self.mcts {
+            let thought = plan
+                .prompt_context
+                .get("thought")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(node_id) = resolved_node
+                && node_id < tree.nodes().len()
+            {
+                tree.release_virtual_visit(node_id);
+                if report.status == crate::model::EvalStatus::Passed
+                    && let Some(score) = report.primary_score
+                    && score.is_finite()
+                {
+                    let child = tree.add_child(node_id, report.candidate_id, thought, score);
+                    tree.backpropagate(child);
+                }
+            } else if report.status == crate::model::EvalStatus::Passed
                 && let Some(score) = report.primary_score
                 && score.is_finite()
+                && tree.node_id_for_candidate(report.candidate_id).is_none()
             {
-                let thought = plan
-                    .prompt_context
-                    .get("thought")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let child = tree.add_child(node_id, report.candidate_id, thought, score);
+                let parent_node_id = plan
+                    .parent_id
+                    .and_then(|pid| tree.node_id_for_candidate(pid))
+                    .unwrap_or(0);
+                let child = tree.add_child(parent_node_id, report.candidate_id, thought, score);
                 tree.backpropagate(child);
             }
         }

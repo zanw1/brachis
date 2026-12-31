@@ -7,6 +7,7 @@ use crate::providers::{
 };
 use crate::traits::{LlmProvider, LlmRequest, LlmResponse, LlmUsage, backoff_delay};
 use async_trait::async_trait;
+use evolve_core::storage::CostBasis;
 use evolve_core::{EvolveError, Result};
 use serde_json::Value;
 use std::{
@@ -98,6 +99,15 @@ impl ClaudeCodeProvider {
         args
     }
 
+    fn record_failed_parser_usage(&self, parser: &ClaudeNdjsonAccumulator) {
+        if parser.usage.effective_total_tokens() > 0 || parser.saw_cost {
+            self.config.budget.record_failed_attempt_usage(
+                &parser.usage,
+                parser.saw_cost.then_some(parser.total_cost_usd),
+            );
+        }
+    }
+
     async fn run_once(&self, request: &LlmRequest, model: &str) -> Result<LlmResponse> {
         let args = self.build_args(request, model);
         let prompt = request
@@ -114,7 +124,7 @@ impl ClaudeCodeProvider {
         );
         let started = Instant::now();
         let mut parser = ClaudeNdjsonAccumulator::default();
-        let (status, stderr) = run_cli_streaming(
+        let (status, stderr) = match run_cli_streaming(
             &self.config.binary,
             &args,
             self.config.worktree_dir.as_deref(),
@@ -123,20 +133,32 @@ impl ClaudeCodeProvider {
             "claude",
             |l| parser.push_line(l),
         )
-        .await?;
-        check_cli_exit(status, &stderr, "claude CLI")?;
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                self.record_failed_parser_usage(&parser);
+                return Err(err);
+            }
+        };
+        if let Err(err) = check_cli_exit(status, &stderr, "claude CLI") {
+            self.record_failed_parser_usage(&parser);
+            return Err(err);
+        }
         if parser.is_error {
+            self.record_failed_parser_usage(&parser);
             return Err(EvolveError::Llm(format!(
                 "claude CLI reported error: {}",
                 parser.result_text.unwrap_or_default()
             )));
         }
-        let text = parser.final_text().ok_or_else(|| {
-            EvolveError::Llm(format!(
+        let Some(text) = parser.final_text() else {
+            self.record_failed_parser_usage(&parser);
+            return Err(EvolveError::Llm(format!(
                 "empty output from claude CLI (stderr: {})",
                 truncate_error(stderr.trim(), 300)
-            ))
-        })?;
+            )));
+        };
         let mut raw_metadata = BTreeMap::new();
         if let Some(sid) = parser.session_id {
             raw_metadata.insert("session_id".to_owned(), Value::String(sid));
@@ -144,10 +166,16 @@ impl ClaudeCodeProvider {
         if let Some(turns) = parser.num_turns {
             raw_metadata.insert("num_turns".to_owned(), Value::from(turns));
         }
+        if parser.saw_cost {
+            raw_metadata.insert(
+                "cost_basis".to_owned(),
+                Value::String(CostBasis::Actual.as_str().to_owned()),
+            );
+        }
         Ok(LlmResponse {
             text,
             usage: parser.usage,
-            cost_usd: parser.total_cost_usd,
+            cost_usd: parser.saw_cost.then_some(parser.total_cost_usd),
             model: model.to_owned(),
             finish_reason: parser.stop_reason.or_else(|| Some("stop".to_owned())),
             latency_ms: started.elapsed().as_millis() as u64,
@@ -170,7 +198,7 @@ impl LlmProvider for ClaudeCodeProvider {
         let model = resolve_model(request, &self.config.default_model);
         let reservation = self.config.budget.reserve(
             request.estimated_input_tokens(),
-            request.max_budget_usd.unwrap_or(self.config.max_budget_usd),
+            Some(request.max_budget_usd.unwrap_or(self.config.max_budget_usd)),
         )?;
         for attempt in 0..=self.config.retries {
             match self.run_once(request, &model).await {
@@ -179,7 +207,9 @@ impl LlmProvider for ClaudeCodeProvider {
                     return Ok(resp);
                 }
                 Err(err)
-                    if attempt == self.config.retries || matches!(err, EvolveError::Timeout(_)) =>
+                    if attempt == self.config.retries
+                        || matches!(err, EvolveError::Timeout(_))
+                        || self.config.budget.is_exhausted() =>
                 {
                     return Err(err);
                 }
@@ -202,6 +232,8 @@ pub struct ClaudeNdjsonAccumulator {
     pub result_text: Option<String>,
     pub usage: LlmUsage,
     pub total_cost_usd: f64,
+    /// `true` when the stream explicitly emitted a valid finite non-negative `total_cost_usd` (including `0.0`).
+    pub saw_cost: bool,
     pub session_id: Option<String>,
     pub num_turns: Option<u64>,
     pub stop_reason: Option<String>,
@@ -262,8 +294,12 @@ impl ClaudeNdjsonAccumulator {
                 if let Some(res) = val.get("result").and_then(Value::as_str) {
                     self.result_text = Some(res.to_owned());
                 }
-                if let Some(cost) = val.get("total_cost_usd").and_then(Value::as_f64) {
+                if let Some(cost) = val.get("total_cost_usd").and_then(Value::as_f64)
+                    && cost.is_finite()
+                    && cost >= 0.0
+                {
                     self.total_cost_usd = cost;
+                    self.saw_cost = true;
                 }
                 if let Some(turns) = val.get("num_turns").and_then(Value::as_u64) {
                     self.num_turns = Some(turns);
@@ -318,5 +354,29 @@ mod tests {
             (12, 4)
         );
         assert_eq!(acc.thoughts, vec!["plan"]);
+        assert!(acc.saw_cost);
+    }
+
+    #[test]
+    fn preserves_explicit_zero_cost_as_some_zero_not_none() {
+        let mut zero_acc = ClaudeNdjsonAccumulator::default();
+        zero_acc.push_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0,"usage":{"input_tokens":5,"output_tokens":3}}"#,
+        );
+        assert!(zero_acc.saw_cost);
+        assert_eq!(
+            zero_acc.saw_cost.then_some(zero_acc.total_cost_usd),
+            Some(0.0)
+        );
+
+        let mut missing_acc = ClaudeNdjsonAccumulator::default();
+        missing_acc.push_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","usage":{"input_tokens":5,"output_tokens":3}}"#,
+        );
+        assert!(!missing_acc.saw_cost);
+        assert_eq!(
+            missing_acc.saw_cost.then_some(missing_acc.total_cost_usd),
+            None
+        );
     }
 }

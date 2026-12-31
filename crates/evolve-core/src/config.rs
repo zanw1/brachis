@@ -11,52 +11,36 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EvolveError, Result};
 use crate::model::ScopePolicy;
 
-/// Built-in evolutionary algorithm presets unifying upstream methodologies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+/// Orthogonal evolutionary search modes (accepting legacy preset aliases on load).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
     #[default]
-    Hybrid,
-    #[serde(rename = "openevolve", alias = "open_evolve")]
-    OpenEvolve,
-    #[serde(alias = "shinkaevolve", alias = "shinka_evolve")]
-    Shinka,
-    Gepa,
-    #[serde(alias = "adaevolve")]
-    AdaEvolve,
-    #[serde(alias = "evox")]
-    EvoX,
-    #[serde(alias = "skyopt")]
-    SkyOpt,
-    #[serde(rename = "eoh", alias = "eo_h")]
-    EoH,
-    #[serde(alias = "reevo")]
-    ReEvo,
-    #[serde(alias = "mctsahd")]
-    MctsAhd,
-    #[serde(alias = "auto_research")]
-    Autoresearch,
-    #[serde(alias = "evolutionkernel")]
-    EvolutionKernel,
+    Adaptive,
+    Breakthrough,
+    MicroKernel,
+    Portfolio,
+}
+
+impl<'de> Deserialize<'de> for Preset {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Preset {
-    /// Returns all 12 supported presets in canonical order.
+    /// Returns all 4 orthogonal modes in canonical order.
     #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
-            Self::Hybrid,
-            Self::OpenEvolve,
-            Self::Shinka,
-            Self::Gepa,
-            Self::AdaEvolve,
-            Self::EvoX,
-            Self::SkyOpt,
-            Self::EoH,
-            Self::ReEvo,
-            Self::MctsAhd,
-            Self::Autoresearch,
-            Self::EvolutionKernel,
+            Self::Adaptive,
+            Self::Breakthrough,
+            Self::MicroKernel,
+            Self::Portfolio,
         ]
     }
 }
@@ -64,18 +48,10 @@ impl Preset {
 impl fmt::Display for Preset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Hybrid => "hybrid",
-            Self::OpenEvolve => "openevolve",
-            Self::Shinka => "shinka",
-            Self::Gepa => "gepa",
-            Self::AdaEvolve => "ada_evolve",
-            Self::EvoX => "evo_x",
-            Self::SkyOpt => "sky_opt",
-            Self::EoH => "eoh",
-            Self::ReEvo => "re_evo",
-            Self::MctsAhd => "mcts_ahd",
-            Self::Autoresearch => "autoresearch",
-            Self::EvolutionKernel => "evolution_kernel",
+            Self::Adaptive => "adaptive",
+            Self::Breakthrough => "breakthrough",
+            Self::MicroKernel => "micro_kernel",
+            Self::Portfolio => "portfolio",
         })
     }
 }
@@ -85,18 +61,15 @@ impl FromStr for Preset {
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "hybrid" => Ok(Self::Hybrid),
-            "openevolve" | "open_evolve" => Ok(Self::OpenEvolve),
-            "shinka" | "shinkaevolve" | "shinka_evolve" => Ok(Self::Shinka),
-            "gepa" => Ok(Self::Gepa),
-            "adaevolve" | "ada_evolve" => Ok(Self::AdaEvolve),
-            "evox" | "evo_x" => Ok(Self::EvoX),
-            "skyopt" | "sky_opt" => Ok(Self::SkyOpt),
-            "eoh" => Ok(Self::EoH),
-            "reevo" | "re_evo" => Ok(Self::ReEvo),
-            "mcts_ahd" | "mctsahd" => Ok(Self::MctsAhd),
-            "autoresearch" | "auto_research" => Ok(Self::Autoresearch),
-            "evolution_kernel" | "evolutionkernel" => Ok(Self::EvolutionKernel),
+            "adaptive" | "hybrid" | "openevolve" | "open_evolve" | "shinka" | "shinkaevolve"
+            | "shinka_evolve" | "adaevolve" | "ada_evolve" | "evox" | "evo_x" | "skyopt"
+            | "sky_opt" => Ok(Self::Adaptive),
+            "breakthrough" | "eoh" | "eo_h" | "reevo" | "re_evo" | "mcts_ahd" | "mctsahd" => {
+                Ok(Self::Breakthrough)
+            }
+            "micro_kernel" | "microkernel" | "autoresearch" | "auto_research"
+            | "evolution_kernel" | "evolutionkernel" => Ok(Self::MicroKernel),
+            "portfolio" | "gepa" => Ok(Self::Portfolio),
             other => Err(EvolveError::Config(format!("unknown preset: {other}"))),
         }
     }
@@ -370,7 +343,7 @@ pub struct EvaluatorConfig {
     pub allow_unix_sockets: Vec<PathBuf>,
     #[serde(default)]
     pub sandbox_writable_dirs: Vec<PathBuf>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub exclusive_benchmark: bool,
     #[serde(default)]
     pub python_isolated_flags: Option<bool>,
@@ -462,7 +435,7 @@ impl Default for EvaluatorConfig {
             docker_read_only: true,
             allow_unix_sockets: Vec::new(),
             sandbox_writable_dirs: Vec::new(),
-            exclusive_benchmark: false,
+            exclusive_benchmark: true,
             python_isolated_flags: None,
             makefun_manifest: None,
             enable_profiler: false,
@@ -545,6 +518,7 @@ pub struct DreamConfig {
     /// Minimum normalized structural token change ratio required during `ArchitecturalPivot`.
     pub min_structural_change_ratio: f64,
     /// Enables Dream-RSI offline replay gating before promoting candidate strategies.
+    #[serde(alias = "enabled")]
     pub enable_dream_replay: bool,
     /// Enables reading/mirroring traces against the cross-run shared trace pool (`~/.local/share/evolve/trace_pool`).
     pub use_shared_trace_pool: bool,
@@ -589,6 +563,67 @@ impl DreamConfig {
     }
 }
 
+/// Orthogonal metrology, sequential testing, Final-regime simulation, and AHE attribution config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetrologyConfig {
+    /// Optional Final competition regime parameters for compile-tax dilution & Yuen win-prob simulation.
+    pub final_regime: Option<crate::eval::final_sim::FinalRegimeSpec>,
+    /// Optional steady-state cloud runtime (ms) of the target/rival to compute gap-ratio `eta`.
+    pub rival_steady_ms: Option<f64>,
+    /// Whether the target rival submitted earlier (triggering timestamp tie-break loss on statistical ties).
+    pub rival_submitted_earlier: bool,
+    /// Require typed AHE `ChangeManifest` before evaluation dispatch and block `AccidentalNoiseWin` promotion.
+    pub enforce_change_manifest: bool,
+    /// Maximum paired ABBA comparison pairs before inconclusive stop (`HedgedEbSequence` and
+    /// optional-stopping bridge, expanding up to 32 blocks when online FDR requires a higher threshold).
+    pub max_abba_pairs: usize,
+    /// Anytime-valid miscoverage level `alpha` for Hedged-EB confidence sequences.
+    pub hedged_eb_alpha: f64,
+    /// Maximum free zero-budget PreGate retries allowed per issued ticket before rotation.
+    pub max_pregate_retries: u32,
+    /// Optional compile-tax byte budget enforced by the CPython bytecode auditor.
+    pub max_compile_tax_bytes: Option<usize>,
+    /// Whether to hard-reject `co_nlocals > 16` / `LOAD_FAST_CHECK > 0` on hot functions during micro-kernel push.
+    pub enforce_bytecode_quotas: bool,
+    /// Enable arbitrary-dependence online FDR control (`e-LOND`) at Layer-3 promotion.
+    #[serde(default = "default_true")]
+    pub enable_online_fdr: bool,
+    /// Target online FDR significance level `alpha` for `e-LOND` promotion gating.
+    #[serde(default = "default_online_fdr_alpha")]
+    pub online_fdr_alpha: f64,
+    /// Enable Shiryaev-Roberts and CUSUM changepoint e-detectors for baseline anchor drift.
+    #[serde(default = "default_true")]
+    pub enable_drift_detector: bool,
+    /// Load and persist cross-run ASG/FSM-D supernet priors under `<state_dir>/supernet_priors.db`.
+    #[serde(default = "default_true")]
+    pub enable_supernet_priors: bool,
+}
+
+fn default_online_fdr_alpha() -> f64 {
+    0.05
+}
+
+impl Default for MetrologyConfig {
+    fn default() -> Self {
+        Self {
+            final_regime: None,
+            rival_steady_ms: None,
+            rival_submitted_earlier: false,
+            enforce_change_manifest: false,
+            max_abba_pairs: 15,
+            hedged_eb_alpha: 0.05,
+            max_pregate_retries: 5,
+            max_compile_tax_bytes: None,
+            enforce_bytecode_quotas: true,
+            enable_online_fdr: true,
+            online_fdr_alpha: default_online_fdr_alpha(),
+            enable_drift_detector: true,
+            enable_supernet_priors: true,
+        }
+    }
+}
+
 /// Top-level `evolve-rs` configuration shared across CLI, core, UI, and MCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -619,13 +654,15 @@ pub struct EvolutionConfig {
     pub scope: ScopePolicy,
     pub dream: DreamConfig,
     pub adaptive_arch: AdaptiveArchConfig,
+    pub metrology: MetrologyConfig,
+    pub isolation: crate::eval::isolation::IsolationConfig,
 }
 
 impl Default for EvolutionConfig {
     fn default() -> Self {
         Self {
             run_name: None,
-            preset: Preset::Hybrid,
+            preset: Preset::Adaptive,
             max_iterations: 100,
             checkpoint_interval: 10,
             random_seed: 42,
@@ -649,13 +686,55 @@ impl Default for EvolutionConfig {
             scope: ScopePolicy::default(),
             dream: DreamConfig::default(),
             adaptive_arch: AdaptiveArchConfig::default(),
+            metrology: MetrologyConfig::default(),
+            isolation: crate::eval::isolation::IsolationConfig::default(),
         }
     }
 }
 
 impl EvolutionConfig {
+    /// Constructs a default configuration with `preset` defaults applied.
+    #[must_use]
+    pub fn with_preset(preset: Preset) -> Self {
+        let mut cfg = Self::default();
+        cfg.apply_preset(preset);
+        cfg
+    }
+
     pub fn from_toml_str(input: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(input)?;
+        Self::from_toml_str_with_preset_override(input, None)
+    }
+
+    /// Parses TOML using two-pass preset expansion so explicit keys override preset defaults.
+    pub fn from_toml_str_with_preset_override(
+        input: &str,
+        preset_override: Option<Preset>,
+    ) -> Result<Self> {
+        // Parse into `serde_json::Value` rather than `toml::Value` so `u64` values above
+        // `i64::MAX` (e.g. arbitrary `random_seed`) survive two-pass merging intact.
+        let raw_val: serde_json::Value = toml::from_str(input)?;
+        let base_preset = preset_override
+            .or_else(|| {
+                raw_val
+                    .get("preset")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| s.parse::<Preset>().ok())
+            })
+            .unwrap_or(Preset::Adaptive);
+        let mut merged = serde_json::to_value(Self::with_preset(base_preset)).map_err(|e| {
+            EvolveError::Config(format!("failed serializing base preset config: {e}"))
+        })?;
+        merge_json_values(&mut merged, raw_val);
+        if preset_override.is_some()
+            && let Some(obj) = merged.as_object_mut()
+        {
+            obj.insert(
+                "preset".to_owned(),
+                serde_json::Value::String(base_preset.to_string()),
+            );
+        }
+        let cfg: Self = serde_json::from_value(merged)
+            .map_err(|e| EvolveError::Config(format!("invalid merged config: {e}")))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -695,6 +774,14 @@ impl EvolutionConfig {
 
     /// Loads configuration from `.toml`, `.yaml`, or `.yml` based on file extension.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_file_with_preset_override(path, None)
+    }
+
+    /// Loads configuration from `.toml`, `.yaml`, or `.yml`, optionally overriding the base preset.
+    pub fn from_file_with_preset_override(
+        path: impl AsRef<Path>,
+        preset_override: Option<Preset>,
+    ) -> Result<Self> {
         let path = path.as_ref();
         match path
             .extension()
@@ -702,8 +789,18 @@ impl EvolutionConfig {
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("toml") => Self::from_toml_file(path),
-            Some("yaml" | "yml") => Self::from_openevolve_yaml_file(path),
+            Some("toml") => {
+                let raw = fs::read_to_string(path).map_err(|e| EvolveError::io_path(path, e))?;
+                Self::from_toml_str_with_preset_override(&raw, preset_override)
+            }
+            Some("yaml" | "yml") => {
+                let mut cfg = Self::from_openevolve_yaml_file(path)?;
+                if let Some(p) = preset_override {
+                    cfg.apply_preset(p);
+                    cfg.validate()?;
+                }
+                Ok(cfg)
+            }
             other => Err(EvolveError::Config(format!(
                 "unsupported config file extension {other:?} for {}",
                 path.display()
@@ -711,11 +808,11 @@ impl EvolutionConfig {
         }
     }
 
-    /// Applies preset defaults while preserving explicit paths and endpoints.
+    /// Applies orthogonal mode defaults while preserving explicit paths and endpoints.
     pub fn apply_preset(&mut self, preset: Preset) {
         self.preset = preset;
         match preset {
-            Preset::Hybrid => {
+            Preset::Adaptive => {
                 self.database.num_islands = 4;
                 self.database.migration_interval = 8;
                 self.database.migration_rate = 0.2;
@@ -723,75 +820,34 @@ impl EvolutionConfig {
                 self.prompt.full_rewrite_probability = 0.15;
                 self.dream.branch_width = 4;
                 self.dream.refine_steps = 3;
-            }
-            Preset::OpenEvolve => {
-                self.database.num_islands = 5;
-                self.database.migration_interval = 50;
-                self.database.migration_rate = 0.1;
-                self.prompt.diff_based_evolution = true;
-            }
-            Preset::Shinka => {
-                self.database.num_islands = 4;
-                self.database.migration_interval = 10;
-                self.database.migration_rate = 0.15;
-                self.prompt.diff_based_evolution = true;
-                self.prompt.full_rewrite_probability = 0.10;
-            }
-            Preset::Gepa => {
-                self.database.num_islands = 3;
-                self.database.migration_interval = 12;
-                self.database.migration_rate = 0.15;
-                self.prompt.diff_based_evolution = false;
-            }
-            Preset::AdaEvolve => {
-                self.database.num_islands = 4;
-                self.database.migration_interval = 6;
-                self.database.migration_rate = 0.2;
-                self.prompt.full_rewrite_probability = 0.15;
-            }
-            Preset::EvoX => {
-                self.database.num_islands = 4;
-                self.database.migration_interval = 8;
-                self.database.migration_rate = 0.2;
-                self.prompt.full_rewrite_probability = 0.12;
-            }
-            Preset::SkyOpt => {
-                self.database.num_islands = 4;
-                self.database.migration_interval = 8;
-                self.database.migration_rate = 0.2;
-                self.prompt.full_rewrite_probability = 0.15;
                 self.evaluator.paired_interleaved_eval = true;
             }
-            Preset::EoH => {
+            Preset::Breakthrough => {
+                self.database.num_islands = 4;
+                self.database.migration_interval = 8;
+                self.database.migration_rate = 0.2;
+                self.prompt.diff_based_evolution = false;
+                self.prompt.full_rewrite_probability = 0.35;
+                self.dream.branch_width = 4;
+                self.dream.refine_steps = 2;
+                self.evaluator.paired_interleaved_eval = true;
+            }
+            Preset::MicroKernel => {
                 self.database.num_islands = 3;
                 self.database.migration_interval = 10;
                 self.database.migration_rate = 0.15;
-                self.prompt.diff_based_evolution = false;
+                self.prompt.diff_based_evolution = true;
+                self.prompt.full_rewrite_probability = 0.10;
+                self.evaluator.paired_interleaved_eval = true;
+                self.metrology.enforce_bytecode_quotas = true;
             }
-            Preset::ReEvo => {
-                self.database.num_islands = 3;
-                self.database.migration_interval = 10;
-                self.database.migration_rate = 0.15;
-                self.prompt.diff_based_evolution = false;
-            }
-            Preset::MctsAhd => {
-                self.database.num_islands = 2;
-                self.database.migration_interval = 12;
-                self.database.migration_rate = 0.15;
-                self.prompt.full_rewrite_probability = 0.20;
-            }
-            Preset::Autoresearch => {
-                self.database.num_islands = 1;
-                self.database.migration_interval = 50;
-                self.evaluator.parallel_evaluations = 1;
-                self.evaluator.cascade_evaluation = false;
-            }
-            Preset::EvolutionKernel => {
+            Preset::Portfolio => {
                 self.database.num_islands = 4;
                 self.database.migration_interval = 8;
                 self.database.migration_rate = 0.2;
                 self.prompt.diff_based_evolution = true;
-                self.prompt.full_rewrite_probability = 0.10;
+                self.prompt.full_rewrite_probability = 0.20;
+                self.evaluator.paired_interleaved_eval = true;
             }
         }
     }
@@ -856,6 +912,13 @@ impl EvolutionConfig {
         if !(0.0..=1.0).contains(&self.database.migration_rate) {
             return Err(EvolveError::Validation(
                 "database.migration_rate must be within [0.0, 1.0]".to_owned(),
+            ));
+        }
+        if !self.metrology.online_fdr_alpha.is_finite()
+            || !(1e-6..=0.5).contains(&self.metrology.online_fdr_alpha)
+        {
+            return Err(EvolveError::Validation(
+                "metrology.online_fdr_alpha must be finite within [1e-6, 0.5]".to_owned(),
             ));
         }
         if let Some(b) = self.max_cost_usd
@@ -939,6 +1002,18 @@ impl EvolutionConfig {
         if self.adaptive_arch.urgent_migration_cooldown == 0 {
             return Err(EvolveError::Validation(
                 "adaptive_arch.urgent_migration_cooldown must be greater than 0".to_owned(),
+            ));
+        }
+        if self.metrology.max_abba_pairs == 0 {
+            return Err(EvolveError::Validation(
+                "metrology.max_abba_pairs must be greater than 0".to_owned(),
+            ));
+        }
+        if !self.metrology.hedged_eb_alpha.is_finite()
+            || !(0.001..=0.5).contains(&self.metrology.hedged_eb_alpha)
+        {
+            return Err(EvolveError::Validation(
+                "metrology.hedged_eb_alpha must be within [0.001, 0.5]".to_owned(),
             ));
         }
         Ok(())
@@ -1138,7 +1213,7 @@ struct OpenEvolveEvaluatorYaml {
 impl OpenEvolveYaml {
     fn into_evolution_config(self) -> EvolutionConfig {
         let mut cfg = EvolutionConfig::default();
-        cfg.apply_preset(Preset::OpenEvolve);
+        cfg.apply_preset(Preset::Adaptive);
         assign_some!(
             cfg,
             self,
@@ -1322,9 +1397,50 @@ impl OpenEvolveYaml {
     }
 }
 
+/// Recursively merges explicit keys from `overlay` over `base`.
+fn merge_json_values(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_obj), serde_json::Value::Object(overlay_obj)) => {
+            for (k, v) in overlay_obj {
+                match base_obj.get_mut(&k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge_json_values(existing, v);
+                    }
+                    _ => {
+                        base_obj.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, val) => *slot = val,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_pass_preset_loading_and_override() {
+        let bt = EvolutionConfig::from_toml_str("preset = \"breakthrough\"\n")
+            .expect("parse breakthrough preset");
+        assert_eq!(bt.preset, Preset::Breakthrough);
+        assert!(!bt.prompt.diff_based_evolution);
+        assert!((bt.prompt.full_rewrite_probability - 0.35).abs() < 1e-12);
+        assert_eq!(bt.dream.refine_steps, 2);
+
+        let mk = EvolutionConfig::from_toml_str_with_preset_override(
+            "[database]\nnum_islands = 7\n",
+            Some(Preset::MicroKernel),
+        )
+        .expect("parse micro_kernel override");
+        assert_eq!(mk.preset, Preset::MicroKernel);
+        assert_eq!(mk.database.num_islands, 7);
+        assert_eq!(mk.database.migration_interval, 10);
+        assert!((mk.database.migration_rate - 0.15).abs() < 1e-12);
+        assert!((mk.prompt.full_rewrite_probability - 0.10).abs() < 1e-12);
+        assert!(mk.metrology.enforce_bytecode_quotas);
+    }
 
     #[test]
     fn sandbox_mode_trusted_host_aliases_and_evaluator_defaults() {
@@ -1336,7 +1452,7 @@ mod tests {
         let cfg = EvolutionConfig::from_toml_str("").expect("default toml");
         assert_eq!(cfg.evaluator.docker_pids_limit, Some(128));
         assert!(cfg.evaluator.docker_read_only);
-        assert!(!cfg.evaluator.exclusive_benchmark);
+        assert!(cfg.evaluator.exclusive_benchmark);
         assert_eq!(cfg.evaluator.python_isolated_flags, None);
         assert!(cfg.evaluator.allow_unix_sockets.is_empty());
         assert!(cfg.evaluator.sandbox_writable_dirs.is_empty());

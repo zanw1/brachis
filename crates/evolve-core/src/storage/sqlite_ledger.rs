@@ -639,6 +639,24 @@ pub fn set_run_lifecycle_state(
         ctrl.pause_reason,
         ctrl.updated_at.to_rfc3339(),
     ])?;
+    let run_status = match state {
+        RunLifecycleState::Running => Some("running"),
+        RunLifecycleState::Paused | RunLifecycleState::Draining => Some("paused"),
+        RunLifecycleState::Completed => Some("completed"),
+        RunLifecycleState::Cancelled => Some("cancelled"),
+        RunLifecycleState::Failed => Some("failed"),
+        RunLifecycleState::Created | RunLifecycleState::Reconciling => None,
+    };
+    if let Some(status) = run_status {
+        conn.prepare_cached(
+            "UPDATE runs SET status = CASE WHEN status = 'halted' AND ?2 = 'running' THEN 'halted' ELSE ?2 END, updated_at = ?3 WHERE id = ?1",
+        )?
+        .execute(params![
+            run_id.as_str(),
+            status,
+            ctrl.updated_at.to_rfc3339(),
+        ])?;
+    }
     Ok(ctrl)
 }
 

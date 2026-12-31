@@ -297,9 +297,14 @@ pub fn verify_run_write_access(
                         ctrl.lease_epoch
                     )));
                 }
-                None if binding.execution_mode.is_external() => {
+                None if binding.execution_mode.is_external() || !expired => {
+                    let mode_label = if binding.execution_mode.is_external() {
+                        "strict external run"
+                    } else {
+                        "run with active unexpired write lease"
+                    };
                     return Err(EvolveError::InvalidState(format!(
-                        "write_lease_denied: client_id is required on strict external run '{}' (active owner '{owner}', epoch {})",
+                        "write_lease_denied: client_id is required on {mode_label} '{}' (active owner '{owner}', epoch {})",
                         run_id.as_str(),
                         ctrl.lease_epoch
                     )));

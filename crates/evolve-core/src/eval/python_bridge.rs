@@ -31,6 +31,7 @@ _TELEMETRY_KEYS = (
     "paired_candidate_samples", "per_instance_cost_ms", "instance_features",
     "instance_feature_names", "authored_code_ratio", "paired_round_ids",
     "paired_baseline_round_ids", "actual_execution_hash", "actual_execution_entries",
+    "sequential_e_value", "abba_optional_stopping",
 )
 def _install_openevolve_shim():
     if "openevolve.evaluation_result" in sys.modules: return
@@ -231,6 +232,14 @@ def _main():
     baseline_score = req.get("baseline_score")
     paired_baseline_dir = req.get("paired_baseline_dir")
     paired_abba_repeats = int(req.get("paired_abba_repeats") or 0)
+    raw_max_abba = req.get("max_abba_pairs")
+    max_abba_pairs = 15 if raw_max_abba is None else max(0, int(raw_max_abba or 0))
+    raw_eb_alpha = req.get("hedged_eb_alpha")
+    hedged_eb_alpha = float(raw_eb_alpha) if _is_finite_num(raw_eb_alpha) and 0.0 < float(raw_eb_alpha) < 1.0 else 0.05
+    raw_min_paired = req.get("min_paired_samples")
+    min_paired_samples = max(2, int(raw_min_paired)) if _is_finite_num(raw_min_paired) else 2
+    raw_req_e = req.get("required_e_threshold")
+    req_e_thresh = min(1e6, float(raw_req_e)) if _is_finite_num(raw_req_e) and float(raw_req_e) > 0.0 else 0.0
     paired_baseline_ep = req.get("paired_baseline_entrypoint")
     eargs = req.get("evaluator_args") or {}
     enable_artifacts = bool(req.get("enable_artifacts", os.environ.get("ENABLE_ARTIFACTS", "true").lower() == "true"))
@@ -327,39 +336,84 @@ def _main():
                 stg = 1; total_stages = 1; eval_invocations += 1; fn = mod.evaluate; kw = _resolve_kwargs(fn, eargs)
                 sm, sa, r0 = _unpack_result(fn(target_path, **kw)); m.update(sm); rm.update(r0); art.update(sa)
             else: raise AttributeError("evaluator module defines neither evaluate() nor evaluate_stage1()")
-            # Engine-managed interleaved ABBA pairing on Full tier when evaluator did not return its own paired baseline samples.
+            # Engine-managed interleaved ABBA pairing on Full tier against live incumbent baseline.
+            # Never skip via a noisy single-shot -4% cutoff; survive transient block failures cleanly.
             cand_dir_active = os.environ.get("EVOLVE_CANDIDATE_DIR") or os.path.dirname(target_path)
             if (not fast_tier and paired_abba_repeats > 0 and paired_baseline_dir and os.path.isdir(paired_baseline_dir)
-                and not failed and not _is_failed_evaluation(rm)
-                and "paired_baseline_samples" not in rm and "baseline_samples" not in rm
-                and "paired_baseline_samples" not in art and "baseline_samples" not in art):
+                and not failed and not _is_failed_evaluation(rm)):
                 init_primary, init_bad = _extract_primary_score(m, rm, fdims, failed)
-                in_contention = False
                 if not init_bad and init_primary is not None:
-                    if not _is_finite_num(baseline_score):
-                        in_contention = True
-                    else:
-                        bs = float(baseline_score)
-                        in_contention = (init_primary >= bs * 0.96) if bs > 0.0 else (init_primary >= bs - abs(bs) * 0.04 - 1e-9)
-                if in_contention:
                     base_target = _resolve_baseline_target(paired_baseline_dir, paired_baseline_ep or ep_req, suffix)
                     if base_target:
                         c_samps, b_samps = [], []
-                        abba_ok = True
-                        for _ in range(min(paired_abba_repeats, 6)):
+                        abba_sign = -1.0 if (
+                            "combined_score" not in rm and "score" not in rm
+                            and any(k in rm or k in m for k in ("net_cpu_us", "cpu_us", "runtime_ms"))
+                        ) else 1.0
+                        min_blocks = max(paired_abba_repeats, (min_paired_samples + 1) // 2)
+                        reject_thresh = 1.0 / max(hedged_eb_alpha, 1e-6)
+                        promote_thresh = max(reject_thresh, req_e_thresh if req_e_thresh > 0.0 else 200.0)
+                        if max_abba_pairs <= 0:
+                            max_blocks = min_blocks
+                        else:
+                            # Align max_abba_pairs (pairs, 2 per ABBA block) with block count,
+                            # expanding up to 32 blocks when online FDR requires a higher e-value.
+                            base_max_blocks = max(min_blocks, (max_abba_pairs + 1) // 2)
+                            if req_e_thresh > 0.0:
+                                step_rate = math.log(1.0 + 0.9 * math.tanh(1.0))
+                                needed_blocks = int(math.ceil(math.log(max(3.0 * promote_thresh, 3.0)) / step_rate)) + 2
+                                max_blocks = min(32, max(base_max_blocks, needed_blocks))
+                            else:
+                                max_blocks = base_max_blocks
+                        # Equal-weight 3-branch convex mixture betting martingale preserves exact
+                        # E_0[M_t] = 1 and Ville's inequality while accelerating strong-effect stopping.
+                        bet_lambdas = (0.4, 0.7, 0.9)
+                        m_plus_b = [1.0, 1.0, 1.0]
+                        m_minus_b = [1.0, 1.0, 1.0]
+                        m_plus, m_minus = 1.0, 1.0
+                        block_diffs, abs_diffs = [], []
+                        def _py_median(vals):
+                            sv = sorted(vals); nv = len(sv)
+                            return sv[nv // 2] if nv % 2 == 1 else 0.5 * (sv[nv // 2 - 1] + sv[nv // 2])
+                        for blk in range(max_blocks):
                             # One ABBA block yields 2 paired (cand, base) measurements: (B1, C1) and (C2, B2).
                             b1 = _eval_once_for_abba(mod, base_target, paired_baseline_dir, cascade, thrs, fdims, eargs, baseline_score)
                             c1 = _eval_once_for_abba(mod, target_path, cand_dir_active, cascade, thrs, fdims, eargs, baseline_score)
                             c2 = _eval_once_for_abba(mod, target_path, cand_dir_active, cascade, thrs, fdims, eargs, baseline_score)
                             b2 = _eval_once_for_abba(mod, base_target, paired_baseline_dir, cascade, thrs, fdims, eargs, baseline_score)
                             if None in (b1, c1, c2, b2):
-                                abba_ok = False; break
+                                break
                             c_samps.extend([c1, c2]); b_samps.extend([b1, b2])
                             eval_invocations += 4
-                        if abba_ok and len(c_samps) >= 2 and len(c_samps) == len(b_samps):
+                            d_b = abba_sign * ((c1 + c2) - (b1 + b2))
+                            prior_med = _py_median(abs_diffs) if abs_diffs else 0.0
+                            if len(block_diffs) >= 2:
+                                d_med = _py_median(block_diffs)
+                                prior_mad = _py_median([abs(v - d_med) for v in block_diffs])
+                                s_b = max(prior_mad, 0.5 * prior_med)
+                            else:
+                                s_b = prior_med
+                            if s_b <= 1e-9:
+                                s_b = max(abs(d_b), 1e-9)
+                            x_b = math.tanh(d_b / s_b)
+                            for j, lam in enumerate(bet_lambdas):
+                                m_plus_b[j] = min(1e100, max(1e-300, m_plus_b[j] * (1.0 + lam * x_b)))
+                                m_minus_b[j] = min(1e100, max(1e-300, m_minus_b[j] * (1.0 - lam * x_b)))
+                            m_plus = sum(m_plus_b) / len(bet_lambdas)
+                            m_minus = sum(m_minus_b) / len(bet_lambdas)
+                            block_diffs.append(d_b); abs_diffs.append(abs(d_b))
+                            if blk + 1 >= min_blocks:
+                                if m_minus >= reject_thresh or m_plus >= promote_thresh:
+                                    break
+                        if len(c_samps) >= 2 and len(c_samps) == len(b_samps):
                             rm["paired_candidate_samples"] = c_samps
                             rm["paired_baseline_samples"] = b_samps
-                            art["engine_paired_abba"] = f"blocks={len(c_samps)//2},pairs={len(c_samps)}"
+                            rm["sequential_e_value"] = float(m_plus)
+                            m["sequential_e_value"] = float(m_plus)
+                            opt_stop = 1.0 if max_blocks > min_blocks else 0.0
+                            rm["abba_optional_stopping"] = opt_stop
+                            m["abba_optional_stopping"] = opt_stop
+                            art["engine_paired_abba"] = f"blocks={len(c_samps)//2},pairs={len(c_samps)},e={m_plus:.3f}"
             import hashlib
             if tmp and os.path.isfile(tmp):
                 try:
@@ -458,6 +512,17 @@ pub(crate) struct BridgeRequest<'a> {
     pub entrypoint_path: Option<&'a str>,
     pub evaluator_args: &'a BTreeMap<String, serde_json::Value>,
     pub enable_artifacts: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ExtendedBridgeRequest<'a> {
+    #[serde(flatten)]
+    pub base: BridgeRequest<'a>,
+    pub max_abba_pairs: usize,
+    pub hedged_eb_alpha: f64,
+    pub min_paired_samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_e_threshold: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -834,11 +899,11 @@ pub(crate) fn build_bridge_report(
                                 .flatten()
                         })
                         .unwrap_or(&name);
-                    let canonical = format!("{prefix}{clean_name}");
-                    if !per_task_scores.contains_key(&canonical)
-                        && !per_task_scores.contains_key(clean_name)
+                    let prefixed = format!("{prefix}{clean_name}");
+                    if !per_task_scores.contains_key(clean_name)
+                        && !per_task_scores.contains_key(&prefixed)
                     {
-                        per_task_scores.insert(canonical, 1000.0 / ms.max(0.01));
+                        per_task_scores.insert(prefixed, 1000.0 / ms.max(0.01));
                     }
                 }
             }
@@ -1094,9 +1159,29 @@ pub struct PythonBridgeEvaluator {
     pub baseline_score: Option<f64>,
     pub paired_baseline_dir: Option<PathBuf>,
     pub paired_abba_repeats: usize,
+    pub max_abba_pairs: Option<usize>,
+    pub hedged_eb_alpha: f64,
+    pub min_paired_samples: usize,
+    pub required_e_threshold: Option<f64>,
     pub paired_baseline_entrypoint: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     runner: BoundedTimingRunner,
+}
+
+/// Returns `true` when `bin` refers to a standard Python interpreter (`python`, `python3`,
+/// or `python3.<digits>`, ignoring directory prefixes and an optional `.exe` suffix).
+#[must_use]
+pub fn is_python_interpreter_bin(bin: &str) -> bool {
+    let Some(file_name) = Path::new(bin).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "python" || stem == "python3" {
+        return true;
+    }
+    stem.strip_prefix("python3.")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl PythonBridgeEvaluator {
@@ -1122,6 +1207,10 @@ impl PythonBridgeEvaluator {
             baseline_score: None,
             paired_baseline_dir: None,
             paired_abba_repeats: 0,
+            max_abba_pairs: None,
+            hedged_eb_alpha: 0.05,
+            min_paired_samples: 2,
+            required_e_threshold: None,
             paired_baseline_entrypoint: None,
             cancel_flag: None,
             runner: BoundedTimingRunner::new(2),
@@ -1223,6 +1312,29 @@ impl PythonBridgeEvaluator {
         self.paired_abba_repeats = blocks;
         self
     }
+    /// Configures adaptive sequential ABBA block escalation and hedged-EB stopping parameters.
+    #[must_use]
+    pub fn with_sequential_abba_config(
+        mut self,
+        max_abba_pairs: usize,
+        hedged_eb_alpha: f64,
+        min_paired_samples: usize,
+    ) -> Self {
+        self.max_abba_pairs = Some(max_abba_pairs);
+        self.hedged_eb_alpha = if hedged_eb_alpha.is_finite() {
+            hedged_eb_alpha.clamp(1e-6, 0.5)
+        } else {
+            0.05
+        };
+        self.min_paired_samples = min_paired_samples.max(2);
+        self
+    }
+    /// Sets the target sequential e-value threshold required by online FDR (`e-LOND`).
+    #[must_use]
+    pub fn with_required_e_threshold(mut self, threshold: Option<f64>) -> Self {
+        self.required_e_threshold = threshold.filter(|v| v.is_finite() && *v > 0.0);
+        self
+    }
     /// Sets the relative entrypoint file name inside `paired_baseline_dir`.
     #[must_use]
     pub fn with_paired_baseline_entrypoint(mut self, ep: Option<String>) -> Self {
@@ -1233,7 +1345,7 @@ impl PythonBridgeEvaluator {
     fn python_args(&self) -> Vec<String> {
         let use_isolated = match self.python_isolated_flags {
             Some(flag) => flag,
-            None => self.sandbox.is_some() && self.python_bin == "python3",
+            None => self.sandbox.is_some() && is_python_interpreter_bin(&self.python_bin),
         };
         if use_isolated {
             vec![
@@ -1314,8 +1426,15 @@ impl PythonBridgeEvaluator {
             evaluator_args: &self.evaluator_args,
             enable_artifacts: self.enable_artifacts,
         };
+        let ext_req = ExtendedBridgeRequest {
+            base: req,
+            max_abba_pairs: self.max_abba_pairs.unwrap_or(0),
+            hedged_eb_alpha: self.hedged_eb_alpha,
+            min_paired_samples: self.min_paired_samples,
+            required_e_threshold: self.required_e_threshold,
+        };
         let py_args = self.python_args();
-        let stdin_bytes = serde_json::to_vec(&req)?;
+        let stdin_bytes = serde_json::to_vec(&ext_req)?;
         let enable_art_env = if self.enable_artifacts {
             "true"
         } else {
@@ -1401,6 +1520,10 @@ impl PythonBridgeEvaluator {
 
 #[async_trait]
 impl EvalPipeline for PythonBridgeEvaluator {
+    fn requires_global_benchmark_lease(&self) -> bool {
+        true
+    }
+
     async fn evaluate(
         &self,
         proposal: &Proposal,
@@ -1540,5 +1663,186 @@ def evaluate(path):
         assert!(validate_candidate_rel_path("../escape.py").is_err());
         assert!(validate_candidate_rel_path("/etc/passwd").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mixture_abba_breaks_high_elond_thresholds_and_stops_null_early() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-pybridge-abba-mix-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let base_dir = dir.join("base");
+        fs::create_dir_all(&base_dir).expect("mkdir");
+        fs::write(base_dir.join("main.py"), "SPEED = 1.0\n").expect("write base");
+        let eval_py = dir.join("eval.py");
+        fs::write(
+            &eval_py,
+            r#"def evaluate(path):
+    txt = open(path).read()
+    if "FAST" in txt:
+        return {"combined_score": 7.8}
+    if "SLOW" in txt:
+        return {"combined_score": 0.5}
+    return {"combined_score": 1.0}
+"#,
+        )
+        .expect("write eval.py");
+        let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(15))
+            .with_cascade(false, Vec::new())
+            .with_paired_baseline_dir(Some(base_dir))
+            .with_paired_abba_repeats(2)
+            .with_sequential_abba_config(15, 0.05, 2)
+            .with_required_e_threshold(Some(514.34));
+
+        let fast_rep = bridge
+            .evaluate_files(
+                CandidateId::new(),
+                "SPEED = 7.8 # FAST\n",
+                &BTreeMap::new(),
+                Some("main.py"),
+                Some(&dir),
+                EvalTier::Full,
+            )
+            .await
+            .expect("fast eval");
+        assert_eq!(fast_rep.status, EvalStatus::Passed);
+        let seq_e = fast_rep.measurements.scalar_scores["sequential_e_value"];
+        let pairs = fast_rep.measurements.paired_baseline_samples.len();
+        assert!(
+            seq_e >= 514.34,
+            "expected 3-branch mixture to clear e-LOND 514.34 threshold, got e={seq_e} pairs={pairs}"
+        );
+        assert!(
+            pairs <= 24,
+            "expected low-variance 7.8x speedup to stop early in <=12 blocks (24 pairs), got {pairs}"
+        );
+        assert_eq!(
+            fast_rep.measurements.scalar_scores["abba_optional_stopping"],
+            1.0
+        );
+
+        let slow_rep = bridge
+            .evaluate_files(
+                CandidateId::new(),
+                "SPEED = 0.5 # SLOW\n",
+                &BTreeMap::new(),
+                Some("main.py"),
+                Some(&dir),
+                EvalTier::Full,
+            )
+            .await
+            .expect("slow eval");
+        let slow_pairs = slow_rep.measurements.paired_baseline_samples.len();
+        assert!(
+            (4..=16).contains(&slow_pairs),
+            "expected calibrated futility stop in 2-8 ABBA blocks (4-16 pairs), got {slow_pairs}"
+        );
+        assert!(
+            slow_rep.measurements.scalar_scores["sequential_e_value"] < 0.05,
+            "expected regression sequential_e_value < 0.05, got {}",
+            slow_rep.measurements.scalar_scores["sequential_e_value"]
+        );
+
+        let fixed_bridge = bridge.with_sequential_abba_config(0, 0.05, 2);
+        let fixed_rep = fixed_bridge
+            .evaluate_files(
+                CandidateId::new(),
+                "SPEED = 7.8 # FAST\n",
+                &BTreeMap::new(),
+                Some("main.py"),
+                Some(&dir),
+                EvalTier::Full,
+            )
+            .await
+            .expect("fixed eval");
+        assert_eq!(fixed_rep.measurements.paired_baseline_samples.len(), 4);
+        assert_eq!(
+            fixed_rep.measurements.scalar_scores["abba_optional_stopping"],
+            0.0
+        );
+
+        // Monte Carlo null check: heavy-tailed exchangeable log-normal null must obey Ville bound.
+        let mut rng = 0xBEEF_CAFE_1234_5678u64;
+        let mut next_norm = || -> f64 {
+            let mut next_u = || -> f64 {
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((rng >> 11) as f64 / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12)
+            };
+            let (u1, u2) = (next_u(), next_u());
+            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        };
+        let median = |vals: &[f64]| -> f64 {
+            let mut sv = vals.to_vec();
+            sv.sort_by(f64::total_cmp);
+            let n = sv.len();
+            if n % 2 == 1 {
+                sv[n / 2]
+            } else {
+                0.5 * (sv[n / 2 - 1] + sv[n / 2])
+            }
+        };
+        let trials = 600usize;
+        let false_hits = (0..trials)
+            .filter(|_| {
+                let lambdas = [0.4, 0.7, 0.9];
+                let mut m_plus_b = [1.0f64; 3];
+                let (mut diffs, mut abs_d) = (Vec::new(), Vec::new());
+                for _ in 0..24 {
+                    let b1 = (2.2 * next_norm()).exp();
+                    let c1 = (2.2 * next_norm()).exp();
+                    let c2 = (2.2 * next_norm()).exp();
+                    let b2 = (2.2 * next_norm()).exp();
+                    let d = (c1 + c2) - (b1 + b2);
+                    let prior_med = if abs_d.is_empty() {
+                        0.0
+                    } else {
+                        median(&abs_d)
+                    };
+                    let mut s_b = if diffs.len() >= 2 {
+                        let d_med = median(&diffs);
+                        let mad: Vec<f64> = diffs.iter().map(|v| (v - d_med).abs()).collect();
+                        median(&mad).max(0.5 * prior_med)
+                    } else {
+                        prior_med
+                    };
+                    if s_b <= 1e-9 {
+                        s_b = d.abs().max(1e-9);
+                    }
+                    let x = (d / s_b).tanh();
+                    for j in 0..3 {
+                        m_plus_b[j] = (m_plus_b[j] * (1.0 + lambdas[j] * x)).clamp(1e-300, 1e100);
+                    }
+                    let m_plus = (m_plus_b[0] + m_plus_b[1] + m_plus_b[2]) / 3.0;
+                    diffs.push(d);
+                    abs_d.push(d.abs());
+                    if m_plus >= 20.0 {
+                        return true;
+                    }
+                }
+                false
+            })
+            .count();
+        let fpr = false_hits as f64 / trials as f64;
+        assert!(
+            fpr <= 0.055,
+            "heavy-tailed null FPR exceeded Ville bound: {fpr:.4}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn python_bridge_script_has_no_uncalibrated_median_early_stop() {
+        assert!(
+            !PYTHON_BRIDGE_SCRIPT.contains("_py_median(block_diffs) <= 0.0"),
+            "uncalibrated median early-stop must not remain in PYTHON_BRIDGE_SCRIPT"
+        );
+        assert!(
+            PYTHON_BRIDGE_SCRIPT
+                .contains("if m_minus >= reject_thresh or m_plus >= promote_thresh:"),
+            "calibrated futility and promotion early-stop guards must remain active"
+        );
     }
 }

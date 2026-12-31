@@ -5,21 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>evolve-rs · Evolution Lab Console</title>
 <link rel="stylesheet" href="/assets/styles.css">
-<script>
-(() => {
-  try {
-    const savedLang = localStorage.getItem("evolve_ui_lang");
-    if (savedLang) {
-      const low = String(savedLang).toLowerCase();
-      document.documentElement.setAttribute("lang", low === "zh" || low.startsWith("zh-") ? "zh-CN" : "en");
-    }
-    const savedTheme = localStorage.getItem("evolve-ui-theme");
-    if (savedTheme === "light" || savedTheme === "dark") {
-      document.documentElement.setAttribute("data-theme", savedTheme);
-    }
-  } catch (_) {}
-})();
-</script>
+<script src="/assets/boot.js"></script>
 </head>
 <body>
 
@@ -31,6 +17,7 @@
     <span id="presetBadge" class="tag hidden"></span>
     <span id="statusBadge" class="tag hidden"></span>
     <span id="searchModeBadge" class="tag hidden"></span>
+    <span id="supernetBadge" class="tag hidden"></span>
   </div>
   <div class="topbar-controls">
     <label for="runSelect" id="runLabel" class="tag" style="border:none;background:transparent;padding:0;">Run</label>
@@ -44,6 +31,17 @@
     <button id="themeBtn" type="button" title="Toggle dark/light theme">Light</button>
   </div>
 </header>
+
+<section id="modeStrip" class="mode-strip" aria-label="4 Evolutionary Search Modes">
+  <span id="modesLabel" class="mode-strip-label">4-Mode Preset</span>
+  <div id="modePills" class="mode-pills">
+    <span class="mode-pill" data-preset="adaptive">Adaptive</span>
+    <span class="mode-pill" data-preset="breakthrough">Breakthrough</span>
+    <span class="mode-pill" data-preset="micro_kernel">MicroKernel</span>
+    <span class="mode-pill" data-preset="portfolio">Portfolio</span>
+  </div>
+  <div id="modeTelemetry" class="mode-telemetry"></div>
+</section>
 
 <section id="kpiStrip" class="kpi-strip" aria-label="Key telemetry metrics"></section>
 

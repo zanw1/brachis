@@ -146,6 +146,9 @@ impl Governor {
                 .map(str::to_owned)
         });
 
+        let change_manifest = prop_metadata.get("change_manifest").and_then(|v| {
+            serde_json::from_value::<super::attribution::ChangeManifest>(v.clone()).ok()
+        });
         let mut program = Program {
             id: prop_id,
             run_id: self.run_id.clone(),
@@ -195,6 +198,7 @@ impl Governor {
             mcts_node_id,
             variation_op: prop_variation_op,
             search_mode: prop_search_mode,
+            change_manifest,
         };
         (program, meta)
     }
@@ -306,6 +310,22 @@ impl Governor {
                 .err()
                 .unwrap_or_else(|| EvolveError::InvalidState("run halted".to_owned())));
         }
+        let bound_supernet_op = proposal
+            .ticket_id
+            .as_deref()
+            .and_then(|tid| self.active_tickets.get(tid))
+            .and_then(|t| t.supernet_operator);
+        let bound_supernet_slot = proposal
+            .ticket_id
+            .as_deref()
+            .and_then(|tid| self.active_tickets.get(tid))
+            .and_then(|t| t.supernet_slot)
+            .or(proposal.branch_index);
+        let bound_supernet_context = proposal
+            .ticket_id
+            .as_deref()
+            .and_then(|tid| self.active_tickets.get(tid))
+            .and_then(|t| t.supernet_context.clone());
         self.bind_proposal_ticket(&mut proposal);
         let next_iter = self.progress.iteration + 1;
 
@@ -379,11 +399,7 @@ impl Governor {
                     .total_tokens
                     .saturating_add(meta.tokens_used);
             }
-            let run_update = self.to_run_record(if self.hard_stops.halted {
-                "halted"
-            } else {
-                "running"
-            });
+            let run_update = self.to_run_record(self.effective_run_status().await);
             let reject_decision = GateDecision::Reject {
                 reason: mismatch_msg,
                 hard_stop: false,
@@ -409,6 +425,10 @@ impl Governor {
                 island_role,
                 saturation_status: self.adaptive_arch.saturation.clone(),
                 pes_summary: None,
+                attribution: None,
+                final_sim: None,
+                roi_ms_per_usd: None,
+                pregate_retries_remaining: None,
             };
             let mut quarantine_bundle = CandidateCommitBundle::minimal(
                 self.run_id.clone(),
@@ -440,6 +460,9 @@ impl Governor {
                 }
             };
             self.hard_stops.save(&self.run_dir())?;
+            if let Ok(stamp) = Self::query_db_stamp(&self.persistence, &self.run_id).await {
+                self.loaded_db_stamp = stamp;
+            }
             return Ok((quarantine_res, bundle_receipt));
         }
 
@@ -480,6 +503,7 @@ impl Governor {
                 None
             };
 
+        let prev_best_id = self.progress.best_candidate_id;
         let (mut decision, mut acceptance, hard_stop_reject) = self
             .evaluate_three_layer_acceptance(
                 &mut program,
@@ -488,7 +512,53 @@ impl Governor {
                 preview,
                 prev_best,
             );
-        program.eval_report = Some(report.clone());
+        // AHE 2-Bit prediction verification: block silent promotion on AccidentalNoiseWin.
+        let attribution = meta.change_manifest.as_ref().map(|manifest| {
+            let base_rep = self
+                .progress
+                .best_candidate_id
+                .and_then(|cid| self.archive.get(cid))
+                .and_then(|p| p.eval_report.as_ref());
+            let score_improved = acceptance.champion_promoted
+                || report
+                    .primary_score
+                    .zip(prev_best)
+                    .is_some_and(|(s, b)| s > b);
+            super::attribution::verify_change_manifest(manifest, base_rep, &report, score_improved)
+        });
+        let unobservable_block = self.config.metrology.enforce_change_manifest
+            && matches!(
+                attribution.as_ref().map(|a| a.outcome),
+                Some(super::attribution::AttributionOutcome::UnobservablePrediction)
+            );
+        if let Some(ref attr) = attribution
+            && (attr.outcome == super::attribution::AttributionOutcome::AccidentalNoiseWin
+                || unobservable_block)
+            && acceptance.champion_promoted
+        {
+            acceptance.champion_promoted = false;
+            let block_reason = if unobservable_block {
+                format!(
+                    "{}; declare a predicted_metric emitted by the evaluator before champion promotion",
+                    attr.reason
+                )
+            } else {
+                attr.reason.clone()
+            };
+            acceptance.promotion_reason = Some(block_reason.clone());
+            if unobservable_block && acceptance.stepping_stone_admitted {
+                acceptance.stepping_stone_reason = Some(block_reason.clone());
+            }
+            program.acceptance = if acceptance.stepping_stone_admitted {
+                AcceptanceState::SteppingStone
+            } else {
+                AcceptanceState::Rejected
+            };
+            decision = GateDecision::Defer {
+                reason: block_reason,
+                next_tier: EvalTier::Holdout,
+            };
+        }
         if is_artifact_retest && acceptance.valid_measurement {
             // Same runtime artifact retest (`Section 3.1`, `E03`): record noise observation without
             // minting a new Champion, structural novelty credit, or algorithmic win label.
@@ -503,6 +573,55 @@ impl Governor {
                 hard_stop: false,
             };
         }
+        // Finalize promotion accounting (online FDR / ledger hooks) after attribution & retest gates.
+        self.finalize_promotion_accounting(&mut report, acceptance.champion_promoted);
+        // Check baseline anchor drift before freezing `program.eval_report` so `"drift_recalibrated"` persists.
+        let mut drift_recalibrated = false;
+        if acceptance.valid_measurement {
+            let candidate_samples: &[f64] = [
+                "net_cpu_us",
+                "cpu_us",
+                "runtime_ms",
+                "solve_ms",
+                "wall_time_ms",
+                "paired_candidate_samples",
+                "samples",
+            ]
+            .iter()
+            .find_map(|k| {
+                report
+                    .measurements
+                    .sample_stats
+                    .get(*k)
+                    .map(|s| s.samples.as_slice())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(&[]);
+            let current_best_id = if acceptance.champion_promoted {
+                Some(program.id)
+            } else {
+                prev_best_id
+            };
+            let is_time_metric =
+                super::supernet_ops::has_time_dimensioned_metric(&report.measurements);
+            if self.check_baseline_drift_on_commit_for_champion(
+                super::supernet_ops::DriftAnchorCheck {
+                    paired_baseline_samples: &report.measurements.paired_baseline_samples,
+                    candidate_samples,
+                    prev_best_id,
+                    champion_promoted: acceptance.champion_promoted,
+                    current_best_id,
+                    is_time_metric,
+                },
+            ) {
+                drift_recalibrated = true;
+                report
+                    .measurements
+                    .scalar_scores
+                    .insert("drift_recalibrated".to_owned(), 1.0);
+            }
+        }
+        program.eval_report = Some(report.clone());
         if self.profile.enable_yardstick
             && acceptance.valid_measurement
             && is_champion_eligible_tier(report.tier)
@@ -570,6 +689,14 @@ impl Governor {
             self.selector.set_seed_candidate_id(program.id);
             Some(self.archive.admit_detailed(program.clone())?)
         } else {
+            if !is_pregate_rejected && !is_artifact_retest {
+                let novelty_text = canonical_candidate_text(
+                    &program.code,
+                    &program.candidate_files,
+                    program.entrypoint_path.as_deref(),
+                );
+                self.novelty_index.insert_exact(&novelty_text);
+            }
             None
         };
         if !is_pregate_rejected && !is_artifact_retest {
@@ -660,19 +787,43 @@ impl Governor {
             && acceptance.valid_measurement
             && let Some(score) = report.primary_score.filter(|s| s.is_finite())
         {
-            // Keep AdaEvolve's global best baseline locked to promoted champion scores.
+            // Preserve local stepping-stone signal (`<= champion`) while capping unpromoted
+            // candidates (e.g. Fast-tier spikes) so `adaevolve.global_best_score()` stays
+            // strictly locked to verified Champions.
             let ada_score = if champion_promoted {
-                Some(score)
+                score
             } else {
-                self.progress.best_score.map(|champ| score.min(champ))
+                self.progress
+                    .best_score
+                    .map_or(score, |best| score.min(best))
             };
-            if let Some(s) = ada_score {
-                self.adaevolve.record_evaluation(program.island_id, s);
+            self.adaevolve
+                .record_evaluation(program.island_id, ada_score);
+            // Upsert candidate into zero-grid DNS archive with behavioral signature.
+            let mut bdims = vec![
+                program.metrics.get("code_bytes").copied().unwrap_or(0.0),
+                estimate_bitwise_density(&program.code),
+                report.measurements.compile_tax_ms.unwrap_or(0.0),
+                report.measurements.runtime_ms.unwrap_or(0.0),
+            ];
+            for &v in report.measurements.per_instance_cost_ms.values().take(4) {
+                if v.is_finite() {
+                    bdims.push(v);
+                }
+            }
+            if let Ok(bv) = crate::archive::BehaviorVector::new(bdims) {
+                self.dns_archive.upsert(crate::archive::DnsEntry {
+                    id: program.id,
+                    fitness: score,
+                    behavior: bv,
+                    lineage_tag: program.paradigm.clone(),
+                });
             }
             if self.adaevolve.should_spawn_island()
                 && self.archive.num_islands() < self.archive.islands().max_islands()
             {
-                let new_id = self.archive.spawn_island(next_iter);
+                let seeds = self.dns_archive.select_fission_seeds(3, &[]);
+                let new_id = self.archive.spawn_island_seeded(next_iter, &seeds);
                 self.adaevolve.record_spawn();
                 let _added = self.adaevolve.add_island();
                 while self.adaevolve.island_count() < self.archive.num_islands() {
@@ -913,6 +1064,63 @@ impl Governor {
                         .is_some_and(|r| r.status == EvalStatus::Passed)
             })
             .count() as u64;
+        // Update Final-regime simulation when configured and timing metrics are available.
+        let final_sim = self
+            .config
+            .metrology
+            .final_regime
+            .as_ref()
+            .and_then(|spec| {
+                let rt_ms = report.measurements.runtime_ms.filter(|v| *v > 0.0)?;
+                let compile_ms = report
+                    .measurements
+                    .compile_tax_ms
+                    .or(self.active_compile_tax_ms)
+                    .unwrap_or(rt_ms * 0.25)
+                    .min(rt_ms);
+                let n_inst = spec.dev_instances_per_file.max(1) as f64;
+                let solve_per_inst = ((rt_ms - compile_ms).max(0.0)) / n_inst;
+                let code_bytes = program
+                    .metrics
+                    .get("code_bytes")
+                    .copied()
+                    .unwrap_or(program.code.len() as f64) as usize;
+                Some(crate::eval::simulate_final_regime(
+                    spec,
+                    crate::eval::DecomposedTiming {
+                        compile_load_ms_per_proc: compile_ms,
+                        solve_ms_per_instance: solve_per_inst,
+                        source_bytes: code_bytes,
+                    },
+                    self.config.metrology.rival_steady_ms,
+                    self.config.metrology.rival_submitted_earlier,
+                ))
+            });
+        let prev_final_sim = self.last_final_sim.clone();
+        if let Some(ref sim) = final_sim
+            && (champion_promoted || self.last_final_sim.is_none())
+        {
+            self.last_final_sim = Some(sim.clone());
+        }
+        let gap_ratio_eta = self
+            .task_profile
+            .as_ref()
+            .and_then(|tp| tp.gap_ratio_eta)
+            .or_else(|| {
+                super::supernet::compute_gap_ratio_eta(
+                    self.last_final_sim.as_ref().map(|s| s.est_cloud_dev_ms),
+                    self.config.metrology.rival_steady_ms,
+                )
+            });
+        let roi_ms_per_usd = match (final_sim.as_ref(), prev_final_sim.as_ref(), meta.cost_usd) {
+            (Some(cur), Some(base), cost_opt) if champion_promoted => {
+                super::attribution::compute_roi_ms_per_usd(
+                    base.est_cloud_final_ms - cur.est_cloud_final_ms,
+                    cost_opt.or(report.measurements.cost_usd),
+                )
+            }
+            _ => None,
+        };
         self.adaptive_arch
             .update_saturation(super::adaptive_arch::SaturationUpdateInput {
                 valid_measurement: acceptance.valid_measurement,
@@ -925,6 +1133,10 @@ impl Governor {
                     .config
                     .early_stopping_patience
                     .unwrap_or(self.config.adaptive_arch.saturation_patience),
+                gap_ratio_eta,
+                final_win_prob: self.last_final_sim.as_ref().and_then(|s| s.final_win_prob),
+                marginal_eval_cost_usd: cost,
+                rival_submitted_earlier: self.config.metrology.rival_submitted_earlier,
             });
 
         let portfolio_specialists_sync = if acceptance.valid_measurement && !is_artifact_retest {
@@ -1007,8 +1219,10 @@ impl Governor {
             stagnation_steps: self.progress.stagnation_steps,
         };
         if let Some(transition) = self.adaptive_arch.reconcile(&regime_signals) {
-            // Switch parent selector automatically when no custom Rhai/explicit strategy overrides it.
-            if self.strategy.rhai_script.is_none() && self.config.database.parent_strategy.is_none()
+            // Only auto-switch parent strategy in Adaptive mode when no custom Rhai/explicit strategy overrides it.
+            if self.config.preset == crate::config::Preset::Adaptive
+                && self.strategy.rhai_script.is_none()
+                && self.config.database.parent_strategy.is_none()
             {
                 self.selector
                     .set_strategy(transition.to_regime.recommended_parent_strategy());
@@ -1035,6 +1249,41 @@ impl Governor {
         });
         self.adaptive_arch.last_pes_summary = Some(pes_summary.clone());
 
+        let executed_supernet_op = program
+            .metadata
+            .get("executed_supernet_operator")
+            .and_then(|v| serde_json::from_value::<crate::supernet::OperatorNode>(v.clone()).ok());
+        let supernet_op_used = executed_supernet_op.or(bound_supernet_op);
+        let supernet_slot_used = bound_supernet_slot
+            .or(program.branch_index)
+            .unwrap_or(program.island_id.index());
+        let supernet_novel_niche = preview.is_some_and(|d| {
+            d.map_elites_accepted || d.pareto_entered || d.pareto_instance_entered
+        });
+        let domain_runtime_ms = extract_domain_steady_ms(&report);
+        self.update_true_supernet_on_commit(super::supernet_ops::SupernetCommitUpdate {
+            slot: supernet_slot_used,
+            parent_id: program.parent_id,
+            child_id: program.id,
+            op_used: supernet_op_used,
+            supernet_context: bound_supernet_context,
+            paradigm_label: program
+                .paradigm
+                .as_deref()
+                .unwrap_or(self.adaptive_arch.active_regime.as_str()),
+            compile_tax_pct: live_compile_tax_pct.unwrap_or(0.0),
+            bitwise_density,
+            accepted,
+            champion_promoted,
+            improved_parent,
+            novel_niche: supernet_novel_niche,
+            valid_measurement: acceptance.valid_measurement,
+            rel_gain: rel_champion_gain,
+            cost_usd: cost,
+            runtime_ms: domain_runtime_ms,
+            pregate_rejected: is_pregate_rejected,
+        });
+
         // Apply scheduled migrations AND adaptive urgency/divergence migrations when needed.
         let mut migrations = self.archive.plan_migrations(next_iter);
         if migrations.is_empty() {
@@ -1044,12 +1293,20 @@ impl Governor {
                 .iter()
                 .map(|p| p.best_score)
                 .collect();
-            if let Some(reason) = self.adaptive_arch.should_trigger_urgent_migration(
-                next_iter,
-                self.archive.num_islands(),
-                &island_bests,
-                self.config.adaptive_arch.urgent_migration_cooldown,
-            ) {
+            let urgency_trigger = self
+                .window_monitor
+                .is_stagnating()
+                .then_some("stagnation_urgency");
+            if let Some(reason) = self
+                .adaptive_arch
+                .should_trigger_urgent_migration(
+                    next_iter,
+                    self.archive.num_islands(),
+                    &island_bests,
+                    self.config.adaptive_arch.urgent_migration_cooldown,
+                )
+                .or(urgency_trigger)
+            {
                 migrations = self.archive.plan_migrations_urgent(next_iter, reason);
                 if !migrations.is_empty() {
                     self.adaptive_arch.record_urgent_migration(next_iter);
@@ -1143,11 +1400,7 @@ impl Governor {
                 updated_at: Utc::now(),
             })
         });
-        let run_update = self.to_run_record(if self.hard_stops.halted {
-            "halted"
-        } else {
-            "running"
-        });
+        let run_update = self.to_run_record(self.effective_run_status().await);
         let islands = self.build_island_rows();
         let bandit_states = self.collect_persisted_states();
         let pareto_update = self.archive.pareto_frontier_rows(&self.run_id);
@@ -1175,7 +1428,12 @@ impl Governor {
             island_role,
             saturation_status: self.adaptive_arch.saturation.clone(),
             pes_summary: Some(pes_summary),
+            attribution,
+            final_sim,
+            roi_ms_per_usd,
+            pregate_retries_remaining: None,
         };
+        let is_external_settlement = settlement_builder.is_some();
         let ledger_settlement = settlement_builder
             .map(|build| build(&program, &report, &decision, &acceptance, &commit_res));
 
@@ -1202,6 +1460,9 @@ impl Governor {
                     counterexamples: None,
                     verified_primitives: verified_primitives_sync,
                 },
+                cleared_sample_stats_candidate_id: drift_recalibrated
+                    .then_some(prev_best_id)
+                    .flatten(),
                 ledger_settlement,
             })
             .await
@@ -1215,12 +1476,74 @@ impl Governor {
             }
         };
 
+        if !is_external_settlement {
+            let auto_usage_row = crate::storage::sqlite_ledger::UsageEventRow {
+                run_id: self.run_id.clone(),
+                usage_id: format!("auto_eval_{}", program.id),
+                source: "auto_eval".to_owned(),
+                candidate_id: Some(program.id),
+                attempt_id: None,
+                model: program
+                    .metadata
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                input_tokens: None,
+                output_tokens: None,
+                total_tokens: (meta.tokens_used > 0).then_some(meta.tokens_used),
+                actual_cost_usd: meta.cost_usd.filter(|c| c.is_finite() && *c > 0.0),
+                list_cost_usd: report
+                    .measurements
+                    .cost_usd
+                    .filter(|c| c.is_finite() && *c > 0.0),
+                cost_basis: if meta.cost_usd.is_some_and(|c| c.is_finite() && c > 0.0) {
+                    crate::storage::sqlite_ledger::CostBasis::Actual
+                } else if report
+                    .measurements
+                    .cost_usd
+                    .is_some_and(|c| c.is_finite() && c > 0.0)
+                {
+                    crate::storage::sqlite_ledger::CostBasis::Estimated
+                } else {
+                    crate::storage::sqlite_ledger::CostBasis::Unknown
+                },
+                missing_reason: if meta.cost_usd.is_none() && report.measurements.cost_usd.is_none()
+                {
+                    Some("unpriced_or_external_mcp_eval".to_owned())
+                } else {
+                    None
+                },
+                execution_ms: Some(report.duration_ms),
+                credibility: "engine_auto".to_owned(),
+                created_at: Utc::now(),
+            };
+            if let Err(err) = self
+                .persistence
+                .execute_tx(move |store, _| {
+                    crate::storage::sqlite_ledger::record_usage_event_idempotent(
+                        store.connection(),
+                        &auto_usage_row,
+                    )
+                })
+                .await
+            {
+                tracing::warn!(error = %err, candidate = %program.id, "auto usage_event recording failed");
+            }
+        }
+
         self.hard_stops.save(&self.run_dir())?;
+        super::recovery::trim_trace_history(
+            &mut self.trace_history,
+            self.progress.best_candidate_id,
+        );
         if self.config.checkpoint_interval > 0
             && next_iter.is_multiple_of(self.config.checkpoint_interval)
             && let Err(err) = self.persistence.checkpoint(self.run_id.clone()).await
         {
             tracing::warn!(error = %err, "periodic persistence checkpoint failed");
+        }
+        if let Ok(stamp) = Self::query_db_stamp(&self.persistence, &self.run_id).await {
+            self.loaded_db_stamp = stamp;
         }
         Ok((commit_res, bundle_receipt))
     }
@@ -1457,6 +1780,50 @@ impl Governor {
         self.evaluate_and_commit_with_tier(proposal, None, Some(ticket.recommended_tier))
             .await
     }
+}
+
+/// Extracts steady domain runtime in milliseconds without mixing outer subprocess wall time.
+pub(super) fn extract_domain_steady_ms(report: &EvalReport) -> f64 {
+    for key in ["steady_ms", "solve_net_ms", "net_ms", "avg_total_ms"] {
+        if let Some(v) = report
+            .measurements
+            .scalar_scores
+            .get(key)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            return v;
+        }
+    }
+    let inst_sum: f64 = report
+        .measurements
+        .per_instance_cost_ms
+        .values()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    if inst_sum > 0.0 {
+        return inst_sum;
+    }
+    if !report.measurements.phase_breakdown_ms.is_empty() {
+        let (items, _) = crate::selection::compute_amdahl_attribution(
+            &report.measurements.phase_breakdown_ms,
+            report.measurements.compile_tax_ms,
+        );
+        let phase_sum: f64 = items
+            .iter()
+            .map(|i| i.ms)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .sum();
+        if phase_sum > 0.0 {
+            return phase_sum;
+        }
+    }
+    report
+        .measurements
+        .runtime_ms
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
 }
 
 fn verify_proposal_runtime_manifest(

@@ -569,6 +569,160 @@ fn append_diagnostic_sections(
             "\n\n# Disjoint Specialist Merge Target\nCombine primary wins ([{p_wins}]) with secondary wins ([{s_wins}]).\n"
         ));
     }
+    if plan
+        .prompt_context
+        .get("ticket_phase")
+        .and_then(|v| v.as_str())
+        == Some("ideation")
+    {
+        user_message.push_str(
+            "\n\n# PlanSearch Ideation Phase\nFormulate at least 3 distinct first-order mathematical/VM observations before committing to a structural code change; avoid literal-only constant tweaks.\n",
+        );
+    }
+    if let Some(sketch) = plan.prompt_context.get("bound_sketch")
+        && sketch.is_object()
+    {
+        let sid = sketch
+            .get("sketch_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("sketch");
+        let combined = sketch
+            .get("combined_plan")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !combined.is_empty() {
+            user_message.push_str(&format!(
+                "\n\n# Bound Composite Sketch (`{sid}`)\n{}\n",
+                SecurityFilter::cap_bytes(&SecurityFilter::redact(combined), 600)
+            ));
+        }
+    }
+    if plan
+        .prompt_context
+        .get("bytecode_quotas_active")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        user_message.push_str(
+            "\n\n# Micro-Kernel Bytecode Quotas Active\nKeep hot functions within `co_nlocals <= 16` and avoid `LOAD_FAST_CHECK` / unnecessary compile tax.\n",
+        );
+    }
+    if plan
+        .prompt_context
+        .get("supernet_tier")
+        .and_then(|v| v.as_str())
+        == Some("concept_discovery")
+    {
+        user_message.push_str(
+            "\n\n# Concept Discovery Semantic Delta Required\nOutput a single `SEMANTIC_DELTA:` line containing a valid JSON object describing the real mechanism shift (no placeholder labels):\nSEMANTIC_DELTA: {\"from_mechanism\":\"...\",\"to_mechanism\":\"...\",\"algebraic_invariant\":\"...\"}\n",
+        );
+    }
+    if plan
+        .prompt_context
+        .get("enforce_change_manifest")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        user_message.push_str(
+            "\n\n# AHE Change Manifest Required\nInclude a `CHANGE_MANIFEST:` JSON object with `target_phase_or_cluster`, `predicted_metric`, `predicted_direction` (`decrease`|`increase`), `min_expected_delta_pct`, and `causal_mechanism` (>= 8 chars).\n",
+        );
+    }
+    if let Some(directive) = plan
+        .prompt_context
+        .get("operator_directive")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# Supernet Operator Directive\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(directive), 360)
+        ));
+    }
+    if let Some(prof) = plan
+        .prompt_context
+        .get("profile_task_summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# Task Profile Summary\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(prof), 360)
+        ));
+    }
+    if let Some(cegis) = plan
+        .prompt_context
+        .get("counterexample_summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# Adversarial Counterexample Archive\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(cegis), 420)
+        ));
+    }
+    if let Some(tpe) = plan
+        .prompt_context
+        .get("tpe_hint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# Parametric TPE Suggestion\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(tpe), 360)
+        ));
+    }
+    if let Some(conv) = plan
+        .prompt_context
+        .get("convergence_check")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# Convergence Check\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(conv), 240)
+        ));
+    }
+    if let Some(asg) = plan
+        .prompt_context
+        .get("asg_minimal")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# Trace Automaton Digest\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(asg), 240)
+        ));
+    }
+    if let Some(hint) = plan
+        .prompt_context
+        .get("aegraph_hint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# Aegraph / EqSat Hint\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(hint), 420)
+        ));
+    }
+    if let Some(hint) = plan
+        .prompt_context
+        .get("autofolio_hint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_message.push_str(&format!(
+            "\n\n# AutoFolio Dispatcher Summary\n{}\n",
+            SecurityFilter::cap_bytes(&SecurityFilter::redact(hint), 520)
+        ));
+    }
     if let Some(recs) = plan
         .prompt_context
         .get("dream_candidates")
@@ -826,5 +980,40 @@ mod tests {
         );
         assert!(r.contains("api_key: Option<String>,"));
         assert!(SecurityFilter::cap_bytes(&r, 25).contains("[truncated"));
+    }
+
+    #[test]
+    fn concept_discovery_prompt_requests_semantic_delta_line() {
+        let mut plan = SelectionPlan {
+            island_id: evolve_core::IslandId::new(0),
+            parent_id: None,
+            inspirations: Vec::new(),
+            secondary_parents: Vec::new(),
+            variation_op: evolve_core::VariationOpKind::FullRewrite,
+            prompt_context: std::collections::BTreeMap::from([(
+                "supernet_tier".to_owned(),
+                serde_json::Value::String("concept_discovery".to_owned()),
+            )]),
+            tpe_trial: None,
+            strategy_id: None,
+            mcts_node_id: None,
+            branch_index: None,
+            heterogeneous_genesis: false,
+            operator_weights: std::collections::BTreeMap::new(),
+        };
+        let mut out = String::new();
+        append_diagnostic_sections(&mut out, &plan, 3);
+        assert!(out.contains("SEMANTIC_DELTA:"));
+        assert!(out.contains("from_mechanism"));
+        assert!(out.contains("to_mechanism"));
+        assert!(out.contains("algebraic_invariant"));
+
+        plan.prompt_context.insert(
+            "supernet_tier".to_owned(),
+            serde_json::Value::String("micro_arch_push".to_owned()),
+        );
+        let mut other = String::new();
+        append_diagnostic_sections(&mut other, &plan, 3);
+        assert!(!other.contains("SEMANTIC_DELTA:"));
     }
 }

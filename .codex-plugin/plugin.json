@@ -1,7 +1,7 @@
 {
   "name": "evolve-rs",
   "version": "0.1.0",
-  "description": "evolve-rs v0.2: Unified Workspace-First evolutionary optimization plugin for Codex with a 21-tool evolve-mcp server (zero evolve-llm dependency, 7 evolve:// resources, 3 prompts) and diagnostic-first evolve-mcp skill.",
+  "description": "evolve-rs: Unified Workspace-First evolutionary optimization plugin for Codex with a 31-tool pure evolve-mcp server (zero evolve-llm dependency, 8 evolve:// resources, 3 prompts), headless CLI parity, and the evolve-mcp skill.",
   "license": "Apache-2.0",
   "keywords": [
     "evolution",
@@ -20,8 +20,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "evolve-rs",
-    "shortDescription": "v0.2 Workspace-First evolutionary optimization engine & 21-tool evolve-mcp skill.",
-    "longDescription": "Provides the Reference-over-Value evolve-mcp server (8 core + 2 search-intelligence + 11 OpenEvolve-compatible tools, 7 evolve:// resources, 3 prompts) with diagnostic-first 4-phase scheduling, multi-file staging, and the evolve-mcp skill.",
+    "shortDescription": "Workspace-First evolutionary optimization engine, 31-tool MCP server & headless CLI parity.",
+    "longDescription": "Provides the Reference-over-Value 31-tool pure Workspace-First evolve-mcp server (8 evolve:// resources, 3 prompts) with headless zero-API-key CLI parity (`evolve tools`, `evolve call`, `evolve resource`, `evolve step`), unified True Supernet scheduling, 3-layer anytime-valid statistics, multi-file staging, synthesis engines, and the evolve-mcp skill.",
     "developerName": "evolve-rs",
     "category": "Developer Tools",
     "capabilities": [
@@ -29,7 +29,7 @@
       "Write"
     ],
     "defaultPrompt": [
-      "$evolve-mcp Initialize a run, run evolve_probe(mode=\"decompose\"), and follow evolve_next_task.search_mode",
+      "$evolve-mcp Initialize a run, call evolve_profile_task, run evolve_precheck, and follow evolve_next_task",
       "$evolve-mcp Inspect archive hotspots and dead-end paradigms before targeted multi-file edits",
       "$evolve-mcp Generate a Fork-and-Flush handoff brief for continuing in a clean context"
     ],

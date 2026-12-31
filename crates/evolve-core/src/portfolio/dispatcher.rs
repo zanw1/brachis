@@ -127,6 +127,28 @@ impl DispatchTreeNode {
             right.collect_used_features(out);
         }
     }
+
+    /// Collects the distinct specialist slugs reachable at leaves of this dispatch tree.
+    #[must_use]
+    pub fn reachable_slugs(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_reachable_slugs(&mut out);
+        out
+    }
+
+    fn collect_reachable_slugs(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Leaf {
+                specialist_slug, ..
+            } => {
+                out.insert(specialist_slug.clone());
+            }
+            Self::Split { left, right, .. } => {
+                left.collect_reachable_slugs(out);
+                right.collect_reachable_slugs(out);
+            }
+        }
+    }
 }
 
 /// Configuration for [`DispatcherSynthesizer`].
@@ -136,10 +158,17 @@ pub struct DispatcherConfig {
     pub max_depth: usize,
     /// Per-leaf complexity penalty `lambda_leaf` in millisecond-equivalent units.
     pub lambda_leaf: f64,
+    /// Per-extra-specialist Python AST compile-tax penalty (ms) deducted during routing verification.
+    #[serde(default = "default_compile_tax_per_extra_member_ms")]
+    pub compile_tax_per_extra_member_ms: f64,
     /// Optional per-instance extraction cost `feature_cost_ms[j]` charged globally once per used feature.
     pub feature_cost_ms: BTreeMap<String, f64>,
     /// Optional minimum leaf support override (always clamped to `>= 2` to ban single-point splits).
     pub min_leaf_support_override: Option<usize>,
+}
+
+const fn default_compile_tax_per_extra_member_ms() -> f64 {
+    0.0
 }
 
 impl Default for DispatcherConfig {
@@ -147,6 +176,7 @@ impl Default for DispatcherConfig {
         Self {
             max_depth: MAX_DISPATCHER_DEPTH,
             lambda_leaf: 1.0,
+            compile_tax_per_extra_member_ms: 0.0,
             feature_cost_ms: BTreeMap::new(),
             min_leaf_support_override: None,
         }
@@ -178,6 +208,12 @@ pub struct SynthesizedDispatcher {
     pub target_lang: DispatchTargetLang,
     /// Zero-dependency source code containing `dispatch_specialist(features)` and `run_dispatched`.
     pub emitted_code: String,
+    /// `true` when the slowest 20% of instances account for >55% of total runtime (suggests a micro-specialist).
+    #[serde(default)]
+    pub needs_tail_micro_specialist: bool,
+    /// Self-contained single-file Python/Rust dispatcher embedding available member sources when supplied.
+    #[serde(default)]
+    pub inlined_single_file_source: Option<String>,
 }
 
 /// Exact recursive branch-and-bound DP synthesizer for depth `<= 3` specialist dispatchers.
@@ -200,6 +236,11 @@ impl DispatcherSynthesizer {
             max_depth: config.max_depth.min(MAX_DISPATCHER_DEPTH),
             lambda_leaf: if config.lambda_leaf.is_finite() {
                 config.lambda_leaf.max(0.0)
+            } else {
+                0.0
+            },
+            compile_tax_per_extra_member_ms: if config.compile_tax_per_extra_member_ms.is_finite() {
+                config.compile_tax_per_extra_member_ms.max(0.0)
             } else {
                 0.0
             },
@@ -246,13 +287,13 @@ impl DispatcherSynthesizer {
         let full_indices: Vec<usize> = (0..dataset.n_instances).collect();
         let vbs_cost_ms = dataset.vbs_sum(&full_indices);
         let best_single_solver_cost_ms = dataset.best_single_solver_cost(&full_indices);
-        let member_slugs: Vec<String> = members.iter().map(|m| m.slug.clone()).collect();
 
         // Single-specialist portfolio: return a clean 1-leaf dispatcher without claiming CV pass.
+        let needs_tail_micro_specialist = compute_needs_tail_micro_specialist(&dataset);
         if members.len() == 1 {
             let tree = dataset.make_leaf(0, dataset.n_instances);
             let training_objective_ms = best_single_solver_cost_ms + self.config.lambda_leaf;
-            let emitted_code = emit_code(&tree, &member_slugs, target_lang);
+            let emitted_code = emit_code(&tree, &dataset.member_slugs, target_lang);
             return Ok(SynthesizedDispatcher {
                 tree,
                 used_features: Vec::new(),
@@ -265,6 +306,8 @@ impl DispatcherSynthesizer {
                 passes_anti_overfit_cv: false,
                 target_lang,
                 emitted_code,
+                needs_tail_micro_specialist,
+                inlined_single_file_source: None,
             });
         }
 
@@ -280,11 +323,16 @@ impl DispatcherSynthesizer {
             - feature_overhead)
             .max(0.0);
 
-        let (cv_folds, cv_dispatched_cost_ms) = self.evaluate_cv(&dataset);
+        let (cv_folds, raw_cv_dispatched_cost_ms) = self.evaluate_cv(&dataset);
+        let reachable_slugs: Vec<String> = tree.reachable_slugs().into_iter().collect();
+        let extra_specialists = reachable_slugs.len().saturating_sub(1);
+        let compile_tax_penalty =
+            extra_specialists as f64 * self.config.compile_tax_per_extra_member_ms.max(0.0);
+        let cv_dispatched_cost_ms = raw_cv_dispatched_cost_ms + compile_tax_penalty;
         let passes_anti_overfit_cv = cv_folds > 0
             && cv_dispatched_cost_ms < best_single_solver_cost_ms * ANTI_OVERFIT_CV_FACTOR;
 
-        let emitted_code = emit_code(&tree, &member_slugs, target_lang);
+        let emitted_code = emit_code(&tree, &reachable_slugs, target_lang);
 
         Ok(SynthesizedDispatcher {
             tree,
@@ -298,6 +346,8 @@ impl DispatcherSynthesizer {
             passes_anti_overfit_cv,
             target_lang,
             emitted_code,
+            needs_tail_micro_specialist,
+            inlined_single_file_source: None,
         })
     }
 
@@ -305,7 +355,8 @@ impl DispatcherSynthesizer {
         let n = dataset.n_instances;
         let num_folds = if n >= 10 {
             5
-        } else if n >= 6 {
+        } else if n >= 3 {
+            // Exact Leave-One-Out CV on small dev suites (e.g. 4 files) instead of returning 0 folds.
             n
         } else {
             return (
@@ -405,7 +456,8 @@ impl Dataset {
         let n_instances = instance_ids.len();
         let n_members = members.len();
         let member_ids: Vec<String> = members.iter().map(|m| m.candidate_id.clone()).collect();
-        let member_slugs: Vec<String> = members.iter().map(|m| m.slug.clone()).collect();
+        let mut member_slugs: Vec<String> = members.iter().map(|m| m.slug.clone()).collect();
+        crate::portfolio::hydra::deduplicate_slug_strings(&mut member_slugs);
 
         // Missing cost for a member on an instance is penalized to max observed finite cost on that instance.
         let mut costs = vec![0.0_f64; n_members * n_instances];
@@ -1173,6 +1225,14 @@ fn stump_dominance_representatives(
     out
 }
 
+fn specialist_fn_ident(slug: &str) -> String {
+    if slug.starts_with("specialist_") {
+        slug.to_owned()
+    } else {
+        format!("specialist_{slug}")
+    }
+}
+
 fn emit_code(
     tree: &DispatchTreeNode,
     member_slugs: &[String],
@@ -1207,7 +1267,8 @@ fn emit_python(tree: &DispatchTreeNode, unique_slugs: &[String]) -> String {
     for (idx, slug) in unique_slugs.iter().enumerate() {
         let kw = if idx == 0 { "if" } else { "elif" };
         out.push_str(&format!("    {kw} selected == \"{slug}\":\n"));
-        out.push_str(&format!("        return specialist_{slug}(problem)\n"));
+        let fn_name = specialist_fn_ident(slug);
+        out.push_str(&format!("        return {fn_name}(problem)\n"));
     }
     out.push_str("    raise ValueError(f\"unknown specialist: {selected}\")\n");
     out
@@ -1253,9 +1314,8 @@ fn emit_rust(tree: &DispatchTreeNode, unique_slugs: &[String]) -> String {
     out.push_str(") -> R {\n");
     out.push_str("    match dispatch_specialist(features) {\n");
     for slug in unique_slugs {
-        out.push_str(&format!(
-            "        \"{slug}\" => specialist_{slug}(problem),\n"
-        ));
+        let fn_name = specialist_fn_ident(slug);
+        out.push_str(&format!("        \"{slug}\" => {fn_name}(problem),\n"));
     }
     out.push_str("        other => panic!(\"unknown specialist: {other}\"),\n");
     out.push_str("    }\n");
@@ -1317,4 +1377,69 @@ fn format_float_literal(value: f64) -> String {
         return "0.0".to_owned();
     }
     s
+}
+
+fn compute_needs_tail_micro_specialist(dataset: &Dataset) -> bool {
+    if dataset.n_instances < 5 || dataset.n_members == 0 {
+        return false;
+    }
+    let mut costs: Vec<f64> = (0..dataset.n_instances)
+        .map(|i| {
+            (0..dataset.n_members)
+                .map(|m| dataset.costs[m * dataset.n_instances + i])
+                .fold(f64::INFINITY, f64::min)
+        })
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .collect();
+    if costs.len() < 5 {
+        return false;
+    }
+    costs.sort_by(|a, b| b.total_cmp(a));
+    let total: f64 = costs.iter().sum();
+    if total <= 1e-12 {
+        return false;
+    }
+    let top_count = (costs.len() / 5).max(1);
+    let tail_sum: f64 = costs.iter().take(top_count).sum();
+    tail_sum / total > 0.55
+}
+
+/// Wraps emitted routing code and named specialist sources into a self-contained single-file module
+/// using static lexical class namespaces (no dynamic `exec()`).
+#[must_use]
+pub fn emit_inlined_single_file_python(
+    dispatcher: &SynthesizedDispatcher,
+    specialist_sources: &BTreeMap<String, String>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Self-contained single-file Hydra specialist dispatcher.\n");
+    for (slug, src) in specialist_sources {
+        let safe_slug = slug
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>();
+        out.push_str(&format!("\n# --- specialist: {safe_slug} ---\n"));
+        out.push_str(&format!("class _Spec_{safe_slug}:\n"));
+        let mut has_body = false;
+        for line in src.lines() {
+            has_body = true;
+            if line.trim().is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str("    ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if !has_body {
+            out.push_str("    pass\n");
+        }
+        let fn_name = specialist_fn_ident(&safe_slug);
+        out.push_str(&format!(
+            "{fn_name} = getattr(_Spec_{safe_slug}, 'solve', None) or getattr(_Spec_{safe_slug}, 'main', None)\n"
+        ));
+    }
+    out.push('\n');
+    out.push_str(&dispatcher.emitted_code);
+    out
 }

@@ -867,6 +867,16 @@ impl BranchGridState {
         self.default_baseline_mode
     }
 
+    /// Updates live branch width `W` and incubation depth `R` when strategies evolve.
+    pub fn set_grid_dimensions(&mut self, width: Option<usize>, refine_steps: Option<usize>) {
+        if let Some(w) = width {
+            self.width = w.max(1);
+        }
+        if let Some(r) = refine_steps {
+            self.refine_steps = r;
+        }
+    }
+
     /// Returns all tracked branch slots indexed by branch number.
     #[must_use]
     pub fn branches(&self) -> &BTreeMap<usize, BranchSlot> {

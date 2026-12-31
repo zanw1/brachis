@@ -2,11 +2,16 @@
 //! and in-container `RUSAGE_CHILDREN` + `ru_minflt` + `null_entry` interleaved ABBA
 //! benchmarking (`evolve_probe(mode="ab_bench")`).
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
-use evolve_core::eval::{mann_whitney_u, paired_ttest, welch_ttest, wilcoxon_signed_rank};
+use evolve_core::eval::{
+    GlobalBenchmarkLease, IsolationConfig, docker_resource_args, mann_whitney_u, paired_ttest,
+    probe_docker_cpuset_support, resolve_lock_path, wait_for_host_load, welch_ttest,
+    wilcoxon_signed_rank,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -260,19 +265,160 @@ fn median_f64(vals: &[f64]) -> f64 {
     }
 }
 
+/// Rejects empty, option-like (`-`-prefixed), whitespace-containing, or NUL-containing Docker CLI arguments.
+pub(super) fn validate_docker_arg(value: &str, label: &str) -> Result<(), BackendError> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|c| c.is_ascii_whitespace() || c == '\0')
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid docker {label} argument {value:?}: must be non-empty, not start with '-', and contain no whitespace or NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Spawns `docker` with piped stdout/stderr drained on background threads and enforces `timeout`,
+/// killing the child process and force-removing `cname` if the deadline elapses.
+fn run_docker_with_timeout(
+    args: &[String],
+    cname: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, BackendError> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            BackendError::Internal(format!("failed spawning docker {label} container: {e}"))
+        })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe
+            && let Err(err) = out.read_to_end(&mut buf)
+        {
+            tracing::warn!(error = %err, "failed reading docker stdout pipe");
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err_r) = stderr_pipe
+            && let Err(err) = err_r.read_to_end(&mut buf)
+        {
+            tracing::warn!(error = %err, "failed reading docker stderr pipe");
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if let Err(err) = child.kill() {
+                        tracing::warn!(container = cname, error = %err, "failed killing timed-out docker CLI process");
+                    }
+                    if let Err(err) = child.wait() {
+                        tracing::warn!(container = cname, error = %err, "failed reaping timed-out docker CLI process");
+                    }
+                    match Command::new("docker").args(["rm", "-f", cname]).output() {
+                        Ok(rm_out) if !rm_out.status.success() => {
+                            tracing::warn!(
+                                container = cname,
+                                code = ?rm_out.status.code(),
+                                stderr = %compact_excerpt(&String::from_utf8_lossy(&rm_out.stderr), 160),
+                                "docker rm -f returned non-zero after timeout"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(container = cname, error = %err, "failed invoking docker rm -f after timeout");
+                        }
+                        Ok(_) => {}
+                    }
+                    if stdout_thread.join().is_err() {
+                        tracing::warn!(
+                            container = cname,
+                            "docker stdout drain thread panicked after timeout"
+                        );
+                    }
+                    if stderr_thread.join().is_err() {
+                        tracing::warn!(
+                            container = cname,
+                            "docker stderr drain thread panicked after timeout"
+                        );
+                    }
+                    return Err(BackendError::Internal(format!(
+                        "docker {label} timed out after {:.1}s (container {cname} terminated)",
+                        timeout.as_secs_f64()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                return Err(BackendError::Internal(format!(
+                    "failed polling docker {label} container: {err}"
+                )));
+            }
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_else(|_| {
+        tracing::warn!(container = cname, "docker stdout drain thread panicked");
+        Vec::new()
+    });
+    let stderr = stderr_thread.join().unwrap_or_else(|_| {
+        tracing::warn!(container = cname, "docker stderr drain thread panicked");
+        Vec::new()
+    });
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs 4-phase compile/load/solve decomposition inside a single ephemeral Docker container.
 pub(super) fn run_docker_decompose(
     req: &DockerDecomposeRequest,
+    iso_cfg: &IsolationConfig,
 ) -> Result<DecomposeReportDto, BackendError> {
+    validate_docker_arg(&req.image, "image")?;
+    if let Some(ref plat) = req.platform {
+        validate_docker_arg(plat, "platform")?;
+    }
+    let _lease = GlobalBenchmarkLease::acquire(
+        &resolve_lock_path(iso_cfg),
+        Duration::from_secs(iso_cfg.max_load_wait_secs.max(10)),
+    )
+    .map_err(|e| BackendError::Internal(format!("benchmark lease error: {e}")))?;
+    let _load = wait_for_host_load(iso_cfg);
     let cname = format!("evolve-dec-{}", Uuid::now_v7().simple());
     let mut args = vec![
         "run".to_owned(),
         "--rm".to_owned(),
         "--init".to_owned(),
         "--network=none".to_owned(),
+        "--cap-drop=ALL".to_owned(),
+        "--security-opt=no-new-privileges:true".to_owned(),
+        "--read-only".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp:rw,nosuid,nodev,noexec,size=256m".to_owned(),
         "--name".to_owned(),
-        cname,
+        cname.clone(),
     ];
+    let cpuset_ok = iso_cfg.cpuset_cpus.is_some() && probe_docker_cpuset_support();
+    args.extend(docker_resource_args(
+        iso_cfg.docker_cpus,
+        iso_cfg.docker_memory_mb,
+        Some(iso_cfg.docker_pids_limit),
+        iso_cfg.cpuset_cpus.as_deref(),
+        cpuset_ok,
+    ));
     if let Some(ref plat) = req.platform {
         args.push("--platform".to_owned());
         args.push(plat.clone());
@@ -320,9 +466,11 @@ pub(super) fn run_docker_decompose(
         payload,
     ]);
 
-    let out = Command::new("docker").args(&args).output().map_err(|e| {
-        BackendError::Internal(format!("failed running docker decompose container: {e}"))
-    })?;
+    let host_timeout = req
+        .timeout
+        .saturating_mul(req.repeats as u32 + 2)
+        .saturating_add(Duration::from_secs(15));
+    let out = run_docker_with_timeout(&args, &cname, host_timeout, "decompose")?;
     if !out.status.success() {
         return Err(BackendError::InvalidInput(format!(
             "docker decompose failed (exit={:?}): {}",
@@ -355,16 +503,40 @@ pub(super) fn run_docker_decompose(
 pub(super) fn run_docker_ab_on_platform(
     req: &DockerAbRequest,
     platform: Option<&str>,
+    iso_cfg: &IsolationConfig,
 ) -> Result<(PlatformAbResult, AbBenchStats), BackendError> {
+    validate_docker_arg(&req.image, "image")?;
+    if let Some(plat) = platform {
+        validate_docker_arg(plat, "platform")?;
+    }
+    let _lease = GlobalBenchmarkLease::acquire(
+        &resolve_lock_path(iso_cfg),
+        Duration::from_secs(iso_cfg.max_load_wait_secs.max(10)),
+    )
+    .map_err(|e| BackendError::Internal(format!("benchmark lease error: {e}")))?;
+    let _load = wait_for_host_load(iso_cfg);
     let cname = format!("evolve-probe-{}", Uuid::now_v7().simple());
     let mut args = vec![
         "run".to_owned(),
         "--rm".to_owned(),
         "--init".to_owned(),
         "--network=none".to_owned(),
+        "--cap-drop=ALL".to_owned(),
+        "--security-opt=no-new-privileges:true".to_owned(),
+        "--read-only".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp:rw,nosuid,nodev,noexec,size=256m".to_owned(),
         "--name".to_owned(),
-        cname,
+        cname.clone(),
     ];
+    let cpuset_ok = iso_cfg.cpuset_cpus.is_some() && probe_docker_cpuset_support();
+    args.extend(docker_resource_args(
+        iso_cfg.docker_cpus,
+        iso_cfg.docker_memory_mb,
+        Some(iso_cfg.docker_pids_limit),
+        iso_cfg.cpuset_cpus.as_deref(),
+        cpuset_ok,
+    ));
     if let Some(plat) = platform {
         args.push("--platform".to_owned());
         args.push(plat.to_owned());
@@ -425,9 +597,11 @@ pub(super) fn run_docker_ab_on_platform(
         payload,
     ]);
 
-    let out = Command::new("docker").args(&args).output().map_err(|e| {
-        BackendError::Internal(format!("failed running docker ab_bench container: {e}"))
-    })?;
+    let host_timeout = req
+        .timeout
+        .saturating_mul(req.repeats as u32 + 2)
+        .saturating_add(Duration::from_secs(15));
+    let out = run_docker_with_timeout(&args, &cname, host_timeout, "ab_bench")?;
     if !out.status.success() {
         return Err(BackendError::InvalidInput(format!(
             "docker ab_bench failed (exit={:?}): {}",

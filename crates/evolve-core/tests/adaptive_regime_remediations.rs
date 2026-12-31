@@ -457,7 +457,7 @@ async fn d5_pareto_hygiene_quality_floor_valley_crossing_and_bloat_guard() {
         .output()
         .unwrap();
 
-    let mut cfg = mk_config(&ws, Preset::Hybrid);
+    let mut cfg = mk_config(&ws, Preset::Adaptive);
     cfg.dream.stepping_stone_min_score_ratio = 0.85;
     cfg.evaluator.max_ast_bloat_ratio = 0.25;
     let mut gov = Governor::init_run(cfg).await.expect("gov");
@@ -608,7 +608,7 @@ async fn d6_makefun_authorship_marshal_blob_audit_detects_and_blocks_violations(
         .output()
         .unwrap();
 
-    let mut cfg = mk_config(&ws, Preset::Hybrid);
+    let mut cfg = mk_config(&ws, Preset::Adaptive);
     cfg.evaluator.compliance_mode = ComplianceMode::MakefunStrict;
     let mut gov = Governor::init_run(cfg).await.expect("gov");
     let packed_prop = mk_proposal(None, 0, None, packed_py);
@@ -695,7 +695,7 @@ fn adaptive_boltzmann_momentum_regime_switch_and_urgent_migration() {
 
     // 3. Urgent multi-island migration fires immediately on stagnation without waiting for interval=50.
     let mut cfg = EvolutionConfig::default();
-    cfg.apply_preset(Preset::OpenEvolve);
+    cfg.apply_preset(Preset::Adaptive);
     cfg.database.num_islands = 3;
     cfg.database.migration_interval = 50;
     let mut archive = CompositeArchiveIndex::new(&cfg.database, ArchiveViewConfig::default());

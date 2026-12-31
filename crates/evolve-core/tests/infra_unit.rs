@@ -888,7 +888,7 @@ async fn governor_all_12_presets_and_lifecycle() {
     let tmp = temp_dir("gov");
     let cfg = EvolutionConfig {
         run_name: Some("gov-life".to_owned()),
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         max_iterations: 20,
         workspace_dir: tmp.0.clone(),
         state_dir: tmp.0.join(".evolve"),
@@ -1195,24 +1195,26 @@ fn preset_toml_round_trip_and_aliases() {
     }
 
     for (raw, expected) in [
-        ("openevolve", Preset::OpenEvolve),
-        ("open_evolve", Preset::OpenEvolve),
-        ("shinkaevolve", Preset::Shinka),
-        ("shinka_evolve", Preset::Shinka),
-        ("adaevolve", Preset::AdaEvolve),
-        ("ada_evolve", Preset::AdaEvolve),
-        ("evox", Preset::EvoX),
-        ("evo_x", Preset::EvoX),
-        ("skyopt", Preset::SkyOpt),
-        ("sky_opt", Preset::SkyOpt),
-        ("eoh", Preset::EoH),
-        ("eo_h", Preset::EoH),
-        ("reevo", Preset::ReEvo),
-        ("re_evo", Preset::ReEvo),
-        ("mctsahd", Preset::MctsAhd),
-        ("mcts_ahd", Preset::MctsAhd),
-        ("auto_research", Preset::Autoresearch),
-        ("evolutionkernel", Preset::EvolutionKernel),
+        ("hybrid", Preset::Adaptive),
+        ("openevolve", Preset::Adaptive),
+        ("open_evolve", Preset::Adaptive),
+        ("shinkaevolve", Preset::Adaptive),
+        ("shinka_evolve", Preset::Adaptive),
+        ("adaevolve", Preset::Adaptive),
+        ("ada_evolve", Preset::Adaptive),
+        ("evox", Preset::Adaptive),
+        ("evo_x", Preset::Adaptive),
+        ("skyopt", Preset::Adaptive),
+        ("sky_opt", Preset::Adaptive),
+        ("eoh", Preset::Breakthrough),
+        ("eo_h", Preset::Breakthrough),
+        ("reevo", Preset::Breakthrough),
+        ("re_evo", Preset::Breakthrough),
+        ("mctsahd", Preset::Breakthrough),
+        ("mcts_ahd", Preset::Breakthrough),
+        ("auto_research", Preset::MicroKernel),
+        ("evolutionkernel", Preset::MicroKernel),
+        ("gepa", Preset::Portfolio),
     ] {
         let cfg = EvolutionConfig::from_toml_str(&format!("preset = \"{raw}\"\n"))
             .unwrap_or_else(|e| panic!("failed to parse preset alias {raw:?}: {e}"));
@@ -1578,7 +1580,7 @@ async fn yardstick_zero_samples_does_not_lock_fast_tier() {
 
     let tmp = temp_dir("yardstick-zero");
     let mut cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: tmp.0.clone(),
         state_dir: tmp.0.join(".evolve"),
         ..EvolutionConfig::default()

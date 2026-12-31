@@ -13,6 +13,10 @@ use evolve_core::storage::{RunRecord, SqliteStore};
 use evolve_core::{IslandId, Program};
 use serde::{Deserialize, Serialize};
 
+use super::dtos::{
+    AttributionViewDto, SaturationViewDto, SupernetSummaryViewDto, TaskProfileViewDto,
+};
+use super::evolve_next::{resolve_evolve_next_telemetry, saturation_to_dto};
 use super::snapshot::sanitize_islands;
 use super::views::collect_migrations;
 use super::{UiError, enum_label, finite_opt, finite_zero, truncate_utf8};
@@ -28,17 +32,6 @@ pub struct ArchTransitionViewDto {
     pub to_regime: String,
     pub reason: String,
     pub trigger_signals: BTreeMap<String, f64>,
-}
-
-/// Actionable saturation diagnostics distinguishing true stagnation from pre-gate stalls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SaturationViewDto {
-    pub valid_evals_since_champion: u64,
-    pub pregate_rejected_streak: u64,
-    pub effective_eval_ratio: f64,
-    pub recent_best_rel_gain: f64,
-    pub advice: String,
-    pub reason: String,
 }
 
 /// Latest PES (`Plan-Execute-Evaluate-Summarize`) digest rendered in the UI.
@@ -133,11 +126,41 @@ pub struct PrimitiveSummaryViewDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchitectureViewDto {
     pub run_id: String,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub available_presets: Vec<String>,
     pub active_regime: String,
     pub recommended_strategy: String,
     pub adaptive_enabled: bool,
     pub regime_transitions: Vec<ArchTransitionViewDto>,
     pub saturation: Option<SaturationViewDto>,
+    #[serde(default)]
+    pub saturation_status: Option<SaturationViewDto>,
+    #[serde(default)]
+    pub task_profile: Option<TaskProfileViewDto>,
+    #[serde(default)]
+    pub supernet_tier: Option<String>,
+    #[serde(default)]
+    pub gap_ratio_eta: Option<f64>,
+    #[serde(default)]
+    pub final_win_prob: Option<f64>,
+    #[serde(default)]
+    pub roi_ms_per_usd: Option<f64>,
+    #[serde(default)]
+    pub attribution: Option<AttributionViewDto>,
+    #[serde(default)]
+    pub supernet_summary: Option<SupernetSummaryViewDto>,
+    #[serde(default)]
+    pub online_fdr_discoveries: Option<u64>,
+    #[serde(default)]
+    pub online_fdr_alpha_t: Option<f64>,
+    #[serde(default)]
+    pub online_fdr_tests_run: Option<u64>,
+    #[serde(default)]
+    pub drift_triggers: Option<u64>,
+    #[serde(default)]
+    pub anchor_ref_ms: Option<f64>,
     pub last_pes_summary: Option<PesSummaryViewDto>,
     pub island_roles: Vec<IslandRoleViewDto>,
     pub branch_slots: Vec<BranchSlotViewDto>,
@@ -185,14 +208,14 @@ pub(super) fn build_architecture_dto(
         })
         .collect();
 
-    let saturation = Some(SaturationViewDto {
-        valid_evals_since_champion: adaptive.saturation.valid_evals_since_champion,
-        pregate_rejected_streak: adaptive.saturation.pregate_rejected_streak,
-        effective_eval_ratio: finite_zero(adaptive.saturation.effective_eval_ratio),
-        recent_best_rel_gain: finite_zero(adaptive.saturation.recent_best_rel_gain),
-        advice: adaptive.saturation.advice.as_str().to_owned(),
-        reason: adaptive.saturation.reason.clone(),
-    });
+    let saturation = Some(saturation_to_dto(&adaptive.saturation));
+    let active_compile_tax_ms = bandits
+        .iter()
+        .find(|b| b.name == "phase_breakdown_state")
+        .and_then(|b| b.state.get("compile_tax_ms"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let next_tel = resolve_evolve_next_telemetry(run, candidates, &bandits, active_compile_tax_ms);
 
     let last_pes_summary = adaptive
         .last_pes_summary
@@ -330,11 +353,26 @@ pub(super) fn build_architecture_dto(
 
     Ok(ArchitectureViewDto {
         run_id: rid,
+        preset: next_tel.preset,
+        available_presets: next_tel.available_presets,
         active_regime,
         recommended_strategy,
         adaptive_enabled: adaptive.enabled,
         regime_transitions,
         saturation,
+        saturation_status: next_tel.saturation_status,
+        task_profile: next_tel.task_profile,
+        supernet_tier: next_tel.supernet_tier,
+        gap_ratio_eta: next_tel.gap_ratio_eta,
+        final_win_prob: next_tel.final_win_prob,
+        roi_ms_per_usd: next_tel.roi_ms_per_usd,
+        attribution: next_tel.attribution,
+        supernet_summary: next_tel.supernet_summary,
+        online_fdr_discoveries: next_tel.online_fdr_discoveries,
+        online_fdr_alpha_t: next_tel.online_fdr_alpha_t,
+        online_fdr_tests_run: next_tel.online_fdr_tests_run,
+        drift_triggers: next_tel.drift_triggers,
+        anchor_ref_ms: next_tel.anchor_ref_ms,
         last_pes_summary,
         island_roles,
         branch_slots,

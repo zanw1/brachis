@@ -2,6 +2,7 @@
 //! and OpenEvolve epsilon-lexicase selection.
 
 pub mod composite;
+pub mod dns;
 pub mod islands;
 pub mod lexicase;
 pub mod map_elites;
@@ -16,6 +17,10 @@ use crate::model::{CandidateId, EvalStatus, Program};
 
 pub use composite::{
     AdmissionPreview, ArchiveViewConfig, CompositeArchiveIndex, DetailedAdmitOutcome,
+};
+pub use dns::{
+    BehaviorVector, DEFAULT_DNS_CAPACITY, DEFAULT_DNS_K_NEIGHBORS, DnsEntry, DnsScore,
+    DominatedNoveltyArchive,
 };
 pub use islands::{IslandManager, MigrationPlan, MigrationTopology};
 pub use lexicase::{

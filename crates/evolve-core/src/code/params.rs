@@ -573,10 +573,10 @@ fn write_formatted(
             if b.original_literal.contains(['e', 'E'])
                 || (f.abs() > 0.0 && !(1e-4..1e6).contains(&f.abs()))
             {
-                let _ = write!(out, "{f:.8e}");
+                write!(out, "{f:.8e}").expect("infallible String fmt");
             } else {
                 tmp.clear();
-                let _ = write!(tmp, "{f:.10}");
+                write!(tmp, "{f:.10}").expect("infallible String fmt");
                 let trimmed = if tmp.contains('.') {
                     tmp.trim_end_matches('0')
                 } else {
@@ -620,7 +620,7 @@ fn write_formatted(
                     "value {i} does not align with step={s} from low={low} for '{name}'"
                 )));
             }
-            let _ = write!(out, "{i}");
+            write!(out, "{i}").expect("infallible String fmt");
         }
         TpeParamSpec::Categorical { name, choices } => {
             let s = val.as_str().ok_or_else(|| {

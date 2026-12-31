@@ -599,6 +599,10 @@ impl MakefunRunner {
 
 #[async_trait]
 impl EvalPipeline for MakefunRunner {
+    fn requires_global_benchmark_lease(&self) -> bool {
+        true
+    }
+
     async fn evaluate(
         &self,
         proposal: &Proposal,
@@ -614,16 +618,20 @@ impl EvalPipeline for MakefunRunner {
             && bench.deterministic.unwrap_or(true)
             && bench.oracle_failures == 0
             && bench.execution_failures == 0;
-        let net_ms = bench.min_net_cpu_us as f64 / 1000.0;
+        // Use median/Hodges-Lehmann steady-state CPU rather than chasing lower-tail min noise.
+        let net_f64: Vec<f64> = bench.net_cpu_us_samples.iter().map(|&v| v as f64).collect();
+        let steady_us = crate::eval::sequential_cs::hodges_lehmann_shift(&net_f64)
+            .unwrap_or(bench.median_net_cpu_us as f64);
+        let net_ms = steady_us / 1000.0;
         let scalar_scores = BTreeMap::from([
             ("min_net_cpu_us".into(), bench.min_net_cpu_us as f64),
             ("median_net_cpu_us".into(), bench.median_net_cpu_us as f64),
+            ("steady_net_cpu_us".into(), steady_us),
             ("null_entry_us".into(), bench.null_entry_us as f64),
             ("max_rss_bytes".into(), bench.max_rss_bytes as f64),
             ("oracle_failures".into(), bench.oracle_failures as f64),
             ("execution_failures".into(), bench.execution_failures as f64),
         ]);
-        let net_f64: Vec<f64> = bench.net_cpu_us_samples.iter().map(|&v| v as f64).collect();
         Ok(EvalReport {
             candidate_id: cand_id,
             status: if ok {

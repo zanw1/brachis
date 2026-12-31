@@ -499,6 +499,21 @@ pub fn compute_amdahl_attribution(
     let has_inproc_split =
         source.contains_key("inproc_p1_ms") && source.contains_key("inproc_p2_ms");
     let has_dev_split = source.contains_key("dev_p1_ms") || source.contains_key("dev_p2_ms");
+    let has_solve_net = source.contains_key("solve_net_ms");
+    let has_compile_delta = source.contains_key("compile_delta_ms");
+    let has_imports_delta = source.contains_key("imports_delta_ms");
+    let has_fine_solve_phases = source.iter().any(|(k, ms)| {
+        ms.is_finite()
+            && *ms >= 0.0
+            && k.as_str() != "null_entry_ms"
+            && !k.starts_with("imports_")
+            && !k.starts_with("compile_")
+            && k.as_str() != "solve_net_ms"
+            && k.as_str() != "full_solve_ms"
+            && k.as_str() != "synth_total_ms"
+            && !k.starts_with("inproc_")
+            && !k.starts_with("dev_")
+    });
     let mut entries: Vec<(String, f64)> = source
         .iter()
         .filter(|(k, ms)| {
@@ -508,10 +523,22 @@ pub fn compute_amdahl_attribution(
             if k.as_str() == "synth_total_ms" {
                 return false;
             }
+            if has_fine_solve_phases && matches!(k.as_str(), "solve_net_ms" | "full_solve_ms") {
+                return false;
+            }
             if has_inproc_split && k.as_str() == "inproc_p12_ms" {
                 return false;
             }
             if has_dev_split && k.as_str() == "dev_arm64_ms" {
+                return false;
+            }
+            if has_solve_net && k.as_str() == "full_solve_ms" {
+                return false;
+            }
+            if has_compile_delta && k.as_str() == "compile_load_ms" {
+                return false;
+            }
+            if has_imports_delta && k.as_str() == "imports_only_ms" {
                 return false;
             }
             true
@@ -737,6 +764,39 @@ mod tests {
         assert!((items[0].pct - 75.0).abs() < 1e-9);
         assert!(items[1].is_compile_tax);
         assert!((tax_pct.unwrap() - 25.0).abs() < 1e-9);
+
+        // Cumulative nested totals alongside disjoint deltas must never double-count the denominator.
+        let nested_with_deltas = BTreeMap::from([
+            ("full_solve_ms".to_owned(), 100.0),
+            ("compile_load_ms".to_owned(), 20.0),
+            ("imports_only_ms".to_owned(), 5.0),
+            ("imports_delta_ms".to_owned(), 5.0),
+            ("compile_delta_ms".to_owned(), 15.0),
+            ("solve_net_ms".to_owned(), 80.0),
+        ]);
+        let (deduped, _) = compute_amdahl_attribution(&nested_with_deltas, None);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0].name, "solve_net_ms");
+        assert!((deduped[0].pct - 80.0).abs() < 1e-9);
+        let sum_pct: f64 = deduped.iter().map(|i| i.pct).sum();
+        assert!((sum_pct - 100.0).abs() < 1e-9);
+
+        // Coarse solve totals must be excluded when fine-grained user solve phases are present.
+        let fine_with_coarse = BTreeMap::from([
+            ("full_solve_ms".to_owned(), 100.0),
+            ("solve_net_ms".to_owned(), 80.0),
+            ("compile_load_ms".to_owned(), 20.0),
+            ("dp_build_ms".to_owned(), 50.0),
+            ("dp_query_ms".to_owned(), 30.0),
+        ]);
+        let (fine_items, _) = compute_amdahl_attribution(&fine_with_coarse, None);
+        assert!(
+            fine_items
+                .iter()
+                .all(|i| i.name != "solve_net_ms" && i.name != "full_solve_ms")
+        );
+        let fine_sum: f64 = fine_items.iter().map(|i| i.ms).sum();
+        assert!((fine_sum - 100.0).abs() < 1e-9);
 
         // Missing breakdown triggers Diagnose first.
         let d0 = sched.select_mode(Some(1.0), false, &phases, None, None);

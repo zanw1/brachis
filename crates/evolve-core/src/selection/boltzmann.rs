@@ -124,6 +124,13 @@ impl BoltzmannSelectorState {
         w_child
     }
 
+    /// Sets the live sampling temperature clamped to `[min_temperature, max_temperature]`.
+    pub fn set_temperature(&mut self, temp: f64) {
+        if temp.is_finite() {
+            self.current_temperature = temp.clamp(self.min_temperature, self.max_temperature);
+        }
+    }
+
     /// Computes effective sampling temperature combining diversity adaptation and stagnation boost.
     #[must_use]
     pub fn effective_temperature(&self, diversity: f64, stagnation_steps: u64) -> f64 {

@@ -50,6 +50,242 @@
     return "info";
   }
 
+  function supernetTierInfo(t, raw) {
+    const norm = String(raw || "").toLowerCase();
+    if (!norm) return null;
+    const key = "tier_" + norm;
+    const label = t(key) === key ? norm : t(key);
+    const cls = norm === "concept_discovery" ? "warn"
+      : norm === "lock_defense" ? "ok"
+      : "info";
+    return { norm, label, cls };
+  }
+
+  function attributionInfo(t, attr) {
+    if (!attr || !attr.outcome) return null;
+    const norm = String(attr.outcome).toLowerCase();
+    const key = "attr_" + norm;
+    const label = t(key) === key ? norm : t(key);
+    const cls = norm === "confirmed_win" ? "ok"
+      : norm === "accidental_noise_win" || norm === "refuted_hypothesis" ? "err"
+      : norm === "tradeoff_regression" ? "warn"
+      : "info";
+    return { norm, label, cls };
+  }
+
+  function fmtEta(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    return Number(v).toFixed(2) + "x";
+  }
+
+  function fmtRoi(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    const n = Number(v);
+    const sign = n > 0 ? "+" : "";
+    if (Math.abs(n) >= 1000) return sign + Math.round(n).toLocaleString() + " ms/$";
+    return sign + n.toFixed(1) + " ms/$";
+  }
+
+  function fmtAlpha(v) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    const n = Number(v);
+    if (n === 0) return "0";
+    if (n < 0.001) return n.toExponential(1);
+    return n.toFixed(3);
+  }
+
+  function hasEvolveNextTelemetry(src) {
+    if (!src) return false;
+    return Boolean(
+      src.supernet_tier
+      || (src.gap_ratio_eta !== null && src.gap_ratio_eta !== undefined)
+      || (src.final_win_prob !== null && src.final_win_prob !== undefined)
+      || (src.roi_ms_per_usd !== null && src.roi_ms_per_usd !== undefined)
+      || src.attribution
+      || src.task_profile
+      || src.saturation_status
+      || src.supernet_summary
+      || (src.online_fdr_discoveries !== null && src.online_fdr_discoveries !== undefined)
+      || (src.online_fdr_tests_run !== null && src.online_fdr_tests_run !== undefined)
+      || (src.drift_triggers !== null && src.drift_triggers !== undefined)
+      || (src.anchor_ref_ms !== null && src.anchor_ref_ms !== undefined)
+    );
+  }
+
+  function renderEvolveNextCard(src, ctx) {
+    if (!hasEvolveNextTelemetry(src)) return null;
+    const { t } = ctx;
+    const tp = src.task_profile || null;
+    const tierInfo = supernetTierInfo(t, src.supernet_tier || (tp && tp.supernet_tier));
+    const eta = (src.gap_ratio_eta !== null && src.gap_ratio_eta !== undefined)
+      ? src.gap_ratio_eta
+      : (tp ? tp.gap_ratio_eta : null);
+    const winProb = (src.final_win_prob !== null && src.final_win_prob !== undefined && Number.isFinite(Number(src.final_win_prob)))
+      ? Number(src.final_win_prob)
+      : null;
+    const roi = (src.roi_ms_per_usd !== null && src.roi_ms_per_usd !== undefined && Number.isFinite(Number(src.roi_ms_per_usd)))
+      ? Number(src.roi_ms_per_usd)
+      : null;
+    const attr = src.attribution || null;
+    const attrInfo = attributionInfo(t, attr);
+    const sat = src.saturation_status || src.saturation || null;
+    const satInfo = sat ? adviceBadgeInfo(t, sat.advice) : null;
+
+    const cards = [];
+    if (tierInfo || (eta !== null && eta !== undefined)) {
+      const steadySub = (tp && tp.incumbent_steady_ms && tp.target_steady_ms)
+        ? t("enext_steady_gap", { inc: fmtNum(tp.incumbent_steady_ms, 1) + "ms", tgt: fmtNum(tp.target_steady_ms, 1) + "ms" })
+        : (tp && tp.recommended_mode ? t("enext_rec_mode", { mode: tp.recommended_mode }) : "");
+      cards.push(el("div", { class: "enext-card" },
+        el("div", { class: "kpi-label" }, t("enext_supernet")),
+        el("div", { class: "enext-val-row" },
+          tierInfo ? el("span", { class: "tag " + tierInfo.cls }, tierInfo.label) : null,
+          (eta !== null && eta !== undefined) ? el("span", { class: "mono enext-num" }, "η " + fmtEta(eta)) : null
+        ),
+        steadySub ? el("div", { class: "kpi-sub" }, steadySub) : null
+      ));
+    }
+
+    if (winProb !== null) {
+      const wpCls = winProb >= 0.96 ? "ok" : winProb >= 0.75 ? "info" : "warn";
+      cards.push(el("div", { class: "enext-card" },
+        el("div", { class: "kpi-label" }, t("enext_win_prob")),
+        el("div", { class: "enext-val-row" },
+          el("span", { class: "mono enext-num" }, fmtPct(winProb)),
+          el("span", { class: "tag " + wpCls }, winProb >= 0.96 ? t("enext_gate_pass") : t("enext_gate_watch"))
+        )
+      ));
+    }
+
+    if (attr && attrInfo) {
+      const deltaTxt = (attr.observed_delta_pct !== null && attr.observed_delta_pct !== undefined && Number.isFinite(Number(attr.observed_delta_pct)))
+        ? ((Number(attr.observed_delta_pct) >= 0 ? "+" : "") + Number(attr.observed_delta_pct).toFixed(1) + "%")
+        : "";
+      cards.push(el("div", { class: "enext-card", title: attr.reason || "" },
+        el("div", { class: "kpi-label" }, t("enext_attribution")),
+        el("div", { class: "enext-val-row" },
+          el("span", { class: "tag " + attrInfo.cls }, attrInfo.label),
+          deltaTxt ? el("span", { class: "mono" }, deltaTxt) : null
+        ),
+        el("div", { class: "kpi-sub" }, attr.observed_metric || "—")
+      ));
+    }
+
+    if (roi !== null) {
+      cards.push(el("div", { class: "enext-card" },
+        el("div", { class: "kpi-label" }, t("enext_roi")),
+        el("div", { class: "enext-val-row" },
+          el("span", { class: "mono enext-num" }, fmtRoi(roi)),
+          el("span", { class: "tag " + (roi > 0 ? "ok" : "warn") }, roi > 0 ? "+" : "≤0")
+        )
+      ));
+    }
+
+    if (sat && satInfo) {
+      cards.push(el("div", { class: "enext-card", title: sat.reason || "" },
+        el("div", { class: "kpi-label" }, t("enext_saturation")),
+        el("div", { class: "enext-val-row" },
+          el("span", { class: "tag " + satInfo.cls }, satInfo.label)
+        ),
+        el("div", { class: "kpi-sub" }, t("enext_stale_eff", {
+          stale: sat.valid_evals_since_champion ?? 0,
+          eff: fmtPct(sat.effective_eval_ratio ?? 0),
+        }))
+      ));
+    }
+
+    if (tp) {
+      const flags = [];
+      if (tp.is_grid_or_gf2) flags.push("GF(2)/Grid");
+      if (tp.is_sparse_graph) flags.push("SparseGraph");
+      if (tp.max_integer_bits >= 48) flags.push(tp.max_integer_bits + "-bit");
+      if (tp.instance_count > 0) flags.push(tp.instance_count + " inst");
+      if (tp.compile_tax_pct > 0) flags.push("tax " + tp.compile_tax_pct.toFixed(1) + "%");
+      if (flags.length > 0 || (tp.problem_keywords && tp.problem_keywords.length > 0)) {
+        const kw = flags.concat((tp.problem_keywords || []).slice(0, 3)).join(" · ");
+        cards.push(el("div", { class: "enext-card", title: (tp.notes || []).join("\n") },
+          el("div", { class: "kpi-label" }, t("enext_task_profile")),
+          el("div", { class: "kpi-sub", style: "margin-top:4px;color:var(--text);" }, kw || "—")
+        ));
+      }
+    }
+
+    const sn = src.supernet_summary || null;
+    if (sn) {
+      const opText = sn.last_active_operator
+        ? String(sn.last_active_operator).replace(/_/g, " ")
+        : t("enext_op_idle");
+      const asgTxt = sn.asg_last_state
+        ? sn.asg_state_count + " (" + sn.asg_last_state + ")"
+        : String(sn.asg_state_count ?? 0);
+      cards.push(el("div", {
+        class: "enext-card",
+        title: t("enext_supernet_tip", {
+          ebr: sn.ebr_updates ?? 0,
+          conv: fmtNum(sn.ebr_delta_conv, 3),
+          sxm: sn.sxm_assigned_count ?? 0,
+          asg: asgTxt,
+          dag: sn.dag_policy_updates ?? 0,
+          strat: sn.strategy_candidate_count ?? 0,
+        }),
+      },
+        el("div", { class: "kpi-label" }, t("enext_true_supernet")),
+        el("div", { class: "enext-val-row" },
+          el("span", { class: "tag info" }, "MaAS: " + opText),
+          sn.sxm_assigned_count > 0
+            ? el("span", { class: "tag ok" }, "SXM " + sn.sxm_assigned_count)
+            : null
+        ),
+        el("div", { class: "kpi-sub mono" },
+          "EBR " + (sn.ebr_updates ?? 0) + " (δ " + fmtNum(sn.ebr_delta_conv, 3) + ")"
+          + " · ASG " + asgTxt
+          + " · DAG " + (sn.dag_policy_updates ?? 0)
+          + " · Strat " + (sn.strategy_candidate_count ?? 0)
+        )
+      ));
+    }
+
+    const hasFdr = (src.online_fdr_discoveries !== null && src.online_fdr_discoveries !== undefined)
+      || (src.online_fdr_tests_run !== null && src.online_fdr_tests_run !== undefined)
+      || (src.online_fdr_alpha_t !== null && src.online_fdr_alpha_t !== undefined);
+    const hasDrift = (src.drift_triggers !== null && src.drift_triggers !== undefined)
+      || (src.anchor_ref_ms !== null && src.anchor_ref_ms !== undefined);
+    if (hasFdr || hasDrift) {
+      const disc = src.online_fdr_discoveries ?? 0;
+      const tests = src.online_fdr_tests_run ?? 0;
+      const trig = src.drift_triggers ?? 0;
+      const trigCls = trig > 0 ? "warn" : "ok";
+      const subParts = [];
+      if (src.online_fdr_alpha_t !== null && src.online_fdr_alpha_t !== undefined) {
+        subParts.push("αₜ " + fmtAlpha(src.online_fdr_alpha_t));
+      }
+      if (src.anchor_ref_ms !== null && src.anchor_ref_ms !== undefined && Number.isFinite(Number(src.anchor_ref_ms))) {
+        subParts.push(t("enext_anchor_ms", { ms: fmtNum(src.anchor_ref_ms, 2) }));
+      }
+      cards.push(el("div", { class: "enext-card" },
+        el("div", { class: "kpi-label" }, t("enext_anytime_stats")),
+        el("div", { class: "enext-val-row enext-badges" },
+          hasFdr ? el("span", { class: "tag info" }, t("enext_fdr_badge", { disc, tests })) : null,
+          hasDrift ? el("span", { class: "tag " + trigCls }, t("enext_drift_badge", { n: trig })) : null
+        ),
+        subParts.length > 0 ? el("div", { class: "kpi-sub mono" }, subParts.join(" · ")) : null
+      ));
+    }
+
+    if (cards.length === 0) return null;
+    return el("div", { class: "panel", id: "evolveNextPanel" },
+      el("div", { class: "panel-head" },
+        el("span", { class: "panel-title" }, t("enext_title")),
+        tp && tp.recommended_mode
+          ? el("span", { class: "tag info" }, t("enext_rec_mode", { mode: tp.recommended_mode }))
+          : null
+      ),
+      el("div", { class: "panel-body" },
+        el("div", { class: "enext-grid" }, cards)
+      )
+    );
+  }
+
   // ---------- View: SVG Role-Differentiated Island Topology & Migration Ring ----------
   function buildIslandTopologySvg(islands, roles, migrations, ctx) {
     const { t, bindTip } = ctx;
@@ -566,8 +802,10 @@
         : el("div", { class: "panel-body empty-state" }, el("p", null, t("arch_prim_empty")))
     );
 
+    const nextCard = renderEvolveNextCard(arch, ctx);
     return el("div", { class: "stack" },
       regimeBanner,
+      nextCard,
       el("div", { class: "grid-2" }, pesCard, transCard),
       el("div", { class: "grid-2" }, branchPanel, dirPanel),
       el("div", { class: "grid-2" }, portPanel, synthPanel)
@@ -578,6 +816,12 @@
     roleMeta,
     roleLabel,
     regimeLabel,
+    supernetTierInfo,
+    attributionInfo,
+    fmtEta,
+    fmtRoi,
+    fmtAlpha,
+    renderEvolveNextCard,
     buildIslandTopologySvg,
     renderArchitectureTab,
   });

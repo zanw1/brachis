@@ -118,9 +118,29 @@ impl CopilotCliProvider {
             |l| lines.push(l.to_owned()),
         )
         .await?;
-        check_cli_exit(status, &stderr, "copilot CLI")?;
+        if let Err(err) = check_cli_exit(status, &stderr, "copilot CLI") {
+            self.config.budget.record_failed_attempt_usage(
+                &LlmUsage::new(request.estimated_input_tokens(), 0, 0),
+                None,
+            );
+            if let Some(c) = parse_ai_credits_used(&stderr)
+                && c > 0.0
+            {
+                self.config.budget.record_ai_credits(c);
+            }
+            return Err(err);
+        }
         let text = lines.join("\n").trim().to_owned();
         if text.is_empty() {
+            self.config.budget.record_failed_attempt_usage(
+                &LlmUsage::new(request.estimated_input_tokens(), 0, 0),
+                None,
+            );
+            if let Some(c) = parse_ai_credits_used(&stderr)
+                && c > 0.0
+            {
+                self.config.budget.record_ai_credits(c);
+            }
             return Err(EvolveError::Llm(format!(
                 "empty response from copilot CLI (stderr: {})",
                 truncate_error(stderr.trim(), 300)
@@ -134,15 +154,18 @@ impl CopilotCliProvider {
         Ok(LlmResponse {
             text,
             usage: LlmUsage::new(request.estimated_input_tokens(), out_toks, 0),
-            cost_usd: 0.0,
+            cost_usd: None,
             model: model.to_owned(),
             finish_reason: Some("stop".to_owned()),
             latency_ms: started.elapsed().as_millis() as u64,
             thought: None,
-            raw_metadata: BTreeMap::from([(
-                "ai_credits_used".to_owned(),
-                serde_json::json!(credits),
-            )]),
+            raw_metadata: BTreeMap::from([
+                ("ai_credits_used".to_owned(), serde_json::json!(credits)),
+                (
+                    "cost_basis".to_owned(),
+                    serde_json::json!(evolve_core::storage::CostBasis::Unknown.as_str()),
+                ),
+            ]),
         })
     }
 }
@@ -162,20 +185,27 @@ impl LlmProvider for CopilotCliProvider {
             .max_budget_usd
             .or(self.config.per_call_max_ai_credits)
             .unwrap_or(0.0);
-        self.config.budget.check_ai_credits(credit_cap)?;
+        let token_reservation = self
+            .config
+            .budget
+            .reserve(request.estimated_input_tokens(), None)?;
+        let credit_reservation = self.config.budget.reserve_ai_credits(credit_cap)?;
         for attempt in 0..=self.config.retries {
             match self.run_once(request, &model).await {
                 Ok(resp) => {
-                    self.config.budget.record_ai_credits(
-                        resp.raw_metadata
-                            .get("ai_credits_used")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(credit_cap),
-                    );
+                    let actual_credits = resp
+                        .raw_metadata
+                        .get("ai_credits_used")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(credit_cap);
+                    token_reservation.commit(&resp.usage, None);
+                    credit_reservation.settle(actual_credits);
                     return Ok(resp);
                 }
                 Err(err)
-                    if attempt == self.config.retries || matches!(err, EvolveError::Timeout(_)) =>
+                    if attempt == self.config.retries
+                        || matches!(err, EvolveError::Timeout(_))
+                        || self.config.budget.is_exhausted() =>
                 {
                     return Err(err);
                 }
@@ -205,4 +235,89 @@ fn parse_ai_credits_used(stderr: &str) -> Option<f64> {
             .ok()?;
         (val.is_finite() && val >= 0.0).then_some(val)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::budget::BudgetLimits;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_cli_reserves_commits_and_records_failed_attempt_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-copilot-budget-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let ok_script = dir.join("copilot_ok.sh");
+        std::fs::write(&ok_script, "#!/bin/sh\nprintf 'hello world\\n'\n").expect("write ok");
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ok");
+
+        let budget = BudgetGuard::new(BudgetLimits {
+            max_total_tokens: Some(10_000),
+            max_budget_usd: None,
+            max_ai_credits: Some(5.0),
+        });
+        let req = LlmRequest::single_turn("auto", None, "optimize this function");
+        let est = req.estimated_input_tokens();
+        let ok_provider = CopilotCliProvider::new(CopilotCliConfig {
+            binary: ok_script.display().to_string(),
+            retries: 0,
+            budget: budget.clone(),
+            ..CopilotCliConfig::default()
+        });
+        let resp = ok_provider.generate(&req).await.expect("ok call");
+        let snap = budget.snapshot();
+        assert_eq!(snap.spent_tokens, resp.usage.effective_total_tokens());
+        assert_eq!(snap.reserved_tokens, 0);
+        assert_eq!(snap.calls_completed, 1);
+
+        let fail_script = dir.join("copilot_fail.sh");
+        std::fs::write(&fail_script, "#!/bin/sh\nexit 1\n").expect("write fail");
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fail");
+        let fail_budget = BudgetGuard::new(BudgetLimits {
+            max_total_tokens: Some(10_000),
+            max_budget_usd: None,
+            max_ai_credits: Some(5.0),
+        });
+        let fail_provider = CopilotCliProvider::new(CopilotCliConfig {
+            binary: fail_script.display().to_string(),
+            retries: 0,
+            budget: fail_budget.clone(),
+            ..CopilotCliConfig::default()
+        });
+        let _err = fail_provider.generate(&req).await.expect_err("fail call");
+        let fsnap = fail_budget.snapshot();
+        assert_eq!(fsnap.spent_tokens, est);
+        assert_eq!(fsnap.reserved_tokens, 0);
+        assert_eq!(fsnap.calls_completed, 0);
+
+        let empty_script = dir.join("copilot_empty.sh");
+        std::fs::write(&empty_script, "#!/bin/sh\nexit 0\n").expect("write empty");
+        std::fs::set_permissions(&empty_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod empty");
+        let empty_budget = BudgetGuard::new(BudgetLimits {
+            max_total_tokens: Some(10_000),
+            max_budget_usd: None,
+            max_ai_credits: Some(5.0),
+        });
+        let empty_provider = CopilotCliProvider::new(CopilotCliConfig {
+            binary: empty_script.display().to_string(),
+            retries: 0,
+            budget: empty_budget.clone(),
+            ..CopilotCliConfig::default()
+        });
+        let _err = empty_provider.generate(&req).await.expect_err("empty call");
+        let esnap = empty_budget.snapshot();
+        assert_eq!(esnap.spent_tokens, est);
+        assert_eq!(esnap.reserved_tokens, 0);
+        assert_eq!(esnap.calls_completed, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

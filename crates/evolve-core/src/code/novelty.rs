@@ -633,6 +633,7 @@ pub struct NoveltyIndex {
     edit_weight: f64,
     minhash_weight: f64,
     exact: HashMap<[u8; 32], u32>,
+    exact_rejected: HashSet<[u8; 32]>,
     entries: Vec<(CandidateId, MinHashSignature, String)>,
     hunk_sigs: Vec<Vec<String>>,
     bands: HashMap<(u8, u64), Vec<u32>>,
@@ -648,6 +649,7 @@ impl Default for NoveltyIndex {
             edit_weight: 0.5,
             minhash_weight: 0.5,
             exact: HashMap::new(),
+            exact_rejected: HashSet::new(),
             entries: Vec::new(),
             hunk_sigs: Vec::new(),
             bands: HashMap::new(),
@@ -689,12 +691,22 @@ impl NoveltyIndex {
         self.insert_with_hunk(id, code, Vec::new());
     }
 
+    /// Records only the exact SHA-256 hash of a rejected/failed candidate so byte-identical
+    /// resubmissions are blocked by [`Self::contains_exact`] without polluting MinHash LSH.
+    pub fn insert_exact(&mut self, text: &str) {
+        let sha: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        if !self.exact.contains_key(&sha) {
+            self.exact_rejected.insert(sha);
+        }
+    }
+
     /// Inserts a candidate along with its normalized changed-hunk signature for localized novelty checks.
     pub fn insert_with_hunk(&mut self, id: CandidateId, code: &str, hunk_sig: Vec<String>) {
         let sha: [u8; 32] = Sha256::digest(code.as_bytes()).into();
         if self.exact.contains_key(&sha) {
             return;
         }
+        self.exact_rejected.remove(&sha);
         let (idx, sig) = (
             self.entries.len() as u32,
             MinHashSignature::from_code(code, self.shingle_size),
@@ -714,7 +726,7 @@ impl NoveltyIndex {
     #[must_use]
     pub fn contains_exact(&self, code: &str) -> bool {
         let sha: [u8; 32] = Sha256::digest(code.as_bytes()).into();
-        self.exact.contains_key(&sha)
+        self.exact.contains_key(&sha) || self.exact_rejected.contains(&sha)
     }
 
     /// Checks `code` against the index using exact SHA-256 lookup, LSH bands, and changed-hunk

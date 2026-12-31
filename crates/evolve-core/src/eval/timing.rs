@@ -525,7 +525,7 @@ impl NullCalibrator {
 
 /// Executes `probe` `repeats` times (after 1 warmup) and returns the minimum total CPU us.
 pub fn measure_null_entry_us(probe: &ProcessSpec, repeats: usize) -> Result<u64> {
-    let _ = run_timed_process_blocking(probe)?;
+    let _warmup_out = run_timed_process_blocking(probe)?;
     let mut best = u64::MAX;
     for _ in 0..repeats.max(1) {
         best = best.min(run_timed_process_blocking(probe)?.total_cpu_us);

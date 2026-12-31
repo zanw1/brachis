@@ -1,4 +1,4 @@
-//! Tool registry (26 core Workspace-First/external-evidence tools + 11 stateful session/checkpoint primitives = 37),
+//! Tool registry (31 pure Workspace-First/external-evidence tools),
 //! JSON Schema 2020-12 definitions, annotations, S14 zero-secret guard, and dispatch.
 
 use std::sync::Arc;
@@ -32,7 +32,75 @@ fn build_tool<In: schemars::JsonSchema, Out: schemars::JsonSchema>(
         )
 }
 
-/// Returns all 37 registered MCP tools (26 core incl. capabilities/external-evidence/recovery/review/usage + 11 compat; `evolve_status` serves both).
+fn build_evaluate_tool() -> Tool {
+    let sync_schema = schema_for_object::<EvaluateOutput>();
+    let queued_schema = schema_for_object::<EvaluateQueuedOutput>();
+    let mut merged = serde_json::Map::new();
+    merged.insert(
+        "$schema".to_owned(),
+        sync_schema
+            .get("$schema")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("https://json-schema.org/draft/2020-12/schema")),
+    );
+    merged.insert(
+        "title".to_owned(),
+        serde_json::json!("EvaluateOrQueuedOutput"),
+    );
+    merged.insert("type".to_owned(), serde_json::json!("object"));
+
+    let mut properties = serde_json::Map::new();
+    if let Some(serde_json::Value::Object(p)) = queued_schema.get("properties") {
+        properties.extend(p.clone());
+    }
+    if let Some(serde_json::Value::Object(p)) = sync_schema.get("properties") {
+        properties.extend(p.clone());
+    }
+    merged.insert(
+        "properties".to_owned(),
+        serde_json::Value::Object(properties),
+    );
+
+    let mut defs = serde_json::Map::new();
+    if let Some(serde_json::Value::Object(d)) = queued_schema.get("$defs") {
+        defs.extend(d.clone());
+    }
+    if let Some(serde_json::Value::Object(d)) = sync_schema.get("$defs") {
+        defs.extend(d.clone());
+    }
+    if !defs.is_empty() {
+        merged.insert("$defs".to_owned(), serde_json::Value::Object(defs));
+    }
+
+    let sync_req = sync_schema
+        .get("required")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let queued_req = serde_json::json!(["run_id", "job_id", "status", "poll_tool"]);
+    merged.insert(
+        "anyOf".to_owned(),
+        serde_json::json!([
+            { "required": sync_req },
+            { "required": queued_req }
+        ]),
+    );
+
+    Tool::new(
+        "evolve_evaluate",
+        "Read workspace-relative candidate_paths edited natively by the client (or checked-out branch worktree), SHA-256 hash, diff per file, run evaluator+profiler, apply 3-layer orthogonal acceptance gates (ValidMeasurement / SteppingStoneAdmit / ChampionPromote), and return compact deltas, bottlenecks, and resource_links. Supports ticket_id, branch_index, secondary_parent_ids, paradigm/search_mode/MCTS/TPE closed loops and async_mode with cooperative cancellation.",
+        schema_for_object::<EvaluateParams>(),
+    )
+    .with_raw_output_schema(Arc::new(merged))
+    .with_annotations(
+        ToolAnnotations::with_title("Evaluate Workspace Candidate")
+            .read_only(false)
+            .destructive(false)
+            .idempotent(false)
+            .open_world(false),
+    )
+}
+
+/// Returns all 31 registered pure Workspace-First MCP tools.
 #[must_use]
 pub fn list_tools() -> Vec<Tool> {
     vec![
@@ -92,14 +160,7 @@ pub fn list_tools() -> Vec<Tool> {
             false,
             false,
         ),
-        build_tool::<EvaluateParams, EvaluateOutput>(
-            "evolve_evaluate",
-            "Read workspace-relative candidate_paths edited natively by the client (or checked-out branch worktree), SHA-256 hash, diff per file, run evaluator+profiler, apply 3-layer orthogonal acceptance gates (ValidMeasurement / SteppingStoneAdmit / ChampionPromote), and return compact deltas, bottlenecks, and resource_links. Supports ticket_id, branch_index, secondary_parent_ids, paradigm/search_mode/MCTS/TPE closed loops and async_mode with cooperative cancellation.",
-            "Evaluate Workspace Candidate",
-            false,
-            false,
-            false,
-        ),
+        build_evaluate_tool(),
         build_tool::<EvalPollParams, EvalPollOutput>(
             "evolve_eval_poll",
             "Poll status/result or cooperatively cancel an async evaluation job_id or SEP-2663 task_id (waiting boundedly for child/container reap).",
@@ -182,7 +243,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<EqSatOptimizeParams, EqSatOptimizeOutput>(
             "evolve_eqsat_optimize",
-            "Run bounded pure-Rust equality saturation (`native_word64` or `cpython_bigint` cost model) with 4,096-valuation custom rule falsification, emitting `python_code`, optional walrus-CSE `python_cse_code` when compound subexpressions repeat, and `rust_code`. Accepts either canonical S-expressions (`and`, `or`, `xor`, `not`, `neg`, `shl`, `shr`, `popcnt`, `tzcnt`, `bit_len`, `clear_lsb`, `isolate_lsb`, `lsb_index_plus1`, `add`, `sub`, `mul`, `div`, `rem`, `min`, `max`, `abs_diff`, `select`, plus aliases `+ - * // % & | ^ ~ << >> bitand bitor bitxor bitnot bit_length bit_count`) OR Python/Rust infix expressions such as `(a & ~b)` or `(x & -x).bit_length()`.",
+            "Run bounded pure-Rust equality saturation (`native_word64` or `cpython_bigint` cost model) with 4,096-valuation custom rule falsification, emitting `python_code`, optional walrus-CSE `python_cse_code` when compound subexpressions repeat, and `rust_code`. Accepts either canonical S-expressions (`and`, `or`, `xor`, `not`, `neg`, `shl`, `shr`, `popcnt`, `word_popcnt`, `tzcnt`, `bit_len`, `clear_lsb`, `isolate_lsb`, `lsb_index_plus1`, `add`, `sub`, `mul`, `div`, `rem`, `floor_div`, `floor_mod`, `min`, `max`, `abs_diff`, `select`, plus aliases `+ - * // % & | ^ ~ << >> bitand bitor bitxor bitnot bit_length bit_count`) OR Python/Rust infix expressions such as `(a & ~b)` or `(x & -x).bit_length()`. `(word_popcnt x)` models 64-bit two's-complement popcount whereas `(popcnt x)` models Python `abs(x).bit_count()`. `FloorDiv`/`FloorMod` model Python floored division/modulo (`//`, `%`), distinct from truncating `Div`/`Rem`. Custom rules with `require_positive: true` restrict falsification to strictly positive assignments for variables listed in `positive_vars` (or all free variables when omitted). Also accepts optional `source_path` + `function_name` (`run_id` is required when `source_path` + `function_name` is passed) to run Cranelift-style `aegraph` elaboration (counted loops are handled when `cond` omits `_acc`) and extract pure expressions.",
             "EqSat Kernel Optimizer",
             true,
             false,
@@ -244,92 +305,44 @@ pub fn list_tools() -> Vec<Tool> {
             false,
             true,
         ),
-        build_tool::<CompatInitParams, CompatInitOutput>(
-            "evolve_init",
-            "Create a stateful session seeded with initial_program_path and authoritative feature_dimensions. Rejects credential/secret keys in config.",
-            "Init Session",
-            false,
-            false,
-            false,
-        ),
-        build_tool::<CompatProposeParams, CompatProposeOutput>(
-            "evolve_propose",
-            "Sample parent + inspirations from an island. Oversized code is truncated with resource_link. Renders bounded preview prompt when include_rendered_prompt=true.",
-            "Propose Parent",
-            false,
-            false,
-            false,
-        ),
-        build_tool::<CompatCommitParams, CompatCommitOutput>(
-            "evolve_commit",
-            "Submit a mutated child program with numeric metrics covering all feature_dimensions (rejects booleans, secrets, and artifacts >32 KB). Auto-checks island migration.",
-            "Commit Program (Compat)",
-            false,
-            false,
-            false,
-        ),
-        build_tool::<CompatApplyDiffParams, CompatApplyDiffOutput>(
-            "evolve_apply_diff",
-            "Pure helper applying SEARCH/REPLACE diff blocks to a parent program without committing or modifying workspace files.",
-            "Apply SEARCH/REPLACE Diff",
+        build_tool::<EmptyParams, ListRunsOutput>(
+            "evolve_list_runs",
+            "List all active and persisted SQLite evolution runs available for transparent resume.",
+            "List Evolution Runs",
             true,
             false,
             true,
         ),
-        build_tool::<CompatMigrateParams, CompatMigrateOutput>(
-            "evolve_migrate",
-            "Force snapshot-based island migration immediately (non-migrant elites only, exact-code dedup).",
-            "Force Island Migration",
-            false,
-            false,
-            false,
-        ),
-        build_tool::<CompatCheckpointParams, CompatCheckpointOutput>(
-            "evolve_checkpoint",
-            "Persist session database/manifest to its output_dir. Safe to call repeatedly.",
-            "Checkpoint Session",
+        build_tool::<ProfileTaskParams, ProfileTaskOutput>(
+            "evolve_profile_task",
+            "Profile problem invariants, gap ratio eta = T_inc / T_target, SupernetTier routing, CPython 3.13 bytecode health, global KB zero-frame cards, and Final-regime compile-tax dilution simulation.",
+            "Profile Task & Supernet Tier",
             false,
             false,
             true,
         ),
-        build_tool::<CompatResumeParams, CompatResumeOutput>(
-            "evolve_resume",
-            "Rehydrate a session from a checkpoint directory and issue a fresh session_id.",
-            "Resume Checkpoint",
-            false,
-            false,
-            false,
-        ),
-        build_tool::<CompatBestParams, CompatBestOutput>(
-            "evolve_best",
-            "Return the best program in a session (optionally ranked by metric). Oversized code is truncated with a source resource_link.",
-            "Best Program (Compat)",
+        build_tool::<PrecheckParams, PrecheckOutput>(
+            "evolve_precheck",
+            "Zero-budget static, compliance, novelty, ChangeManifest, SemanticDelta, and CPython 3.13 bytecode audit dry-run without burning any iteration or ticket.",
+            "Zero-Budget Candidate Precheck",
             true,
             false,
             true,
         ),
-        build_tool::<CompatInspectProgramParams, CompatInspectProgramOutput>(
-            "evolve_inspect_program",
-            "Inspect a historical program record by id. Oversized code/artifacts link to evolve:// resources.",
-            "Inspect Program",
-            true,
+        build_tool::<SubmitObservationsParams, SubmitObservationsOutput>(
+            "evolve_submit_observations",
+            "Submit >= 3 distinct first-order mathematical/VM observations during Ideation phase (each entry is an object `{\"statement\": \"...\", \"id\"?: \"...\", \"algebraic_basis\"?: \"...\"}`) to generate pairwise second-order PlanSearch composite sketches and unlock Implementation tickets.",
+            "Submit PlanSearch Observations",
             false,
-            true,
+            false,
+            false,
         ),
-        build_tool::<EmptyParams, ListSessionsOutput>(
-            "evolve_list_sessions",
-            "List all active sessions/runs currently loaded in memory.",
-            "List Active Sessions",
-            true,
+        build_tool::<SupernetToolParams, SupernetToolOutput>(
+            "evolve_supernet",
+            "Invoke unified supernet control actions (`inspect`, `gepa_merge`, `mcts_thought_align`, `evolve_strategy`, `reset_window_monitor`, `commit_paradigm`, `release_ticket`). `inspect` is read-only; mutating actions enforce run write guards. For `commit_paradigm`, `id` and `created_at` default automatically if omitted.",
+            "Supernet Control Plane",
             false,
-            true,
-        ),
-        build_tool::<CompatCloseParams, CompatCloseOutput>(
-            "evolve_close",
-            "Close an active session and remove it from memory (checkpointing first when checkpoint=true).",
-            "Close Session",
             false,
-            true,
             false,
         ),
     ]
@@ -424,29 +437,8 @@ pub async fn call_tool(
     client_supports_tasks: bool,
 ) -> Result<CallToolResponse, McpError> {
     let name = request.name.as_ref();
-    // S14 zero-secret guard enforced on ALL mutating MCP tools over raw JSON arguments.
-    if matches!(
-        name,
-        "evolve_run_init"
-            | "evolve_freeze_proposal"
-            | "evolve_commit_external_result"
-            | "evolve_evaluate"
-            | "evolve_record_insight"
-            | "evolve_probe"
-            | "evolve_tpe_suggest"
-            | "evolve_checkout_branch"
-            | "evolve_dream_replay"
-            | "evolve_promote_policy"
-            | "evolve_portfolio_dispatch"
-            | "evolve_adversarial_cegis"
-            | "evolve_extract_primitives"
-            | "evolve_eqsat_optimize"
-            | "evolve_export_champion"
-            | "evolve_review_measurement"
-            | "evolve_record_usage"
-            | "evolve_commit"
-            | "evolve_init"
-    ) && let Some(ref map) = request.arguments
+    // S14 zero-secret guard enforced on ALL MCP tools over raw JSON arguments.
+    if let Some(ref map) = request.arguments
         && let Err(msg) = reject_secret_keys(&serde_json::Value::Object(map.clone()))
     {
         return Ok(CallToolResponse::Complete(tool_err(
@@ -518,18 +510,25 @@ pub async fn call_tool(
                     ),
                 );
                 if client_supports_tasks {
-                    return Ok(CallToolResponse::Task(tasks.spawn_mcp_task_cancellable(
+                    let created = tasks.spawn_eval_mcp_task(
                         label,
                         move |flag| async move {
-                            match b.evaluate_files_cancellable(args, Some(flag)).await {
-                                Ok(out) => {
-                                    let ls = eval_links(&out);
-                                    structured_ok(&out, ls).map_err(|e| e.message.into_owned())
-                                }
-                                Err(e) => Ok(tool_err(e)),
-                            }
+                            b.evaluate_files_cancellable(args, Some(flag))
+                                .await
+                                .map_err(|e| e.to_string())
                         },
-                    )));
+                        |res| match res {
+                            Ok(out) => {
+                                let ls = eval_links(out);
+                                structured_ok(out, ls).map_err(|e| e.message.into_owned())
+                            }
+                            Err(msg) => Ok(tool_err(BackendError::Internal(msg.clone()))),
+                        },
+                    );
+                    backend
+                        .register_async_job(&run_id, &created.task.task_id)
+                        .await;
+                    return Ok(CallToolResponse::Task(created));
                 }
                 let job_id = tasks.spawn_fallback_job_cancellable(label, move |flag| async move {
                     b.evaluate_files_cancellable(args, Some(flag))
@@ -644,57 +643,20 @@ pub async fn call_tool(
             backend.record_usage(parse_args(&request)?).await,
             |_| vec![],
         )?,
-        "evolve_init" => finish(backend.compat_init(parse_args(&request)?).await, |_| vec![])?,
-        "evolve_propose" => finish(backend.compat_propose(parse_args(&request)?).await, |o| {
-            link_src(
-                &o.parent.source_uri,
-                "parent-source",
-                "Full parent source (supports ?lines=start-end)",
-            )
-        })?,
-        "evolve_commit" => finish(backend.compat_commit(parse_args(&request)?).await, |o| {
-            link_src(&o.source_uri, &o.child_id, "Committed program source")
-        })?,
-        "evolve_apply_diff" => finish(
-            backend.compat_apply_diff(parse_args(&request)?).await,
-            |o| link_src(&o.parent_source_uri, "parent-source", "Parent source"),
-        )?,
-        "evolve_migrate" => finish(
-            backend.compat_migrate(parse_args(&request)?).await,
-            |_| vec![],
-        )?,
-        "evolve_checkpoint" => finish(
-            backend.compat_checkpoint(parse_args(&request)?).await,
-            |_| vec![],
-        )?,
-        "evolve_resume" => finish(
-            backend.compat_resume(parse_args(&request)?).await,
-            |_| vec![],
-        )?,
-        "evolve_best" => finish(backend.compat_best(parse_args(&request)?).await, |o| {
-            o.source_uri
-                .as_deref()
-                .map(|u| link_src(u, "best-source", "Full best program source"))
-                .unwrap_or_default()
-        })?,
-        "evolve_inspect_program" => finish(
-            backend.compat_inspect_program(parse_args(&request)?).await,
-            |o| {
-                link_src(
-                    &o.program.source_uri,
-                    &o.program.id,
-                    "Full program source (supports ?lines=start-end)",
-                )
-            },
-        )?,
-        "evolve_list_sessions" => {
+        "evolve_list_runs" => {
             let _: EmptyParams = parse_args(&request)?;
-            finish(backend.compat_list_sessions().await, |_| vec![])?
+            finish(backend.list_runs().await, |_| vec![])?
         }
-        "evolve_close" => finish(
-            backend.compat_close(parse_args(&request)?).await,
+        "evolve_profile_task" => finish(
+            backend.profile_task(parse_args(&request)?).await,
             |_| vec![],
         )?,
+        "evolve_precheck" => finish(backend.precheck(parse_args(&request)?).await, |_| vec![])?,
+        "evolve_submit_observations" => finish(
+            backend.submit_observations(parse_args(&request)?).await,
+            |_| vec![],
+        )?,
+        "evolve_supernet" => finish(backend.supernet(parse_args(&request)?).await, |_| vec![])?,
         _ => {
             return Err(McpError::method_not_found::<
                 rmcp::model::CallToolRequestMethod,

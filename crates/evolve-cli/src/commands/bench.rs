@@ -10,6 +10,7 @@ use evolve_core::eval::{
     docker::{DockerEvalConfig, DockerEvaluator},
     gates::{MannWhitneyResult, WelchResult, mann_whitney_u, welch_ttest},
     makefun::{MakefunConfig, MakefunRunner, compute_sample_stats, verify_compliance},
+    paired_gates::{PairedTestResult, WilcoxonResult, paired_ttest, wilcoxon_signed_rank},
     sandbox::SandboxProfile,
     timing::{ProcessSpec, measure_null_entry_us, run_timed_process_blocking},
 };
@@ -32,7 +33,7 @@ pub struct BenchArgs {
     /// Candidate script/binary path (or repo directory with `--makefun-manifest` / `--verify-compliance`).
     #[arg(long)]
     pub entry: PathBuf,
-    /// Optional second version to compare against `--entry` (A/B statistical comparison).
+    /// Optional baseline version to compare against candidate `--entry` (interleaved ABBA comparison).
     #[arg(long)]
     pub compare: Option<PathBuf>,
     /// Optional input file piped to stdin.
@@ -106,6 +107,8 @@ struct ComparisonReport {
     speedup_note: Option<String>,
     welch: Option<WelchResult>,
     mann_whitney: Option<MannWhitneyResult>,
+    paired: Option<PairedTestResult>,
+    wilcoxon: Option<WilcoxonResult>,
     significant_improvement: bool,
 }
 
@@ -171,111 +174,78 @@ pub async fn exec(args: BenchArgs) -> Result<()> {
             print!("{}", format_decompose_table(&args.entry, &report));
         }
     } else if args.sandbox == SandboxArg::Docker {
-        let base = measure_docker(&args.entry, &stdin_bytes, &args).await?;
-        let cand = match &args.compare {
+        let entry_rep = measure_docker(&args.entry, &stdin_bytes, &args).await?;
+        let compare_rep = match &args.compare {
             Some(p) => Some(measure_docker(p, &stdin_bytes, &args).await?),
             None => None,
         };
         if args.json {
-            json_out = Some(match &cand {
-                Some(c) => serde_json::json!({ "baseline": base, "candidate": c }),
-                None => serde_json::to_value(&base)?,
+            json_out = Some(match &compare_rep {
+                Some(base) => serde_json::json!({ "baseline": base, "candidate": entry_rep }),
+                None => serde_json::to_value(&entry_rep)?,
             });
-        } else {
+        } else if let (Some(base_path), Some(base)) = (&args.compare, &compare_rep) {
             println!(
-                "Docker: {} | status={:?} | runtime_ms={:?} | scores={:?}",
-                args.entry.display(),
+                "Docker baseline:  {} | status={:?} | runtime_ms={:?} | scores={:?}",
+                base_path.display(),
                 base.status,
                 base.measurements.runtime_ms,
                 base.measurements.scalar_scores
             );
-            if let (Some(p), Some(c)) = (&args.compare, &cand) {
-                println!(
-                    "Docker candidate: {} | status={:?} | runtime_ms={:?} | scores={:?}",
-                    p.display(),
-                    c.status,
-                    c.measurements.runtime_ms,
-                    c.measurements.scalar_scores
-                );
-            }
+            println!(
+                "Docker candidate: {} | status={:?} | runtime_ms={:?} | scores={:?}",
+                args.entry.display(),
+                entry_rep.status,
+                entry_rep.measurements.runtime_ms,
+                entry_rep.measurements.scalar_scores
+            );
+        } else {
+            println!(
+                "Docker: {} | status={:?} | runtime_ms={:?} | scores={:?}",
+                args.entry.display(),
+                entry_rep.status,
+                entry_rep.measurements.runtime_ms,
+                entry_rep.measurements.scalar_scores
+            );
+        }
+    } else if let Some(base_path) = &args.compare {
+        let r = measure_comparison(&args.entry, base_path, &stdin_bytes, &args)?;
+        if args.json {
+            json_out = Some(serde_json::to_value(&r)?);
+        } else {
+            let sp = r
+                .speedup_median
+                .map_or_else(|| "n/a (0 us net)".to_owned(), |v| format!("{v:.3}x"));
+            let fmt_p = |p: Option<f64>| p.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
+            println!(
+                "Baseline:  median={}us min={}us (null={}us)\nCandidate: median={}us min={}us (null={}us)\nSpeedup:   median={sp} | welch_p={} mwu_p={} paired_p={} wilcox_p={} sig={}",
+                r.baseline.median_net_cpu_us,
+                r.baseline.min_net_cpu_us,
+                r.baseline.null_entry_us,
+                r.candidate.median_net_cpu_us,
+                r.candidate.min_net_cpu_us,
+                r.candidate.null_entry_us,
+                fmt_p(r.welch.as_ref().map(|w| w.p_value)),
+                fmt_p(r.mann_whitney.as_ref().map(|m| m.p_value)),
+                fmt_p(r.paired.as_ref().map(|p| p.p_value)),
+                fmt_p(r.wilcoxon.as_ref().map(|w| w.p_value)),
+                r.significant_improvement
+            );
         }
     } else {
-        let baseline = measure_entry(&args.entry, &stdin_bytes, &args)?;
-        if let Some(cand_path) = &args.compare {
-            let candidate = measure_entry(cand_path, &stdin_bytes, &args)?;
-            let (bf, cf): (Vec<f64>, Vec<f64>) = (
-                baseline.net_cpu_us.iter().map(|&v| v as f64).collect(),
-                candidate.net_cpu_us.iter().map(|&v| v as f64).collect(),
-            );
-            let (welch, mann_whitney) = (
-                welch_ttest(&cf, &bf, args.alpha, true, false),
-                mann_whitney_u(&cf, &bf, args.alpha, true, false),
-            );
-            let (speedup_median, speedup_note) = if candidate.median_net_cpu_us > 0 {
-                (
-                    Some(baseline.median_net_cpu_us as f64 / candidate.median_net_cpu_us as f64),
-                    None,
-                )
-            } else {
-                (
-                    None,
-                    Some(
-                        "candidate median net CPU is 0 us (within null-entry calibration noise)"
-                            .to_owned(),
-                    ),
-                )
-            };
-            let speedup_min = (candidate.min_net_cpu_us > 0)
-                .then(|| baseline.min_net_cpu_us as f64 / candidate.min_net_cpu_us as f64);
-            let significant_improvement = (welch.as_ref().is_some_and(|w| w.significant)
-                || mann_whitney.as_ref().is_some_and(|m| m.significant))
-                && candidate.median_net_cpu_us < baseline.median_net_cpu_us;
-            let r = ComparisonReport {
-                baseline,
-                candidate,
-                speedup_median,
-                speedup_min,
-                speedup_note,
-                welch,
-                mann_whitney,
-                significant_improvement,
-            };
-            if args.json {
-                json_out = Some(serde_json::to_value(&r)?);
-            } else {
-                let sp = r
-                    .speedup_median
-                    .map_or_else(|| "n/a (0 us net)".to_owned(), |v| format!("{v:.3}x"));
-                let (wp, mp) = (
-                    r.welch
-                        .as_ref()
-                        .map_or_else(|| "n/a".to_owned(), |w| format!("{:.4}", w.p_value)),
-                    r.mann_whitney
-                        .as_ref()
-                        .map_or_else(|| "n/a".to_owned(), |m| format!("{:.4}", m.p_value)),
-                );
-                println!(
-                    "Baseline:  median={}us min={}us (null={}us)\nCandidate: median={}us min={}us (null={}us)\nSpeedup:   median={sp} | welch_p={wp} mwu_p={mp} sig={significant_improvement}",
-                    r.baseline.median_net_cpu_us,
-                    r.baseline.min_net_cpu_us,
-                    r.baseline.null_entry_us,
-                    r.candidate.median_net_cpu_us,
-                    r.candidate.min_net_cpu_us,
-                    r.candidate.null_entry_us
-                );
-            }
-        } else if args.json {
-            json_out = Some(serde_json::to_value(&baseline)?);
+        let entry_summary = measure_entry(&args.entry, &stdin_bytes, &args)?;
+        if args.json {
+            json_out = Some(serde_json::to_value(&entry_summary)?);
         } else {
             println!(
                 "Entry: {} | null={}us | net median={}us min={}us mean={:.1}us | max_rss={}B | oracle={:?}",
-                baseline.entry.display(),
-                baseline.null_entry_us,
-                baseline.median_net_cpu_us,
-                baseline.min_net_cpu_us,
-                baseline.mean_net_cpu_us,
-                baseline.max_rss_bytes,
-                baseline.oracle_ok
+                entry_summary.entry.display(),
+                entry_summary.null_entry_us,
+                entry_summary.median_net_cpu_us,
+                entry_summary.min_net_cpu_us,
+                entry_summary.mean_net_cpu_us,
+                entry_summary.max_rss_bytes,
+                entry_summary.oracle_ok
             );
         }
     }
@@ -451,116 +421,253 @@ async fn measure_docker(path: &Path, stdin_bytes: &[u8], args: &BenchArgs) -> Re
         .map_err(Into::into)
 }
 
-fn measure_entry(path: &Path, stdin_bytes: &[u8], args: &BenchArgs) -> Result<BenchSummary> {
-    let (interp, timeout, sandbox) = (
-        args.interpreter
+struct EntryPlan<'a> {
+    path: &'a Path,
+    interp: Option<String>,
+    timeout: Duration,
+    sandbox: Option<SandboxProfile>,
+    stdin_bytes: &'a [u8],
+    null_entry_us: u64,
+}
+
+impl<'a> EntryPlan<'a> {
+    fn new(
+        path: &'a Path,
+        stdin_bytes: &'a [u8],
+        args: &BenchArgs,
+        null_override: Option<(Option<&str>, u64)>,
+    ) -> Self {
+        let interp = args
+            .interpreter
             .clone()
-            .or_else(|| detect_interpreter(path)),
-        Duration::from_secs(args.timeout_secs.max(1)),
-        match args.sandbox {
+            .or_else(|| detect_interpreter(path));
+        let timeout = Duration::from_secs(args.timeout_secs.max(1));
+        let sandbox = match args.sandbox {
             SandboxArg::TrustedHost => None,
             SandboxArg::Local | SandboxArg::Docker => Some(SandboxProfile::restricted(vec![
                 entry_dir(path).to_path_buf(),
             ])),
-        },
-    );
-    let null_entry_us = match &interp {
-        Some(bin) if bin.contains("python") => {
-            let mut probe = ProcessSpec::new(
-                bin.clone(),
-                ["-P", "-s", "-c", "pass"]
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-            );
-            probe.timeout = Duration::from_secs(10);
-            probe.sandbox = sandbox.clone();
-            measure_null_entry_us(&probe, args.null_repeats.max(1)).unwrap_or(0)
+        };
+        let null_entry_us = match null_override {
+            Some((other_interp, shared_null)) if other_interp == interp.as_deref() => shared_null,
+            _ => match &interp {
+                Some(bin) if bin.contains("python") => {
+                    let mut probe = ProcessSpec::new(
+                        bin.clone(),
+                        ["-P", "-s", "-c", "pass"]
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
+                    );
+                    probe.timeout = Duration::from_secs(10);
+                    probe.sandbox = sandbox.clone();
+                    measure_null_entry_us(&probe, args.null_repeats.max(1)).unwrap_or(0)
+                }
+                _ => 0,
+            },
+        };
+        Self {
+            path,
+            interp,
+            timeout,
+            sandbox,
+            stdin_bytes,
+            null_entry_us,
         }
-        _ => 0,
-    };
-    let build_spec = || {
-        let mut s = match &interp {
+    }
+
+    fn build_spec(&self) -> ProcessSpec {
+        let mut s = match &self.interp {
             Some(b) if b.contains("python") => ProcessSpec::new(
                 b.clone(),
-                vec!["-P".into(), "-s".into(), path.display().to_string()],
+                vec!["-P".into(), "-s".into(), self.path.display().to_string()],
             ),
-            Some(b) => ProcessSpec::new(b.clone(), vec![path.display().to_string()]),
-            None => ProcessSpec::new(path.display().to_string(), Vec::new()),
+            Some(b) => ProcessSpec::new(b.clone(), vec![self.path.display().to_string()]),
+            None => ProcessSpec::new(self.path.display().to_string(), Vec::new()),
         };
-        if !stdin_bytes.is_empty() {
-            s.stdin_bytes = Some(stdin_bytes.to_vec());
+        if !self.stdin_bytes.is_empty() {
+            s.stdin_bytes = Some(self.stdin_bytes.to_vec());
         }
-        s.timeout = timeout;
-        s.sandbox = sandbox.clone();
+        s.timeout = self.timeout;
+        s.sandbox = self.sandbox.clone();
         s
-    };
-    for _ in 0..args.warmup {
-        let _warmup_out = run_timed_process_blocking(&build_spec())?;
     }
-    let (mut raw_cpu, mut net_cpu, mut max_rss, mut last_stdout) = (
-        Vec::with_capacity(args.repeats.max(1)),
-        Vec::with_capacity(args.repeats.max(1)),
-        0u64,
-        Vec::new(),
-    );
-    for _ in 0..args.repeats.max(1) {
-        let out = run_timed_process_blocking(&build_spec())?;
+}
+
+struct EntrySamples {
+    raw_cpu: Vec<u64>,
+    net_cpu: Vec<u64>,
+    max_rss: u64,
+    last_stdout: Vec<u8>,
+}
+
+impl EntrySamples {
+    fn with_capacity(repeats: usize) -> Self {
+        Self {
+            raw_cpu: Vec::with_capacity(repeats),
+            net_cpu: Vec::with_capacity(repeats),
+            max_rss: 0,
+            last_stdout: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, plan: &EntryPlan<'_>) -> Result<()> {
+        let out = run_timed_process_blocking(&plan.build_spec())?;
         if !out.succeeded() {
             anyhow::bail!(
                 "benchmark execution failed for {} (exit={:?}, timed_out={}, stderr={})",
-                path.display(),
+                plan.path.display(),
                 out.exit_code,
                 out.timed_out,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        raw_cpu.push(out.total_cpu_us);
-        net_cpu.push(out.net_cpu_us(null_entry_us));
-        max_rss = max_rss.max(out.max_rss_bytes);
-        last_stdout = out.stdout;
+        self.raw_cpu.push(out.total_cpu_us);
+        self.net_cpu.push(out.net_cpu_us(plan.null_entry_us));
+        self.max_rss = self.max_rss.max(out.max_rss_bytes);
+        self.last_stdout = out.stdout;
+        Ok(())
     }
-    let oracle_ok = if let Some(cmd) = &args.oracle {
-        let tmp =
-            std::env::temp_dir().join(format!("evolve-bench-out-{}.txt", uuid::Uuid::now_v7()));
-        fs::write(&tmp, &last_stdout)?;
-        let mut ospec = ProcessSpec::new("sh", vec!["-c".into(), cmd.clone()]);
-        ospec
-            .env
-            .push(("EVOLVE_OUTPUT_PATH".into(), tmp.display().to_string()));
-        ospec.timeout = timeout;
-        let res = run_timed_process_blocking(&ospec);
-        if let Err(err) = fs::remove_file(&tmp) {
-            tracing::debug!(path = %tmp.display(), error = %err, "failed removing bench oracle temp output");
+
+    fn finish(self, plan: &EntryPlan<'_>, args: &BenchArgs) -> Result<BenchSummary> {
+        let oracle_ok = if let Some(cmd) = &args.oracle {
+            let tmp =
+                std::env::temp_dir().join(format!("evolve-bench-out-{}.txt", uuid::Uuid::now_v7()));
+            fs::write(&tmp, &self.last_stdout)?;
+            let mut ospec = ProcessSpec::new("sh", vec!["-c".into(), cmd.clone()]);
+            ospec
+                .env
+                .push(("EVOLVE_OUTPUT_PATH".into(), tmp.display().to_string()));
+            ospec.timeout = plan.timeout;
+            let res = run_timed_process_blocking(&ospec);
+            if let Err(err) = fs::remove_file(&tmp) {
+                tracing::debug!(path = %tmp.display(), error = %err, "failed removing bench oracle temp output");
+            }
+            Some(res?.succeeded())
+        } else {
+            None
+        };
+        let stats =
+            compute_sample_stats(&self.net_cpu.iter().map(|&v| v as f64).collect::<Vec<_>>());
+        let median_net_cpu_us = stats.median.round() as u64;
+        let runtime_ms = median_net_cpu_us as f64 / 1000.0;
+        let score = -runtime_ms;
+        let status = if oracle_ok == Some(false) {
+            "failed"
+        } else {
+            "passed"
+        };
+        Ok(BenchSummary {
+            status,
+            combined_score: score,
+            primary_score: score,
+            runtime_ms,
+            entry: plan.path.to_path_buf(),
+            null_entry_us: plan.null_entry_us,
+            raw_cpu_us: self.raw_cpu,
+            net_cpu_us: self.net_cpu,
+            min_net_cpu_us: stats.min.round() as u64,
+            median_net_cpu_us,
+            mean_net_cpu_us: stats.mean,
+            stats,
+            max_rss_bytes: self.max_rss,
+            oracle_ok,
+        })
+    }
+}
+
+fn measure_entry(path: &Path, stdin_bytes: &[u8], args: &BenchArgs) -> Result<BenchSummary> {
+    let plan = EntryPlan::new(path, stdin_bytes, args, None);
+    for _ in 0..args.warmup {
+        let _warmup_out = run_timed_process_blocking(&plan.build_spec())?;
+    }
+    let repeats = args.repeats.max(1);
+    let mut samples = EntrySamples::with_capacity(repeats);
+    for _ in 0..repeats {
+        samples.record(&plan)?;
+    }
+    samples.finish(&plan, args)
+}
+
+/// Benchmarks candidate (`--entry`) against baseline (`--compare`) using interleaved ABBA pairs.
+fn measure_comparison(
+    cand_path: &Path,
+    base_path: &Path,
+    stdin_bytes: &[u8],
+    args: &BenchArgs,
+) -> Result<ComparisonReport> {
+    let cand_plan = EntryPlan::new(cand_path, stdin_bytes, args, None);
+    let base_plan = EntryPlan::new(
+        base_path,
+        stdin_bytes,
+        args,
+        Some((cand_plan.interp.as_deref(), cand_plan.null_entry_us)),
+    );
+    for _ in 0..args.warmup {
+        let _cand_warmup = run_timed_process_blocking(&cand_plan.build_spec())?;
+        let _base_warmup = run_timed_process_blocking(&base_plan.build_spec())?;
+    }
+    let repeats = args.repeats.max(1);
+    let mut cand_samples = EntrySamples::with_capacity(repeats);
+    let mut base_samples = EntrySamples::with_capacity(repeats);
+    for rep in 0..repeats {
+        if rep % 2 == 0 {
+            cand_samples.record(&cand_plan)?;
+            base_samples.record(&base_plan)?;
+        } else {
+            base_samples.record(&base_plan)?;
+            cand_samples.record(&cand_plan)?;
         }
-        Some(res?.succeeded())
+    }
+    let candidate = cand_samples.finish(&cand_plan, args)?;
+    let baseline = base_samples.finish(&base_plan, args)?;
+    let bf: Vec<f64> = baseline.net_cpu_us.iter().map(|&v| v as f64).collect();
+    let cf: Vec<f64> = candidate.net_cpu_us.iter().map(|&v| v as f64).collect();
+    let welch = welch_ttest(&cf, &bf, args.alpha, true, false);
+    let mann_whitney = mann_whitney_u(&cf, &bf, args.alpha, true, false);
+    let (paired, wilcoxon) = if cf.len() >= 6 && cf.len() == bf.len() {
+        (
+            paired_ttest(&cf, &bf, args.alpha, true, false),
+            wilcoxon_signed_rank(&cf, &bf, args.alpha, true, false),
+        )
     } else {
-        None
+        (None, None)
     };
-    let stats = compute_sample_stats(&net_cpu.iter().map(|&v| v as f64).collect::<Vec<_>>());
-    let median_net_cpu_us = stats.median.round() as u64;
-    let runtime_ms = median_net_cpu_us as f64 / 1000.0;
-    let score = -runtime_ms;
-    let status = if oracle_ok == Some(false) {
-        "failed"
+    let (speedup_median, speedup_note) = if candidate.median_net_cpu_us > 0 {
+        (
+            Some(baseline.median_net_cpu_us as f64 / candidate.median_net_cpu_us as f64),
+            None,
+        )
     } else {
-        "passed"
+        (
+            None,
+            Some(
+                "candidate median net CPU is 0 us (within null-entry calibration noise)".to_owned(),
+            ),
+        )
     };
-    Ok(BenchSummary {
-        status,
-        combined_score: score,
-        primary_score: score,
-        runtime_ms,
-        entry: path.to_path_buf(),
-        null_entry_us,
-        raw_cpu_us: raw_cpu,
-        net_cpu_us: net_cpu,
-        min_net_cpu_us: stats.min.round() as u64,
-        median_net_cpu_us,
-        mean_net_cpu_us: stats.mean,
-        stats,
-        max_rss_bytes: max_rss,
-        oracle_ok,
+    let speedup_min = (candidate.min_net_cpu_us > 0)
+        .then(|| baseline.min_net_cpu_us as f64 / candidate.min_net_cpu_us as f64);
+    let significant_improvement = if cf.len() >= 6 && cf.len() == bf.len() {
+        paired.as_ref().is_some_and(|p| p.significant)
+            && wilcoxon.as_ref().is_some_and(|w| w.significant)
+            && candidate.median_net_cpu_us < baseline.median_net_cpu_us
+    } else {
+        welch.as_ref().is_some_and(|w| w.significant)
+            && mann_whitney.as_ref().is_some_and(|m| m.significant)
+            && candidate.median_net_cpu_us < baseline.median_net_cpu_us
+    };
+    Ok(ComparisonReport {
+        baseline,
+        candidate,
+        speedup_median,
+        speedup_min,
+        speedup_note,
+        welch,
+        mann_whitney,
+        paired,
+        wilcoxon,
+        significant_improvement,
     })
 }
 
@@ -763,5 +870,64 @@ mod tests {
                 "missing label {label} in table:\n{table}"
             );
         }
+    }
+
+    #[test]
+    fn compare_aligns_entry_as_candidate_and_compare_as_baseline_with_paired_tests() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-cli-bench-cmp-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let fast = dir.join("fast.py");
+        let slow = dir.join("slow.py");
+        fs::write(&fast, "print(sum(range(50)))\n").expect("write fast");
+        fs::write(&slow, "print(sum(i * i for i in range(400000)))\n").expect("write slow");
+        let _guard_fast = TempFileGuard(fast.clone());
+        let _guard_slow = TempFileGuard(slow.clone());
+
+        let cli = TestBenchCli::try_parse_from([
+            "bench",
+            "--entry",
+            &fast.to_string_lossy(),
+            "--compare",
+            &slow.to_string_lossy(),
+            "--warmup",
+            "1",
+            "--repeats",
+            "6",
+            "--null-repeats",
+            "2",
+            "--json",
+        ])
+        .expect("parse compare args");
+        let report =
+            measure_comparison(&fast, &slow, &[], &cli.bench).expect("run interleaved comparison");
+        assert_eq!(report.candidate.entry, fast);
+        assert_eq!(report.baseline.entry, slow);
+        assert_eq!(report.candidate.net_cpu_us.len(), 6);
+        assert_eq!(report.baseline.net_cpu_us.len(), 6);
+        assert_eq!(
+            report.candidate.null_entry_us,
+            report.baseline.null_entry_us
+        );
+        assert!(
+            report.candidate.median_net_cpu_us < report.baseline.median_net_cpu_us,
+            "expected fast ({}) < slow ({})",
+            report.candidate.median_net_cpu_us,
+            report.baseline.median_net_cpu_us
+        );
+        if let Some(sp) = report.speedup_median {
+            assert!(sp > 1.0, "expected speedup_median > 1.0, got {sp}");
+        }
+        assert!(
+            report.paired.is_some(),
+            "repeats=6 must populate paired test"
+        );
+        assert!(
+            report.wilcoxon.is_some(),
+            "repeats=6 must populate wilcoxon test"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

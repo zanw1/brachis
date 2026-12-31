@@ -42,7 +42,7 @@ pub struct InspectArgs {
 
 /// Executes `evolve inspect`.
 pub async fn exec(args: InspectArgs) -> Result<()> {
-    if args.state_dir.join("evolve.db").exists() {
+    if !super::discover_sqlite_dbs(&args.state_dir).is_empty() {
         inspect_sqlite(&args)
     } else {
         inspect_checkpoint(&args)

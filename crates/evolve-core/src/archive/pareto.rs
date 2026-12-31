@@ -186,11 +186,22 @@ pub fn is_excluded_pareto_objective(name: &str) -> bool {
             | "null_entry_ms"
             | "null_model_delta"
             | "e_value"
+            | "sequential_e_value"
+            | "abba_optional_stopping"
+            | "online_fdr_e_value"
+            | "online_fdr_alpha_t"
+            | "online_fdr_threshold"
+            | "online_fdr_discoveries"
+            | "drift_recalibrated"
+            | "hedged_eb_lower"
+            | "hedged_eb_upper"
             | "stage1_passed"
             | "stage2_passed"
             | "stage3_passed"
             | "ablation_unverified"
     ) || low.ends_with("_passed")
+        || low.starts_with("online_fdr_")
+        || low.starts_with("_internal_")
 }
 
 /// Returns `true` for physical non-negative measurements (timing, memory, fault counters)
@@ -478,7 +489,8 @@ impl ParetoArchive {
             return false;
         }
         let (prev, front) = (self.bucket_best[bi], &mut self.bucket_front[bi]);
-        if front.is_empty() || !prev.is_finite() || score > prev {
+        let eps = rel_eps_for(prev, self.rel_margin);
+        if front.is_empty() || !prev.is_finite() || score > prev + eps {
             self.bucket_best[bi] = score;
             match front.len() {
                 0 => {
@@ -517,7 +529,7 @@ impl ParetoArchive {
                 }
             }
             true
-        } else if score == prev {
+        } else if self.rel_margin == 0.0 && score == prev {
             if !front.contains(&ci) {
                 if front.len() == 1 {
                     self.tied_bucket_count += 1;

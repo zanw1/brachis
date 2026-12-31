@@ -65,6 +65,8 @@ pub struct EffectiveRunConfigSummary {
     pub disable_novelty_gate: bool,
     pub compliance_mode: String,
     pub adaptive_arch_enabled: bool,
+    #[serde(default)]
+    pub enforce_change_manifest: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guard_metrics: BTreeMap<String, f64>,
     pub branch_width: usize,
@@ -101,19 +103,29 @@ pub struct SaturationStatusMcpDto {
     pub pregate_rejected_streak: u64,
     pub valid_evaluations: u64,
     pub effective_eval_ratio: f64,
+    #[serde(default)]
+    pub recent_best_rel_gain: f64,
     pub advice: String,
     pub reason: String,
 }
 
 impl From<&SaturationStatus> for SaturationStatusMcpDto {
     fn from(s: &SaturationStatus) -> Self {
+        let reason = if s.reason.chars().count() > 88 {
+            let mut truncated: String = s.reason.chars().take(85).collect();
+            truncated.push_str("...");
+            truncated
+        } else {
+            s.reason.clone()
+        };
         Self {
             valid_evals_since_champion: s.valid_evals_since_champion,
             pregate_rejected_streak: s.pregate_rejected_streak,
             valid_evaluations: s.valid_evaluations,
             effective_eval_ratio: (s.effective_eval_ratio * 1000.0).round() / 1000.0,
+            recent_best_rel_gain: (s.recent_best_rel_gain * 10000.0).round() / 10000.0,
             advice: s.advice.as_str().to_owned(),
-            reason: s.reason.clone(),
+            reason,
         }
     }
 }

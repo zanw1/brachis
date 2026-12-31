@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::error::{EvolveError, Result};
 use crate::model::{
-    AdaptiveSignal, ArmOutcome, EvalStatus, IslandId, IslandScope, Program, Proposal, SearchMode,
-    VariationOpKind,
+    AdaptiveSignal, ArmOutcome, CandidateId, EvalStatus, IslandId, IslandScope, Program, Proposal,
+    SearchMode, VariationOpKind,
 };
 use crate::selection::{SpecialistPair, compute_amdahl_attribution, find_disjoint_specialist_pair};
 use crate::traits::{ArchiveIndex, ParentSelector};
@@ -74,9 +74,16 @@ impl Governor {
                 )));
             }
             None => {
-                let available: Vec<IslandId> = (0..num_islands).map(IslandId::new).collect();
-                let signal = self.current_signal(None);
-                self.scheduler.select_arm(&available, &signal)?
+                if self.profile.enable_adaevolve
+                    && self.profile.bandit_kind == super::presets::BanditKind::DecayedMagnitudeUcb
+                    && self.adaevolve.island_count() == num_islands
+                {
+                    self.adaevolve.select_island(self.progress.iteration + 1)
+                } else {
+                    let available: Vec<IslandId> = (0..num_islands).map(IslandId::new).collect();
+                    let signal = self.current_signal(None);
+                    self.scheduler.select_arm(&available, &signal)?
+                }
             }
         };
         let mut island_signal = self.current_signal(Some(island_id));
@@ -88,6 +95,7 @@ impl Governor {
         let mut policy_copy = self.strategy.clone();
         let mut effective_weights = self.strategy.operator_weights.clone();
 
+        let mut rhai_temp_override = false;
         if let Some(ref script) = self.strategy.rhai_script {
             let window = self.current_window_metrics();
             match self
@@ -100,6 +108,10 @@ impl Governor {
                         .clamp(0.01, 5.0);
                     island_signal.migration_urgency = res.migration_urgency.clamp(0.0, 1.0);
                     policy_copy.exploration_coeff = res.exploration_coeff;
+                    rhai_temp_override = true;
+                    if let Some(pr) = res.prune_ratio {
+                        policy_copy.set_prune_ratio(pr);
+                    }
                     let rhai_parsed = parse_operator_weights(&res.operator_weights);
                     if !rhai_parsed.is_empty() {
                         effective_weights = rhai_parsed;
@@ -115,7 +127,21 @@ impl Governor {
             island_signal.exploration_temperature = (island_signal.exploration_temperature
                 * self.strategy.exploration_coeff)
                 .clamp(0.01, 5.0);
+            rhai_temp_override = true;
         }
+        // Honor promoted prune_ratio by capping elite inspiration retention pool.
+        let eff_prune = policy_copy.effective_prune_ratio();
+        let retain_cap_opt = if eff_prune > 0.0 {
+            let retain_floor = ((self.archive.len() as f64) * (1.0 - eff_prune))
+                .ceil()
+                .max(1.0) as usize;
+            island_signal
+                .metadata
+                .insert("effective_retain_cap".to_owned(), retain_floor as f64);
+            Some(retain_floor)
+        } else {
+            None
+        };
 
         // Apply island role temperature & operator specialization when no explicit strategy weights override.
         if self.config.adaptive_arch.enabled {
@@ -136,9 +162,15 @@ impl Governor {
             }
         }
 
-        // Apply live operator weights BEFORE calling selector.select().
+        // Apply live operator weights BEFORE calling selector.select(), preserving Boltzmann's
+        // smoothed temperature unless an explicit Rhai script or strategy exploration_coeff overrides it.
         self.selector
             .set_operator_weights(effective_weights.clone());
+        if rhai_temp_override {
+            self.selector
+                .boltzmann_state_mut()
+                .set_temperature(island_signal.exploration_temperature);
+        }
         self.selector
             .set_pareto_frequencies(self.archive.pareto_frequencies());
         let mut selection = self
@@ -185,7 +217,7 @@ impl Governor {
                             .zip(slot.head_score)
                             .is_some_and(|(ms, hs)| ms > hs)
                 });
-                if migrant_wins {
+                if migrant_wins || !slot.is_incubating() {
                     if !selection.secondary_parents.contains(&head_id)
                         && selection.parent_id != Some(head_id)
                     {
@@ -200,11 +232,14 @@ impl Governor {
         let parent = selection
             .parent_id
             .and_then(|id| self.archive.get(id).cloned());
-        let inspirations = selection
+        let mut inspirations: Vec<Program> = selection
             .inspirations
             .iter()
             .filter_map(|id| self.archive.get(*id).cloned())
             .collect();
+        if let Some(cap) = retain_cap_opt {
+            inspirations.truncate(cap);
+        }
         let recommended_tier = self.recommended_tier();
         let specialist_pair = self.find_specialist_pair();
         let (phase_src, compile_src) = parent
@@ -287,6 +322,49 @@ impl Governor {
             .collect();
         let dream_candidates = self.dream_engine.catalog().recommend_candidates();
 
+        // Forced two-stage PlanSearch ticket routing when gap_ratio_eta > 1.35x or stalled.
+        let need_concept_phase = self.config.preset == crate::config::Preset::Breakthrough
+            || ada_needs_meta_guidance
+            || self.task_profile.as_ref().is_some_and(|tp| {
+                tp.supernet_tier == super::supernet::SupernetTier::ConceptDiscovery
+            });
+        let (phase, bound_sketch) = if need_concept_phase {
+            if self.plan_search.has_sketches() {
+                (
+                    super::supernet::TicketPhase::Implementation,
+                    self.plan_search.next_sketch(),
+                )
+            } else {
+                (super::supernet::TicketPhase::Ideation, None)
+            }
+        } else {
+            (super::supernet::TicketPhase::Implementation, None)
+        };
+        let all_by_id: BTreeMap<CandidateId, &Program> =
+            self.archive.all_programs().map(|p| (p.id, p)).collect();
+        let progressive_disclosure = Some(super::supernet::build_progressive_disclosure(
+            selection.parent_id,
+            &self.trace_history,
+            &all_by_id,
+        ));
+        let bytecode_quotas_active = self.config.metrology.enforce_bytecode_quotas
+            && (self.config.preset == crate::config::Preset::MicroKernel
+                || self.task_profile.as_ref().is_some_and(|tp| {
+                    tp.supernet_tier == super::supernet::SupernetTier::MicroArchPush
+                }));
+
+        let supernet_slot = selection.branch_index.unwrap_or(island_id.index());
+        let (supernet_ext_val, supernet_ctx) = self.sample_supernet_for_ticket(
+            supernet_slot,
+            compile_tax_pct.unwrap_or(0.0),
+            ada_exploration_intensity,
+            recommended_morphism
+                .as_ref()
+                .map(|b| b.blueprint.direction_id.clone()),
+        );
+        let supernet_operator = Some(supernet_ext_val.active_operator);
+        let supernet_ext = Some(supernet_ext_val);
+
         let ticket_id = uuid::Uuid::now_v7().to_string();
         let issued = IssuedTicket {
             ticket_id: ticket_id.clone(),
@@ -298,6 +376,12 @@ impl Governor {
             mcts_node_id: selection.mcts_node_id,
             recommended_tier,
             issued_at_iter: self.progress.iteration + 1,
+            pregate_retries: 0,
+            phase,
+            bound_sketch: bound_sketch.clone(),
+            supernet_operator,
+            supernet_slot: Some(supernet_slot),
+            supernet_context: Some(supernet_ctx),
         };
         self.active_tickets.insert(ticket_id.clone(), issued);
         while self.active_tickets.len() > MAX_ACTIVE_TICKETS {
@@ -341,6 +425,232 @@ impl Governor {
                 .then(|| self.adaptive_arch.regime_reason.clone()),
             island_role,
             saturation_status: self.adaptive_arch.saturation.clone(),
+            phase,
+            bound_sketch,
+            task_profile: self.task_profile.clone(),
+            progressive_disclosure,
+            bytecode_quotas_active,
+            supernet_ext,
+        })
+    }
+
+    /// Rehydrates an already-active [`IssuedTicket`] into a [`TaskTicket`] without mutating
+    /// `plan_search`, `true_supernet`, `selector`, `scheduler`, or `active_tickets`.
+    pub(super) fn rehydrate_existing_ticket(&self, existing: &IssuedTicket) -> Result<TaskTicket> {
+        let num_islands = self.archive.num_islands().max(1);
+        let island_id = existing.island_id;
+        let island_role = AdaptiveArchController::island_role(
+            island_id,
+            num_islands,
+            self.config.adaptive_arch.role_specialized_islands,
+        );
+        let mut policy_copy = self.strategy.clone();
+        let effective_weights = if !self.strategy.operator_weights.is_empty() {
+            self.strategy.operator_weights.clone()
+        } else if self.config.adaptive_arch.enabled {
+            if self.config.adaptive_arch.role_specialized_islands && num_islands >= 2 {
+                island_role.role_operator_weights(self.adaptive_arch.active_regime)
+            } else {
+                self.adaptive_arch.active_regime.default_operator_weights()
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let eff_prune = policy_copy.effective_prune_ratio();
+        let mut island_signal = self.current_signal(Some(island_id));
+        if self.config.adaptive_arch.enabled {
+            let role_temp_mult = match island_role {
+                IslandRole::ChampionRefinement => 0.75,
+                IslandRole::OrthogonalExploration => 1.35,
+                IslandRole::SynergisticFusion => 1.05,
+            };
+            island_signal.exploration_temperature =
+                (island_signal.exploration_temperature * role_temp_mult).clamp(0.05, 5.0);
+        }
+        let parent = existing
+            .parent_id
+            .and_then(|id| self.archive.get(id).cloned());
+        let num_insp = self
+            .config
+            .prompt
+            .num_inspirations
+            .unwrap_or(self.config.prompt.num_diverse_programs);
+        let mut inspirations: Vec<Program> = self
+            .archive
+            .top_k(&IslandScope::Single(island_id), num_insp.saturating_add(1))
+            .into_iter()
+            .filter(|p| existing.parent_id != Some(p.id))
+            .take(num_insp)
+            .cloned()
+            .collect();
+        if inspirations.is_empty() && num_insp > 0 {
+            inspirations = self
+                .archive
+                .top_k(&IslandScope::Global, num_insp.saturating_add(1))
+                .into_iter()
+                .filter(|p| existing.parent_id != Some(p.id))
+                .take(num_insp)
+                .cloned()
+                .collect();
+        }
+        if eff_prune > 0.0 {
+            let retain_floor = ((self.archive.len() as f64) * (1.0 - eff_prune))
+                .ceil()
+                .max(1.0) as usize;
+            inspirations.truncate(retain_floor);
+            policy_copy.set_prune_ratio(eff_prune);
+            island_signal
+                .metadata
+                .insert("effective_retain_cap".to_owned(), retain_floor as f64);
+        }
+        let mut prompt_context = BTreeMap::new();
+        if !effective_weights.is_empty()
+            && let Ok(v) = serde_json::to_value(&effective_weights)
+        {
+            prompt_context.insert("operator_weights".to_owned(), v);
+        }
+        let selection = crate::model::SelectionPlan {
+            island_id,
+            parent_id: existing.parent_id,
+            secondary_parents: Vec::new(),
+            inspirations: inspirations.iter().map(|p| p.id).collect(),
+            variation_op: existing.variation_op,
+            prompt_context,
+            strategy_id: Some(self.strategy.id.clone()),
+            mcts_node_id: existing.mcts_node_id,
+            branch_index: existing.branch_index,
+            tpe_trial: None,
+            heterogeneous_genesis: false,
+            operator_weights: effective_weights,
+        };
+        let specialist_pair = self.find_specialist_pair();
+        let (phase_src, compile_src) = parent
+            .as_ref()
+            .and_then(|p| p.eval_report.as_ref())
+            .filter(|r| !r.measurements.phase_breakdown_ms.is_empty())
+            .map_or(
+                (&self.active_phase_breakdown_ms, self.active_compile_tax_ms),
+                |r| {
+                    (
+                        &r.measurements.phase_breakdown_ms,
+                        r.measurements.compile_tax_ms,
+                    )
+                },
+            );
+        let (bottleneck_attribution, compile_tax_pct) =
+            compute_amdahl_attribution(phase_src, compile_src);
+        let search_mode_directive = crate::selection::SearchModeDirective {
+            mode: existing.search_mode,
+            reason: "rehydrated active external ticket".to_owned(),
+            target_bottleneck: bottleneck_attribution.first().map(|b| b.name.clone()),
+            specialist_pair: specialist_pair.clone(),
+            evals_since_pivot: self.paradigm_scheduler.evals_since_pivot(),
+            evals_since_meaningful_gain: self.paradigm_scheduler.evals_since_meaningful_gain(),
+        };
+        let sibling_tabu = self.compute_sibling_tabu(existing.parent_id);
+        let top_residual_cluster = self.compute_top_residual_cluster();
+        let recommended_morphism = self
+            .rank_reformulation_blueprints(
+                &bottleneck_attribution,
+                compile_tax_pct,
+                top_residual_cluster.as_ref(),
+                &sibling_tabu,
+                &[],
+            )
+            .into_iter()
+            .next();
+        let slowest_instances = self.compute_slowest_instances(top_residual_cluster.as_ref());
+        let recent_limit = self
+            .config
+            .prompt
+            .num_previous_attempts
+            .clamp(1, MAX_RECENT_FAILURES);
+        let recent_failures: Vec<FailedAttemptSummary> = self
+            .recent_failures
+            .iter()
+            .take(recent_limit)
+            .cloned()
+            .collect();
+        let all_by_id: BTreeMap<CandidateId, &Program> =
+            self.archive.all_programs().map(|p| (p.id, p)).collect();
+        let progressive_disclosure = Some(super::supernet::build_progressive_disclosure(
+            existing.parent_id,
+            &self.trace_history,
+            &all_by_id,
+        ));
+        let bytecode_quotas_active = self.config.metrology.enforce_bytecode_quotas
+            && (self.config.preset == crate::config::Preset::MicroKernel
+                || self.task_profile.as_ref().is_some_and(|tp| {
+                    tp.supernet_tier == super::supernet::SupernetTier::MicroArchPush
+                }));
+        let supernet_ext = self.true_supernet.last_sampled.as_ref().map(|sampled| {
+            let verdict = self
+                .true_supernet
+                .automaton
+                .monitor(&self.true_supernet.automaton.recent_trace);
+            let slot = existing
+                .supernet_slot
+                .or(existing.branch_index)
+                .unwrap_or(island_id.index());
+            let mut ext = self.true_supernet.build_ticket_ext(
+                sampled,
+                &verdict,
+                slot,
+                recommended_morphism
+                    .as_ref()
+                    .map(|b| b.blueprint.direction_id.clone()),
+            );
+            if let Some(op) = existing.supernet_operator {
+                ext.active_operator = op;
+            }
+            ext
+        });
+        let ada_exploration_intensity = self
+            .adaevolve
+            .state(island_id)
+            .map_or(island_signal.exploration_temperature, |s| {
+                s.search_intensity()
+            });
+
+        Ok(TaskTicket {
+            ticket_id: existing.ticket_id.clone(),
+            run_id: self.run_id.clone(),
+            iteration: existing.issued_at_iter,
+            island_id,
+            branch_index: existing.branch_index,
+            selection,
+            parent,
+            inspirations,
+            adaptive_signal: island_signal,
+            insights: self.latest_insight.clone(),
+            recommended_tier: existing.recommended_tier,
+            strategy_policy: Some(policy_copy),
+            search_mode_directive,
+            bottleneck_attribution,
+            compile_tax_pct,
+            dead_ends: self.dead_ends.clone(),
+            recent_failures,
+            specialist_pair,
+            dream_candidates: self.dream_engine.catalog().recommend_candidates(),
+            evaluator_contract_digest: self.evaluator_digest.clone(),
+            top_residual_cluster,
+            recommended_morphism,
+            sibling_tabu,
+            slowest_instances,
+            evox_needs_strategy_evolution: self.needs_strategy_evolution(),
+            ada_needs_meta_guidance: self.needs_ada_meta_guidance(),
+            ada_exploration_intensity,
+            active_regime: self.adaptive_arch.active_regime,
+            regime_reason: (!self.adaptive_arch.regime_reason.is_empty())
+                .then(|| self.adaptive_arch.regime_reason.clone()),
+            island_role,
+            saturation_status: self.adaptive_arch.saturation.clone(),
+            phase: existing.phase,
+            bound_sketch: existing.bound_sketch.clone(),
+            task_profile: self.task_profile.clone(),
+            progressive_disclosure,
+            bytecode_quotas_active,
+            supernet_ext,
         })
     }
 
@@ -413,13 +723,18 @@ impl Governor {
         let (improvement_rate, exploration_temperature) = island_id
             .and_then(|id| self.adaevolve.state(id))
             .map_or((0.0, 0.3), |s| (s.accumulated_signal, s.search_intensity()));
+        let real_diversity = if !self.dns_archive.is_empty() {
+            self.dns_archive.normalized_diversity()
+        } else {
+            0.5
+        };
         AdaptiveSignal {
             island_id,
             iteration: self.progress.iteration,
             improvement_rate,
             global_progress: self.progress.iteration as f64
                 / self.config.max_iterations.max(1) as f64,
-            diversity: 0.5,
+            diversity: real_diversity,
             stagnation_steps: self.progress.stagnation_steps,
             exploration_temperature,
             migration_urgency: if self.window_monitor.is_stagnating() {
@@ -428,6 +743,105 @@ impl Governor {
                 0.1
             },
             metadata: BTreeMap::new(),
+        }
+    }
+}
+
+/// Captured JSON snapshots persisted atomically on ticket release or PreGate retry update.
+pub(super) struct TicketPersistSnapshot {
+    tickets: Option<serde_json::Value>,
+    mcts: Option<serde_json::Value>,
+    scheduler: Option<serde_json::Value>,
+}
+
+impl super::handle::EngineHandle {
+    pub(super) fn capture_ticket_persist_state(
+        gov: &Governor,
+        include_mcts_and_sched: bool,
+    ) -> TicketPersistSnapshot {
+        let tickets = serde_json::to_value(&gov.active_tickets)
+            .map_err(|e| tracing::warn!(error = %e, "failed serializing active_tickets"))
+            .ok();
+        let (mcts, scheduler) = if include_mcts_and_sched {
+            let m = gov.selector.mcts().and_then(|t| {
+                serde_json::to_value(t)
+                    .map_err(|e| tracing::warn!(error = %e, "failed serializing MctsTree"))
+                    .ok()
+            });
+            let s = gov
+                .scheduler
+                .export_state()
+                .map_err(|e| tracing::warn!(error = %e, "failed serializing scheduler"))
+                .ok();
+            (m, s)
+        } else {
+            (None, None)
+        };
+        TicketPersistSnapshot {
+            tickets,
+            mcts,
+            scheduler,
+        }
+    }
+
+    pub(super) async fn persist_ticket_snapshot(
+        &self,
+        snapshot: TicketPersistSnapshot,
+        context: &str,
+    ) {
+        let rid = self.run_id.clone();
+        if let Err(err) = self
+            .persistence
+            .execute_tx(move |store, _| {
+                if let Some(ref v) = snapshot.tickets {
+                    store.upsert_bandit_state(&rid, super::types::ACTIVE_TICKETS_KEY, v)?;
+                }
+                if let Some(ref v) = snapshot.mcts {
+                    store.upsert_bandit_state(&rid, super::types::MCTS_TREE_KEY, v)?;
+                }
+                if let Some(ref v) = snapshot.scheduler {
+                    store.upsert_bandit_state(&rid, super::types::SCHEDULER_STATE_KEY, v)?;
+                }
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!(error = %err, context, "failed persisting ticket state snapshot");
+        } else {
+            self.refresh_loaded_db_stamp().await;
+        }
+    }
+
+    /// Resolves `runs.status` preserving terminal or paused lifecycle states unless `halted`.
+    pub(super) async fn preserved_run_status(&self, halted: bool) -> &'static str {
+        if halted {
+            return "halted";
+        }
+        let rid = self.run_id.clone();
+        let (existing_status, lifecycle) = self
+            .persistence
+            .query_store(move |store, _| {
+                let st = store.get_run(&rid)?.map(|r| r.status);
+                let lc = crate::storage::sqlite_ledger::get_run_control(store.connection(), &rid)?
+                    .map(|c| c.lifecycle_state);
+                Ok((st, lc))
+            })
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "failed reading run status for preservation");
+                (None, None)
+            });
+        match existing_status.as_deref() {
+            Some("completed") => "completed",
+            Some("paused") => "paused",
+            Some("cancelled") => "cancelled",
+            Some("halted") => "halted",
+            _ => match lifecycle {
+                Some(crate::storage::sqlite_ledger::RunLifecycleState::Completed) => "completed",
+                Some(crate::storage::sqlite_ledger::RunLifecycleState::Paused) => "paused",
+                Some(crate::storage::sqlite_ledger::RunLifecycleState::Cancelled) => "cancelled",
+                _ => "running",
+            },
         }
     }
 }

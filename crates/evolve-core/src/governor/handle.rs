@@ -13,9 +13,10 @@ use crate::config::EvolutionConfig;
 use crate::dream::{BranchGridState, DirectionCatalog, DreamReplayComparison, TraceWorld};
 use crate::error::{EvolveError, Result};
 use crate::model::{
-    CandidateId, EvalReport, EvalStatus, EvalTier, EventSeq, GlobalProgress, InsightSnapshot,
-    IslandId, LedgerEvent, MigrationMove, ParadigmAttempt, Program, Proposal, RunId,
-    StrategyPolicy, TpeSpace, TpeTrial, WindowMetrics,
+    CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, EventSeq, GateDecision,
+    GlobalProgress, InsightSnapshot, IntegrityChecks, IslandId, LedgerEvent, MeasurementTensor,
+    MigrationMove, ParadigmAttempt, PreGateVerdict, Program, Proposal, RunId, StrategyPolicy,
+    TpeSpace, TpeTrial, WindowMetrics,
 };
 use crate::storage::actor::{PersistedMigrant, PersistenceEvent, PersistenceHandle};
 use crate::storage::ledger::{ReplayState, event_kinds};
@@ -28,15 +29,16 @@ use crate::traits::{
 };
 use crate::tuner::{ConstantTuner, TunerAlgorithm, TunerConfig};
 
-use super::Governor;
 use super::adaptive_arch::{AdaptiveArchController, RegimeSignals};
 use super::eval_plan::{EvalPlanOverrides, execute_eval_plan};
 use super::recovery::program_primary_score;
 use super::types::{
     ACTIVE_TICKETS_KEY, ADAEVOLVE_STATE_KEY, ADAPTIVE_ARCH_KEY, BranchCheckoutRequest,
-    BranchCheckoutResult, CommitResult, DREAM_ENGINE_KEY, IssuedTicket, PARADIGM_SCHEDULER_KEY,
-    PHASE_BREAKDOWN_KEY, TaskTicket, WINDOW_MONITOR_KEY,
+    BranchCheckoutResult, CommitResult, DREAM_ENGINE_KEY, HARD_STOP_STATE_KEY, IssuedTicket,
+    MCTS_TREE_KEY, PARADIGM_SCHEDULER_KEY, PHASE_BREAKDOWN_KEY, PLAN_SEARCH_KEY, TRUE_SUPERNET_KEY,
+    TaskTicket, WINDOW_MONITOR_KEY,
 };
+use super::{Governor, ResumeConfigOverrides};
 
 /// Options for idempotent, lease-guarded [`EngineHandle::next_task_with_options`] (`Plan 03 Section 4.1`, `R03`, `R13`).
 #[derive(Debug, Clone, Default)]
@@ -168,9 +170,134 @@ impl EngineHandle {
         self.inner.lock().await.persisted_budget_usage()
     }
 
+    /// Returns the high-water observed token count across `hard_stops.total_tokens`, all
+    /// persisted candidates' `tokens_used`, and recorded `usage_events`.
+    pub async fn observed_total_tokens(&self) -> Result<u64> {
+        let hs_tokens = self.inner.lock().await.hard_stops.total_tokens;
+        let rid = self.run_id.clone();
+        let (cand_tokens, usage_tokens) = self
+            .persistence
+            .query_store(move |store, state_dir| {
+                let blobs = crate::storage::BlobStore::for_run_lazy(state_dir, &rid);
+                let cands = store.list_candidates_for_run(&rid, Some(&blobs))?;
+                let cand_sum = cands
+                    .iter()
+                    .filter_map(Program::effective_tokens_used)
+                    .fold(0u64, u64::saturating_add);
+                let usage_sum = crate::storage::sqlite_ledger::summarize_usage_events(
+                    store.connection(),
+                    &rid,
+                )?
+                .total_tokens;
+                Ok((cand_sum, usage_sum))
+            })
+            .await?;
+        Ok(hs_tokens.max(cand_tokens).max(usage_tokens))
+    }
+
     /// Returns persisted run-level `(max_total_tokens, max_cost_usd)` hard limits.
     pub async fn persisted_budget_limits(&self) -> (Option<u64>, Option<f64>) {
         self.inner.lock().await.persisted_budget_limits()
+    }
+
+    /// Refreshes the in-memory `loaded_db_stamp` after `self` writes directly to SQLite so
+    /// subsequent `sync_with_db_if_stale` calls do not treat self-writes as external drift.
+    pub(super) async fn refresh_loaded_db_stamp(&self) {
+        if let Ok(stamp) = Governor::query_db_stamp(&self.persistence, &self.run_id).await {
+            self.inner.lock().await.loaded_db_stamp = stamp;
+        }
+    }
+
+    /// Checks SQLite stamp and reloads in-memory state while `gov` lock is already held.
+    pub(super) async fn sync_if_stale_locked(gov: &mut Governor) -> Result<bool> {
+        let db_stamp = Governor::query_db_stamp(&gov.persistence, &gov.run_id).await?;
+        if db_stamp != gov.loaded_db_stamp {
+            gov.reload_from_committed_db().await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Reloads in-memory governor state when another process committed newer DB changes.
+    pub async fn sync_with_db_if_stale(&self) -> Result<bool> {
+        let mut gov = self.inner.lock().await;
+        Self::sync_if_stale_locked(&mut gov).await
+    }
+
+    /// Persists cumulative non-evaluation LLM spend (ideation, reflection, paradigm, strategy)
+    /// into circuit-breaker state, SQLite `bandit_states`, and `runs.total_cost_usd` atomically
+    /// under the `Governor` lock to avoid cross-process TOCTOU drift.
+    pub async fn sync_budget_usage(&self, spent_tokens: u64, spent_usd: f64) {
+        let mut gov = self.inner.lock().await;
+        if let Err(err) = Self::sync_if_stale_locked(&mut gov).await {
+            tracing::warn!(error = %err, "failed syncing stale DB state before sync_budget_usage");
+        }
+        if spent_tokens > gov.hard_stops.total_tokens {
+            gov.hard_stops.total_tokens = spent_tokens;
+        }
+        if spent_usd.is_finite() {
+            if spent_usd > gov.hard_stops.total_usd {
+                gov.hard_stops.total_usd = spent_usd;
+            }
+            if spent_usd > gov.progress.total_cost_usd {
+                gov.progress.total_cost_usd = spent_usd;
+            }
+        }
+        let max_tok = gov.config.max_total_tokens;
+        gov.hard_stops.check_token_limit(max_tok);
+        if !gov.hard_stops.halted
+            && let Some(cap) = gov.config.max_cost_usd
+            && cap > 0.0
+            && gov.hard_stops.total_usd >= cap
+        {
+            gov.hard_stops.halted = true;
+            gov.hard_stops.halt_reason = Some(format!("max_cost_usd reached ({cap:.4})"));
+        }
+        let rid = self.run_id.clone();
+        let existing_status = self
+            .persistence
+            .query_store(move |store, _| Ok(store.get_run(&rid)?.map(|r| r.status)))
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "failed reading run status during sync_budget_usage");
+                None
+            });
+        let status = if gov.hard_stops.halted {
+            "halted"
+        } else {
+            match existing_status.as_deref() {
+                Some("completed") => "completed",
+                Some("paused") => "paused",
+                Some("halted") => "halted",
+                _ => "running",
+            }
+        };
+        let hs_json = match serde_json::to_value(&gov.hard_stops) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed serializing HardStopState in sync_budget_usage");
+                None
+            }
+        };
+        let run_rec = gov.to_run_record(status);
+        let run_dir = gov.run_dir();
+        if let Err(err) = gov.hard_stops.save(&run_dir) {
+            tracing::warn!(error = %err, "failed saving HardStopState file during sync_budget_usage");
+        }
+        if let Some(val) = hs_json
+            && let Err(err) = self
+                .persistence
+                .upsert_bandit_state(self.run_id.clone(), HARD_STOP_STATE_KEY, val)
+                .await
+        {
+            tracing::warn!(error = %err, "failed persisting HardStopState to SQLite during sync_budget_usage");
+        }
+        if let Err(err) = self.persistence.upsert_run(run_rec).await {
+            tracing::warn!(error = %err, "failed persisting updated run cost during sync_budget_usage");
+        }
+        if let Ok(stamp) = Governor::query_db_stamp(&self.persistence, &self.run_id).await {
+            gov.loaded_db_stamp = stamp;
+        }
     }
 
     /// Selects the next bandit-scheduled task ticket across active islands and persists active tickets.
@@ -280,8 +407,8 @@ impl EngineHandle {
         }
 
         // Single-active-ticket reuse on strict external runs (`Section 4.1`, `R03`):
-        // if an unconsumed ticket already exists, return it instead of minting a duplicate ticket!
-        let (ticket, tickets_json, minted_new) = {
+        // rehydrate read-only so `plan_search`, `true_supernet`, `selector`, and `scheduler` stay untouched.
+        let (ticket, tickets_json, supernet_json, plan_json, mcts_json, prev_plan, minted_new) = {
             let mut gov = self.inner.lock().await;
             if access.binding.execution_mode.is_external()
                 && let Some(existing) = gov
@@ -290,27 +417,24 @@ impl EngineHandle {
                     .find(|t| opts.island_id.is_none_or(|req_i| t.island_id == req_i))
                     .cloned()
             {
-                let mut rehydrated = gov.next_task_for_island(Some(existing.island_id))?;
-                // Release the temporary ticket minted by `next_task_for_island` and restore the original ticket ID & lineage!
-                let temp_id = rehydrated.ticket_id.clone();
-                gov.release_ticket(&temp_id, false);
-                rehydrated.ticket_id = existing.ticket_id.clone();
-                rehydrated.branch_index = existing.branch_index;
-                rehydrated.selection.parent_id = existing.parent_id;
-                rehydrated.selection.branch_index = existing.branch_index;
-                rehydrated.selection.variation_op = existing.variation_op;
-                rehydrated.selection.mcts_node_id = existing.mcts_node_id;
-                rehydrated.parent = existing
-                    .parent_id
-                    .and_then(|pid| gov.archive.get(pid).cloned());
-                gov.active_tickets
-                    .insert(existing.ticket_id.clone(), existing);
-                let json = serde_json::to_value(&gov.active_tickets)?;
-                (rehydrated, json, false)
+                let rehydrated = gov.rehydrate_existing_ticket(&existing)?;
+                (rehydrated, None, None, None, None, None, false)
             } else {
+                let prev_plan = gov.plan_search.clone();
                 let ticket = gov.next_task_for_island(opts.island_id)?;
                 let json = serde_json::to_value(&gov.active_tickets)?;
-                (ticket, json, true)
+                let sup_json = serde_json::to_value(&gov.true_supernet)?;
+                let plan_json = serde_json::to_value(&gov.plan_search)?;
+                let mcts_json = gov.selector.mcts().map(serde_json::to_value).transpose()?;
+                (
+                    ticket,
+                    Some(json),
+                    Some(sup_json),
+                    Some(plan_json),
+                    mcts_json,
+                    Some(prev_plan),
+                    true,
+                )
             }
         };
 
@@ -331,7 +455,20 @@ impl EngineHandle {
                     let existing_tk: TaskTicket = serde_json::from_value(rec.response)?;
                     return Ok((existing_tk, true));
                 }
-                store.upsert_bandit_state(&rid, ACTIVE_TICKETS_KEY, &tickets_json)?;
+                if minted_new {
+                    if let Some(ref v) = tickets_json {
+                        store.upsert_bandit_state(&rid, ACTIVE_TICKETS_KEY, v)?;
+                    }
+                    if let Some(ref v) = supernet_json {
+                        store.upsert_bandit_state(&rid, TRUE_SUPERNET_KEY, v)?;
+                    }
+                    if let Some(ref v) = plan_json {
+                        store.upsert_bandit_state(&rid, PLAN_SEARCH_KEY, v)?;
+                    }
+                    if let Some(ref v) = mcts_json {
+                        store.upsert_bandit_state(&rid, MCTS_TREE_KEY, v)?;
+                    }
+                }
                 let rev = if minted_new || req_id_opt.is_some() {
                     let (new_rev, _) = crate::storage::sqlite_ledger::check_and_advance_revision(
                         conn, &rid, exp_rev,
@@ -385,19 +522,24 @@ impl EngineHandle {
         match persist_res {
             Ok((tk, replayed)) => {
                 if replayed && minted_new {
-                    self.inner
-                        .lock()
-                        .await
-                        .release_ticket(&ticket.ticket_id, false);
+                    let mut gov = self.inner.lock().await;
+                    gov.release_ticket(&ticket.ticket_id, false);
+                    if let Some(p) = prev_plan {
+                        gov.plan_search = p;
+                    }
+                }
+                if let Ok(stamp) = Governor::query_db_stamp(&self.persistence, &self.run_id).await {
+                    self.inner.lock().await.loaded_db_stamp = stamp;
                 }
                 Ok((tk, replayed))
             }
             Err(err) => {
                 if minted_new {
-                    self.inner
-                        .lock()
-                        .await
-                        .release_ticket(&ticket.ticket_id, false);
+                    let mut gov = self.inner.lock().await;
+                    gov.release_ticket(&ticket.ticket_id, false);
+                    if let Some(p) = prev_plan {
+                        gov.plan_search = p;
+                    }
                 }
                 Err(err)
             }
@@ -414,12 +556,18 @@ impl EngineHandle {
         self.inner.lock().await.resolve_ticket(ticket_id)
     }
 
-    /// Releases an unconsumed issued ticket, preventing virtual-loss or MCTS visit leaks.
+    /// Releases an unconsumed issued ticket, preventing virtual-loss or MCTS visit leaks,
+    /// and persists updated ticket, MCTS, and scheduler states atomically.
     pub async fn release_ticket(&self, ticket_id: &str, record_failure: bool) -> bool {
-        self.inner
-            .lock()
-            .await
-            .release_ticket(ticket_id, record_failure)
+        let state = {
+            let mut gov = self.inner.lock().await;
+            if !gov.release_ticket(ticket_id, record_failure) {
+                return false;
+            }
+            Self::capture_ticket_persist_state(&gov, true)
+        };
+        self.persist_ticket_snapshot(state, "release_ticket").await;
+        true
     }
 
     /// Materializes or switches a physical exploration branch (`b0..b{W-1}`) and persists grid state.
@@ -436,6 +584,7 @@ impl EngineHandle {
         self.persistence
             .upsert_bandit_state(self.run_id.clone(), DREAM_ENGINE_KEY, dream_state)
             .await?;
+        self.refresh_loaded_db_stamp().await;
         Ok(res)
     }
 
@@ -465,6 +614,7 @@ impl EngineHandle {
         self.persistence
             .upsert_bandit_state(self.run_id.clone(), DREAM_ENGINE_KEY, dream_state)
             .await?;
+        self.refresh_loaded_db_stamp().await;
         Ok((trace, path))
     }
 
@@ -562,6 +712,7 @@ impl EngineHandle {
                     }),
                 )
                 .await?;
+            self.refresh_loaded_db_stamp().await;
         }
         Ok((promoted, comparison))
     }
@@ -581,6 +732,7 @@ impl EngineHandle {
             .persistence
             .upsert_bandit_state(self.run_id.clone(), WINDOW_MONITOR_KEY, wm_state)
             .await?;
+        self.refresh_loaded_db_stamp().await;
         Ok(())
     }
 
@@ -609,6 +761,7 @@ impl EngineHandle {
             .await
             .unwrap_or_default();
         self.inner.lock().await.dead_ends = dead_ends;
+        self.refresh_loaded_db_stamp().await;
         Ok(())
     }
 
@@ -677,6 +830,7 @@ impl EngineHandle {
         self.persistence
             .upsert_bandit_state(self.run_id.clone(), ADAPTIVE_ARCH_KEY, arch_json)
             .await?;
+        self.refresh_loaded_db_stamp().await;
         Ok(())
     }
 
@@ -697,19 +851,22 @@ impl EngineHandle {
             gov.paradigm_scheduler.set_pivot_cadence(cadence);
             serde_json::to_value(&gov.paradigm_scheduler).ok()
         };
-        if let Some(json) = ps_json
-            && let Err(err) = self
+        if let Some(json) = ps_json {
+            if let Err(err) = self
                 .persistence
                 .upsert_bandit_state(self.run_id.clone(), PARADIGM_SCHEDULER_KEY, json)
                 .await
-        {
-            tracing::warn!(error = %err, "failed persisting updated pivot_cadence");
+            {
+                tracing::warn!(error = %err, "failed persisting updated pivot_cadence");
+            } else {
+                self.refresh_loaded_db_stamp().await;
+            }
         }
     }
 
     /// Raises `max_iterations` on a resumed run and updates persisted run / hard-stop state.
     pub async fn extend_max_iterations(&self, new_max_iterations: u64) -> Result<()> {
-        let run_record = {
+        let update = {
             let mut gov = self.inner.lock().await;
             if gov.extend_max_iterations(new_max_iterations)? {
                 let status = if gov.hard_stops.halted {
@@ -717,31 +874,81 @@ impl EngineHandle {
                 } else {
                     "running"
                 };
-                Some(gov.to_run_record(status))
+                let hs_json = serde_json::to_value(&gov.hard_stops).ok();
+                Some((gov.to_run_record(status), hs_json))
             } else {
                 None
             }
         };
-        if let Some(rec) = run_record {
+        if let Some((rec, hs_json)) = update {
+            if let Some(val) = hs_json {
+                self.persistence
+                    .upsert_bandit_state(self.run_id.clone(), HARD_STOP_STATE_KEY, val)
+                    .await?;
+            }
             self.persistence.upsert_run(rec).await?;
+            self.refresh_loaded_db_stamp().await;
         }
         Ok(())
     }
 
+    /// Applies runtime resume configuration overrides, persists updated run and hard-stop
+    /// state to SQLite when anything changes, and returns the resulting [`EvolutionConfig`].
+    pub async fn apply_resume_overrides(
+        &self,
+        overrides: ResumeConfigOverrides,
+    ) -> Result<EvolutionConfig> {
+        let (updated_cfg, pending_persist) = {
+            let mut gov = self.inner.lock().await;
+            let was_halted = gov.hard_stops.halted;
+            let changed = gov.apply_resume_overrides(&overrides)?;
+            let cfg = gov.config.clone();
+            let pending = if changed {
+                let status = if gov.hard_stops.halted {
+                    "halted"
+                } else if was_halted {
+                    "running"
+                } else {
+                    gov.effective_run_status().await
+                };
+                let hs_json = serde_json::to_value(&gov.hard_stops)?;
+                Some((gov.to_run_record(status), hs_json))
+            } else {
+                None
+            };
+            (cfg, pending)
+        };
+        if let Some((rec, hs_json)) = pending_persist {
+            self.persistence
+                .upsert_bandit_state(self.run_id.clone(), HARD_STOP_STATE_KEY, hs_json)
+                .await?;
+            self.persistence.upsert_run(rec).await?;
+            self.refresh_loaded_db_stamp().await;
+        }
+        Ok(updated_cfg)
+    }
+
     /// Updates the runtime `max_code_length` pre-gate limit (`0` = unlimited) and persists it.
     pub async fn set_max_code_length(&self, limit: usize) {
-        let run_record = {
+        let halted = {
             let mut gov = self.inner.lock().await;
             gov.config.prompt.max_code_length = limit;
-            let status = if gov.hard_stops.halted {
+            gov.hard_stops.halted
+        };
+        let status = self.preserved_run_status(halted).await;
+        let run_record = {
+            let gov = self.inner.lock().await;
+            let eff = if gov.hard_stops.halted {
                 "halted"
             } else {
-                "running"
+                status
             };
-            gov.to_run_record(status)
+            gov.to_run_record(eff)
         };
         if let Err(err) = self.persistence.upsert_run(run_record).await {
             tracing::warn!(error = %err, "failed persisting updated max_code_length");
+        } else {
+            self.refresh_loaded_db_stamp().await;
         }
     }
 
@@ -869,19 +1076,138 @@ impl EngineHandle {
         settlement_builder: Option<super::commit::SettlementBuilder>,
     ) -> Result<(CommitResult, crate::storage::actor::BundleCommitReceipt)> {
         let had_pre_eval = pre_evaluated.is_some();
-        let (pre_gate, plan, ticket_id) = {
-            let mut gov = self.inner.lock().await;
-            gov.apply_ticket_fields(&mut proposal);
-            let tid = proposal.ticket_id.clone();
-            match gov.prepare_evaluation(&proposal, pre_evaluated, tier, overrides.clone()) {
-                Ok((pg, pl)) => (pg, pl, tid),
-                Err(err) => {
-                    if let Some(ref t) = tid {
-                        gov.release_ticket(t, false);
+        let (pre_gate, plan, ticket_id, iso_cfg, eval_excl) = {
+            let mut short_circuit = None;
+            let prep = {
+                let mut gov = self.inner.lock().await;
+                gov.apply_ticket_fields(&mut proposal);
+                let tid = proposal.ticket_id.clone();
+                let iso = gov.config.isolation.clone();
+                let eval_excl = gov.config.evaluator.exclusive_benchmark;
+                match gov.prepare_evaluation(&proposal, pre_evaluated, tier, overrides.clone()) {
+                    Ok((pg, pl)) => {
+                        // Zero-budget PreGate short-circuit: do NOT burn max_iterations, total_evaluations,
+                        // or selector.observe when static/bytecode/compliance gates reject!
+                        if !had_pre_eval
+                            && settlement_builder.is_none()
+                            && let PreGateVerdict::Reject { ref reasons } = pg
+                        {
+                            let max_retries = gov.config.metrology.max_pregate_retries;
+                            let (remaining, released_exhausted) = if let Some(ref t) = tid
+                                && let Some(ticket) = gov.active_tickets.get_mut(t)
+                            {
+                                ticket.pregate_retries = ticket.pregate_retries.saturating_add(1);
+                                let exhausted = ticket.pregate_retries >= max_retries;
+                                let rem = max_retries.saturating_sub(ticket.pregate_retries);
+                                if exhausted {
+                                    let _released = gov.release_ticket(t, false);
+                                    (Some(0), true)
+                                } else {
+                                    (Some(rem), false)
+                                }
+                            } else {
+                                (None, false)
+                            };
+                            let snap = remaining.map(|_| {
+                                Self::capture_ticket_persist_state(&gov, released_exhausted)
+                            });
+                            let joined_reasons = reasons.join("; ");
+                            let report = EvalReport {
+                                candidate_id: proposal.id,
+                                status: EvalStatus::Rejected,
+                                tier: tier.unwrap_or(EvalTier::Smoke),
+                                primary_score: None,
+                                measurements: MeasurementTensor::default(),
+                                evidence: EvalEvidence::default(),
+                                integrity: IntegrityChecks::default(),
+                                duration_ms: 0,
+                                evaluated_at: Utc::now(),
+                                error_message: Some(joined_reasons.clone()),
+                            };
+                            let res = CommitResult {
+                                candidate_id: proposal.id,
+                                pre_gate: pg,
+                                report,
+                                decision: GateDecision::Reject {
+                                    reason: joined_reasons,
+                                    hard_stop: false,
+                                },
+                                acceptance: crate::model::AcceptanceLayers::default(),
+                                admit: None,
+                                git_oid: None,
+                                promoted: false,
+                                migrations: Vec::new(),
+                                progress: gov.progress.clone(),
+                                active_regime: gov.adaptive_arch.active_regime,
+                                island_role: AdaptiveArchController::island_role(
+                                    proposal.island_id,
+                                    gov.archive.num_islands().max(1),
+                                    gov.config.adaptive_arch.role_specialized_islands,
+                                ),
+                                saturation_status: gov.adaptive_arch.saturation.clone(),
+                                pes_summary: None,
+                                attribution: None,
+                                final_sim: None,
+                                roi_ms_per_usd: None,
+                                pregate_retries_remaining: remaining,
+                            };
+                            let receipt = crate::storage::actor::BundleCommitReceipt {
+                                ledger_seq: EventSeq(0),
+                                committed_revision: 0,
+                                run_event_seq: 0,
+                            };
+                            short_circuit = Some((res, receipt, snap));
+                            Ok(None)
+                        } else {
+                            Ok(Some((pg, pl, tid, iso, eval_excl)))
+                        }
                     }
-                    return Err(err);
+                    Err(err) => {
+                        if let Some(ref t) = tid {
+                            gov.release_ticket(t, false);
+                        }
+                        Err(err)
+                    }
                 }
+            };
+            if let Some((res, receipt, snap_opt)) = short_circuit {
+                if let Some(snap) = snap_opt {
+                    self.persist_ticket_snapshot(snap, "pregate_short_circuit")
+                        .await;
+                }
+                return Ok((res, receipt));
             }
+            match prep? {
+                Some(v) => v,
+                None => unreachable!("short_circuit handles None"),
+            }
+        };
+        let need_global_lease = iso_cfg.exclusive_benchmark
+            && eval_excl
+            && !had_pre_eval
+            && matches!(
+                &plan,
+                super::eval_plan::EvalPlan::Run(rp)
+                    if rp.evaluator.requires_global_benchmark_lease()
+                        && matches!(rp.tier, EvalTier::Full | EvalTier::Holdout | EvalTier::Final)
+            );
+        let _bench_lease = if need_global_lease {
+            let lock_path = crate::eval::resolve_lock_path(&iso_cfg);
+            let timeout = std::time::Duration::from_secs(iso_cfg.max_load_wait_secs.max(10));
+            let iso_for_load = iso_cfg.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let lease = crate::eval::GlobalBenchmarkLease::acquire(&lock_path, timeout)?;
+                    let _load = crate::eval::wait_for_host_load(&iso_for_load);
+                    Ok::<_, EvolveError>(lease)
+                })
+                .await
+                .map_err(|err| {
+                    EvolveError::Internal(format!("benchmark isolation join failed: {err}"))
+                })??,
+            )
+        } else {
+            None
         };
         let (mut sandbox, mut report) = match execute_eval_plan(&proposal, plan).await {
             Ok(v) => v,
@@ -892,6 +1218,17 @@ impl EngineHandle {
                 return Err(err);
             }
         };
+        if iso_cfg.enable_linux_perf && !had_pre_eval {
+            let perf = crate::eval::sample_hardware_perf(&iso_cfg);
+            report.integrity.notes.push(format!(
+                "hardware_perf backend={} instructions={:?} cycles={:?} page_faults={:?} cgroup_partition={:?}",
+                perf.backend,
+                perf.instructions,
+                perf.cycles,
+                perf.page_faults,
+                perf.cgroup_partition
+            ));
+        }
         if !had_pre_eval {
             let escalation_plan = {
                 let mut gov = self.inner.lock().await;
@@ -1503,11 +1840,20 @@ impl EngineHandle {
         Ok(moves)
     }
 
-    /// Persists a WAL checkpoint, ledger fsync, and hard-stop snapshot.
+    /// Persists a WAL checkpoint, ledger fsync, and hard-stop snapshot (disk + SQLite).
     pub async fn checkpoint(&self) -> Result<()> {
-        let gov = self.inner.lock().await;
-        gov.hard_stops.save(&gov.run_dir())?;
-        gov.persistence.checkpoint(gov.run_id.clone()).await
+        let (run_id, hs_json) = {
+            let gov = self.inner.lock().await;
+            gov.hard_stops.save(&gov.run_dir())?;
+            let hs_json = serde_json::to_value(&gov.hard_stops).ok();
+            (gov.run_id.clone(), hs_json)
+        };
+        if let Some(val) = hs_json {
+            self.persistence
+                .upsert_bandit_state(run_id.clone(), HARD_STOP_STATE_KEY, val)
+                .await?;
+        }
+        self.persistence.checkpoint(run_id).await
     }
 
     /// Stores a new meta-reflection [`InsightSnapshot`].
@@ -1558,6 +1904,9 @@ impl EngineHandle {
             self.persistence
                 .upsert_bandit_state(self.run_id.clone(), WINDOW_MONITOR_KEY, wm)
                 .await?;
+        }
+        if let Ok(stamp) = Governor::query_db_stamp(&self.persistence, &self.run_id).await {
+            self.inner.lock().await.loaded_db_stamp = stamp;
         }
         Ok(())
     }

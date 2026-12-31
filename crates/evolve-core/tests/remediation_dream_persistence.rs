@@ -119,7 +119,7 @@ async fn c3_open_run_preserves_dynamically_spawned_islands_and_bandit() {
         run_name: Some("c3-test".to_owned()),
         ..EvolutionConfig::default()
     };
-    cfg.apply_preset(Preset::AdaEvolve);
+    cfg.apply_preset(Preset::Adaptive);
     cfg.database.num_islands = 2;
 
     let mut gov = Governor::init_run(cfg).await.expect("init adaevolve");
@@ -824,7 +824,7 @@ async fn final_signoff_high2_yardstick_lexicase_persistence_and_moved_state_dir(
     // 1. YardstickRegistry invalidation survives atomic open_run (never resurrects).
     let dir_y = temp_dir("high2-yardstick");
     let cfg_y = EvolutionConfig {
-        preset: Preset::SkyOpt,
+        preset: Preset::Adaptive,
         state_dir: dir_y.clone(),
         workspace_dir: dir_y.clone(),
         run_name: Some("high2-yardstick".to_owned()),
@@ -890,7 +890,7 @@ async fn final_signoff_high2_yardstick_lexicase_persistence_and_moved_state_dir(
     // 2. EpsilonLexicaseSelector RNG state survives open_run identically.
     let dir_l = temp_dir("high2-lexicase");
     let mut cfg_l = EvolutionConfig {
-        preset: Preset::OpenEvolve,
+        preset: Preset::Adaptive,
         state_dir: dir_l.clone(),
         workspace_dir: dir_l.clone(),
         run_name: Some("high2-lexicase".to_owned()),
@@ -982,7 +982,7 @@ async fn final_signoff_high2_yardstick_lexicase_persistence_and_moved_state_dir(
     let dir_orig = temp_dir("high2-moved-orig");
     let dir_moved = temp_dir("high2-moved-dest");
     let cfg_m = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         state_dir: dir_orig.clone(),
         workspace_dir: dir_orig.clone(),
         run_name: Some("high2-moved".to_owned()),

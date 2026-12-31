@@ -11,14 +11,14 @@ use chrono::Utc;
 use evolve_core::config::{EvolutionConfig, SandboxMode};
 use evolve_core::eval::contract::{ExecutionMode, canonical_payload_hash};
 use evolve_core::eval::manifest::engine_build_id;
-use evolve_core::governor::EngineHandle;
+use evolve_core::governor::{EngineHandle, ResumeConfigOverrides};
 use evolve_core::model::*;
 use evolve_core::storage::blobs::sanitize_segment;
 use evolve_core::storage::sqlite::{CandidateAcceptanceFilter, CandidateQuery, SqliteStore};
 use evolve_core::storage::{
     NewRunEvent, RequestReceiptRow, RunExternalBinding, WriteAccessCategory, append_run_event,
-    ensure_run_control, get_run_external_binding, insert_request_receipt, lookup_or_verify_receipt,
-    set_run_external_binding,
+    ensure_run_control, get_run_control, get_run_external_binding, insert_request_receipt,
+    lookup_or_verify_receipt, set_run_external_binding,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -31,6 +31,178 @@ use crate::resources::{
     EVALUATOR_CONTRACT_MARKDOWN, ResourceTarget, parse_resource_uri, slice_lines,
 };
 use crate::types::*;
+
+fn collect_init_warnings(cfg: &EvolutionConfig, run_id: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if cfg.evaluator.use_llm_feedback {
+        let msg = "use_llm_feedback=true is ignored in MCP runs; LLM-as-Judge feedback only runs under `evolve run` with API keys.".to_owned();
+        tracing::warn!(run_id, "{msg}");
+        warnings.push(msg);
+    }
+    warnings
+}
+
+/// Returns `true` when raw TOML explicitly sets `[prompt].max_code_length` (table, dotted, or inline).
+fn toml_sets_prompt_max_code_length(raw: &str) -> bool {
+    let mut section: Option<String> = None;
+    let mut multiline_delim: Option<&'static str> = None;
+    for line in raw.lines() {
+        let mut s = line;
+        if let Some(delim) = multiline_delim {
+            if let Some(pos) = s.find(delim) {
+                multiline_delim = None;
+                s = &s[pos + delim.len()..];
+            } else {
+                continue;
+            }
+        }
+        let mut code = String::with_capacity(s.len());
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if in_double {
+                code.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_single {
+                code.push(ch);
+                if ch == '\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 2 < chars.len() && ch == '"' && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                multiline_delim = Some("\"\"\"");
+                break;
+            }
+            if i + 2 < chars.len() && ch == '\'' && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+                multiline_delim = Some("'''");
+                break;
+            }
+            if ch == '#' {
+                break;
+            }
+            if ch == '"' {
+                in_double = true;
+            } else if ch == '\'' {
+                in_single = true;
+            }
+            code.push(ch);
+            i += 1;
+        }
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let inner = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            section = Some(inner.to_owned());
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        fn norm_key(k: &str) -> &str {
+            k.trim().trim_matches('"').trim_matches('\'')
+        }
+        if section.as_deref() == Some("prompt") && norm_key(key) == "max_code_length" {
+            return true;
+        }
+        if section.is_none() {
+            let parts: Vec<&str> = key.split('.').map(norm_key).collect();
+            if parts == ["prompt", "max_code_length"] {
+                return true;
+            }
+            if parts == ["prompt"]
+                && rhs.trim_start().starts_with('{')
+                && rhs
+                    .trim()
+                    .trim_start_matches('{')
+                    .trim_end_matches('}')
+                    .split(',')
+                    .any(|entry| {
+                        entry
+                            .split_once('=')
+                            .is_some_and(|(k, _)| norm_key(k) == "max_code_length")
+                    })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates Docker CLI scalar options against empty values, flag injection, and control bytes.
+fn validate_docker_option_value(label: &str, value: &str) -> Result<(), BackendError> {
+    if value.trim().is_empty() || value.starts_with('-') || value.contains(['\0', '\r', '\n']) {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid {label} {value:?} in evolve_run_init"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a non-`TrustedHost` Docker bind mount as `<contained_host_path>:<abs_container_path>:ro`.
+fn validate_docker_extra_mount(ws: &Path, spec: &str) -> Result<(), BackendError> {
+    if spec.is_empty() || spec.contains(['\0', '\r', '\n', ',']) {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid docker_extra_mounts entry {spec:?}: control characters and commas are forbidden"
+        )));
+    }
+    let Some((host_and_container, mode)) = spec.rsplit_once(':') else {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid docker_extra_mounts entry {spec:?}: expected <host_path>:<container_path>:ro"
+        )));
+    };
+    if mode != "ro" {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid docker_extra_mounts entry {spec:?}: mount mode must be ':ro' unless sandbox_mode=trusted_host"
+        )));
+    }
+    let Some((host_raw, container_raw)) = host_and_container.split_once(':') else {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid docker_extra_mounts entry {spec:?}: expected <host_path>:<container_path>:ro"
+        )));
+    };
+    if host_raw.is_empty()
+        || host_raw.starts_with('-')
+        || container_raw.contains(':')
+        || !container_raw.starts_with('/')
+        || Path::new(container_raw)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid docker_extra_mounts entry {spec:?}: host path must be non-empty and container path must be absolute without '..' or ':'"
+        )));
+    }
+    let _resolved = super::synthesis::resolve_contained_dir_in_roots(
+        &[ws.to_path_buf()],
+        Path::new(host_raw),
+        "docker_extra_mounts",
+    )?;
+    Ok(())
+}
 
 fn build_effective_config_summary(cfg: &EvolutionConfig) -> EffectiveRunConfigSummary {
     EffectiveRunConfigSummary {
@@ -49,6 +221,7 @@ fn build_effective_config_summary(cfg: &EvolutionConfig) -> EffectiveRunConfigSu
         disable_novelty_gate: cfg.database.disable_novelty_gate,
         compliance_mode: cfg.evaluator.compliance_mode.as_str().to_owned(),
         adaptive_arch_enabled: cfg.adaptive_arch.enabled,
+        enforce_change_manifest: cfg.metrology.enforce_change_manifest,
         guard_metrics: cfg.evaluator.guard_metrics.clone(),
         branch_width: cfg.dream.branch_width,
         refine_steps: cfg.dream.refine_steps,
@@ -147,17 +320,23 @@ impl EngineMcpBackend {
         let ws = PathBuf::from(&params.workspace_dir);
         let config_file = resolve_config_file(&ws, params.config_path.as_deref())?;
         let loaded_config_file = config_file.as_ref().map(|p| p.display().to_string());
-        let mut cfg = match config_file {
-            Some(ref path) => EvolutionConfig::from_file(path)?,
-            None => EvolutionConfig::default(),
+        let toml_has_max_code_len = match config_file {
+            Some(ref path) => fs::read_to_string(path)
+                .ok()
+                .is_some_and(|raw| toml_sets_prompt_max_code_length(&raw)),
+            None => false,
         };
-        if let Some(p) = params.preset {
-            cfg.apply_preset(p.into_preset());
-            // Re-apply toml numeric overrides if user passed preset alongside an explicit config?
-            // Explicit MCP params below always take highest precedence.
-        } else if loaded_config_file.is_none() {
-            cfg.apply_preset(cfg.preset);
-        }
+        let preset_override = params.preset.map(PresetArg::into_preset);
+        let mut cfg = match config_file {
+            Some(ref path) => {
+                EvolutionConfig::from_file_with_preset_override(path, preset_override)?
+            }
+            None => {
+                let mut base = EvolutionConfig::default();
+                base.apply_preset(preset_override.unwrap_or(base.preset));
+                base
+            }
+        };
         cfg.workspace_dir = ws.clone();
         cfg.state_dir = self.state_dir.clone();
         if let Some(ref rn) = params.run_name {
@@ -226,7 +405,7 @@ impl EngineMcpBackend {
         }
         if let Some(max_len) = params.max_code_length {
             cfg.prompt.max_code_length = max_len;
-        } else if loaded_config_file.is_none() {
+        } else if !toml_has_max_code_len {
             cfg.prompt.max_code_length = DEFAULT_MCP_MAX_CODE_LENGTH;
         }
         if let Some(sb) = params.sandbox_mode {
@@ -292,7 +471,9 @@ impl EngineMcpBackend {
             cfg.evaluator.paired_abba_repeats = abba;
         }
         if !params.guard_metrics.is_empty() {
-            cfg.evaluator.guard_metrics.extend(params.guard_metrics);
+            cfg.evaluator
+                .guard_metrics
+                .extend(params.guard_metrics.clone());
         }
         if let Some(mi) = params.migration_interval {
             cfg.database.migration_interval = mi;
@@ -357,11 +538,81 @@ impl EngineMcpBackend {
         if let Some(sp) = params.saturation_patience {
             cfg.adaptive_arch.saturation_patience = sp.max(1);
         }
+        if let Some(ecm) = params.enforce_change_manifest {
+            cfg.metrology.enforce_change_manifest = ecm;
+        }
+        super::validate_user_env_vars(&cfg.evaluator.docker_env, "evolve_run_init")?;
+        if let Some(ref img) = cfg.evaluator.docker_image {
+            validate_docker_option_value("docker_image", img)?;
+        }
+        if let Some(ref plat) = cfg.evaluator.docker_platform {
+            validate_docker_option_value("docker_platform", plat)?;
+        }
+        if cfg.evaluator.sandbox_mode != SandboxMode::TrustedHost {
+            for mount in &cfg.evaluator.docker_extra_mounts {
+                validate_docker_extra_mount(&ws, mount)?;
+            }
+            for sock in &cfg.evaluator.allow_unix_sockets {
+                evolve_core::eval::sandbox::validate_unix_socket_path(sock)
+                    .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+            }
+        }
         cfg.validate()?;
 
-        // Handle run_id collisions in SQLite so re-running with the same run_name never mixes history.
+        // Check idempotent replay BEFORE collision policies (`FreshSlug` / `Resume` / `Reset` / `Error`).
         let mut collision_action = None;
         let db_path = self.state_dir.join("evolve.db");
+        if let Some(ref req_id) = params.request_id
+            && db_path.is_file()
+        {
+            let ro_store = SqliteStore::open_read_only(&db_path)?;
+            let preferred_id = cfg
+                .run_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(RunId::from_slug);
+            let mut matched = None;
+            if let Some(ref tid) = preferred_id {
+                matched =
+                    lookup_or_verify_receipt(ro_store.connection(), tid, req_id, &init_req_hash)
+                        .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+            }
+            if matched.is_none()
+                && let Ok(runs) = ro_store.list_runs(5000)
+            {
+                for rec in runs {
+                    if preferred_id.as_ref() == Some(&rec.id) {
+                        continue;
+                    }
+                    if let Some(hit) = lookup_or_verify_receipt(
+                        ro_store.connection(),
+                        &rec.id,
+                        req_id,
+                        &init_req_hash,
+                    )
+                    .map_err(|e| BackendError::InvalidInput(e.to_string()))?
+                    {
+                        matched = Some(hit);
+                        break;
+                    }
+                }
+            }
+            if let Some(rec) = matched {
+                let mut replayed: RunInitOutput = serde_json::from_value(rec.response)
+                    .map_err(|e| BackendError::Internal(e.to_string()))?;
+                if let Err(err) = self.get_run(&replayed.run_id).await {
+                    tracing::debug!(
+                        run_id = %replayed.run_id,
+                        error = %err,
+                        "idempotent replay run could not be attached"
+                    );
+                }
+                replayed.idempotent_replay = true;
+                return Ok(replayed);
+            }
+        }
+
+        // Handle run_id collisions in SQLite so re-running with the same run_name never mixes history.
         if let Some(raw_name) = cfg
             .run_name
             .as_deref()
@@ -464,14 +715,27 @@ impl EngineMcpBackend {
                         {
                             handle.set_evaluator(Arc::clone(eval)).await;
                         }
-                        let run_rec = handle.persistence().get_run(target_id.clone()).await?;
-                        let eff_cfg = run_rec.as_ref().map_or(cfg.clone(), |r| r.config.clone());
+                        let eff_cfg = handle
+                            .apply_resume_overrides(ResumeConfigOverrides {
+                                max_iterations: params.max_iterations.map(|m| m.max(1)),
+                                target_score: None,
+                                early_stopping_patience: params.early_stopping_patience,
+                                max_code_length: params.max_code_length,
+                                guard_metrics: (!params.guard_metrics.is_empty())
+                                    .then(|| params.guard_metrics.clone()),
+                                enforce_change_manifest: params.enforce_change_manifest,
+                            })
+                            .await?;
+                        if let Some(cadence) = params.pivot_cadence {
+                            handle.set_pivot_cadence(cadence).await;
+                        }
                         let num_islands = handle.island_count().await;
                         let run_id = handle.run_id().as_str().to_owned();
                         let dims = eff_cfg.database.feature_dimensions.clone();
                         let preset_str = eff_cfg.preset.to_string();
                         let sb_str = eff_cfg.evaluator.sandbox_mode.as_str().to_owned();
                         let eff_summary = build_effective_config_summary(&eff_cfg);
+                        let warnings = collect_init_warnings(&eff_cfg, &run_id);
                         let show_ext =
                             explicit_exec_mode || updated_bind.execution_mode.is_external();
                         let out = RunInitOutput {
@@ -494,6 +758,7 @@ impl EngineMcpBackend {
                             competition_id: updated_bind.competition_id,
                             protocol_hash: updated_bind.protocol_hash,
                             engine_build_id: show_ext.then(|| engine_build_id().to_owned()),
+                            warnings,
                             idempotent_replay: false,
                         };
                         if let Some(req_id) = params.request_id {
@@ -669,6 +934,7 @@ impl EngineMcpBackend {
         let num_islands = handle.island_count().await;
         let name = cfg.run_name.clone().unwrap_or_else(|| run_id.clone());
         let show_ext = explicit_exec_mode || exec_mode.is_external();
+        let warnings = collect_init_warnings(&cfg, &run_id);
         let output = RunInitOutput {
             summary_uri: format!("evolve://runs/{run_id}/summary"),
             run_id: run_id.clone(),
@@ -688,6 +954,7 @@ impl EngineMcpBackend {
             competition_id: params.competition_id.clone(),
             protocol_hash: resolved_protocol_hash.clone(),
             engine_build_id: show_ext.then(|| engine_build_id().to_owned()),
+            warnings,
             idempotent_replay: false,
         };
         {
@@ -878,7 +1145,15 @@ impl EngineMcpBackend {
         };
         let num_programs = Self::stored_count(&run.handle, p.total_evaluations).await;
         let arch = run.handle.adaptive_arch_state().await;
-        let (total_tokens, total_cost_usd) = run.handle.persisted_budget_usage().await;
+        let gap_ratio_eta = run
+            .handle
+            .task_profile_snapshot()
+            .await
+            .and_then(|tp| tp.gap_ratio_eta)
+            .filter(|v| v.is_finite())
+            .map(|v| round_dp(v, 3));
+        let (_, total_cost_usd) = run.handle.persisted_budget_usage().await;
+        let total_tokens = run.handle.observed_total_tokens().await?;
         let halted = run.handle.is_halted().await;
         let halt_reason = run
             .handle
@@ -893,6 +1168,19 @@ impl EngineMcpBackend {
             .await
             .ok()
             .flatten();
+        let rid_ctrl = run.handle.run_id().clone();
+        let lifecycle_state = run
+            .handle
+            .persistence()
+            .query_store(move |s, _| get_run_control(s.connection(), &rid_ctrl))
+            .await
+            .ok()
+            .flatten()
+            .map(|ctrl| ctrl.lifecycle_state.as_str().to_owned());
+        let status = run_rec.as_ref().map_or_else(
+            || if halted { "halted" } else { "running" }.to_owned(),
+            |r| r.status.clone(),
+        );
         let elapsed_wall_secs = run_rec
             .as_ref()
             .map(|r| (Utc::now() - r.created_at).num_seconds().max(0) as u64);
@@ -917,6 +1205,7 @@ impl EngineMcpBackend {
             rejected_count: p.rejected_count,
             stagnation_steps: p.stagnation_steps,
             best_score: p.best_score,
+            best_candidate_id: p.best_candidate_id.map(|id| id.to_string()),
             best,
             max_iterations: Some(p.max_iterations),
             total_evaluations: Some(p.total_evaluations),
@@ -926,11 +1215,14 @@ impl EngineMcpBackend {
             regime_reason: (!arch.regime_reason.is_empty())
                 .then(|| compact_excerpt(&arch.regime_reason, 160)),
             saturation_status: Some(SaturationStatusMcpDto::from(&arch.saturation)),
+            gap_ratio_eta,
             total_tokens: Some(total_tokens),
             total_cost_usd: Some(round_dp(total_cost_usd, 4)),
             elapsed_wall_secs,
             halted,
             halt_reason,
+            status,
+            lifecycle_state,
             binary_stale_warning: crate::server::check_binary_staleness(),
         })
     }
@@ -1042,41 +1334,86 @@ impl EngineMcpBackend {
         };
         match target {
             ResourceTarget::DocsEvaluatorContract => unreachable!("handled above"),
-            ResourceTarget::Summary { .. } => Ok((
-                "application/json".to_owned(),
-                serde_json::to_string_pretty(&handle.status().await?)
-                    .map_err(|e| BackendError::Internal(e.to_string()))?,
-            )),
+            ResourceTarget::Summary { lines, .. } => {
+                let rendered = serde_json::to_string_pretty(&handle.status().await?)
+                    .map_err(|e| BackendError::Internal(e.to_string()))?;
+                Ok(("application/json".to_owned(), slice_lines(&rendered, lines)))
+            }
+            ResourceTarget::Insights { lines, .. } => {
+                let insights = handle.list_insights(50).await?;
+                let dead_ends = handle.list_dead_ends(50).await?;
+                let payload = serde_json::json!({
+                    "insights": insights,
+                    "dead_ends": dead_ends,
+                });
+                let rendered = to_json(&payload)?;
+                Ok(("application/json".to_owned(), slice_lines(&rendered, lines)))
+            }
             ResourceTarget::ProgramSource {
+                program_id,
+                path,
+                lines,
+                ..
+            } => {
+                let prog = load(&program_id).await?;
+                let text = if let Some(raw_rel) = path {
+                    let rel =
+                        sanitize_relative_path(&raw_rel).map_err(BackendError::InvalidInput)?;
+                    if let Some(content) = prog.candidate_files.get(&rel) {
+                        content.clone()
+                    } else if prog.entrypoint_path.as_deref() == Some(rel.as_str()) {
+                        prog.code
+                    } else {
+                        return Err(BackendError::NotFound(format!(
+                            "file {rel:?} not found in candidate {program_id}"
+                        )));
+                    }
+                } else if prog.candidate_files.len() > 1 {
+                    let mut combined = String::new();
+                    for (idx, (rel, content)) in prog.candidate_files.iter().enumerate() {
+                        if idx > 0 {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&format!("=== FILE: {rel} ===\n"));
+                        combined.push_str(content);
+                        if !content.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                    }
+                    combined
+                } else {
+                    prog.code
+                };
+                Ok(("text/plain".to_owned(), slice_lines(&text, lines)))
+            }
+            ResourceTarget::ProgramDiff {
                 program_id, lines, ..
-            } => Ok((
-                "text/plain".to_owned(),
-                slice_lines(&load(&program_id).await?.code, lines),
-            )),
-            ResourceTarget::ProgramDiff { program_id, .. } => {
+            } => {
                 let cand = load(&program_id).await?;
-                if !cand.candidate_files.is_empty() {
+                let rendered = if !cand.candidate_files.is_empty() {
                     let parent = match cand.parent_id {
                         Some(pid) => handle.inspect_program(pid).await?,
                         None => None,
                     };
                     let (udiff, _, _) =
                         compute_multifile_diff(parent.as_ref(), &cand.candidate_files, &cand.code);
-                    Ok(("text/x-diff".to_owned(), udiff))
+                    udiff
                 } else {
-                    Ok((
-                        "text/x-diff".to_owned(),
-                        handle.get_diff(cand.id, None).await?.unified_diff,
-                    ))
-                }
+                    handle.get_diff(cand.id, None).await?.unified_diff
+                };
+                Ok(("text/x-diff".to_owned(), slice_lines(&rendered, lines)))
             }
-            ResourceTarget::ProgramProfile { program_id, .. } => Ok((
-                "application/json".to_owned(),
-                to_json(&serde_json::json!({
+            ResourceTarget::ProgramProfile {
+                program_id, lines, ..
+            } => {
+                let rendered = to_json(&serde_json::json!({
                     "hotspots": Self::extract_hotspots(&load(&program_id).await?)
-                }))?,
-            )),
-            ResourceTarget::ProgramLog { program_id, .. } => {
+                }))?;
+                Ok(("application/json".to_owned(), slice_lines(&rendered, lines)))
+            }
+            ResourceTarget::ProgramLog {
+                program_id, lines, ..
+            } => {
                 let prog = load(&program_id).await?;
                 let text = prog.eval_report.map_or_else(String::new, |r| {
                     let scalars = serde_json::to_string_pretty(&r.measurements.scalar_scores)
@@ -1100,9 +1437,11 @@ impl EngineMcpBackend {
                         r.error_message.unwrap_or_default(),
                     )
                 });
-                Ok(("text/plain".to_owned(), text))
+                Ok(("text/plain".to_owned(), slice_lines(&text, lines)))
             }
-            ResourceTarget::ProgramArtifacts { program_id, .. } => {
+            ResourceTarget::ProgramArtifacts {
+                program_id, lines, ..
+            } => {
                 let prog = load(&program_id).await?;
                 let payload = match prog.eval_report {
                     Some(r) => serde_json::json!({
@@ -1118,7 +1457,8 @@ impl EngineMcpBackend {
                         "raw_json": null,
                     }),
                 };
-                Ok(("application/json".to_owned(), to_json(&payload)?))
+                let rendered = to_json(&payload)?;
+                Ok(("application/json".to_owned(), slice_lines(&rendered, lines)))
             }
         }
     }

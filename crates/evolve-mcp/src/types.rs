@@ -14,6 +14,7 @@ use serde_json::Value;
 pub use crate::types_adaptive::*;
 pub use crate::types_external::*;
 pub use crate::types_recovery::*;
+pub use crate::types_supernet::*;
 pub use crate::types_synthesis::*;
 
 /// Maximum serialized size in bytes accepted for `evolve_commit` artifacts.
@@ -125,17 +126,20 @@ fn contains_secret_token_literal(text: &str) -> bool {
         ("xoxb-", 20),
     ];
     for &(prefix, min_len) in PREFIXES {
-        let mut rest = text;
-        while let Some(pos) = rest.find(prefix) {
-            let candidate = &rest[pos..];
-            let token_len = candidate
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                .count();
-            if token_len >= min_len {
-                return true;
+        let mut offset = 0;
+        while let Some(rel) = text[offset..].find(prefix) {
+            let pos = offset + rel;
+            let starts_token = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            if starts_token {
+                let token_len = text[pos..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    .count();
+                if token_len >= min_len {
+                    return true;
+                }
             }
-            rest = &candidate[prefix.len()..];
+            offset = pos + prefix.len();
         }
     }
     false
@@ -234,45 +238,44 @@ where
 const fn default_page_limit() -> usize {
     5
 }
-const fn default_five() -> usize {
-    5
-}
-const fn default_three() -> usize {
-    3
-}
-const fn default_true() -> bool {
-    true
-}
-fn default_python() -> String {
-    "python".to_owned()
-}
 
-/// Strong schema enum covering all 12 built-in evolutionary presets.
+/// Strong schema enum covering the 4 orthogonal modes (accepting all 12 legacy preset aliases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PresetArg {
-    Hybrid,
-    #[serde(rename = "openevolve", alias = "open_evolve")]
-    OpenEvolve,
-    #[serde(alias = "shinkaevolve", alias = "shinka_evolve")]
-    Shinka,
-    Gepa,
-    #[serde(alias = "adaevolve")]
-    AdaEvolve,
-    #[serde(alias = "evox")]
-    EvoX,
-    #[serde(alias = "skyopt")]
-    SkyOpt,
-    #[serde(rename = "eoh", alias = "eo_h")]
-    EoH,
-    #[serde(alias = "reevo")]
-    ReEvo,
-    #[serde(alias = "mctsahd")]
-    MctsAhd,
-    #[serde(alias = "auto_research")]
-    Autoresearch,
-    #[serde(alias = "evolutionkernel")]
-    EvolutionKernel,
+    #[serde(
+        alias = "hybrid",
+        alias = "openevolve",
+        alias = "open_evolve",
+        alias = "shinka",
+        alias = "shinkaevolve",
+        alias = "shinka_evolve",
+        alias = "adaevolve",
+        alias = "ada_evolve",
+        alias = "evox",
+        alias = "evo_x",
+        alias = "skyopt",
+        alias = "sky_opt"
+    )]
+    Adaptive,
+    #[serde(
+        alias = "eoh",
+        alias = "eo_h",
+        alias = "reevo",
+        alias = "re_evo",
+        alias = "mcts_ahd",
+        alias = "mctsahd"
+    )]
+    Breakthrough,
+    #[serde(
+        alias = "autoresearch",
+        alias = "auto_research",
+        alias = "evolution_kernel",
+        alias = "evolutionkernel"
+    )]
+    MicroKernel,
+    #[serde(alias = "gepa")]
+    Portfolio,
 }
 
 impl PresetArg {
@@ -280,18 +283,10 @@ impl PresetArg {
     #[must_use]
     pub const fn into_preset(self) -> Preset {
         match self {
-            Self::Hybrid => Preset::Hybrid,
-            Self::OpenEvolve => Preset::OpenEvolve,
-            Self::Shinka => Preset::Shinka,
-            Self::Gepa => Preset::Gepa,
-            Self::AdaEvolve => Preset::AdaEvolve,
-            Self::EvoX => Preset::EvoX,
-            Self::SkyOpt => Preset::SkyOpt,
-            Self::EoH => Preset::EoH,
-            Self::ReEvo => Preset::ReEvo,
-            Self::MctsAhd => Preset::MctsAhd,
-            Self::Autoresearch => Preset::Autoresearch,
-            Self::EvolutionKernel => Preset::EvolutionKernel,
+            Self::Adaptive => Preset::Adaptive,
+            Self::Breakthrough => Preset::Breakthrough,
+            Self::MicroKernel => Preset::MicroKernel,
+            Self::Portfolio => Preset::Portfolio,
         }
     }
 }
@@ -602,6 +597,7 @@ dto! {
         #[serde(default)] pub max_ast_bloat_ratio: Option<f64>,
         #[serde(default)] pub adaptive_arch_enabled: Option<bool>,
         #[serde(default)] pub saturation_patience: Option<u64>,
+        #[serde(default)] pub enforce_change_manifest: Option<bool>,
         #[serde(default)] pub execution_mode: Option<ExecutionModeArg>,
         #[serde(default)] pub external_run_id: Option<String>,
         #[serde(default)] pub competition_id: Option<String>,
@@ -625,6 +621,7 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub competition_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub protocol_hash: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub engine_build_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub warnings: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
     }
     /// Input parameters for `evolve_next_task`.
@@ -673,6 +670,20 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub regime_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub island_role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub saturation_advice: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub phase: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub bound_sketch: Option<CompositeSketchDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub task_profile: Option<TaskProfileDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub gap_ratio_eta: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub active_operator: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub sampled_dag_nodes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub ebr_energy: Option<f64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub ebr_converged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub asg_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub asg_minimal: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub recommended_compute_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub bytecode_quotas_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub progressive_disclosure_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub ada_needs_meta_guidance: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
         pub workspace_modified: bool,
     }
@@ -702,6 +713,9 @@ dto! {
         #[serde(default)] pub entrypoint_path: Option<String>,
         #[serde(default)] pub external_runtime_dir: Option<String>,
         #[serde(default)] pub require_verified_manifest: bool,
+        #[serde(default)] pub change_manifest: Option<ChangeManifestInput>,
+        #[serde(default)] pub semantic_delta: Option<SemanticDeltaInput>,
+        #[serde(default)] pub executed_operator: Option<String>,
     }
     /// Structured 3-layer acceptance, score, and resource-URI summary returned by `evolve_evaluate`.
     pub struct EvaluateOutput {
@@ -745,6 +759,12 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub committed_revision: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub resolved_tpe_trial_id: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub tpe_param_rebound: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub attribution: Option<AttributionMcpDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub final_sim: Option<FinalSimMcpDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub roi_ms_per_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub sequential_e_value: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub gap_ratio_eta: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub pregate_retries_remaining: Option<u32>,
         pub diff_uri: String, pub profile_uri: String, pub log_uri: String, pub artifacts_uri: String,
     }
     /// Immediate receipt returned when `evolve_evaluate` is invoked with `async_mode = true`.
@@ -821,6 +841,8 @@ dto! {
         #[serde(default)] pub failure_reason: Option<String>,
         #[serde(default)] pub baseline_score: Option<f64>,
         #[serde(default)] pub achieved_score: Option<f64>,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
     }
     /// Serialized 4-phase Python compile/load-tax decomposition report.
     pub struct DecomposeReportDto {
@@ -911,6 +933,7 @@ dto! {
         pub current_island: usize, pub island_generations: Vec<u64>, pub island_sizes: Vec<usize>,
         pub feature_dimensions: Vec<String>, pub accepted_count: u64, pub rejected_count: u64,
         pub stagnation_steps: u64, pub best_score: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub best_candidate_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")] pub best: Option<ProgramMeta>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub max_iterations: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub total_evaluations: Option<u64>,
@@ -919,11 +942,14 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub active_regime: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub regime_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub saturation_status: Option<SaturationStatusMcpDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub gap_ratio_eta: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub total_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub total_cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub elapsed_wall_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub halted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub halt_reason: Option<String>,
+        #[serde(default)] pub status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub lifecycle_state: Option<String>,
         pub summary_uri: String,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub binary_stale_warning: Option<String>,
     }
@@ -991,6 +1017,9 @@ dto! {
         pub policy: DreamPolicyInput,
         #[serde(default)] pub include_shared_pool: bool,
         #[serde(default)] pub archive_current_trace: bool,
+        #[serde(default)] pub client_id: Option<String>,
+        #[serde(default)] pub lease_epoch: Option<u64>,
+        #[serde(default)] pub request_id: Option<String>,
     }
     /// Offline 5-point beta-sweep comparison output returned by `evolve_dream_replay`.
     pub struct DreamReplayOutput {
@@ -1027,118 +1056,6 @@ dto! {
         pub reason: String,
     }
 
-    // --- Stateful session & checkpoint DTOs ---
-    /// Compatibility input parameters for `evolve_init`.
-    pub struct CompatInitParams {
-        pub initial_program_path: String, pub feature_dimensions: Vec<String>,
-        #[serde(default)] pub output_dir: Option<String>,
-        #[serde(default)] pub config: Option<Value>,
-        #[serde(default)] pub config_yaml_path: Option<String>,
-        #[serde(default)] pub session_name: Option<String>,
-        #[serde(default = "default_python")] pub language: String,
-        #[serde(default)] pub seed_metrics: Option<BTreeMap<String, f64>>,
-    }
-    /// Compatibility output returned by `evolve_init`.
-    pub struct CompatInitOutput {
-        pub session_id: String, pub name: String, pub iteration: u64,
-        pub num_islands: usize, pub feature_dimensions: Vec<String>, pub output_dir: String,
-    }
-    /// Compatibility input parameters for `evolve_propose`.
-    pub struct CompatProposeParams {
-        pub session_id: String,
-        #[serde(default)] pub island_idx: Option<usize>,
-        #[serde(default = "default_five")] pub num_inspirations: usize,
-        #[serde(default = "default_three")] pub num_top_programs: usize,
-        #[serde(default)] pub include_rendered_prompt: bool,
-    }
-    /// Compatibility program view with truncated inline code and full `evolve://` source URI.
-    pub struct CompatProgramView {
-        pub id: String,
-        #[serde(skip_serializing_if = "Option::is_none")] pub code: Option<String>,
-        pub code_truncated: bool, pub metrics: BTreeMap<String, f64>, pub generation: u64,
-        pub parent_id: Option<String>, pub iteration_found: u64, pub changes_description: String,
-        pub language: String, pub source_uri: String,
-    }
-    /// Compatibility proposal bundle returned by `evolve_propose`.
-    pub struct CompatProposeOutput {
-        pub session_id: String, pub iteration: u64, pub island_idx: usize, pub current_island_generation: u64,
-        pub parent: CompatProgramView, pub inspirations: Vec<CompatProgramView>, pub top_programs: Vec<ProgramMeta>,
-        pub current_best: Option<ProgramMeta>, pub feature_dimensions: Vec<String>, pub rendered_prompt: Option<String>,
-    }
-    /// Compatibility input parameters for `evolve_commit`.
-    pub struct CompatCommitParams {
-        pub session_id: String, pub parent_id: String, pub child_code: String,
-        pub metrics: BTreeMap<String, Value>,
-        #[serde(default)] pub artifacts: Option<BTreeMap<String, String>>,
-        #[serde(default)] pub change_description: String,
-        #[serde(default)] pub target_island: Option<usize>,
-    }
-    /// Compatibility commit result returned by `evolve_commit`.
-    pub struct CompatCommitOutput {
-        pub child_id: String, pub stored: bool, pub is_new_best: bool, pub iteration: u64,
-        pub generation: u64, pub island_idx: Option<usize>, pub migrated: bool, pub num_programs: usize,
-        pub source_uri: String,
-    }
-    /// Compatibility input parameters for `evolve_apply_diff`.
-    pub struct CompatApplyDiffParams { pub session_id: String, pub parent_id: String, pub diff_text: String }
-    /// Compatibility patch output returned by `evolve_apply_diff`.
-    pub struct CompatApplyDiffOutput {
-        pub child_code: String, pub truncated: bool, pub num_blocks_parsed: usize,
-        pub num_blocks_applied: usize, pub parent_source_uri: String,
-    }
-    /// Compatibility input parameters for `evolve_migrate` and `evolve_checkpoint`.
-    pub struct CompatMigrateParams { pub session_id: String }
-    /// Compatibility migration summary returned by `evolve_migrate`.
-    pub struct CompatMigrateOutput {
-        pub migrated: bool, pub island_sizes_before: Vec<usize>,
-        pub island_sizes_after: Vec<usize>, pub island_generations: Vec<u64>,
-    }
-    /// Compatibility checkpoint summary returned by `evolve_checkpoint`.
-    pub struct CompatCheckpointOutput { pub checkpoint_path: String, pub iteration: u64, pub num_programs: usize }
-    /// Compatibility input parameters for `evolve_resume`.
-    pub struct CompatResumeParams { pub checkpoint_path: String, #[serde(default)] pub session_name: Option<String> }
-    /// Compatibility session summary returned by `evolve_resume`.
-    pub struct CompatResumeOutput {
-        pub session_id: String, pub name: String, pub iteration: u64, pub num_programs: usize,
-        pub num_islands: usize, pub feature_dimensions: Vec<String>, pub output_dir: String,
-    }
-    /// Compatibility input parameters for `evolve_best`.
-    pub struct CompatBestParams { pub session_id: String, #[serde(default)] pub metric: Option<String> }
-    /// Compatibility best-program lookup response returned by `evolve_best`.
-    pub struct CompatBestOutput {
-        pub found: bool,
-        #[serde(skip_serializing_if = "Option::is_none")] pub id: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub code: Option<String>,
-        #[serde(default)] pub code_truncated: bool,
-        #[serde(skip_serializing_if = "Option::is_none")] pub metrics: Option<BTreeMap<String, f64>>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub generation: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub parent_id: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub iteration_found: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub changes_description: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] pub source_uri: Option<String>,
-    }
-    /// Compatibility input parameters for `evolve_inspect_program`.
-    pub struct CompatInspectProgramParams { pub session_id: String, pub program_id: String }
-    /// Compatibility program and artifacts view returned by `evolve_inspect_program`.
-    pub struct CompatInspectProgramOutput {
-        pub program: CompatProgramView, pub artifacts_truncated: bool,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub artifacts: BTreeMap<String, String>,
-    }
-    /// Empty parameter payload for zero-argument tools such as `evolve_list_sessions`.
-    #[derive(Default)]
-    pub struct EmptyParams {}
-    /// Summary of one active evolution session returned inside `ListSessionsOutput`.
-    pub struct SessionSummary {
-        pub session_id: String, pub name: String, pub iteration: u64, pub num_programs: usize,
-        pub num_islands: usize, pub feature_dimensions: Vec<String>, pub output_dir: String,
-    }
-    /// Active session listing returned by `evolve_list_sessions`.
-    pub struct ListSessionsOutput { pub sessions: Vec<SessionSummary> }
-    /// Compatibility input parameters for `evolve_close`.
-    pub struct CompatCloseParams { pub session_id: String, #[serde(default = "default_true")] pub checkpoint: bool }
-    /// Compatibility close confirmation returned by `evolve_close`.
-    pub struct CompatCloseOutput { pub checkpoint_path: Option<String> }
 }
 
 pub type HandoffBriefParams = StatusParams;
-pub type CompatCheckpointParams = CompatMigrateParams;

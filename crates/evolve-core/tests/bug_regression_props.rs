@@ -257,7 +257,7 @@ proptest! {
         let tmp = TempDir::new("hardstop");
         run_async(async {
             let mut cfg = EvolutionConfig {
-                preset: Preset::Hybrid,
+                preset: Preset::MicroKernel,
                 workspace_dir: tmp.path().to_path_buf(),
                 state_dir: tmp.path().join("state"),
                 ..EvolutionConfig::default()
@@ -284,7 +284,7 @@ proptest! {
         let tmp = TempDir::new("spawn");
         run_async(async {
             let mut cfg = EvolutionConfig {
-                preset: Preset::AdaEvolve,
+                preset: Preset::Adaptive,
                 workspace_dir: tmp.path().to_path_buf(),
                 state_dir: tmp.path().join("state"),
                 ..EvolutionConfig::default()
@@ -358,7 +358,7 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
     #[test]
-    fn bug07_config_all_12_presets_round_trip(idx in 0usize..12, seed in any::<u64>(), n_islands in 1usize..8) {
+    fn bug07_config_all_12_presets_round_trip(idx in 0usize..4, seed in any::<u64>(), n_islands in 1usize..8) {
         let preset = Preset::all()[idx];
         let parsed = Preset::from_str(&preset.to_string()).expect("from_str");
         prop_assert_eq!(parsed, preset);
@@ -640,7 +640,7 @@ proptest! {
         let tmp = TempDir::new("reopen");
         run_async(async {
             let mut cfg = EvolutionConfig {
-                preset: Preset::SkyOpt,
+                preset: Preset::MicroKernel,
                 workspace_dir: tmp.path().to_path_buf(),
                 state_dir: tmp.path().join("state"),
                 ..EvolutionConfig::default()

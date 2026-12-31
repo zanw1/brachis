@@ -68,6 +68,10 @@ impl ShellEvaluator {
 
 #[async_trait]
 impl EvalPipeline for ShellEvaluator {
+    fn requires_global_benchmark_lease(&self) -> bool {
+        true
+    }
+
     async fn evaluate(
         &self,
         proposal: &Proposal,

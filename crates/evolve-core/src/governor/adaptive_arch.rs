@@ -373,6 +373,21 @@ pub struct SaturationUpdateInput {
     pub total_evaluations: u64,
     pub valid_total: u64,
     pub patience: u64,
+    pub gap_ratio_eta: Option<f64>,
+    pub final_win_prob: Option<f64>,
+    pub marginal_eval_cost_usd: f64,
+    pub rival_submitted_earlier: bool,
+}
+
+/// Advice-only inputs shared by [`AdaptiveArchController::update_saturation`] and
+/// [`AdaptiveArchController::refresh_saturation_gap`].
+#[derive(Debug, Clone, Copy)]
+pub struct SaturationAdviceInput {
+    pub patience: u64,
+    pub gap_ratio_eta: Option<f64>,
+    pub final_win_prob: Option<f64>,
+    pub marginal_eval_cost_usd: f64,
+    pub rival_submitted_earlier: bool,
 }
 
 impl AdaptiveArchController {
@@ -387,35 +402,33 @@ impl AdaptiveArchController {
         };
     }
 
-    /// Updates saturation diagnostics after each commit, decoupling pre-gate blocks from real stalls.
-    pub fn update_saturation(&mut self, input: SaturationUpdateInput) {
-        if input.pregate_rejected {
-            self.saturation.pregate_rejected_streak += 1;
-        } else {
-            self.saturation.pregate_rejected_streak = 0;
-        }
-        if input.champion_promoted {
-            self.saturation.valid_evals_since_champion = 0;
-            self.saturation.recent_best_rel_gain = input.rel_champion_gain;
-        } else if input.valid_measurement {
-            self.saturation.valid_evals_since_champion += 1;
-        }
-        self.sync_eval_counts(input.valid_total, input.total_evaluations);
-
+    /// Recomputes saturation advice and reason from an updated `gap_ratio_eta` without mutating
+    /// evaluation counters (keeps `saturation.reason` synchronized after champion promotion).
+    pub fn refresh_saturation_gap(&mut self, input: &SaturationAdviceInput) {
         let stale = self.saturation.valid_evals_since_champion;
         let eff_patience = input.patience.max(6);
-        let (advice, reason) = if stale >= eff_patience {
-            (
-                SaturationAdvice::StopSaturated,
-                format!(
-                    "{stale} valid evaluations without champion improvement (patience={eff_patience}); export champion or reframe problem"
-                ),
-            )
+        let (voi_stop, voi_reason) =
+            super::attribution::evaluate_voi_stop(super::attribution::VoiStoppingInput {
+                recent_best_rel_gain: self.saturation.recent_best_rel_gain,
+                effective_eval_ratio: self.saturation.effective_eval_ratio,
+                valid_evals_since_champion: stale,
+                patience: eff_patience,
+                gap_ratio_eta: input.gap_ratio_eta,
+                final_win_prob: input.final_win_prob,
+                marginal_eval_cost_usd: input.marginal_eval_cost_usd,
+                rival_submitted_earlier: input.rival_submitted_earlier,
+            });
+        let (advice, reason) = if voi_stop {
+            (SaturationAdvice::StopSaturated, voi_reason)
+        } else if input.gap_ratio_eta.is_some_and(|e| e > 1.35) && stale >= 3 {
+            (SaturationAdvice::PivotParadigm, voi_reason)
         } else if stale >= (eff_patience / 2).max(6) {
             (
                 SaturationAdvice::SwitchRegime,
                 format!(
-                    "{stale} valid evaluations without promotion; trigger cross-island fusion or regime pivot"
+                    "{stale} valid evaluations without promotion (eff_ratio={:.2}, recent_gain={:.3}%); trigger cross-island fusion or regime pivot",
+                    self.saturation.effective_eval_ratio,
+                    self.saturation.recent_best_rel_gain * 100.0
                 ),
             )
         } else if stale >= 4 || self.saturation.pregate_rejected_streak >= 3 {
@@ -433,13 +446,44 @@ impl AdaptiveArchController {
                 },
             )
         } else {
-            (
-                SaturationAdvice::Continue,
-                "active improvement trajectory".to_owned(),
-            )
+            let reason = if input.gap_ratio_eta.is_none() && input.final_win_prob.is_none() {
+                "active improvement trajectory".to_owned()
+            } else if voi_reason.chars().count() > 88 {
+                let mut truncated: String = voi_reason.chars().take(85).collect();
+                truncated.push_str("...");
+                truncated
+            } else {
+                voi_reason
+            };
+            (SaturationAdvice::Continue, reason)
         };
         self.saturation.advice = advice;
         self.saturation.reason = reason;
+    }
+
+    /// Updates saturation diagnostics using Value-of-Information (VoI) stopping criteria,
+    /// reading `recent_best_rel_gain`, `effective_eval_ratio`, `gap_ratio_eta`, `final_win_prob`,
+    /// marginal evaluation cost, and late-submission timestamp tie-break risk.
+    pub fn update_saturation(&mut self, input: SaturationUpdateInput) {
+        if input.pregate_rejected {
+            self.saturation.pregate_rejected_streak += 1;
+        } else {
+            self.saturation.pregate_rejected_streak = 0;
+        }
+        if input.champion_promoted {
+            self.saturation.valid_evals_since_champion = 0;
+            self.saturation.recent_best_rel_gain = input.rel_champion_gain;
+        } else if input.valid_measurement {
+            self.saturation.valid_evals_since_champion += 1;
+        }
+        self.sync_eval_counts(input.valid_total, input.total_evaluations);
+        self.refresh_saturation_gap(&SaturationAdviceInput {
+            patience: input.patience,
+            gap_ratio_eta: input.gap_ratio_eta,
+            final_win_prob: input.final_win_prob,
+            marginal_eval_cost_usd: input.marginal_eval_cost_usd,
+            rival_submitted_earlier: input.rival_submitted_earlier,
+        });
     }
 
     /// Returns a migration trigger reason when urgency/divergence migration should fire now.

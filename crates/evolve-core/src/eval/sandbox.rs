@@ -1,6 +1,6 @@
 //! Cross-platform process sandbox: macOS Seatbelt (`sandbox-exec`) + `proc_pid_rusage`, Linux `VmRSS`.
-use crate::error::Result;
-use std::path::PathBuf;
+use crate::error::{EvolveError, Result};
+use std::path::{Path, PathBuf};
 
 /// Filesystem and network isolation policy for evaluated candidate subprocesses.
 #[derive(Debug, Clone)]
@@ -57,6 +57,40 @@ pub fn seatbelt_available() -> bool {
     }
 }
 
+/// Verifies that `path` exists and resolves to a Unix domain socket rather than a regular file
+/// or directory, returning its canonical path for safe SBPL emission.
+pub fn validate_unix_socket_path(path: &Path) -> Result<PathBuf> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        EvolveError::Sandbox(format!(
+            "allowlisted unix socket path is inaccessible ({}): {err}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            return Err(EvolveError::Sandbox(format!(
+                "allowlisted unix socket path is not a unix domain socket: {}",
+                path.display()
+            )));
+        }
+        std::fs::canonicalize(path).map_err(|err| {
+            EvolveError::Sandbox(format!(
+                "failed to canonicalize allowlisted unix socket path ({}): {err}",
+                path.display()
+            ))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Err(EvolveError::Sandbox(
+            "unix domain sockets are not supported on this platform".to_owned(),
+        ))
+    }
+}
+
 /// Renders a macOS Seatbelt (SBPL) policy for `profile`.
 pub fn render_sbpl_profile(profile: &SandboxProfile) -> String {
     let mut sbpl = String::from(
@@ -95,10 +129,18 @@ pub fn render_sbpl_profile(profile: &SandboxProfile) -> String {
     });
     // Emit allowlisted Unix sockets after `(deny network*)` so SBPL permits them while blocking TCP/UDP.
     for sock in &profile.allow_unix_sockets {
-        let abs = std::fs::canonicalize(sock)
-            .unwrap_or_else(|_| sock.clone())
-            .to_string_lossy()
-            .into_owned();
+        let canonical = match validate_unix_socket_path(sock) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(
+                    path = %sock.display(),
+                    error = %err,
+                    "skipping invalid unix socket in SBPL profile"
+                );
+                continue;
+            }
+        };
+        let abs = canonical.to_string_lossy().into_owned();
         let mut candidates = vec![abs.clone()];
         if let Some(rest) = abs.strip_prefix("/private/") {
             candidates.push(format!("/{rest}"));
@@ -310,22 +352,34 @@ pub fn query_pgrp_process_count(pgid: libc::pid_t) -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn sbpl_emits_unix_socket_allowlist_after_deny_network() {
-        let sock = PathBuf::from("/tmp/evolve-test-allow.sock");
+        use std::os::unix::net::UnixListener;
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let sock = std::env::temp_dir().join(format!("ev-{}.sock", &id[..12]));
+        let _listener = UnixListener::bind(&sock).expect("bind test unix socket");
+        let canon = std::fs::canonicalize(&sock).expect("canonicalize test socket");
         let profile = SandboxProfile::restricted(vec![PathBuf::from("/tmp/evolve-ws")])
-            .with_unix_sockets([sock]);
+            .with_unix_sockets([sock.clone()]);
         let sbpl = render_sbpl_profile(&profile);
+        let _ = std::fs::remove_file(&sock);
         let deny_idx = sbpl.find("(deny network*)").expect("deny network* present");
-        let allow_rule = "(allow network-outbound (local unix-socket (path-literal \"/tmp/evolve-test-allow.sock\")))";
+        let allow_rule = format!(
+            "(allow network-outbound (local unix-socket (path-literal \"{}\")))",
+            canon.display()
+        );
         let allow_idx = sbpl
-            .find(allow_rule)
+            .find(&allow_rule)
             .expect("unix socket allow rule present");
         assert!(
             allow_idx > deny_idx,
             "unix socket allow rule must follow (deny network*)"
         );
-        assert!(sbpl.contains("(allow file-write* (literal \"/tmp/evolve-test-allow.sock\"))"));
+        assert!(sbpl.contains(&format!(
+            "(allow file-write* (literal \"{}\"))",
+            canon.display()
+        )));
     }
 
     #[cfg(target_os = "macos")]

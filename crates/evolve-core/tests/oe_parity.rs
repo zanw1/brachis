@@ -494,7 +494,7 @@ evaluator:
     .unwrap();
     assert_eq!(yaml_disabled.database.feature_bins, 6);
     assert!(yaml_disabled.database.parent_strategy.is_none());
-    let prof = preset_profile(Preset::OpenEvolve, &cfg);
+    let prof = preset_profile(Preset::Adaptive, &cfg);
     assert_eq!(prof.default_op, VariationOpKind::FullRewrite);
 
     // Invalid llm_score_bounds rejected.
@@ -657,7 +657,7 @@ def evaluate_stage2(path, **kwargs):
 async fn governor_features_max_len_stopping_export_and_local_cmd() {
     let tmp = TempDir::new("gov-oe");
     let mut cfg = EvolutionConfig {
-        preset: Preset::OpenEvolve,
+        preset: Preset::Adaptive,
         max_iterations: 20,
         workspace_dir: tmp.0.clone(),
         state_dir: tmp.0.join(".evolve"),
@@ -740,7 +740,7 @@ async fn governor_features_max_len_stopping_export_and_local_cmd() {
 
     // Plateau early stopping skips failed evals!
     let mut pcfg = EvolutionConfig {
-        preset: Preset::OpenEvolve,
+        preset: Preset::Adaptive,
         max_iterations: 20,
         workspace_dir: tmp.0.clone(),
         state_dir: tmp.0.join(".evolve-plateau"),
@@ -924,7 +924,7 @@ impl EvalPipeline for BarrierEval {
 async fn engine_handle_evaluates_concurrently_without_holding_lock() {
     let tmp = TempDir::new("parallel");
     let cfg = EvolutionConfig {
-        preset: Preset::OpenEvolve,
+        preset: Preset::Adaptive,
         max_iterations: 10,
         workspace_dir: tmp.0.clone(),
         state_dir: tmp.0.join(".evolve"),
@@ -1106,7 +1106,7 @@ async fn sqlite_legacy_migration_non_accepted_query_payload_and_export_multifile
     // 2. Full EngineHandle round-trip: max_code_length == 0 unlimited, >64KB candidate_files payload blob,
     //    include_non_accepted + order_by_recent, export_best_files multi-file & traversal rejection.
     let mut cfg = EvolutionConfig {
-        preset: Preset::Hybrid,
+        preset: Preset::Adaptive,
         workspace_dir: tmp.0.clone(),
         state_dir: tmp.0.join("state"),
         ..EvolutionConfig::default()
@@ -1248,7 +1248,7 @@ async fn governor_engine_handle_methods_tpe_mcts_and_handoff_brief() {
 
     let tmp = TempDir::new("engine-handle");
     let cfg = EvolutionConfig {
-        preset: Preset::MctsAhd,
+        preset: Preset::Breakthrough,
         workspace_dir: tmp.0.clone(),
         state_dir: tmp.0.join("state"),
         ..EvolutionConfig::default()

@@ -3,6 +3,7 @@
 mod architecture;
 mod diff;
 mod dtos;
+mod evolve_next;
 mod pareto;
 mod snapshot;
 mod views;
@@ -29,14 +30,15 @@ use tokio::sync::broadcast;
 pub use architecture::{
     ArchTransitionViewDto, ArchitectureViewDto, BranchSlotViewDto, DirectionSummaryViewDto,
     IslandRoleViewDto, PesSummaryViewDto, PortfolioMemberViewDto, PortfolioSummaryViewDto,
-    PrimitiveSummaryViewDto, SaturationViewDto,
+    PrimitiveSummaryViewDto,
 };
 pub use dtos::{
-    BanditArmDto, BanditDto, BanditStateDto, BudgetDto, CandidateSummaryDto, CurvePointDto,
-    DiffLineDto, DiffResponseDto, FeatureBoundDto, HotspotDto, InsightRowDto, InsightsDto,
-    IslandDto, LineageTreeDto, MapEliteCellDto, MapElitesDto, MeasurementRowDto, MigrationEventDto,
-    MigrationsDto, ParadigmAttemptDto, ParetoCandidateDto, ParetoDto, ParetoEntryDto,
-    ProgramDetailDto, RunSnapshotDto, RunSummaryDto, TreeEdgeDto, TreeNodeDto,
+    AttributionViewDto, BanditArmDto, BanditDto, BanditStateDto, BudgetDto, CandidateSummaryDto,
+    CurvePointDto, DiffLineDto, DiffResponseDto, FeatureBoundDto, HotspotDto, InsightRowDto,
+    InsightsDto, IslandDto, LineageTreeDto, MapEliteCellDto, MapElitesDto, MeasurementRowDto,
+    MigrationEventDto, MigrationsDto, ParadigmAttemptDto, ParetoCandidateDto, ParetoDto,
+    ParetoEntryDto, ProgramDetailDto, RunSnapshotDto, RunSummaryDto, SaturationViewDto,
+    SupernetSummaryViewDto, TaskProfileViewDto, TreeEdgeDto, TreeNodeDto,
 };
 
 use architecture::build_architecture_dto;
@@ -414,8 +416,15 @@ impl UiDataSource for SqliteUiDataSource {
     }
 
     async fn get_snapshot(&self, run_id: &str) -> Result<RunSnapshotDto, UiError> {
-        self.with_run(run_id, |ds, _, p, r, s| build_snapshot(ds, p, r, s))
-            .await
+        self.with_run(run_id, |ds, _, p, r, s| {
+            let mut snap = build_snapshot(ds, p, r.clone(), s)?;
+            let state_root = p.parent().unwrap_or(ds.state_dir.as_path());
+            let (hs_tokens, disk_hs_tokens, ue_tokens) =
+                load_observed_token_totals(s, Some(state_root), &r.id);
+            apply_observed_tokens(&mut snap.budget, hs_tokens.max(disk_hs_tokens), ue_tokens);
+            Ok(snap)
+        })
+        .await
     }
 
     async fn get_program(
@@ -424,7 +433,10 @@ impl UiDataSource for SqliteUiDataSource {
         pid: CandidateId,
     ) -> Result<ProgramDetailDto, UiError> {
         self.with_run(run_id, move |ds, rid, p, r, s| {
-            let (prog, _) = ds.load_candidate(p, &r, s, pid, &rid)?;
+            let (prog, blobs) = ds.load_candidate(p, &r, s, pid, &rid)?;
+            let baseline = prog
+                .parent_id
+                .and_then(|parent_id| s.get_candidate(parent_id, blobs.as_ref()).ok().flatten());
             let meas = s
                 .list_measurement_details(&r.id, pid)?
                 .into_iter()
@@ -435,7 +447,7 @@ impl UiDataSource for SqliteUiDataSource {
                     m
                 })
                 .collect();
-            Ok(build_program_detail(&prog, meas))
+            Ok(build_program_detail(&prog, baseline.as_ref(), meas))
         })
         .await
     }
@@ -515,9 +527,14 @@ impl UiDataSource for SqliteUiDataSource {
                 .map(|b| parse_bandit_state(b.name, b.state, b.updated_at))
                 .collect();
             let blobs = ds.blob_store_for(p, &r.id);
+            let mut budget = compute_budget(&r, &s.list_candidates_for_run(&r.id, blobs.as_ref())?);
+            let state_root = p.parent().unwrap_or(ds.state_dir.as_path());
+            let (hs_tokens, disk_hs_tokens, ue_tokens) =
+                load_observed_token_totals(s, Some(state_root), &r.id);
+            apply_observed_tokens(&mut budget, hs_tokens.max(disk_hs_tokens), ue_tokens);
             Ok(BanditDto {
                 run_id: rid,
-                budget: compute_budget(&r, &s.list_candidates_for_run(&r.id, blobs.as_ref())?),
+                budget,
                 schedulers,
             })
         })
@@ -716,6 +733,72 @@ pub(super) fn gate_label(p: &Program, accepted: bool, status: &str) -> String {
     }
 }
 
+/// Reads cumulative tokens persisted in SQLite `hard_stop_state`, on-disk `HardStopState`,
+/// and `usage_events` so all 4 surfaces agree on `max(sql_hard_stops, disk_hard_stops,
+/// sum_all_candidates, sum_usage_events)`.
+pub(super) fn load_observed_token_totals(
+    store: &SqliteStore,
+    state_dir: Option<&Path>,
+    run_id: &RunId,
+) -> (u64, u64, u64) {
+    let conn = store.connection();
+    let hard_stop_tokens = store
+        .list_bandit_states(run_id)
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter()
+                .find(|r| r.name == "hard_stop_state")
+                .and_then(|r| r.state.get("total_tokens").and_then(Value::as_u64))
+        })
+        .unwrap_or(0);
+    let disk_hard_stop_tokens = state_dir
+        .map(|root| {
+            evolve_core::HardStopState::load(
+                &root.join("runs").join(sanitize_segment(run_id.as_str())),
+            )
+            .total_tokens
+        })
+        .unwrap_or(0);
+    let has_usage_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    let usage_event_tokens: u64 = if has_usage_table {
+        conn.query_row(
+            "SELECT COALESCE(SUM(total_tokens), 0) FROM usage_events WHERE run_id = ?1",
+            [run_id.as_str()],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    (hard_stop_tokens, disk_hard_stop_tokens, usage_event_tokens)
+}
+
+/// Raises `budget.total_tokens` to `max(candidates_sum, hard_stop_tokens, usage_event_tokens)`
+/// and refreshes `token_ratio`.
+pub(super) fn apply_observed_tokens(
+    budget: &mut BudgetDto,
+    hard_stop_tokens: u64,
+    usage_event_tokens: u64,
+) {
+    let aggregated = budget
+        .total_tokens
+        .max(hard_stop_tokens)
+        .max(usage_event_tokens);
+    budget.total_tokens = aggregated;
+    budget.token_ratio = budget
+        .max_total_tokens
+        .filter(|&m| m > 0)
+        .map(|m| (aggregated as f64 / m as f64).clamp(0.0, 2.0));
+}
+
 /// Aggregates USD spend and token consumption against configured budget caps.
 pub(super) fn compute_budget(run: &RunRecord, candidates: &[Program]) -> BudgetDto {
     let (total_cost_usd, max_cost_usd) = (
@@ -793,4 +876,68 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     (s[..end].into(), true)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn observed_token_totals_reads_usage_events_and_hard_stop_state() {
+        let store = SqliteStore::open_in_memory().expect("open in-memory sqlite");
+        let run_id = RunId::from_slug("ui-budget-test");
+        let cfg = evolve_core::EvolutionConfig {
+            max_total_tokens: Some(10_000),
+            ..Default::default()
+        };
+        let rec = RunRecord {
+            id: run_id.clone(),
+            name: Some("ui-budget".to_owned()),
+            preset: "adaptive".to_owned(),
+            status: "running".to_owned(),
+            config: cfg,
+            workspace_dir: "/tmp".to_owned(),
+            baseline_score: None,
+            best_score: Some(1.0),
+            best_candidate_id: None,
+            iteration: 1,
+            max_iterations: 10,
+            total_evaluations: 1,
+            accepted_count: 1,
+            rejected_count: 0,
+            stagnation_steps: 0,
+            total_cost_usd: 0.0,
+            git_accepted_oid: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        store.upsert_run(&rec).expect("upsert run");
+        store
+            .upsert_bandit_state(&run_id, "hard_stop_state", &json!({"total_tokens": 1200}))
+            .expect("upsert hard_stop_state");
+        let sql = format!(
+            "INSERT INTO usage_events (
+                run_id, usage_id, source, candidate_id, attempt_id, model,
+                input_tokens, output_tokens, total_tokens,
+                actual_cost_usd, list_cost_usd, cost_basis, missing_reason,
+                execution_ms, credibility, created_at
+            ) VALUES ('{}', 'u1', 'mcp_ext', NULL, NULL, NULL, NULL, NULL, 3500, NULL, NULL, 'unknown', NULL, NULL, 'client_reported', '{}')",
+            run_id.as_str(),
+            chrono::Utc::now().to_rfc3339()
+        );
+        store
+            .connection()
+            .execute(&sql, [])
+            .expect("insert usage event");
+
+        let (hs, disk_hs, ue) = load_observed_token_totals(&store, None, &run_id);
+        assert_eq!(hs, 1200);
+        assert_eq!(disk_hs, 0);
+        assert_eq!(ue, 3500);
+        let mut budget = compute_budget(&rec, &[]);
+        assert_eq!(budget.total_tokens, 0);
+        apply_observed_tokens(&mut budget, hs.max(disk_hs), ue);
+        assert_eq!(budget.total_tokens, 3500);
+        assert_eq!(budget.token_ratio, Some(0.35));
+    }
 }

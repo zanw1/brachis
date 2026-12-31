@@ -157,6 +157,12 @@ pub trait EvalPipeline: Send + Sync {
         tier: EvalTier,
     ) -> Result<EvalReport>;
 
+    /// Returns `true` when this pipeline executes real host/container CPU benchmarks that must
+    /// serialize across OS processes via `GlobalBenchmarkLease` (`flock`) when `exclusive_benchmark` is enabled.
+    fn requires_global_benchmark_lease(&self) -> bool {
+        false
+    }
+
     /// Optionally reports calibration fidelity between low- and high-tier evaluations.
     async fn calibrate_fidelity(
         &self,

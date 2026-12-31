@@ -181,7 +181,7 @@ fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "evolve_list_sessions", "arguments": {} }
+                "params": { "name": "evolve_list_runs", "arguments": {} }
             }),
         ];
         for frame in frames {
@@ -224,7 +224,7 @@ fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
         );
         if parsed.get("id") == Some(&json!(2)) {
             let tools_arr = parsed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools_arr.len(), 37);
+            assert_eq!(tools_arr.len(), 31);
             saw_list_tools = true;
         }
         if parsed.get("id") == Some(&json!(3)) {

@@ -160,6 +160,8 @@ pub struct RecoveryJudgmentGroup {
     pub comparison_baseline_score: Option<f64>,
     pub distribution_specialists: Vec<CandidateId>,
     pub matched_failures: Vec<MatchedHistoricalFailure>,
+    #[serde(default)]
+    pub paradigm_attempts: Vec<crate::model::ParadigmAttempt>,
 }
 
 /// Resource & budget accounting field group in [`RecoveryStateSnapshot`].
@@ -1073,6 +1075,10 @@ impl EngineHandle {
             created_at: Utc::now(),
         };
 
+        let mut gov = self.inner.lock().await;
+        if let Err(err) = Self::sync_if_stale_locked(&mut gov).await {
+            tracing::warn!(error = %err, "failed syncing stale DB state before record_usage");
+        }
         let rid = self.run_id.clone();
         let row_for_tx = row.clone();
         let (newly_recorded, summary) = self
@@ -1086,7 +1092,6 @@ impl EngineHandle {
             .await?;
 
         if newly_recorded {
-            let mut gov = self.inner.lock().await;
             let delta_usd = match resolved_basis {
                 CostBasis::Actual => row.actual_cost_usd.unwrap_or(0.0),
                 CostBasis::Estimated => row.list_cost_usd.or(row.actual_cost_usd).unwrap_or(0.0),
@@ -1100,7 +1105,45 @@ impl EngineHandle {
             if let Some(toks) = total_tokens {
                 gov.hard_stops.total_tokens = gov.hard_stops.total_tokens.saturating_add(toks);
             }
+            let max_tok = gov.config.max_total_tokens;
+            gov.hard_stops.check_token_limit(max_tok);
+            if !gov.hard_stops.halted
+                && let Some(cap) = gov.config.max_cost_usd
+                && cap > 0.0
+                && gov.hard_stops.total_usd >= cap
+            {
+                gov.hard_stops.halted = true;
+                gov.hard_stops.halt_reason = Some(format!("max_cost_usd reached ({cap:.4})"));
+            }
+            let status = self.preserved_run_status(gov.hard_stops.halted).await;
+            let hs_json = serde_json::to_value(&gov.hard_stops).ok();
+            let run_rec = gov.to_run_record(status);
+            let run_dir = gov.run_dir();
+            if let Err(err) = gov.hard_stops.save(&run_dir) {
+                tracing::warn!(error = %err, "failed saving HardStopState file during record_usage");
+            }
+            if let Some(val) = hs_json
+                && let Err(err) = self
+                    .persistence
+                    .upsert_bandit_state(
+                        self.run_id.clone(),
+                        super::types::HARD_STOP_STATE_KEY,
+                        val,
+                    )
+                    .await
+            {
+                tracing::warn!(error = %err, "failed persisting HardStopState to SQLite during record_usage");
+            }
+            if let Err(err) = self.persistence.upsert_run(run_rec).await {
+                tracing::warn!(error = %err, "failed persisting updated run cost during record_usage");
+            }
+            if let Ok(stamp) =
+                super::Governor::query_db_stamp(&self.persistence, &self.run_id).await
+            {
+                gov.loaded_db_stamp = stamp;
+            }
         }
+        drop(gov);
 
         Ok(RecordUsageReceipt {
             run_id: self.run_id.clone(),
@@ -1389,6 +1432,7 @@ impl EngineHandle {
                 comparison_baseline_score: baseline.map(|(_, sc)| sc),
                 distribution_specialists,
                 matched_failures,
+                paradigm_attempts: dead_ends,
             },
             resources: RecoveryResourceGroup {
                 pause_reason,

@@ -1,8 +1,8 @@
-//! `evolve init`: scaffold `evolve.toml` for any of the 12 presets or a read-only `make.fun` kit.
+//! `evolve init`: scaffold `evolve.toml` for any of the 4 orthogonal modes (`adaptive`, `breakthrough`, `micro_kernel`, `portfolio`) or a read-only `make.fun` kit.
 
 use anyhow::{Context, Result};
 use clap::Args;
-use evolve_core::{EvolutionConfig, ModelEndpointConfig, Preset};
+use evolve_core::{EvolutionConfig, Preset};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -14,8 +14,8 @@ pub struct InitArgs {
     /// Target directory where `evolve.toml` and starter files are written.
     #[arg(default_value = ".")]
     pub output_dir: PathBuf,
-    /// Evolutionary preset (all 12 presets supported).
-    #[arg(long, default_value = "hybrid")]
+    /// Evolutionary mode (`adaptive`, `breakthrough`, `micro_kernel`, `portfolio`; legacy aliases accepted).
+    #[arg(long, default_value = "adaptive")]
     pub preset: String,
     /// Optional read-only `make.fun` contest kit directory (reads RULES.txt & examples/).
     #[arg(long)]
@@ -44,12 +44,7 @@ pub async fn exec(args: InitArgs) -> Result<()> {
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
     });
-    cfg.llm.models = vec![ModelEndpointConfig {
-        name: "gpt-4.1-mini".to_owned(),
-        api_base: Some("https://api.openai.com/v1".to_owned()),
-        api_key_env: Some("OPENAI_API_KEY".to_owned()),
-        ..ModelEndpointConfig::default()
-    }];
+    cfg.llm.models = evolve_llm::default_gemini_model_pool();
     let mut notes = Vec::new();
     if let Some(kit_dir) = &args.makefun {
         inspect_makefun_kit(kit_dir, &mut cfg, &mut notes)?;
@@ -159,14 +154,23 @@ mod tests {
         let default_dir = dir.join("default");
         exec(InitArgs {
             output_dir: default_dir.clone(),
-            preset: "hybrid".into(),
+            preset: "adaptive".into(),
             makefun: None,
             name: Some("demo".into()),
             force: true,
         })
         .await
         .expect("default init");
+        let toml_text =
+            fs::read_to_string(default_dir.join("evolve.toml")).expect("read evolve.toml");
+        assert!(toml_text.contains("preset = \"adaptive\""));
+        assert!(toml_text.contains("[metrology]"));
+        assert!(toml_text.contains("[isolation]"));
+        assert!(toml_text.contains("gemini-2.5-flash"));
+        assert!(toml_text.contains("gemini-2.5-pro"));
+        assert!(!toml_text.to_ascii_lowercase().contains("claude"));
         let cfg = EvolutionConfig::from_file(default_dir.join("evolve.toml")).expect("parse toml");
+        assert_eq!(cfg.preset, Preset::Adaptive);
         assert_eq!(cfg.evaluator_file, Some(PathBuf::from("evaluator.py")));
         assert!(
             cfg.evaluator.command.is_none(),
@@ -179,7 +183,7 @@ mod tests {
         let mf_dir = dir.join("mf");
         exec(InitArgs {
             output_dir: mf_dir.clone(),
-            preset: "hybrid".into(),
+            preset: "adaptive".into(),
             makefun: Some(kit_dir),
             name: Some("mf-demo".into()),
             force: true,

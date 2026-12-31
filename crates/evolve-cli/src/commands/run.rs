@@ -7,7 +7,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use evolve_core::governor::build_default_evaluator;
+use evolve_core::governor::{ProfileTaskRequest, ResumeConfigOverrides, build_default_evaluator};
 use evolve_core::storage::blobs::sanitize_segment;
 use evolve_core::{
     CandidateId, EngineHandle, EvalPipeline, EvolutionConfig, HardStopState, IslandId,
@@ -56,7 +56,7 @@ pub struct RunArgs {
     /// JSON object of extra keyword arguments forwarded to Python evaluators.
     #[arg(long)]
     pub evaluator_args: Option<String>,
-    /// Override evolutionary preset (all 12 presets supported).
+    /// Override evolutionary mode (`adaptive`, `breakthrough`, `micro_kernel`, `portfolio`; legacy aliases accepted).
     #[arg(long)]
     pub preset: Option<String>,
     /// Override max iterations.
@@ -107,6 +107,9 @@ pub struct RunArgs {
     /// Additional candidate files (relative to workspace or absolute) evolved together as a multi-file solution.
     #[arg(long = "candidate-files", value_delimiter = ',')]
     pub candidate_files: Vec<PathBuf>,
+    /// Require typed AHE `ChangeManifest` before evaluation and block `AccidentalNoiseWin` promotion.
+    #[arg(long)]
+    pub enforce_change_manifest: bool,
     /// Validate config and provider wiring without executing iterations.
     #[arg(long)]
     pub dry_run: bool,
@@ -123,17 +126,18 @@ pub async fn exec(args: RunArgs) -> Result<()> {
     if let Some(p) = &args.evaluator_file {
         cfg.evaluator_file = Some(p.clone());
     }
-    if let Some(p) = &args.preset {
-        cfg.apply_preset(
-            p.parse::<Preset>()
-                .with_context(|| format!("invalid preset '{p}'"))?,
-        );
+    if args.enforce_change_manifest {
+        cfg.metrology.enforce_change_manifest = true;
     }
     if let Some(n) = args.iterations {
         cfg.max_iterations = n.max(1);
     }
     if let Some(n) = args.concurrency {
-        cfg.evaluator.parallel_evaluations = n.max(1);
+        let clamped = n.max(1);
+        cfg.evaluator.parallel_evaluations = clamped;
+        if clamped > 1 {
+            cfg.evaluator.exclusive_benchmark = false;
+        }
     }
     if let Some(d) = &args.state_dir {
         cfg.state_dir = d.clone();
@@ -194,14 +198,20 @@ pub async fn exec(args: RunArgs) -> Result<()> {
                 format!("{}({k:?},w={:.2})", m.name, m.weight)
             })
             .collect();
+        let effective_concurrency = if cfg.evaluator.exclusive_benchmark {
+            1
+        } else {
+            cfg.evaluator.parallel_evaluations.max(1)
+        };
         println!(
-            "Dry run OK: preset={} models=[{}] llm_feedback={} target_score={:?} iterations={} concurrency={} sandbox={:?} state_dir={} output_dir={}",
+            "Dry run OK: preset={} models=[{}] llm_feedback={} target_score={:?} iterations={} concurrency={} effective_concurrency={} sandbox={:?} state_dir={} output_dir={}",
             cfg.preset,
             kinds.join(","),
             cfg.evaluator.use_llm_feedback,
             cfg.target_score,
             cfg.max_iterations,
             cfg.evaluator.parallel_evaluations,
+            effective_concurrency,
             cfg.evaluator.sandbox_mode,
             cfg.state_dir.display(),
             export_dir.display()
@@ -217,6 +227,25 @@ pub async fn exec(args: RunArgs) -> Result<()> {
         } else {
             EngineHandle::open_run(&cfg.state_dir, run_id).await?
         };
+        let overrides = ResumeConfigOverrides {
+            max_iterations: args.iterations.map(|n| n.max(1)),
+            target_score: args.target_score,
+            early_stopping_patience: args.config.as_ref().and(cfg.early_stopping_patience),
+            max_code_length: args.config.as_ref().map(|_| cfg.prompt.max_code_length),
+            guard_metrics: args
+                .config
+                .as_ref()
+                .filter(|_| !cfg.evaluator.guard_metrics.is_empty())
+                .map(|_| cfg.evaluator.guard_metrics.clone()),
+            enforce_change_manifest: args.enforce_change_manifest.then_some(true),
+        };
+        let eff_cfg = opened.apply_resume_overrides(overrides).await?;
+        cfg.max_iterations = eff_cfg.max_iterations;
+        cfg.target_score = eff_cfg.target_score;
+        cfg.early_stopping_patience = eff_cfg.early_stopping_patience;
+        cfg.prompt.max_code_length = eff_cfg.prompt.max_code_length;
+        cfg.evaluator.guard_metrics = eff_cfg.evaluator.guard_metrics;
+        cfg.metrology.enforce_change_manifest = eff_cfg.metrology.enforce_change_manifest;
         Some(opened)
     } else {
         None
@@ -256,9 +285,10 @@ pub async fn exec(args: RunArgs) -> Result<()> {
         cfg.random_seed,
     );
     let refl_mode = match cfg.preset {
-        Preset::ReEvo => MetaReflectionMode::ReEvoContrastive,
-        Preset::AdaEvolve => MetaReflectionMode::AdaEvolveL3,
-        _ => MetaReflectionMode::Shinka3Stage,
+        Preset::Breakthrough => MetaReflectionMode::ReEvoContrastive,
+        Preset::Adaptive | Preset::MicroKernel | Preset::Portfolio => {
+            MetaReflectionMode::Shinka3Stage
+        }
     };
     let reflector = Arc::new(LlmMetaReflector::new(
         primary_provider.clone(),
@@ -329,7 +359,31 @@ pub async fn exec(args: RunArgs) -> Result<()> {
         && engine.status().await?.total_evaluations == 0
         && let Some(seed) = load_seed_proposal(&cfg)?
     {
-        let _commit = engine.evaluate_and_commit(seed, None).await?;
+        let mut seed_sources = seed.candidate_files.clone();
+        if seed_sources.is_empty() && !seed.proposed_code.is_empty() {
+            let key = seed
+                .entrypoint_path
+                .clone()
+                .unwrap_or_else(|| "candidate.py".to_owned());
+            seed_sources.insert(key, seed.proposed_code.clone());
+        }
+        let commit = engine.evaluate_and_commit(seed, None).await?;
+        let incumbent_steady_ms = commit
+            .report
+            .measurements
+            .runtime_ms
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .or_else(|| {
+                (commit.report.duration_ms > 0).then_some(commit.report.duration_ms as f64)
+            });
+        let req = ProfileTaskRequest {
+            source_files: seed_sources,
+            incumbent_steady_ms,
+            ..ProfileTaskRequest::default()
+        };
+        if let Err(err) = engine.profile_task(req).await {
+            tracing::warn!(error = %err, "seed profile_task anchoring failed");
+        }
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -370,7 +424,7 @@ pub async fn exec(args: RunArgs) -> Result<()> {
         .map(|r| format!(" halt_reason=\"{r}\""))
         .unwrap_or_default();
     eprintln!(
-        "Run {} finished: iter={}/{} evals={} accepted={} best={:?} cost=${:.4}{halt_suffix} best_dir={}",
+        "Run {} finished: iter={}/{} evals={} accepted={} best={:?} cost=${:.4} (basis={} unknown_cost_calls={}){halt_suffix} best_dir={}",
         s.run_id,
         s.iteration,
         s.max_iterations,
@@ -378,6 +432,8 @@ pub async fn exec(args: RunArgs) -> Result<()> {
         s.accepted_count,
         s.best_score,
         stats.spent_usd,
+        stats.cost_basis.as_str(),
+        stats.unknown_cost_calls,
         export_dir.join("best").display()
     );
     print_json(&serde_json::json!({
@@ -385,6 +441,7 @@ pub async fn exec(args: RunArgs) -> Result<()> {
         "total_evaluations": s.total_evaluations, "accepted_count": s.accepted_count, "rejected_count": s.rejected_count,
         "best_score": s.best_score, "best_candidate_id": s.best_candidate_id,
         "spent_tokens": stats.spent_tokens, "spent_usd": stats.spent_usd,
+        "unknown_cost_calls": stats.unknown_cost_calls, "cost_basis": stats.cost_basis,
         "stopped_by_budget": stats.stopped_by_budget, "stopped_by_signal": stats.stopped_by_signal,
         "halted": hard_stops.halted, "halt_reason": hard_stops.halt_reason,
         "output_dir": export_dir,
@@ -392,16 +449,26 @@ pub async fn exec(args: RunArgs) -> Result<()> {
 }
 
 fn load_config(args: &RunArgs) -> Result<EvolutionConfig> {
+    let preset_override = args
+        .preset
+        .as_deref()
+        .map(|p| {
+            p.parse::<Preset>()
+                .with_context(|| format!("invalid preset '{p}'"))
+        })
+        .transpose()?;
     if let Some(p) = &args.config {
-        return EvolutionConfig::from_file(p)
+        return EvolutionConfig::from_file_with_preset_override(p, preset_override)
             .with_context(|| format!("loading config {}", p.display()));
     }
     let default_toml = PathBuf::from("evolve.toml");
-    Ok(if default_toml.exists() {
-        EvolutionConfig::from_file(&default_toml)?
-    } else {
-        EvolutionConfig::default()
-    })
+    if default_toml.exists() {
+        return EvolutionConfig::from_file_with_preset_override(&default_toml, preset_override)
+            .with_context(|| format!("loading config {}", default_toml.display()));
+    }
+    let mut cfg = EvolutionConfig::default();
+    cfg.apply_preset(preset_override.unwrap_or(Preset::Adaptive));
+    Ok(cfg)
 }
 
 fn resolve_resume_run_id(cfg: &EvolutionConfig, explicit: Option<&str>) -> Result<RunId> {
@@ -441,10 +508,19 @@ fn resolve_model_endpoints(
 ) -> Vec<ModelEndpointConfig> {
     let mut models = base_models.to_vec();
     let default_endpoint = || ModelEndpointConfig {
-        name: "gpt-4.1-mini".to_owned(),
+        name: evolve_llm::DEFAULT_FAST_MODEL.to_owned(),
         weight: 1.0,
-        api_base: cfg.llm.api_base.clone(),
-        api_key_env: cfg.llm.api_key_env.clone(),
+        provider: Some("gemini".to_owned()),
+        api_base: cfg
+            .llm
+            .api_base
+            .clone()
+            .or_else(|| Some(evolve_llm::DEFAULT_GEMINI_API_BASE.to_owned())),
+        api_key_env: cfg
+            .llm
+            .api_key_env
+            .clone()
+            .or_else(|| Some(evolve_llm::DEFAULT_GEMINI_API_KEY_ENV.to_owned())),
         temperature: Some(cfg.llm.temperature),
         top_p: Some(cfg.llm.top_p),
         max_tokens: Some(cfg.llm.max_tokens),
@@ -476,22 +552,37 @@ fn resolve_model_endpoints(
         }
     }
     if models.is_empty() {
-        models.push(default_endpoint());
+        models = evolve_llm::default_gemini_model_pool();
     }
     for m in &mut models {
         if m.name.is_empty() || m.name == "default" {
-            m.name = "gpt-4.1-mini".to_owned();
+            m.name = evolve_llm::DEFAULT_FAST_MODEL.to_owned();
         }
+        let kind = args
+            .provider
+            .as_deref()
+            .and_then(|r| ProviderKind::parse_loose(r).ok())
+            .unwrap_or_else(|| infer_provider_kind_for(m, cfg));
         m.api_base = args
             .api_base
             .clone()
             .or(m.api_base.clone())
-            .or_else(|| cfg.llm.api_base.clone());
+            .or_else(|| cfg.llm.api_base.clone())
+            .or_else(|| kind.default_api_base().map(str::to_owned));
         m.api_key_env = m
             .api_key_env
             .clone()
             .or_else(|| cfg.llm.api_key_env.clone())
-            .or_else(|| Some("OPENAI_API_KEY".to_owned()));
+            .or_else(|| match kind {
+                ProviderKind::Gemini => Some(evolve_llm::DEFAULT_GEMINI_API_KEY_ENV.to_owned()),
+                ProviderKind::OpenAi | ProviderKind::OpenAiResponses => {
+                    Some("OPENAI_API_KEY".to_owned())
+                }
+                ProviderKind::DeepSeek => Some("DEEPSEEK_API_KEY".to_owned()),
+                ProviderKind::OpenRouter => Some("OPENROUTER_API_KEY".to_owned()),
+                ProviderKind::Anthropic => Some("ANTHROPIC_API_KEY".to_owned()),
+                _ => None,
+            });
     }
     models
 }
@@ -661,6 +752,36 @@ fn workspace_relative_key(ws_raw: &Path, ws_canon: &Path, raw: &Path, full: &Pat
     normalized
 }
 
+fn ensure_contained_in_workspace(ws_canon: &Path, full: &Path, label: &str) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(full)
+        .with_context(|| format!("{label} not found: {}", full.display()))?;
+    let is_symlink = meta.file_type().is_symlink();
+    let canon = fs::canonicalize(full).with_context(|| {
+        if is_symlink {
+            format!("resolving symlink target for {label} {}", full.display())
+        } else {
+            format!("canonicalizing {label} {}", full.display())
+        }
+    })?;
+    if !canon.starts_with(ws_canon) {
+        if is_symlink {
+            bail!(
+                "{label} symlink '{}' escapes workspace_dir '{}' (target: '{}')",
+                full.display(),
+                ws_canon.display(),
+                canon.display()
+            );
+        }
+        bail!(
+            "{label} '{}' escapes workspace_dir '{}' (resolved: '{}')",
+            full.display(),
+            ws_canon.display(),
+            canon.display()
+        );
+    }
+    Ok(canon)
+}
+
 fn load_seed_proposal(cfg: &EvolutionConfig) -> Result<Option<Proposal>> {
     let mut candidate_files = BTreeMap::new();
     let mut entrypoint_path: Option<String> = None;
@@ -674,11 +795,9 @@ fn load_seed_proposal(cfg: &EvolutionConfig) -> Result<Option<Proposal>> {
             } else {
                 cfg.workspace_dir.join(raw_path)
             };
-            if !full.exists() {
-                bail!("candidate file not found: {}", full.display());
-            }
-            let rel = workspace_relative_key(&cfg.workspace_dir, &ws_canon, raw_path, &full);
-            let content = fs::read_to_string(&full)
+            let canon = ensure_contained_in_workspace(&ws_canon, &full, "candidate file")?;
+            let rel = workspace_relative_key(&cfg.workspace_dir, &ws_canon, raw_path, &canon);
+            let content = fs::read_to_string(&canon)
                 .with_context(|| format!("reading candidate file {}", full.display()))?;
             if entrypoint_path.is_none() {
                 entrypoint_path = Some(rel.clone());
@@ -688,15 +807,29 @@ fn load_seed_proposal(cfg: &EvolutionConfig) -> Result<Option<Proposal>> {
     }
 
     let proposed_code = if let Some(init_path) = &cfg.initial_program {
-        let full_init = if init_path.is_absolute() || init_path.exists() {
+        let full_init = if init_path.is_absolute() {
             init_path.clone()
         } else {
-            cfg.workspace_dir.join(init_path)
+            let ws_joined = cfg.workspace_dir.join(init_path);
+            if fs::symlink_metadata(&ws_joined).is_ok() || !init_path.exists() {
+                ws_joined
+            } else {
+                init_path.clone()
+            }
         };
-        if full_init.exists() {
-            let content = fs::read_to_string(&full_init)
+        let has_entry = fs::symlink_metadata(&full_init).is_ok();
+        if has_entry {
+            let should_contain = !init_path.is_absolute()
+                || full_init.starts_with(&cfg.workspace_dir)
+                || full_init.starts_with(&ws_canon);
+            let read_path = if should_contain {
+                ensure_contained_in_workspace(&ws_canon, &full_init, "initial program")?
+            } else {
+                full_init.clone()
+            };
+            let content = fs::read_to_string(&read_path)
                 .with_context(|| format!("reading initial program {}", full_init.display()))?;
-            let rel = workspace_relative_key(&cfg.workspace_dir, &ws_canon, init_path, &full_init);
+            let rel = workspace_relative_key(&cfg.workspace_dir, &ws_canon, init_path, &read_path);
             if !candidate_files.is_empty() {
                 candidate_files
                     .entry(rel.clone())
@@ -776,9 +909,9 @@ mod tests {
             "-t",
             "0.95",
             "--primary-model",
-            "gpt-4.1",
+            "gemini-2.5-pro",
             "--secondary-model",
-            "gpt-4.1-mini",
+            "gemini-2.5-flash",
             "--evaluator-args",
             r#"{"dataset":"mini"}"#,
         ])
@@ -793,8 +926,11 @@ mod tests {
         );
         assert_eq!(parsed.run.output, Some(PathBuf::from("out_dir")));
         assert_eq!(parsed.run.target_score, Some(0.95));
-        assert_eq!(parsed.run.primary_model.as_deref(), Some("gpt-4.1"));
-        assert_eq!(parsed.run.secondary_model.as_deref(), Some("gpt-4.1-mini"));
+        assert_eq!(parsed.run.primary_model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(
+            parsed.run.secondary_model.as_deref(),
+            Some("gemini-2.5-flash")
+        );
         assert_eq!(
             parsed.run.evaluator_args.as_deref(),
             Some(r#"{"dataset":"mini"}"#)
@@ -1014,13 +1150,72 @@ mod tests {
         assert_eq!(snap.spent_tokens, 900);
         assert!((snap.spent_usd - 0.85).abs() < 1e-6);
         assert!(
-            budget.reserve(200, 0.05).is_err(),
+            budget.reserve(200, Some(0.05)).is_err(),
             "resumed BudgetGuard must reject token reservation exceeding remaining 100-token headroom"
         );
         assert!(
-            budget.reserve(50, 0.20).is_err(),
+            budget.reserve(50, Some(0.20)).is_err(),
             "resumed BudgetGuard must reject USD reservation exceeding remaining $0.15 headroom"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_seed_proposal_rejects_candidate_escape_and_symlink_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "evolve-cli-contain-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = base.join("ws");
+        let outside = base.join("secret.py");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&outside, "SECRET = 1\n").unwrap();
+        fs::write(ws.join("ok.py"), "def solve(): return 1\n").unwrap();
+
+        // 1. Relative traversal in candidate_paths rejected.
+        let cfg_trav = EvolutionConfig {
+            workspace_dir: ws.clone(),
+            candidate_paths: vec![PathBuf::from("../secret.py")],
+            ..EvolutionConfig::default()
+        };
+        assert!(load_seed_proposal(&cfg_trav).is_err());
+
+        // 2. Absolute outside path in candidate_paths rejected.
+        let cfg_abs = EvolutionConfig {
+            workspace_dir: ws.clone(),
+            candidate_paths: vec![outside.clone()],
+            ..EvolutionConfig::default()
+        };
+        assert!(load_seed_proposal(&cfg_abs).is_err());
+
+        // 3. Symlink inside workspace escaping outside rejected for both candidate_paths and initial_program.
+        #[cfg(unix)]
+        {
+            let link = ws.join("escape.py");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let cfg_sym_cand = EvolutionConfig {
+                workspace_dir: ws.clone(),
+                candidate_paths: vec![PathBuf::from("escape.py")],
+                ..EvolutionConfig::default()
+            };
+            let err_cand = load_seed_proposal(&cfg_sym_cand).unwrap_err();
+            assert!(
+                err_cand.to_string().contains("escapes workspace_dir"),
+                "unexpected error: {err_cand}"
+            );
+
+            let cfg_sym_init = EvolutionConfig {
+                workspace_dir: ws.clone(),
+                initial_program: Some(PathBuf::from("escape.py")),
+                ..EvolutionConfig::default()
+            };
+            let err_init = load_seed_proposal(&cfg_sym_init).unwrap_err();
+            assert!(
+                err_init.to_string().contains("escapes workspace_dir"),
+                "unexpected error: {err_init}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

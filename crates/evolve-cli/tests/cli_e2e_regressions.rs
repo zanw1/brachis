@@ -14,6 +14,7 @@ fn final_signoff_high3_init_makefun_and_bench_end_to_end_under_sandbox() {
     let root = std::env::temp_dir().join(format!("evolve-high3-e2e-{}", Uuid::now_v7().simple()));
     let kit_dir = root.join("kit");
     let proj_dir = root.join("proj");
+    let lock_path = root.join("bench.lock");
     fs::create_dir_all(&kit_dir).unwrap();
     fs::write(kit_dir.join("RULES.txt"), "timeout: 10s\n").unwrap();
     fs::write(
@@ -53,6 +54,7 @@ fn final_signoff_high3_init_makefun_and_bench_end_to_end_under_sandbox() {
 
     // 2. Run `evolve bench --entry <entry.py> --json` directly and verify score fields.
     let bench_out = Command::new(evolve_bin)
+        .env("EVOLVE_BENCH_LOCK_PATH", &lock_path)
         .args([
             "bench",
             "--entry",
@@ -102,6 +104,10 @@ fn final_signoff_high3_init_makefun_and_bench_end_to_end_under_sandbox() {
         .push(("EVOLVE_BIN".to_owned(), evolve_bin.to_owned()));
     spec.env
         .push(("EVOLVE_BENCH_SANDBOX".to_owned(), "trusted-host".to_owned()));
+    spec.env.push((
+        "EVOLVE_BENCH_LOCK_PATH".to_owned(),
+        lock_path.display().to_string(),
+    ));
     spec.sandbox = Some(SandboxProfile::restricted(vec![proj_dir.clone()]));
 
     let timed = run_timed_process_blocking(&spec).expect("run sandboxed eval_makefun.sh");
@@ -170,6 +176,7 @@ fn final_signoff_high3_init_makefun_and_bench_end_to_end_under_sandbox() {
 
     let state_dir = root.join("run_state");
     let run_out = Command::new(evolve_bin)
+        .env("EVOLVE_BENCH_LOCK_PATH", &lock_path)
         .args([
             "run",
             "-c",
@@ -183,7 +190,7 @@ fn final_signoff_high3_init_makefun_and_bench_end_to_end_under_sandbox() {
             "--concurrency",
             "1",
         ])
-        .env("OPENAI_API_KEY", "dummy-local-key")
+        .env("GEMINI_API_KEY", "dummy-local-key")
         .output()
         .expect("run evolve run on init --makefun project");
     stop_srv.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -228,6 +235,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
     let root = std::env::temp_dir().join(format!("evolve-rev-e2e-{}", Uuid::now_v7().simple()));
     let kit_dir = root.join("rel_kit");
     let proj_dir = root.join("rel_proj");
+    let lock_path = root.join("bench.lock");
     fs::create_dir_all(&kit_dir).unwrap();
     fs::write(kit_dir.join("entry.py"), "print(sum(range(100)))\n").unwrap();
 
@@ -301,6 +309,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
     // tokens and exhausts the persisted token budget.
     let state_dir = root.join("budget_state");
     let run1 = Command::new(evolve_bin)
+        .env("EVOLVE_BENCH_LOCK_PATH", &lock_path)
         .current_dir(&proj_dir)
         .args([
             "run",
@@ -317,7 +326,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
             "--max-total-tokens",
             "12000",
         ])
-        .env("OPENAI_API_KEY", "dummy-local-key")
+        .env("GEMINI_API_KEY", "dummy-local-key")
         .output()
         .expect("run1");
     assert!(
@@ -336,6 +345,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
     // Must inherit persisted max_total_tokens=12000, seed spent=12000, and send ZERO HTTP requests!
     http_hits.store(0, Ordering::SeqCst);
     let run2 = Command::new(evolve_bin)
+        .env("EVOLVE_BENCH_LOCK_PATH", &lock_path)
         .current_dir(&proj_dir)
         .args([
             "run",
@@ -351,7 +361,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
             "--concurrency",
             "1",
         ])
-        .env("OPENAI_API_KEY", "dummy-local-key")
+        .env("GEMINI_API_KEY", "dummy-local-key")
         .output()
         .expect("run2 resume");
     let run2_stdout = String::from_utf8_lossy(&run2.stdout);
@@ -380,6 +390,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
     let state_dir_b = root.join("budget_state_b");
     http_hits.store(0, Ordering::SeqCst);
     let run_b1 = Command::new(evolve_bin)
+        .env("EVOLVE_BENCH_LOCK_PATH", &lock_path)
         .current_dir(&proj_dir)
         .args([
             "run",
@@ -394,7 +405,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
             "--concurrency",
             "1",
         ])
-        .env("OPENAI_API_KEY", "dummy-local-key")
+        .env("GEMINI_API_KEY", "dummy-local-key")
         .output()
         .expect("run_b1");
     assert!(
@@ -407,6 +418,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
 
     http_hits.store(0, Ordering::SeqCst);
     let run_b2 = Command::new(evolve_bin)
+        .env("EVOLVE_BENCH_LOCK_PATH", &lock_path)
         .current_dir(&proj_dir)
         .args([
             "run",
@@ -424,7 +436,7 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
             "--max-total-tokens",
             "10000",
         ])
-        .env("OPENAI_API_KEY", "dummy-local-key")
+        .env("GEMINI_API_KEY", "dummy-local-key")
         .output()
         .expect("run_b2");
     stop_srv.store(true, Ordering::Relaxed);

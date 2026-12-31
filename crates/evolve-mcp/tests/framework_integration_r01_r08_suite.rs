@@ -124,7 +124,7 @@ async fn setup_leased_external_run(
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
             run_name: Some(slug.to_owned()),
-            preset: Some(PresetArg::Hybrid),
+            preset: Some(PresetArg::Adaptive),
             feature_dimensions: vec!["complexity".to_owned()],
             execution_mode: Some(ExecutionModeArg::External),
             external_run_id: Some(format!("ops-{slug}")),
@@ -270,7 +270,7 @@ async fn r01_capability_handshake_build_identity_schema_digest_and_incompatible_
     assert_eq!(caps.package_version, "0.1.0");
     assert!(caps.engine_build_id.starts_with("evolve-core-0.1.0+"));
     assert_eq!(caps.source_tree_sha256.len(), 64);
-    assert_eq!(caps.tool_count, 37);
+    assert_eq!(caps.tool_count, 31);
     assert_eq!(caps.tools_schema_sha256.len(), 64);
     assert_eq!(caps.process_pid, std::process::id());
     assert!(caps.process_instance_id.starts_with("proc_"));

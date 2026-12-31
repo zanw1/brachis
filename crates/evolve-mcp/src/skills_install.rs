@@ -103,7 +103,36 @@ fn is_hidden(rel: &str) -> bool {
     rel.split('/').any(|seg| seg.starts_with('.'))
 }
 
-/// Installs bundled (or `source_dir`) skills into exact target directories, deduplicating shared dirs.
+fn skill_dest_dedup_key(dest: &Path) -> PathBuf {
+    fs::canonicalize(dest.join("evolve-mcp"))
+        .or_else(|_| fs::canonicalize(dest))
+        .unwrap_or_else(|_| dest.to_path_buf())
+}
+
+fn is_same_file_target(src: &Path, dst: &Path) -> bool {
+    if !dst.exists() {
+        return false;
+    }
+    if let (Ok(sc), Ok(dc)) = (fs::canonicalize(src), fs::canonicalize(dst))
+        && sc == dc
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst))
+            && sm.dev() == dm.dev()
+            && sm.ino() == dm.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Installs bundled (or `source_dir`) skills into exact target directories, deduplicating shared
+/// and symlink-aliased dirs.
 pub fn install_skills(
     home: &Path,
     project_dir: &Path,
@@ -111,20 +140,31 @@ pub fn install_skills(
     scope: SkillScope,
     source_dir: Option<&Path>,
 ) -> std::io::Result<InstallReport> {
-    let mut dirs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut dirs: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+    let push_dir =
+        |dirs: &mut Vec<(PathBuf, PathBuf, Vec<String>)>, dest: PathBuf, client: &str| {
+            let key = skill_dest_dedup_key(&dest);
+            if let Some((_, _, list)) = dirs.iter_mut().find(|(k, _, _)| k == &key) {
+                if !list.iter().any(|existing| existing == client) {
+                    list.push(client.to_owned());
+                }
+            } else {
+                dirs.push((key, dest, vec![client.to_owned()]));
+            }
+        };
     for c in target.expand() {
         let dest = resolve_skills_dir(*c, scope, home, project_dir);
-        if let Some((_, list)) = dirs.iter_mut().find(|(p, _)| p == &dest) {
-            list.push(c.as_str().to_owned());
-        } else {
-            dirs.push((dest, vec![c.as_str().to_owned()]));
+        push_dir(&mut dirs, dest, c.as_str());
+        if scope == SkillScope::Global && *c == SkillTarget::Codex && home.join(".codex").is_dir() {
+            push_dir(&mut dirs, home.join(".codex/skills"), c.as_str());
         }
     }
     let mut targets = Vec::with_capacity(dirs.len());
-    for (dest, clients) in dirs {
+    let mut written_canon = BTreeSet::new();
+    for (_, dest, clients) in dirs {
         let (files_written, skills_installed) = match source_dir {
             Some(src) => copy_skills_from_dir(src, &dest)?,
-            None => write_embedded_skills(&dest)?,
+            None => write_embedded_skills(&dest, &mut written_canon)?,
         };
         targets.push(InstalledTarget {
             clients,
@@ -141,7 +181,10 @@ pub fn install_skills(
     Ok(InstallReport { targets, snippets })
 }
 
-fn write_embedded_skills(dest: &Path) -> std::io::Result<(usize, usize)> {
+fn write_embedded_skills(
+    dest: &Path,
+    written_canon: &mut BTreeSet<PathBuf>,
+) -> std::io::Result<(usize, usize)> {
     let (mut skills, mut files) = (BTreeSet::new(), 0usize);
     for raw in EmbeddedSkills::iter() {
         let rel = raw.replace('\\', "/");
@@ -152,10 +195,34 @@ fn write_embedded_skills(dest: &Path) -> std::io::Result<(usize, usize)> {
             continue;
         };
         let out = dest.join(&rel);
-        if let Some(p) = out.parent() {
-            fs::create_dir_all(p)?;
+        let Some(p) = out.parent() else {
+            continue;
+        };
+        fs::create_dir_all(p)?;
+        let canon_out = if out.exists() {
+            fs::canonicalize(&out)?
+        } else {
+            let p_canon = fs::canonicalize(p)?;
+            match out.file_name() {
+                Some(name) => p_canon.join(name),
+                None => continue,
+            }
+        };
+        if !written_canon.insert(canon_out) {
+            if let Some(s) = rel.split('/').next() {
+                skills.insert(s.to_owned());
+            }
+            files += 1;
+            continue;
         }
-        fs::write(&out, asset.data.as_ref())?;
+        let tmp = p.join(format!(".evolve-skill-tmp-{}-{files}", std::process::id()));
+        fs::write(&tmp, asset.data.as_ref())?;
+        if let Err(err) = fs::rename(&tmp, &out) {
+            if let Err(rm_err) = fs::remove_file(&tmp) {
+                tracing::debug!(path = %tmp.display(), error = %rm_err, "failed removing temp skill file");
+            }
+            return Err(err);
+        }
         if let Some(s) = rel.split('/').next() {
             skills.insert(s.to_owned());
         }
@@ -194,8 +261,10 @@ fn copy_tree(src: &Path, dest: &Path) -> std::io::Result<usize> {
         if ty.is_dir() {
             n += copy_tree(&e.path(), &target)?;
         } else if ty.is_file() {
-            fs::create_dir_all(dest)?;
-            fs::copy(e.path(), target)?;
+            if !is_same_file_target(&e.path(), &target) {
+                fs::create_dir_all(dest)?;
+                fs::copy(e.path(), target)?;
+            }
             n += 1;
         }
     }

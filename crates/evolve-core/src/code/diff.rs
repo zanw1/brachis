@@ -23,7 +23,7 @@ pub struct DiffBlock {
 pub fn code_sha256(code: &str) -> String {
     let mut out = String::with_capacity(64);
     for b in Sha256::digest(code.as_bytes()) {
-        let _ = write!(&mut out, "{b:02x}");
+        write!(&mut out, "{b:02x}").expect("infallible String fmt");
     }
     out
 }
@@ -292,9 +292,10 @@ pub fn format_diff_summary(blocks: &[DiffBlock], max_line_len: usize, max_lines:
             b.replace.trim().split('\n').collect(),
         );
         if s.len() == 1 && r.len() == 1 {
-            let _ = write!(&mut out, "Change {}: '{}' to '{}'", idx + 1, s[0], r[0]);
+            write!(&mut out, "Change {}: '{}' to '{}'", idx + 1, s[0], r[0])
+                .expect("infallible String fmt");
         } else {
-            let _ = writeln!(&mut out, "Change {}: Replace:", idx + 1);
+            writeln!(&mut out, "Change {}: Replace:", idx + 1).expect("infallible String fmt");
             push_block_lines(&mut out, &s, max_line_len, max_lines);
             out.push_str("\nwith:\n");
             push_block_lines(&mut out, &r, max_line_len, max_lines);
@@ -326,7 +327,8 @@ fn push_block_lines(out: &mut String, lines: &[&str], max_line_len: usize, max_l
         }
     }
     if lines.len() > max_lines {
-        let _ = write!(out, "\n  ... ({} more lines)", lines.len() - max_lines);
+        write!(out, "\n  ... ({} more lines)", lines.len() - max_lines)
+            .expect("infallible String fmt");
     }
 }
 

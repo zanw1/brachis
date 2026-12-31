@@ -73,13 +73,16 @@ impl BranchOrigin {
     }
 }
 
-/// Outcome taxonomy separating conceptual dead-ends, static pre-gate rejections,
-/// and recoverable implementation bugs.
+/// Outcome taxonomy separating conceptual dead-ends, untuned implementations,
+/// micro-architecture/compile-tax regressions, static pre-gate rejections, and bugs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeClass {
     Success,
     ConceptualFailure,
+    UntunedImplementation,
+    MicroArchBottleneck,
+    CompileTaxRegression,
     ImplementationFailure,
     CompileFailure,
     RuntimeFailure,
@@ -94,8 +97,38 @@ impl OutcomeClass {
     pub const fn is_recoverable(self) -> bool {
         matches!(
             self,
-            Self::ImplementationFailure | Self::CompileFailure | Self::RuntimeFailure
+            Self::ImplementationFailure
+                | Self::CompileFailure
+                | Self::RuntimeFailure
+                | Self::UntunedImplementation
+                | Self::MicroArchBottleneck
+                | Self::CompileTaxRegression
         )
+    }
+
+    /// Classifies an evaluation outcome with optional compile-tax and bytecode bottleneck signals.
+    #[must_use]
+    pub fn classify_with_diagnostics(
+        passed: bool,
+        error_message: Option<&str>,
+        improved: bool,
+        compile_tax_regressed: bool,
+        bytecode_bottleneck: bool,
+        rel_gap_to_parent: Option<f64>,
+    ) -> Self {
+        if passed && !improved {
+            if compile_tax_regressed {
+                return Self::CompileTaxRegression;
+            }
+            if bytecode_bottleneck {
+                return Self::MicroArchBottleneck;
+            }
+            if rel_gap_to_parent.is_some_and(|g| g >= -0.15) {
+                return Self::UntunedImplementation;
+            }
+            return Self::ConceptualFailure;
+        }
+        Self::classify(passed, error_message, improved)
     }
 
     /// Classifies an evaluation failure from status, score, and error text.

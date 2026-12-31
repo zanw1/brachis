@@ -140,6 +140,13 @@ impl CompositeArchiveIndex {
     pub fn islands_mut(&mut self) -> &mut IslandManager {
         &mut self.islands
     }
+    /// Updates live migration fraction across both island manager and MAP-Elites view.
+    pub fn set_migration_rate(&mut self, rate: f64) {
+        self.islands.set_migration_rate(rate);
+        if let Some(me) = self.map_elites.as_mut() {
+            me.set_migration_rate(rate);
+        }
+    }
     /// Returns the number of active islands.
     #[must_use]
     pub fn num_islands(&self) -> usize {
@@ -272,6 +279,22 @@ impl CompositeArchiveIndex {
             me.increment_offspring_count(parent_id);
         }
         updated
+    }
+
+    /// Clears cached `sample_stats` and `paired_baseline_samples` on `id` after an anchor drift
+    /// recalibration so future unpaired checks cannot mix post-drift runs with stale baselines.
+    pub fn clear_program_sample_stats(&mut self, id: CandidateId) -> bool {
+        let Some(prog) = self.store.get_mut(&id) else {
+            return false;
+        };
+        let Some(report) = prog.eval_report.as_mut() else {
+            return false;
+        };
+        let had_data = !report.measurements.sample_stats.is_empty()
+            || !report.measurements.paired_baseline_samples.is_empty();
+        report.measurements.sample_stats.clear();
+        report.measurements.paired_baseline_samples.clear();
+        had_data
     }
 
     /// Snapshots the active Pareto frontier as persisted [`ParetoRow`] entries for `run_id`.
@@ -540,7 +563,12 @@ impl CompositeArchiveIndex {
 
     /// Spawns a new island keeping `islands`, `island_best`, and `map_elites` in sync.
     pub fn spawn_island(&mut self, iteration: u64) -> IslandId {
-        let id = self.islands.spawn_island(iteration);
+        self.spawn_island_seeded(iteration, &[])
+    }
+
+    /// Spawns a new island seeded with high-novelty DNS stepping stones.
+    pub fn spawn_island_seeded(&mut self, iteration: u64, seeds: &[CandidateId]) -> IslandId {
+        let id = self.islands.spawn_island_seeded(iteration, seeds);
         let n = self.islands.num_islands();
         if self.island_best.len() < n {
             self.island_best.resize(n, None);

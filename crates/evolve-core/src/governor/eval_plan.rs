@@ -62,6 +62,7 @@ struct PairedBridgeOptions {
     paired_baseline_dir: Option<PathBuf>,
     paired_baseline_entrypoint: Option<String>,
     baseline_score: Option<f64>,
+    required_e_threshold: Option<f64>,
     cancel_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -140,6 +141,11 @@ impl Governor {
                         paired_baseline_dir: staged_dir,
                         paired_baseline_entrypoint: staged_ep,
                         baseline_score: self.progress.best_score.or(self.progress.baseline_score),
+                        required_e_threshold: self
+                            .config
+                            .metrology
+                            .enable_online_fdr
+                            .then(|| self.online_fdr.next_e_threshold()),
                         cancel_flag,
                     },
                 )
@@ -329,6 +335,27 @@ pub fn build_default_evaluator(config: &EvolutionConfig) -> Option<Arc<dyn EvalP
     default_evaluator_from_config(config)
 }
 
+/// Applies `[isolation]` Docker resource limits while honoring explicit `[evaluator]` overrides.
+fn apply_docker_isolation_config(dcfg: &mut DockerEvalConfig, config: &EvolutionConfig) {
+    dcfg.cpus = config.isolation.docker_cpus;
+    dcfg.memory_mb = config
+        .evaluator
+        .memory_limit_mb
+        .unwrap_or(config.isolation.docker_memory_mb);
+    let default_iso_pids = crate::eval::isolation::IsolationConfig::default().docker_pids_limit;
+    dcfg.pids_limit = config.evaluator.max_processes.or_else(|| {
+        if config.isolation.docker_pids_limit != default_iso_pids {
+            Some(config.isolation.docker_pids_limit)
+        } else {
+            config
+                .evaluator
+                .docker_pids_limit
+                .or(Some(config.isolation.docker_pids_limit))
+        }
+    });
+    dcfg.cpuset_cpus = config.isolation.cpuset_cpus.clone();
+}
+
 fn build_py_or_docker_evaluator(
     config: &EvolutionConfig,
     opts: PairedBridgeOptions,
@@ -351,16 +378,10 @@ fn build_py_or_docker_evaluator(
         );
         dcfg.timeout = Duration::from_secs(config.evaluator.timeout_secs);
         dcfg.max_parallel = config.evaluator.parallel_evaluations.max(1);
-        if let Some(mb) = config.evaluator.memory_limit_mb {
-            dcfg.memory_mb = mb;
-        }
+        apply_docker_isolation_config(&mut dcfg, config);
         dcfg.platform = config.evaluator.docker_platform.clone();
         dcfg.extra_mounts = config.evaluator.docker_extra_mounts.clone();
         dcfg.env_vars = config.evaluator.docker_env.clone();
-        dcfg.pids_limit = config
-            .evaluator
-            .max_processes
-            .or(config.evaluator.docker_pids_limit);
         dcfg.read_only_root = config.evaluator.docker_read_only;
         dcfg.python_bridge = true;
         dcfg.evaluator_file = Some(eval_file.clone());
@@ -376,6 +397,10 @@ fn build_py_or_docker_evaluator(
         } else {
             0
         };
+        dcfg.max_abba_pairs = Some(config.metrology.max_abba_pairs);
+        dcfg.hedged_eb_alpha = config.metrology.hedged_eb_alpha;
+        dcfg.min_paired_samples = config.evaluator.min_paired_samples;
+        dcfg.required_e_threshold = opts.required_e_threshold;
         dcfg.paired_baseline_entrypoint = opts.paired_baseline_entrypoint;
         dcfg.cancel_flag = opts.cancel_flag;
         if let Some(ref py) = config.evaluator.python_bin {
@@ -443,6 +468,13 @@ fn build_python_bridge_from_config(
     } else {
         config.evaluator.python_isolated_flags
     });
+    bridge = bridge
+        .with_sequential_abba_config(
+            config.metrology.max_abba_pairs,
+            config.metrology.hedged_eb_alpha,
+            config.evaluator.min_paired_samples,
+        )
+        .with_required_e_threshold(opts.required_e_threshold);
     if !is_trusted {
         bridge = bridge.with_sandbox(local_sandbox);
     }
@@ -545,16 +577,10 @@ pub(super) fn default_evaluator_from_config(
             let mut dcfg = DockerEvalConfig::new(image, cmd);
             dcfg.timeout = Duration::from_secs(config.evaluator.timeout_secs);
             dcfg.max_parallel = config.evaluator.parallel_evaluations.max(1);
-            if let Some(mb) = config.evaluator.memory_limit_mb {
-                dcfg.memory_mb = mb;
-            }
+            apply_docker_isolation_config(&mut dcfg, config);
             dcfg.platform = config.evaluator.docker_platform.clone();
             dcfg.extra_mounts = config.evaluator.docker_extra_mounts.clone();
             dcfg.env_vars = config.evaluator.docker_env.clone();
-            dcfg.pids_limit = config
-                .evaluator
-                .max_processes
-                .or(config.evaluator.docker_pids_limit);
             dcfg.read_only_root = config.evaluator.docker_read_only;
             if is_py_eval && let Some(ref eval_file) = config.evaluator_file {
                 dcfg.python_bridge = true;
@@ -564,6 +590,9 @@ pub(super) fn default_evaluator_from_config(
                 dcfg.feature_dimensions = config.database.feature_dimensions.clone();
                 dcfg.evaluator_args = config.evaluator.evaluator_args.clone();
                 dcfg.enable_artifacts = config.evaluator.enable_artifacts;
+                dcfg.max_abba_pairs = Some(config.metrology.max_abba_pairs);
+                dcfg.hedged_eb_alpha = config.metrology.hedged_eb_alpha;
+                dcfg.min_paired_samples = config.evaluator.min_paired_samples;
                 if let Some(ref py) = config.evaluator.python_bin {
                     dcfg.python_bin = py.clone();
                 }
@@ -592,6 +621,7 @@ pub(super) fn default_evaluator_from_config(
                     paired_baseline_dir: None,
                     paired_baseline_entrypoint: None,
                     baseline_score: None,
+                    required_e_threshold: None,
                     cancel_flag: None,
                 },
             ) {
@@ -619,5 +649,32 @@ pub(super) fn default_evaluator_from_config(
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_docker_isolation_config_wires_limits_and_honors_overrides() {
+        let mut cfg = EvolutionConfig::default();
+        cfg.isolation.docker_cpus = 2.5;
+        cfg.isolation.docker_memory_mb = 1024;
+        cfg.isolation.docker_pids_limit = 64;
+        cfg.isolation.cpuset_cpus = Some("0-1".to_owned());
+
+        let mut dcfg = DockerEvalConfig::new("python:3.12-slim", vec!["python3".into()]);
+        apply_docker_isolation_config(&mut dcfg, &cfg);
+        assert!((dcfg.cpus - 2.5).abs() < 1e-12);
+        assert_eq!(dcfg.memory_mb, 1024);
+        assert_eq!(dcfg.pids_limit, Some(64));
+        assert_eq!(dcfg.cpuset_cpus.as_deref(), Some("0-1"));
+
+        cfg.evaluator.memory_limit_mb = Some(2048);
+        cfg.evaluator.max_processes = Some(32);
+        apply_docker_isolation_config(&mut dcfg, &cfg);
+        assert_eq!(dcfg.memory_mb, 2048);
+        assert_eq!(dcfg.pids_limit, Some(32));
     }
 }

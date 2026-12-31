@@ -416,6 +416,12 @@ impl MapElitesArchive {
     pub fn island_generations(&self) -> &[u64] {
         &self.island_generations
     }
+    /// Updates live migration fraction clamped to `[0.0, 1.0]`.
+    pub fn set_migration_rate(&mut self, rate: f64) {
+        if rate.is_finite() {
+            self.migration_rate = rate.clamp(0.0, 1.0);
+        }
+    }
     /// Returns per-island best candidate IDs.
     #[must_use]
     pub fn island_best(&self) -> &[Option<CandidateId>] {
@@ -680,7 +686,7 @@ impl MapElitesArchive {
                 if i > 0 {
                     s.push('-');
                 }
-                let _ = write!(s, "{bin}");
+                write!(s, "{bin}").expect("infallible String fmt");
             }
             if self.dense_cells.is_some() {
                 flat += bin * self.dim_strides[i];
@@ -722,7 +728,7 @@ impl MapElitesArchive {
                 if i > 0 {
                     s.push('-');
                 }
-                let _ = write!(s, "{bin}");
+                write!(s, "{bin}").expect("infallible String fmt");
             }
             if self.dense_cells.is_some() {
                 flat += bin * self.dim_strides[i];
@@ -1290,7 +1296,7 @@ impl ArchiveIndex for MapElitesArchive {
             copy.parent_id = Some(mv.candidate_id);
             copy.island_id = mv.to_island;
             copy.migrant = true;
-            let _ = self.admit(copy)?;
+            let _outcome = self.admit(copy)?;
         }
         self.last_migration_gen = self.island_generations.iter().copied().max().unwrap_or(0);
         Ok(())

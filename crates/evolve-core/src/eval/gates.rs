@@ -490,6 +490,7 @@ pub struct StatisticalPromoteGate {
     pub alpha: f64,
     pub one_sided: bool,
     pub higher_is_better: bool,
+    pub min_paired_samples: usize,
     pub fallback: HardScalarRatchet,
 }
 impl Default for StatisticalPromoteGate {
@@ -498,6 +499,7 @@ impl Default for StatisticalPromoteGate {
             alpha: 0.05,
             one_sided: true,
             higher_is_better: true,
+            min_paired_samples: 2,
             fallback: HardScalarRatchet::default(),
         }
     }
@@ -578,8 +580,16 @@ impl StatisticalPromoteGate {
             alpha,
             one_sided,
             higher_is_better,
+            min_paired_samples: 2,
             fallback,
         }
+    }
+
+    /// Sets the minimum paired sample count required before paired tests may promote.
+    #[must_use]
+    pub fn with_min_paired_samples(mut self, min_paired_samples: usize) -> Self {
+        self.min_paired_samples = min_paired_samples.max(2);
+        self
     }
 
     /// Evaluates Layer 3 (`ChampionPromote`), automatically pairing candidate replicate samples
@@ -595,7 +605,8 @@ impl StatisticalPromoteGate {
         if let Some(rej) = check_preconditions(&self.fallback, report) {
             return rej;
         }
-        if let Some(paired_err) = inspect_explicit_paired_violation(report) {
+        if let Some(paired_err) = inspect_explicit_paired_violation(report, self.min_paired_samples)
+        {
             return GateDecision::Reject {
                 reason: paired_err,
                 hard_stop: false,
@@ -650,29 +661,11 @@ impl StatisticalPromoteGate {
         report: &EvalReport,
         progress: &GlobalProgress,
     ) -> Option<GateDecision> {
-        let has_explicit_paired = report.measurements.paired_baseline_samples.len() >= 2
-            || report
-                .measurements
-                .sample_stats
-                .contains_key("combined_score_baseline")
-            || report
-                .measurements
-                .sample_stats
-                .contains_key("primary_score_baseline")
-            || report
-                .measurements
-                .sample_stats
-                .contains_key("score_baseline")
-            || report.measurements.sample_stats.contains_key("baseline")
-            || report
-                .measurements
-                .sample_stats
-                .contains_key("baseline_net_cpu_us")
-            || report
-                .measurements
-                .sample_stats
-                .contains_key("net_cpu_us_baseline");
-        if !has_explicit_paired || cand.len() != base.len() || cand.len() < 2 {
+        let min_pairs = self.min_paired_samples.max(2);
+        if !has_explicit_paired_samples(report)
+            || cand.len() != base.len()
+            || cand.len() < min_pairs
+        {
             return None;
         }
         let (cand_rounds, base_rounds) = extract_paired_round_ids(report);
@@ -682,7 +675,7 @@ impl StatisticalPromoteGate {
             base,
             cand_rounds.as_deref(),
             base_rounds.as_deref(),
-            2,
+            min_pairs,
             invocations,
         ) {
             return Some(GateDecision::Reject {
@@ -721,23 +714,42 @@ impl StatisticalPromoteGate {
         } else {
             0.5 * (diffs[diffs.len() / 2 - 1] + diffs[diffs.len() / 2])
         };
+        let yuen_note = if cand.len() >= 6 {
+            let (yc, yb): (Vec<f64>, Vec<f64>) = if hib {
+                (cand.to_vec(), base.to_vec())
+            } else {
+                (
+                    cand.iter().map(|v| -v).collect(),
+                    base.iter().map(|v| -v).collect(),
+                )
+            };
+            super::sequential_cs::yuen_paired_trimmed_ttest(&yc, &yb, 0.10, self.alpha)
+        } else {
+            None
+        };
+        let yuen_ok =
+            yuen_note.is_none_or(|y| y.p_one_sided_gt < self.alpha && y.trimmed_mean_diff > 0.0);
+        let hl_shift = super::sequential_cs::hodges_lehmann_shift(&diffs).unwrap_or(median_diff);
         let sig = if cand.len() >= 6 {
-            pt.significant && wx.significant && median_diff > 0.0
+            pt.significant && wx.significant && yuen_ok && hl_shift > 0.0
         } else {
             pt.significant && median_diff > 0.0
         };
+        let yuen_suffix = yuen_note.map_or_else(String::new, |y| {
+            format!(", Yuen t={:.3} p={:.4}", y.t_stat, y.p_one_sided_gt)
+        });
         Some(stat_decision(
             sig,
             score,
             progress,
             score_hib,
             format!(
-                "paired stat promote ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}, med_diff={:.4}",
-                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, median_diff
+                "paired stat promote ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}{yuen_suffix}, hl={:.4}",
+                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, hl_shift
             ),
             format!(
-                "paired stat reject ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}, med_diff={:.4} (alpha={:.4})",
-                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, median_diff, self.alpha
+                "paired stat reject ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}{yuen_suffix}, hl={:.4} (alpha={:.4})",
+                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, hl_shift, self.alpha
             ),
         ))
     }
@@ -784,7 +796,99 @@ fn extract_evaluator_invocations(report: &EvalReport) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-fn inspect_explicit_paired_violation(report: &EvalReport) -> Option<String> {
+fn has_explicit_paired_samples(report: &EvalReport) -> bool {
+    let ss = &report.measurements.sample_stats;
+    report.measurements.paired_baseline_samples.len() >= 2
+        || ss.contains_key("combined_score_baseline")
+        || ss.contains_key("primary_score_baseline")
+        || ss.contains_key("score_baseline")
+        || ss.contains_key("baseline")
+        || ss.contains_key("baseline_net_cpu_us")
+        || ss.contains_key("net_cpu_us_baseline")
+        || ss.contains_key("baseline_cpu_us")
+        || ss.contains_key("cpu_us_baseline")
+        || ss.contains_key("baseline_runtime_ms")
+        || ss.contains_key("runtime_ms_baseline")
+}
+
+/// Verified paired-sample bundle `(key, cand, base, higher_is_better, verified_multi)` for online FDR.
+pub(crate) type PairedFdrSamples = (String, Vec<f64>, Vec<f64>, bool, bool);
+
+/// Extracts integrity-verified explicit paired samples `(key, cand, base, higher_is_better, verified_multi)`
+/// for unconditional Layer-3 `e-LOND` online FDR and symmetric ABBA checks.
+#[must_use]
+pub(crate) fn extract_paired_samples_for_fdr(
+    report: &EvalReport,
+    _champion_stats: Option<&BTreeMap<String, SampleStats>>,
+    higher_is_better: bool,
+) -> Option<PairedFdrSamples> {
+    if !has_explicit_paired_samples(report) {
+        return None;
+    }
+    let (key, cand, base, dir) = extract_paired_samples(report, higher_is_better)?;
+    if cand.len() != base.len() || cand.len() < 2 {
+        return None;
+    }
+    let (cand_rounds, base_rounds) = extract_paired_round_ids(report);
+    let invocations = extract_evaluator_invocations(report);
+    if crate::eval::paired_gates::verify_paired_sample_integrity_with_invocations(
+        &cand,
+        &base,
+        cand_rounds.as_deref(),
+        base_rounds.as_deref(),
+        2,
+        invocations,
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let hib = if crate::archive::pareto::is_minimize_objective(&key) {
+        false
+    } else {
+        dir
+    };
+    let verified_multi = invocations.is_some_and(|inv| inv >= 2 * cand.len());
+    Some((key, cand, base, hib, verified_multi))
+}
+
+/// Computes the predictable 3-branch symmetric ABBA block-mixture sequential e-value over paired
+/// `(cand, base)` slices matching `PYTHON_BRIDGE_SCRIPT`.
+///
+/// Returns `None` when fewer than 2 samples are present or the slice lengths do not match.
+#[must_use]
+pub(crate) fn compute_abba_block_mixture_e_value(
+    cand: &[f64],
+    base: &[f64],
+    higher_is_better: bool,
+    alpha_stop: f64,
+) -> Option<f64> {
+    if cand.len() < 2 || cand.len() != base.len() {
+        return None;
+    }
+    let mut monitor = crate::eval::EValuatorMonitor::new(crate::eval::EValuatorConfig {
+        alpha_stop,
+        bet_lambda: 0.6,
+        min_steps: 2,
+        scale: 1.0,
+    });
+    for idx in (0..cand.len() / 2).map(|b| b * 2) {
+        monitor.observe_symmetric_abba_block_mixture(
+            cand[idx],
+            base[idx],
+            cand[idx + 1],
+            base[idx + 1],
+            higher_is_better,
+        );
+    }
+    Some(monitor.current_e_value_improve())
+}
+
+fn inspect_explicit_paired_violation(
+    report: &EvalReport,
+    min_paired_samples: usize,
+) -> Option<String> {
+    let min_pairs = min_paired_samples.max(2);
     let explicit_base_stat = [
         "baseline",
         "combined_score_baseline",
@@ -792,6 +896,10 @@ fn inspect_explicit_paired_violation(report: &EvalReport) -> Option<String> {
         "score_baseline",
         "baseline_net_cpu_us",
         "net_cpu_us_baseline",
+        "baseline_cpu_us",
+        "cpu_us_baseline",
+        "baseline_runtime_ms",
+        "runtime_ms_baseline",
     ]
     .into_iter()
     .find_map(|k| {
@@ -826,6 +934,8 @@ fn inspect_explicit_paired_violation(report: &EvalReport) -> Option<String> {
         "score",
         "samples",
         "net_cpu_us",
+        "cpu_us",
+        "runtime_ms",
     ]
     .into_iter()
     .find_map(|k| {
@@ -844,16 +954,16 @@ fn inspect_explicit_paired_violation(report: &EvalReport) -> Option<String> {
             base,
             cand_rounds.as_deref(),
             base_rounds.as_deref(),
-            2,
+            min_pairs,
             invocations,
         ) {
             return Some(err);
         }
     } else if has_explicit_paired_cand {
         let cand_len = cand_opt.as_ref().map_or(0, Vec::len);
-        if cand_len < 2 {
+        if cand_len < min_pairs {
             return Some(format!(
-                "insufficient_evidence: paired sample count {cand_len} is below minimum required 2"
+                "insufficient_evidence: paired sample count {cand_len} is below minimum required {min_pairs}"
             ));
         }
     } else if let (Some(cr), Some(br)) = (cand_rounds, base_rounds)
@@ -915,6 +1025,10 @@ fn extract_paired_samples(
         ("score", "score_baseline", hib),
         ("net_cpu_us", "baseline_net_cpu_us", false),
         ("net_cpu_us", "net_cpu_us_baseline", false),
+        ("cpu_us", "baseline_cpu_us", false),
+        ("cpu_us", "cpu_us_baseline", false),
+        ("runtime_ms", "baseline_runtime_ms", false),
+        ("runtime_ms", "runtime_ms_baseline", false),
     ] {
         if let (Some(c), Some(b)) = (finite_samples(ss.get(ck)), finite_samples(ss.get(bk))) {
             return Some((ck.into(), c, b, dir));
@@ -928,6 +1042,8 @@ fn extract_paired_samples(
             ("primary_score", hib),
             ("score", hib),
             ("net_cpu_us", false),
+            ("cpu_us", false),
+            ("runtime_ms", false),
             ("samples", hib),
         ] {
             if let Some(c) = finite_samples(ss.get(ck))
@@ -1015,6 +1131,16 @@ impl AcceptanceGate for StatisticalPromoteGate {
     }
 }
 
+/// One active Robbins mixture arm started at a candidate epoch boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct EpochArm {
+    weight: f64,
+    t: usize,
+    sum_z: f64,
+}
+
+const MAX_ACTIVE_EPOCH_ARMS: usize = 32;
+
 /// Anytime-valid Robbins normal-mixture e-process tracked on the information clock.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InfoClockEProcess {
@@ -1025,6 +1151,12 @@ pub struct InfoClockEProcess {
     t: usize,
     sum_z: f64,
     max_e_value: f64,
+    #[serde(default)]
+    epoch_index: u64,
+    #[serde(default)]
+    spent_weight: f64,
+    #[serde(default)]
+    epochs: Vec<EpochArm>,
 }
 impl InfoClockEProcess {
     /// Initializes a new e-process with prior information `m`, level `alpha`, and noise scale `sigma`.
@@ -1038,6 +1170,9 @@ impl InfoClockEProcess {
             t: 0,
             sum_z: 0.0,
             max_e_value: 1.0,
+            epoch_index: 0,
+            spent_weight: 0.0,
+            epochs: Vec::new(),
         }
     }
     /// Returns prior mixture information parameter `m`.
@@ -1094,27 +1229,141 @@ impl InfoClockEProcess {
         } else {
             1.0
         };
+        self.epoch_index = 0;
+        self.spent_weight = 0.0;
+        self.epochs.clear();
+    }
+    /// Exports bit-exact e-process state including candidate-epoch mixture arms.
+    #[must_use]
+    pub fn export_json(&self) -> serde_json::Value {
+        let epochs: Vec<serde_json::Value> = self
+            .epochs
+            .iter()
+            .map(|arm| {
+                serde_json::json!({
+                    "weight_bits": arm.weight.to_bits(),
+                    "t": arm.t as u64,
+                    "sum_z_bits": arm.sum_z.to_bits(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "t": self.t as u64,
+            "sum_z": self.sum_z,
+            "sum_z_bits": self.sum_z.to_bits(),
+            "e_value": self.max_e_value,
+            "e_value_bits": self.max_e_value.to_bits(),
+            "epoch_index": self.epoch_index,
+            "spent_weight_bits": self.spent_weight.to_bits(),
+            "epochs": epochs,
+        })
+    }
+    /// Restores bit-exact e-process state, falling back cleanly for legacy snapshots without `epochs`.
+    pub fn restore_json(&mut self, st: &serde_json::Value) {
+        let t = st.get("t").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let sum_z = st
+            .get("sum_z_bits")
+            .and_then(serde_json::Value::as_u64)
+            .map(f64::from_bits)
+            .or_else(|| st.get("sum_z").and_then(serde_json::Value::as_f64))
+            .unwrap_or(0.0);
+        let ev = st
+            .get("e_value_bits")
+            .and_then(serde_json::Value::as_u64)
+            .map(f64::from_bits)
+            .or_else(|| st.get("e_value").and_then(serde_json::Value::as_f64))
+            .unwrap_or(1.0);
+        self.restore_state(t, sum_z, ev);
+        let Some(epoch_arr) = st.get("epochs").and_then(serde_json::Value::as_array) else {
+            return;
+        };
+        let mut parsed = Vec::with_capacity(epoch_arr.len());
+        for item in epoch_arr {
+            let weight = item
+                .get("weight_bits")
+                .and_then(serde_json::Value::as_u64)
+                .map(f64::from_bits)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let arm_t = item.get("t").and_then(serde_json::Value::as_u64);
+            let arm_sum_z = item
+                .get("sum_z_bits")
+                .and_then(serde_json::Value::as_u64)
+                .map(f64::from_bits)
+                .filter(|v| v.is_finite());
+            if let (Some(weight), Some(arm_t), Some(arm_sum_z)) = (weight, arm_t, arm_sum_z) {
+                parsed.push(EpochArm {
+                    weight,
+                    t: arm_t as usize,
+                    sum_z: arm_sum_z,
+                });
+            }
+        }
+        let spent_weight = st
+            .get("spent_weight_bits")
+            .and_then(serde_json::Value::as_u64)
+            .map(f64::from_bits)
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| parsed.iter().map(|a| a.weight).sum())
+            .clamp(0.0, 1.0);
+        self.epoch_index = st
+            .get("epoch_index")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(parsed.len() as u64);
+        self.spent_weight = spent_weight;
+        self.epochs = parsed;
     }
     /// Resets sequential state for a fresh hypothesis test.
     pub fn reset(&mut self) {
         self.t = 0;
         self.sum_z = 0.0;
         self.max_e_value = 1.0;
+        self.epoch_index = 0;
+        self.spent_weight = 0.0;
+        self.epochs.clear();
     }
-    /// Updates the sequential e-process with one new observation delta.
-    pub fn observe(&mut self, delta: f64) -> EProcessStep {
-        self.t += 1;
-        self.sum_z += if delta.is_finite() {
-            delta / self.sigma
+    /// Opens a fresh Robbins mixture arm with a telescoping convergent weight (`sum w_K <= 1.0`).
+    ///
+    /// At creation the new arm has value `1.0`, so wealth has zero jump across candidate epochs.
+    /// When more than 32 arms exist, the weakest non-primary arm is dropped without refunding its
+    /// weight to cash reserve, preserving supermartingale validity while bounding state size.
+    pub fn begin_candidate_epoch(&mut self) {
+        self.epoch_index = self.epoch_index.saturating_add(1);
+        let k = self.epoch_index;
+        let raw_w = if k == 1 {
+            0.75
         } else {
-            0.0
+            let prev = (k - 1) as f64;
+            let curr = k as f64;
+            0.25 * (prev.powf(-0.25) - curr.powf(-0.25))
         };
-        let (tf, denom) = (self.t as f64, self.m + self.t as f64);
-        let log_base = 0.5 * (self.m / denom).ln() + (self.sum_z * self.sum_z) / (2.0 * denom);
-        let e_val = if self.one_sided {
+        let remaining = (1.0 - self.spent_weight).max(0.0);
+        let w = raw_w.clamp(0.0, remaining);
+        self.spent_weight += w;
+        if self.epochs.len() >= MAX_ACTIVE_EPOCH_ARMS
+            && let Some((drop_idx, _)) = self.epochs.iter().enumerate().skip(1).min_by(|a, b| {
+                let va = a.1.weight * self.robbins_e_value(a.1.t, a.1.sum_z);
+                let vb = b.1.weight * self.robbins_e_value(b.1.t, b.1.sum_z);
+                va.total_cmp(&vb)
+            })
+        {
+            self.epochs.remove(drop_idx);
+        }
+        self.epochs.push(EpochArm {
+            weight: w,
+            t: 0,
+            sum_z: 0.0,
+        });
+    }
+    fn robbins_e_value(&self, t: usize, sum_z: f64) -> f64 {
+        if t == 0 {
+            return 1.0;
+        }
+        let denom = self.m + t as f64;
+        let log_base = 0.5 * (self.m / denom).ln() + (sum_z * sum_z) / (2.0 * denom);
+        if self.one_sided {
             let phi = Normal::new(0.0, 1.0)
                 .expect("valid standard normal")
-                .cdf(self.sum_z / denom.sqrt());
+                .cdf(sum_z / denom.sqrt());
             if phi <= 0.0 {
                 0.0
             } else {
@@ -1122,6 +1371,32 @@ impl InfoClockEProcess {
             }
         } else {
             log_base.min(700.0).exp()
+        }
+    }
+    /// Updates the sequential e-process with one new observation delta.
+    pub fn observe(&mut self, delta: f64) -> EProcessStep {
+        let z = if delta.is_finite() {
+            delta / self.sigma
+        } else {
+            0.0
+        };
+        self.t += 1;
+        self.sum_z += z;
+        let (tf, denom) = (self.t as f64, self.m + self.t as f64);
+        let e_val = if self.epochs.is_empty() {
+            self.robbins_e_value(self.t, self.sum_z)
+        } else {
+            for arm in &mut self.epochs {
+                arm.t += 1;
+                arm.sum_z += z;
+            }
+            let cash_reserve = (1.0 - self.spent_weight).max(0.0);
+            let active: f64 = self
+                .epochs
+                .iter()
+                .map(|arm| arm.weight * self.robbins_e_value(arm.t, arm.sum_z))
+                .sum();
+            (cash_reserve + active).min(700.0_f64.exp())
         };
         self.max_e_value = self.max_e_value.max(e_val);
         let threshold = self.threshold();
@@ -1132,7 +1407,7 @@ impl InfoClockEProcess {
             boundary_stat: (self.sum_z * self.m) / denom,
             e_value: e_val,
             threshold,
-            rejected_null: self.max_e_value >= threshold,
+            rejected_null: e_val >= threshold,
         }
     }
     /// Feeds a full sequence of paired deltas and returns the final step.
@@ -1249,5 +1524,69 @@ impl AcceptanceGate for CompositeGate {
             score: report.primary_score.unwrap_or(0.0),
             is_new_best: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InfoClockEProcess;
+
+    #[test]
+    fn info_clock_eprocess_does_not_leak_sticky_max_e_value() {
+        let mut ep = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
+        let threshold = ep.threshold();
+        // Drive e_value slightly above threshold (20.0).
+        let mut crossed = None;
+        for _ in 0..8 {
+            let step = ep.observe(2.6);
+            if step.rejected_null {
+                crossed = Some(step);
+                break;
+            }
+        }
+        let hi = crossed.expect("strong positive observations must reject null");
+        assert!(hi.e_value >= threshold);
+        assert!(ep.max_e_value() >= threshold);
+
+        // Subsequent weak observations dilute current e_value below threshold; must NOT inherit max_e_value.
+        let mut weak_zero = None;
+        for _ in 0..50 {
+            let step = ep.observe(0.0);
+            if step.e_value < threshold {
+                weak_zero = Some(step);
+                break;
+            }
+        }
+        let weak_zero =
+            weak_zero.expect("zero observations must eventually dilute below threshold");
+        assert!(
+            !weak_zero.rejected_null,
+            "sticky max_e_value leaked rejected_null=true after delta=0.0: {weak_zero:?}"
+        );
+        assert!(ep.max_e_value() >= threshold);
+
+        // Repeat with negative delta = -0.5 on a fresh e-process.
+        let mut ep_neg = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
+        let mut crossed_neg = false;
+        for _ in 0..8 {
+            if ep_neg.observe(2.6).rejected_null {
+                crossed_neg = true;
+                break;
+            }
+        }
+        assert!(crossed_neg);
+        let mut weak_neg = None;
+        for _ in 0..20 {
+            let step = ep_neg.observe(-0.5);
+            if step.e_value < threshold {
+                weak_neg = Some(step);
+                break;
+            }
+        }
+        let weak_neg = weak_neg.expect("negative observations must dilute below threshold");
+        assert!(
+            !weak_neg.rejected_null,
+            "sticky max_e_value leaked rejected_null=true after delta=-0.5: {weak_neg:?}"
+        );
     }
 }
