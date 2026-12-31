@@ -1,16 +1,16 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "evolve-rs",
+  "name": "brachis",
   "version": "0.1.0",
-  "description": "evolve-rs — Unified Workspace-First evolutionary optimization engine, 31-tool MCP server, headless CLI parity, and cross-client evolve-mcp skill.",
+  "description": "Brachis — Unified Workspace-First evolutionary optimization engine, 31-tool MCP server, headless CLI parity, and cross-client brachis-mcp skill.",
   "owner": {
     "name": "zanw1",
-    "url": "https://github.com/zanw1/evolve-rs"
+    "url": "https://github.com/zanw1/brachis"
   },
   "plugins": [
     {
-      "name": "evolve-rs",
-      "description": "evolve-rs: 31-tool pure Workspace-First MCP server (8 evolve:// resources, 3 prompts) with headless CLI parity (`evolve tools`, `evolve call`, `evolve resource`, `evolve step`), unified True Supernet scheduling, breakthrough synthesis engines, and the bundled evolve-mcp skill.",
+      "name": "brachis",
+      "description": "Brachis: 31-tool pure Workspace-First MCP server (8 brachis:// resources, 3 prompts) with headless CLI parity (`brachis tools`, `brachis call`, `brachis resource`, `brachis step`), unified True Supernet scheduling, breakthrough synthesis engines, and the bundled brachis-mcp skill.",
       "version": "0.1.0",
       "source": "./",
       "category": "productivity"

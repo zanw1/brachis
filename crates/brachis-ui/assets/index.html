@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brachis · Evolution Lab Console</title>
+<link rel="stylesheet" href="/assets/styles.css">
+<script src="/assets/boot.js"></script>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-dot" aria-hidden="true"></span>
+    <span>Brachis</span>
+    <span id="labBadge" class="tag">LAB</span>
+    <span id="presetBadge" class="tag hidden"></span>
+    <span id="statusBadge" class="tag hidden"></span>
+    <span id="searchModeBadge" class="tag hidden"></span>
+    <span id="supernetBadge" class="tag hidden"></span>
+  </div>
+  <div class="topbar-controls">
+    <label for="runSelect" id="runLabel" class="tag" style="border:none;background:transparent;padding:0;">Run</label>
+    <select id="runSelect" aria-label="Select evolution run"></select>
+    <span id="sseBadge" class="tag warn" aria-live="polite">
+      <span class="sse-dot" aria-hidden="true"></span>
+      <span id="sseText">CONNECTING</span>
+    </span>
+    <button id="refreshBtn" type="button" title="Refresh active view">Refresh</button>
+    <button id="lang-toggle" type="button" title="Switch language to Chinese" aria-label="Switch language to Chinese">中文</button>
+    <button id="themeBtn" type="button" title="Toggle dark/light theme">Light</button>
+  </div>
+</header>
+
+<section id="modeStrip" class="mode-strip" aria-label="4 Evolutionary Search Modes">
+  <span id="modesLabel" class="mode-strip-label">4-Mode Preset</span>
+  <div id="modePills" class="mode-pills">
+    <span class="mode-pill" data-preset="adaptive">Adaptive</span>
+    <span class="mode-pill" data-preset="breakthrough">Breakthrough</span>
+    <span class="mode-pill" data-preset="micro_kernel">MicroKernel</span>
+    <span class="mode-pill" data-preset="portfolio">Portfolio</span>
+  </div>
+  <div id="modeTelemetry" class="mode-telemetry"></div>
+</section>
+
+<section id="kpiStrip" class="kpi-strip" aria-label="Key telemetry metrics"></section>
+
+<nav id="tabNav" class="tabs" role="tablist" aria-label="Dashboard views">
+  <button class="tab-btn" role="tab" type="button" data-tab="overview" aria-selected="true">Overview &amp; Curves</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="architecture" aria-selected="false">Architecture &amp; Synthesis</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="map-elites" aria-selected="false">MAP-Elites</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="pareto" aria-selected="false">GEPA Pareto</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="lineage" aria-selected="false">Lineage &amp; Diff</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="islands" aria-selected="false">Islands &amp; Migrations</button>
+  <button class="tab-btn" role="tab" type="button" data-tab="bandit" aria-selected="false">Bandit &amp; Insights</button>
+</nav>
+
+<main id="mainContent" role="tabpanel"></main>
+
+<div id="tooltip" class="tooltip" role="tooltip"></div>
+
+<script src="/assets/i18n.js"></script>
+<script src="/assets/charts.js"></script>
+<script src="/assets/arch_views.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>

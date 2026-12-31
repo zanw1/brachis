@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "evolve": {
-      "command": "evolve",
+    "brachis": {
+      "command": "brachis",
       "args": ["mcp", "--transport", "stdio"],
       "env": {
-        "EVOLVE_LOG": "warn"
+        "BRACHIS_LOG": "warn"
       }
     }
   }

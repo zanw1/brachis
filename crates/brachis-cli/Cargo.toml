@@ -1,0 +1,36 @@
+[package]
+name = "brachis-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified command-line interface, benchmark profiler, constant tuner, MCP server, and live Web UI for Brachis"
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "brachis"
+path = "src/main.rs"
+
+[features]
+default = ["gp-ego"]
+gp-ego = ["brachis-core/gp-ego", "brachis-mcp/gp-ego"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+brachis-core.workspace = true
+brachis-llm.workspace = true
+brachis-mcp.workspace = true
+brachis-ui.workspace = true
+rmcp.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

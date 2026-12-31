@@ -171,7 +171,7 @@ def eval_direct_python(evaluator_path: Path, program_path: Path) -> dict:
 
 
 def run_cli_evolve_presets(evolve_bin: Path, workdir: Path, presets: list[str]) -> dict:
-    """Run `evolve run` with an in-process HTTP mock OpenAI server against function_minimization."""
+    """Run `brachis run` with an in-process HTTP mock OpenAI server against function_minimization."""
     import http.server
     import threading
 
@@ -346,7 +346,7 @@ weight = 1.0
 
 
 def run_cli_bench(evolve_bin: Path, workdir: Path, base_prog: Path, cand_prog: Path) -> dict:
-    """Run `evolve bench` using real CLI flags (`--entry` / `--compare` / `--json`)."""
+    """Run `brachis bench` using real CLI flags (`--entry` / `--compare` / `--json`)."""
     cmd = [
         str(evolve_bin),
         "bench",
@@ -375,7 +375,7 @@ def run_cli_bench(evolve_bin: Path, workdir: Path, base_prog: Path, cand_prog: P
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evolve-bin", type=Path, default=None, help="Path to compiled `evolve` binary")
+    parser.add_argument("--brachis-bin", "--evolve-bin", dest="brachis_bin", type=Path, default=None, help="Path to compiled `brachis` binary")
     parser.add_argument("--presets", type=str, default="openevolve,shinka,gepa,hybrid", help="Comma-separated presets to run with mock LLM + Python bridge")
     parser.add_argument("--self-test", action="store_true", help="Only run direct upstream Python ground-truth check")
     parser.add_argument("--keep", action="store_true", help="Keep temporary directory")
@@ -386,7 +386,7 @@ def main() -> int:
         print(f"ERROR: missing example dir {EXAMPLE_SRC}", file=sys.stderr)
         return 2
 
-    tmpdir = Path(tempfile.mkdtemp(prefix="evolve-rs-openevolve-verify-"))
+    tmpdir = Path(tempfile.mkdtemp(prefix="Brachis-openevolve-verify-"))
     try:
         workdir = tmpdir / "function_minimization"
         shutil.copytree(EXAMPLE_SRC, workdir)
@@ -418,11 +418,11 @@ def main() -> int:
             "ground_truth_ok": True,
         }
 
-        if args.evolve_bin and not args.self_test:
-            report["cli_bench"] = run_cli_bench(args.evolve_bin, workdir, base_prog, improved_prog)
+        if args.brachis_bin and not args.self_test:
+            report["cli_bench"] = run_cli_bench(args.brachis_bin, workdir, base_prog, improved_prog)
             preset_list = [p.strip() for p in args.presets.split(",") if p.strip()]
             if preset_list:
-                report["cli_presets"] = run_cli_evolve_presets(args.evolve_bin, workdir, preset_list)
+                report["cli_presets"] = run_cli_evolve_presets(args.brachis_bin, workdir, preset_list)
 
         text = json.dumps(report, indent=2)
         if args.json_out:

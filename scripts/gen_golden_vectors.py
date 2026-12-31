@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic golden test vectors for evolve-rs parity testing.
+"""Generate deterministic golden test vectors for Brachis parity testing.
 
 Loads dependency-free upstream modules directly from references/* whenever
 possible (code_utils, lexicase, adaptation, search_scorer, gepa_utils, scope,

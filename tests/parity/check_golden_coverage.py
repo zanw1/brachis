@@ -10,15 +10,15 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GOLDEN = ROOT / "tests" / "parity" / "golden_vectors.json"
-ALGO_TEST = ROOT / "crates" / "evolve-core" / "tests" / "algo_unit.rs"
+ALGO_TEST = ROOT / "crates" / "brachis-core" / "tests" / "algo_unit.rs"
 CRATE_TESTS = [
     ALGO_TEST,
-    ROOT / "crates" / "evolve-core" / "src" / "selection" / "bandit.rs",
-    ROOT / "crates" / "evolve-core" / "src" / "archive" / "lexicase.rs",
-    ROOT / "crates" / "evolve-core" / "src" / "archive" / "islands.rs",
-    ROOT / "crates" / "evolve-core" / "src" / "archive" / "mcts.rs",
-    ROOT / "crates" / "evolve-core" / "src" / "governor.rs",
-    ROOT / "crates" / "evolve-core" / "src" / "eval" / "makefun.rs",
+    ROOT / "crates" / "brachis-core" / "src" / "selection" / "bandit.rs",
+    ROOT / "crates" / "brachis-core" / "src" / "archive" / "lexicase.rs",
+    ROOT / "crates" / "brachis-core" / "src" / "archive" / "islands.rs",
+    ROOT / "crates" / "brachis-core" / "src" / "archive" / "mcts.rs",
+    ROOT / "crates" / "brachis-core" / "src" / "governor.rs",
+    ROOT / "crates" / "brachis-core" / "src" / "eval" / "makefun.rs",
 ]
 
 

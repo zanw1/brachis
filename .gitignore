@@ -1,5 +1,6 @@
 /target
 /references/
+/.brachis/
 /.evolve/
 *.db
 *.db-wal

@@ -1,0 +1,7 @@
+interface:
+  display_name: brachis-mcp
+  short_description: Drive the 31-tool pure Workspace-First brachis-mcp server (8 brachis:// resources, 3 prompts) and headless CLI parity with unified True Supernet scheduling, W×R branch worktrees, portfolio/CEGIS/reformulate/EqSat synthesis, verified export, and offline trace-replay policy promotion.
+  brand_color: "#0F766E"
+  default_prompt: "Use $brachis-mcp to initialize or resume a run, profile with brachis_profile_task and brachis_extract_primitives, run brachis_submit_observations on ideation tickets, dry-run with brachis_precheck, evaluate with brachis_evaluate (passing change_manifest and semantic_delta), coordinate via brachis_supernet, verify with brachis_adversarial_cegis / brachis_portfolio_dispatch / brachis_eqsat_optimize, export with brachis_export_champion, and hand off via brachis_handoff_brief on stagnation."
+policy:
+  allow_implicit_invocation: true

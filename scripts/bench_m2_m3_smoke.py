@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""M2 + M3 live binary verification for `evolve mcp`, `evolve ui`, and `evolve init-skills`.
+"""M2 + M3 live binary verification for `brachis mcp`, `brachis ui`, and `brachis init-skills`.
 
 Checks:
-1. `evolve mcp --transport http --with-ui --bind 127.0.0.1:<port>` coexisting `/`, `/api/runs`,
+1. `brachis mcp --transport http --with-ui --bind 127.0.0.1:<port>` coexisting `/`, `/api/runs`,
    `/events` (SSE), and `/mcp` (Origin rejection 403 for evil origin, valid loopback initialize).
-2. `evolve mcp --transport stdio` under `EVOLVE_LOG=debug` emitting strictly valid JSON-RPC on stdout.
-3. `evolve init-skills --target all --scope global` under an isolated temp HOME verifying:
+2. `brachis mcp --transport stdio` under `BRACHIS_LOG=debug` emitting strictly valid JSON-RPC on stdout.
+3. `brachis init-skills --target all --scope global` under an isolated temp HOME verifying:
    - Antigravity -> $HOME/.gemini/config/skills/
    - Claude Code -> $HOME/.claude/skills/
    - Codex & Cursor -> $HOME/.agents/skills/
@@ -172,7 +172,7 @@ def check_stdio_clean(evolve_bin: Path, tmp: Path) -> dict:
     state_dir = tmp / "stdio_state"
     state_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env["EVOLVE_LOG"] = "debug"
+    env["BRACHIS_LOG"] = "debug"
     env["RUST_LOG"] = "debug"
     init_line = json.dumps(
         {
@@ -236,9 +236,9 @@ def check_init_skills_isolated_home(evolve_bin: Path, tmp: Path) -> dict:
         and len(agy_skills) >= 1
         and len(claude_skills) >= 1
         and len(agents_skills) >= 1
-        and "evolve-mcp" in agy_skills
-        and "evolve-mcp" in claude_skills
-        and "evolve-mcp" in agents_skills
+        and "brachis-mcp" in agy_skills
+        and "brachis-mcp" in claude_skills
+        and "brachis-mcp" in agents_skills
     )
     return {
         "ok": ok,
@@ -253,15 +253,15 @@ def check_init_skills_isolated_home(evolve_bin: Path, tmp: Path) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evolve-bin", type=Path, required=True)
+    parser.add_argument("--brachis-bin", "--evolve-bin", dest="brachis_bin", type=Path, required=True)
     args = parser.parse_args()
 
-    tmp = Path(tempfile.mkdtemp(prefix="evolve-rs-m2m3-verify-"))
+    tmp = Path(tempfile.mkdtemp(prefix="brachis-m2m3-verify-"))
     try:
         report = {
-            "http_mcp_with_ui": check_http_mcp_with_ui(args.evolve_bin, tmp),
-            "stdio_clean": check_stdio_clean(args.evolve_bin, tmp),
-            "init_skills_global": check_init_skills_isolated_home(args.evolve_bin, tmp),
+            "http_mcp_with_ui": check_http_mcp_with_ui(args.brachis_bin, tmp),
+            "stdio_clean": check_stdio_clean(args.brachis_bin, tmp),
+            "init_skills_global": check_init_skills_isolated_home(args.brachis_bin, tmp),
         }
         report["all_ok"] = all(v["ok"] for v in report.values() if isinstance(v, dict))
         print(json.dumps(report, indent=2))

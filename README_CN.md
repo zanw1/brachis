@@ -1,6 +1,6 @@
 <div align="center">
 
-# evolve-rs
+# Brachis
 
 **基于原生 Rust 构建的自主算法发现与统计学严谨代码优化引擎。**
 
@@ -8,8 +8,8 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_%28%E2%89%A51.90%29-0F766E?logo=rust&logoColor=white)](./Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-1E40AF)](./Cargo.toml)
-[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-1F2937)](./crates/evolve-mcp)
-[![Zero-Node UI](https://img.shields.io/badge/Dashboard-Embedded_Zero--Node-B45309)](./crates/evolve-ui)
+[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-1F2937)](./crates/brachis-mcp)
+[![Zero-Node UI](https://img.shields.io/badge/Dashboard-Embedded_Zero--Node-B45309)](./crates/brachis-ui)
 
 [English](./README.md) | **简体中文**
 
@@ -19,31 +19,31 @@
 
 ---
 
-`evolve-rs`（单一二进制产物 `evolve`）是一套面向算法发现、多文件代码重构与高性能内核加速的原生 Rust 演化优化引擎，以微秒级净 CPU 遥测与统计学显著性门禁核验每一次性能跃迁。
+`Brachis`（单一二进制产物 `evolve`）是一套面向算法发现、多文件代码重构与高性能内核加速的原生 Rust 演化优化引擎，以微秒级净 CPU 遥测与统计学显著性门禁核验每一次性能跃迁。
 
 同一个确定性 Rust 内核原生驱动**三种一等工作流**：
 
-- **全自动 CLI 运行器（`evolve run`）**：接入 13 种 LLM 后端，提供硬预算上限、多文件反思补丁与自动化参数寻优。
-- **低上下文 MCP 服务器（`evolve mcp`）与无头 CLI 对等入口**：暴露 **31 个纯工作区优先工具**（新增 `evolve_supernet`）、8 个按行切片的 `evolve://` 资源与 3 个工作流提示词，并可通过 `evolve tools`、`evolve call`、`evolve resource`、`evolve step` 零 API Key 无头调用，让编程智能体以 `<400` token/轮 的极低上下文开销在物理隔离的 Git 工作树中直接迭代代码。
-- **嵌入式实时 Web 控制台（`evolve ui`）**：直接观测崩溃安全 WAL SQLite 与 SHA-256 哈希链账本，零 Node 依赖，开箱即用。
+- **全自动 CLI 运行器（`brachis run`）**：接入 13 种 LLM 后端，提供硬预算上限、多文件反思补丁与自动化参数寻优。
+- **低上下文 MCP 服务器（`brachis mcp`）与无头 CLI 对等入口**：暴露 **31 个纯工作区优先工具**（新增 `brachis_supernet`）、8 个按行切片的 `brachis://` 资源与 3 个工作流提示词，并可通过 `brachis tools`、`brachis call`、`brachis resource`、`brachis step` 零 API Key 无头调用，让编程智能体以 `<400` token/轮 的极低上下文开销在物理隔离的 Git 工作树中直接迭代代码。
+- **嵌入式实时 Web 控制台（`brachis ui`）**：直接观测崩溃安全 WAL SQLite 与 SHA-256 哈希链账本，零 Node 依赖，开箱即用。
 
 ```bash
 # 编译原生 Release 二进制（Rust >= 1.90，edition 2024）
 cargo build --release
 
 # 初始化工作区，拆解编译税与净求解耗时，并挂载实时控制台启动优化
-evolve init my-opt --preset hybrid --name kernel-sprint
-evolve bench --entry ./src/solver.py --decompose
-evolve run -c my-opt/evolve.toml --candidate-files src/solver.py --iterations 60 --with-ui
+brachis init my-opt --preset hybrid --name kernel-sprint
+brachis bench --entry ./src/solver.py --decompose
+brachis run -c my-opt/brachis.toml --candidate-files src/solver.py --iterations 60 --with-ui
 ```
 
 ## 核心特性
 
-传统的单文件循环微调在真实工程攻坚中常因四个根因失效：原地覆写会把搜索锁死在旧算法的局部最优里，计时抖动会把偶然高分误判为假冠军，写死的搜索启发式无法跟随负载结构切换，缺乏约束的补丁叠加则会不断推高代码膨胀并在样本外退化。`evolve-rs` 从底层系统架构逐一消除这些痛点：
+传统的单文件循环微调在真实工程攻坚中常因四个根因失效：原地覆写会把搜索锁死在旧算法的局部最优里，计时抖动会把偶然高分误判为假冠军，写死的搜索启发式无法跟随负载结构切换，缺乏约束的补丁叠加则会不断推高代码膨胀并在样本外退化。`Brachis` 从底层系统架构逐一消除这些痛点：
 
 - **问题自适应架构路由**：持续追踪编译/导入开销占比（`compile_tax_pct`）、多实例耗时异构度（VBS 差距与变异系数）、位运算密度及参数调优活跃度，在 **5 个问题架构区**（`cold_start_micro_constant`、`combinatorial_search`、`heterogeneous_portfolio`、`bitwise_numeric_kernel`、`parametric_continuous`）间带滞回自动切换，联动调整父代选择策略、变异算子权重与可操作饱和度建议（`continue`、`pivot_paradigm`、`switch_regime`、`stop_saturated`）。
-- **物理 `W × R` Git 工作树与角色分化多岛迁移**：为不同算法假设在 `.evolve/runs/<run_id>/branches/b<idx>/` 检出独立 Git 分支工作树，配合 9 状态语义方向目录严格区分概念死胡同与可修复实现缺陷。多岛拓扑自动将 0 号岛专用于冠军精炼、中间岛专用于带跨谷孵化保护的正交探索、末号岛专用于跨岛精英与专家融合，同时支持周期性与停滞触发的紧急迁移。
-- **统一真超网（`evolve-core::supernet`）**：融合能量推理机（单位 RMS 球面 `EBR` + SXM 75% 生态位池）、确定性 `ASG/FSM-D/Hier-IB` 轨迹自动机、`MaAS/AgentConductor` 14 算子 DAG 策略与 `SeaEvo/Evade/DGM` 策略空间，持久化于 `true_supernet_state`，并由 `evolve_supernet` 统一控制（7 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket`）。
+- **物理 `W × R` Git 工作树与角色分化多岛迁移**：为不同算法假设在 `.brachis/runs/<run_id>/branches/b<idx>/` 检出独立 Git 分支工作树，配合 9 状态语义方向目录严格区分概念死胡同与可修复实现缺陷。多岛拓扑自动将 0 号岛专用于冠军精炼、中间岛专用于带跨谷孵化保护的正交探索、末号岛专用于跨岛精英与专家融合，同时支持周期性与停滞触发的紧急迁移。
+- **统一真超网（`brachis-core::supernet`）**：融合能量推理机（单位 RMS 球面 `EBR` + SXM 75% 生态位池）、确定性 `ASG/FSM-D/Hier-IB` 轨迹自动机、`MaAS/AgentConductor` 14 算子 DAG 策略与 `SeaEvo/Evade/DGM` 策略空间，持久化于 `true_supernet_state`，并由 `brachis_supernet` 统一控制（7 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket`）。
 - **三层正交验收与任意时刻有效统计门禁**：彻底解耦*有效测量*（相对父代增益更新老虎机奖励）、*踏脚石准入*（质量底线、`+25%` AST 膨胀护栏、MAP-Elites 网格与方向感知 Pareto 前沿）及*全局冠军晋升*（严格限 `EvalTier::Full`，自动执行 `[B, C, C, B] × repeats` 交错配对测量、配对 *t* 检验 + 精确 Wilcoxon 符号秩检验、`E-valuator` 序列检验、`ShiryaevRobertsDetector`/`CusumEDetector` 锚点漂移重标定、`e-LOND` 在线 FDR 控制、`guard_metrics` 指标防回退上限与空模型反作弊硬停）。
 - **四大纯 Rust 原生合成引擎**：专家组合与精确深度 `≤ 3` 代价敏感决策树分发器（边际 VBS、精确 Shapley 归因、`AutoFolio` 成对悔值 LOOCV（`n >= 4`）、深度 `≤ 2` 残差 CART）；双预言机对抗 CEGIS（`ddmin` + 数值二分最小反例收缩）；评测契约静态摘要、**13 张内置全局微内核知识卡片** 与 AST 校验过程式 MDL 原语库；以及 Cranelift 风格 `aegraph` + 有界 `egglog 3.0.0` 等价饱和内核优化器（支持 Lisp S-表达式、中缀语法与 `source_path` + `function_name`，附带自动 `:=` 海象运算符 CSE）。
 - **PES 因果诊断与离线策略回放**：每次评测后自动生成结构化 `Plan → Execute → Evaluate → Summarize` 因果摘要并更新尺度不变 `AdaptiveBoltzmann` 谱系动量；周期结束时将探索树冻结为 `TraceEnv`，在 5 点预算网格（β ∈ `{0.0, 0.25, 0.5, 0.75, 1.0}`）上零评测成本离线回放候选 Rhai / 参数策略，严格胜过现任策略才热替换上线。
@@ -78,46 +78,46 @@ evolve run -c my-opt/evolve.toml --candidate-files src/solver.py --iterations 60
 
 ## 安装
 
-环境要求 Rust `>= 1.90`（edition 2024）。高斯过程贝叶斯优化（`gp-ego`）已在 `evolve-cli` 中默认启用：
+环境要求 Rust `>= 1.90`（edition 2024）。高斯过程贝叶斯优化（`gp-ego`）已在 `brachis-cli` 中默认启用：
 
 ```bash
 # 克隆并编译优化版 Release 二进制
-git clone https://github.com/zanw1/evolve-rs.git
-cd evolve-rs
+git clone https://github.com/zanw1/brachis.git
+cd Brachis
 cargo build --release
 
 # 或直接安装 `evolve` 至 ~/.cargo/bin
-cargo install --path crates/evolve-cli
+cargo install --path crates/brachis-cli
 
 # 为主流编程智能体一键安装内置 MCP 工作流技能
-evolve init-skills --target all --scope global
+brachis init-skills --target all --scope global
 ```
 
 ## 快速开始
 
 ```bash
 # 1. 生成项目配置与起步评测脚手架
-evolve init my-opt --preset hybrid --name kernel-sprint
+brachis init my-opt --preset hybrid --name kernel-sprint
 
 # 2. 执行四阶段互斥 Amdahl 耗时拆解（空入口 / 导入 / 编译 / 净求解）
-evolve bench --entry ./src/kernel.py --decompose
+brachis bench --entry ./src/kernel.py --decompose
 
 # 3. 运行带统计显著性检验的配对 A/B 基准对比
-evolve bench --entry ./candidate.py --compare ./baseline.py \
+brachis bench --entry ./candidate.py --compare ./baseline.py \
   --warmup 2 --repeats 7 --null-repeats 3 --alpha 0.05
 
 # 4. 启动多文件全自动演化，并挂载嵌入式实时控制台
-evolve run -c my-opt/evolve.toml \
+brachis run -c my-opt/brachis.toml \
   --candidate-files src/kernel.py,src/helpers.py \
   --iterations 60 --with-ui
 
 # 5. 使用纯 Rust 优化器扫描源码中的 `# EVOLVE-PARAM(name, type=int, low=4, high=32)` 常量
-evolve tune ./src/kernel.py \
+brachis tune ./src/kernel.py \
   --eval-cmd 'python3 eval.py "$EVOLVE_CANDIDATE_PATH"' \
   --algo tpe --trials 40 --write-best ./src/kernel.best.py
 
-# 6. 在单个回环端口上同时启动 31 工具 MCP 服务与实时 Web 控制台（或使用 `evolve tools/call/resource/step` 零 API Key 无头调用）
-evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui
+# 6. 在单个回环端口上同时启动 31 工具 MCP 服务与实时 Web 控制台（或使用 `brachis tools/call/resource/step` 零 API Key 无头调用）
+brachis mcp --transport http --bind 127.0.0.1:8787 --with-ui
 ```
 
 ## 系统架构
@@ -128,11 +128,11 @@ evolve mcp --transport http --bind 127.0.0.1:8787 --with-ui
 
 ```mermaid
 flowchart TB
-  CLI["evolve-cli\n单一原生二进制 · 15 个子命令"]
-  CORE["evolve-core\n确定性演化与程序合成核心"]
-  LLM["evolve-llm\n13 种 LLM 后端 · 自治运行器 · 评委融合"]
-  MCP["evolve-mcp\nrmcp 3.17 · 31 工具 · 8 资源 · 3 提示词"]
-  UI["evolve-ui\nAxum · 12 REST 接口 · SSE · 内嵌模块化前端"]
+  CLI["brachis-cli\n单一原生二进制 · 15 个子命令"]
+  CORE["brachis-core\n确定性演化与程序合成核心"]
+  LLM["brachis-llm\n13 种 LLM 后端 · 自治运行器 · 评委融合"]
+  MCP["brachis-mcp\nrmcp 3.17 · 31 工具 · 8 资源 · 3 提示词"]
+  UI["brachis-ui\nAxum · 12 REST 接口 · SSE · 内嵌模块化前端"]
 
   CLI --> CORE
   CLI --> LLM
@@ -150,11 +150,11 @@ flowchart TB
 
 | Crate | 核心模块布局 | 核心职责 | CI 强制边界（`arch_lints`） |
 | --- | --- | --- | --- |
-| **`evolve-core`** | `governor/`（14 个子模块，含 `adaptive_arch.rs`）、`portfolio/`、`cegis/`、`reformulate/`（含 `primitive_verifier.rs`、`procedural_norm.rs`）、`eqsat/`（含 `parser.rs`）、`archive/`（MAP-Elites、方向感知 Pareto、MCTS、多岛、Lexicase）、`selection/`（老虎机、`boltzmann.rs`、范式调度、Rhai 沙盒）、`dream/`（`BranchGrid`、9 状态 `DirectionCatalog`、`TraceEnv`）、`eval/`（`bridge_telemetry.rs`、微秒计时、Amdahl、统计门禁、Seatbelt/rlimit/Docker）、`tuner/`、`code/`、`storage/` | 纯 Rust 确定性内核、自适应架构路由、四大合成引擎、物理分支工作树、配对统计门禁、离线回放评估器与崩溃安全持久化。 | 零 Python 运行时依赖；零 LLM 网络依赖；单事务原子提交与重启无损恢复。 |
-| **`evolve-llm`** | `providers/`（13 种后端 + 加权集成 + 原子 `BudgetGuard`）、`prompt/`（采样器、对比/三阶段反思器、模板）、`judge.rs`、`runner.rs` | 并发多分支自治演化循环、反思重试、多文件补丁/全量重写生成与 LLM-as-Judge 级联融合。 | 仅依赖 `evolve-core`。 |
-| **`evolve-mcp`** | `backend/engine/`（11 个子模块，含 `external_ops.rs`、`recovery_ops.rs`、`probe_docker.rs`）、`tools.rs`、`resources.rs`、`prompts.rs`、`types.rs`、`types_adaptive.rs`、`types_external.rs`、`types_recovery.rs`、`types_synthesis.rs`、`server.rs`、`tasks.rs`、`skills_install.rs` | 工作区优先 31 工具 MCP 服务（`stdio` 与 Streamable HTTP `/mcp`）、统一 `evolve_supernet` 控制面、可恢复外部评测、租约与回执事务恢复、跨进程透明自动恢复、二进制陈旧检查、密钥参数拦截、DNS 重绑定防护与技能安装器。 | **严禁**依赖 `evolve-llm`；`stdio` 模式 `stdout` 仅输出 JSON-RPC 帧，日志严格写入 `stderr`。 |
-| **`evolve-ui`** | `state/`（7 个子模块，含 `architecture.rs`）、`api.rs`、`sse.rs`、`lib.rs`、`assets/`（`index.html`、`boot.js`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`） | 只读 WAL SQLite 观测器、跨进程 `PRAGMA data_version` SSE 流、架构与合成遥测面板、交互式 SVG 岛屿拓扑迁移环与零 Node 内嵌控制台。 | **严禁**依赖 `evolve-llm` 与 `evolve-mcp`；严禁 `.innerHTML`、`eval(`、`document.write(` 与外部资源 URL。 |
-| **`evolve-cli`** | `commands/`（`init`、`run`、`shell_eval`、`tune`、`bench`、`status`、`inspect`、`migrate`、`replay`、`ui`、`init_skills`） | 组装全部能力的统一命令行入口，支持单端口共驻 MCP 与 Web UI。 | 面向 4 个库 Crate 的薄命令外壳。 |
+| **`brachis-core`** | `governor/`（14 个子模块，含 `adaptive_arch.rs`）、`portfolio/`、`cegis/`、`reformulate/`（含 `primitive_verifier.rs`、`procedural_norm.rs`）、`eqsat/`（含 `parser.rs`）、`archive/`（MAP-Elites、方向感知 Pareto、MCTS、多岛、Lexicase）、`selection/`（老虎机、`boltzmann.rs`、范式调度、Rhai 沙盒）、`dream/`（`BranchGrid`、9 状态 `DirectionCatalog`、`TraceEnv`）、`eval/`（`bridge_telemetry.rs`、微秒计时、Amdahl、统计门禁、Seatbelt/rlimit/Docker）、`tuner/`、`code/`、`storage/` | 纯 Rust 确定性内核、自适应架构路由、四大合成引擎、物理分支工作树、配对统计门禁、离线回放评估器与崩溃安全持久化。 | 零 Python 运行时依赖；零 LLM 网络依赖；单事务原子提交与重启无损恢复。 |
+| **`brachis-llm`** | `providers/`（13 种后端 + 加权集成 + 原子 `BudgetGuard`）、`prompt/`（采样器、对比/三阶段反思器、模板）、`judge.rs`、`runner.rs` | 并发多分支自治演化循环、反思重试、多文件补丁/全量重写生成与 LLM-as-Judge 级联融合。 | 仅依赖 `brachis-core`。 |
+| **`brachis-mcp`** | `backend/engine/`（11 个子模块，含 `external_ops.rs`、`recovery_ops.rs`、`probe_docker.rs`）、`tools.rs`、`resources.rs`、`prompts.rs`、`types.rs`、`types_adaptive.rs`、`types_external.rs`、`types_recovery.rs`、`types_synthesis.rs`、`server.rs`、`tasks.rs`、`skills_install.rs` | 工作区优先 31 工具 MCP 服务（`stdio` 与 Streamable HTTP `/mcp`）、统一 `brachis_supernet` 控制面、可恢复外部评测、租约与回执事务恢复、跨进程透明自动恢复、二进制陈旧检查、密钥参数拦截、DNS 重绑定防护与技能安装器。 | **严禁**依赖 `brachis-llm`；`stdio` 模式 `stdout` 仅输出 JSON-RPC 帧，日志严格写入 `stderr`。 |
+| **`brachis-ui`** | `state/`（7 个子模块，含 `architecture.rs`）、`api.rs`、`sse.rs`、`lib.rs`、`assets/`（`index.html`、`boot.js`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`） | 只读 WAL SQLite 观测器、跨进程 `PRAGMA data_version` SSE 流、架构与合成遥测面板、交互式 SVG 岛屿拓扑迁移环与零 Node 内嵌控制台。 | **严禁**依赖 `brachis-llm` 与 `brachis-mcp`；严禁 `.innerHTML`、`eval(`、`document.write(` 与外部资源 URL。 |
+| **`brachis-cli`** | `commands/`（`init`、`run`、`shell_eval`、`tune`、`bench`、`status`、`inspect`、`migrate`、`replay`、`ui`、`init_skills`） | 组装全部能力的统一命令行入口，支持单端口共驻 MCP 与 Web UI。 | 面向 4 个库 Crate 的薄命令外壳。 |
 
 ### 端到端演化执行闭环
 
@@ -180,8 +180,8 @@ flowchart LR
 | --- | --- | --- |
 | `cold_start_micro_constant` | `compile_tax_pct >= 18%` | `SigmoidMadWeighted` + 精细 `Diff` / `M3Simplify` + 严格 AST 精简约束 |
 | `combinatorial_search` | 离散算法与组合搜索默认态 | `AdaptiveBoltzmann` 谱系动量 + `E1Explore` / `Diff` / `Crossover` |
-| `heterogeneous_portfolio` | 多实例 VBS 差距 `>= 10%` 或高耗时异构度 | `ParetoFrequency` + 三路结构合并 + `evolve_portfolio_dispatch` |
-| `bitwise_numeric_kernel` | 位运算与字级算术热循环占主导 | `AdaptiveBoltzmann` + `evolve_eqsat_optimize` + `M3Simplify` |
+| `heterogeneous_portfolio` | 多实例 VBS 差距 `>= 10%` 或高耗时异构度 | `ParetoFrequency` + 三路结构合并 + `brachis_portfolio_dispatch` |
+| `bitwise_numeric_kernel` | 位运算与字级算术热循环占主导 | `AdaptiveBoltzmann` + `brachis_eqsat_optimize` + `M3Simplify` |
 | `parametric_continuous` | 后期 TPE / GP-EGO 连续阈值寻优活跃 | `SigmoidMadWeighted` + `M2Parameter` / `TpeSample` |
 
 当 `num_islands >= 3` 且开启 `role_specialized_islands = true` 时：
@@ -195,20 +195,20 @@ flowchart LR
 2. **踏脚石准入层（`SteppingStoneAdmit`）**：保留孵化期分支中间体、MAP-Elites 行为网格精英与方向感知 Pareto 胜者，同时执行 `stepping_stone_min_score_ratio`（默认 `0.85`）与 `max_ast_bloat_ratio`（AST 膨胀超过 `+25%` 需带来 `>= 0.5%` 真实增益）双底线约束。
 3. **冠军晋升层（`ChampionPromote`）**：严格限定 `EvalTier::Full`、通过相对现任冠军的 `guard_metrics` 防回退硬校验与空模型反作弊检查，并满足配对统计显著性（`paired_ttest`，且在 `paired_abba_repeats = 3` 即 `n >= 6` 时同步要求精确 `wilcoxon_signed_rank` 显著，辅以任意时刻有效 Robbins `InfoClockEProcess`）。
 
-当 `paired_interleaved_eval = true` 且 `paired_abba_repeats >= 1` 时，如果用户评测脚本未自行回传 `paired_baseline_samples`，Python 桥接层会自动把 `EVOLVE_BASELINE_DIR`（Docker 模式下只读挂载至 `/baseline`）中的现任冠军与候选程序按 `[B, C, C, B] × repeats` 交错调度并生成配对样本。
+当 `paired_interleaved_eval = true` 且 `paired_abba_repeats >= 1` 时，如果用户评测脚本未自行回传 `paired_baseline_samples`，Python 桥接层会自动把 `BRACHIS_BASELINE_DIR`（Docker 模式下只读挂载至 `/baseline`）中的现任冠军与候选程序按 `[B, C, C, B] × repeats` 交错调度并生成配对样本。
 
 ### 四大纯 Rust 原生合成引擎
-四大合成引擎运行于 `evolve-core` 内部，并在 SQLite（`portfolio_specialists`、`counterexample_archive`、`verified_primitives`）中单事务原子落库与重启恢复：
-- **专家组合与分发树合成（`evolve-core::portfolio`）**：按边际 VBS 增益、单调次模对数加速效用与精确 Shapley 归因筛选互补专家；支持 `AutoFolio` 成对悔值 LOOCV（`n >= 4`）；通过深度 `<= 2` 的残差加权 CART 定位高耗时瓶颈簇；以精确深度 `<= 3` 代价敏感 DP 与确定性分层交叉验证生成零依赖 Python/Rust 分发器。
-- **双预言机对抗 CEGIS（`evolve-core::cegis`）**：在随时超时约束下对拍基准与候选程序（原生支持 `stdin` 与独立子进程 `makefun_dir` 协议，避免选手进程调用 `os._exit(0)` 中断包装器），度量复杂度悔值，通过确定性 `ddmin` + 数值二分收缩最小反例并存入 SHA-256 去重烟测库。
-- **评测契约重构与 MDL 原语库（`evolve-core::reformulate`）**：静态提炼评测脚本契约摘要（`EvaluatorInspector`），在规避死胡同与兄弟禁忌（sibling tabu）下排序 8 类算法重构形态，内置 **13 张全局微内核知识卡片**，并通过自顶向下 MDL 反合一与 AST 校验抽取跨精英可复用过程式原语。
-- **Cranelift 风格 `aegraph` 与有界等价饱和内核优化器（`evolve-core::eqsat`）**：基于 `egglog 3.0.0` 结合区间 + `Cvec` 抽象解释与 4,096 组自定义规则反例证伪，支持 Lisp S-表达式、Python/Rust 中缀语法以及 `evolve_eqsat_optimize` 的 `source_path` + `function_name` 入口，面向 `NativeWord64` / `CPythonBigInt` 抽取最优内核并自动生成 Python `:=` 海象运算符 CSE 代码。
+四大合成引擎运行于 `brachis-core` 内部，并在 SQLite（`portfolio_specialists`、`counterexample_archive`、`verified_primitives`）中单事务原子落库与重启恢复：
+- **专家组合与分发树合成（`brachis-core::portfolio`）**：按边际 VBS 增益、单调次模对数加速效用与精确 Shapley 归因筛选互补专家；支持 `AutoFolio` 成对悔值 LOOCV（`n >= 4`）；通过深度 `<= 2` 的残差加权 CART 定位高耗时瓶颈簇；以精确深度 `<= 3` 代价敏感 DP 与确定性分层交叉验证生成零依赖 Python/Rust 分发器。
+- **双预言机对抗 CEGIS（`brachis-core::cegis`）**：在随时超时约束下对拍基准与候选程序（原生支持 `stdin` 与独立子进程 `makefun_dir` 协议，避免选手进程调用 `os._exit(0)` 中断包装器），度量复杂度悔值，通过确定性 `ddmin` + 数值二分收缩最小反例并存入 SHA-256 去重烟测库。
+- **评测契约重构与 MDL 原语库（`brachis-core::reformulate`）**：静态提炼评测脚本契约摘要（`EvaluatorInspector`），在规避死胡同与兄弟禁忌（sibling tabu）下排序 8 类算法重构形态，内置 **13 张全局微内核知识卡片**，并通过自顶向下 MDL 反合一与 AST 校验抽取跨精英可复用过程式原语。
+- **Cranelift 风格 `aegraph` 与有界等价饱和内核优化器（`brachis-core::eqsat`）**：基于 `egglog 3.0.0` 结合区间 + `Cvec` 抽象解释与 4,096 组自定义规则反例证伪，支持 Lisp S-表达式、Python/Rust 中缀语法以及 `brachis_eqsat_optimize` 的 `source_path` + `function_name` 入口，面向 `NativeWord64` / `CPythonBigInt` 抽取最优内核并自动生成 Python `:=` 海象运算符 CSE 代码。
 
 ### 纯 Rust 超参数优化器与内置搜索配置
 直接面向源码中的 `# EVOLVE-PARAM(name, type=int|float|cat, low=..., high=...)` 注解执行参数寻优，零 Python 依赖：
-- **`sobol`**（带持久游标的低差异准随机序列）、**`tpe`**（多变量 KDE 树结构 Parzen 估计器）、**`cmaes`**（协方差矩阵自适应进化策略）、**`nsga2`**（非支配排序多目标优化器）与 **`gp-ego`**（高斯过程贝叶斯优化，`evolve-cli` 默认启用）。
+- **`sobol`**（带持久游标的低差异准随机序列）、**`tpe`**（多变量 KDE 树结构 Parzen 估计器）、**`cmaes`**（协方差矩阵自适应进化策略）、**`nsga2`**（非支配排序多目标优化器）与 **`gp-ego`**（高斯过程贝叶斯优化，`brachis-cli` 默认启用）。
 
-可通过 `--preset <NAME>` 或 `evolve.toml` 中的 `preset = "..."` 选择 4 大正交搜索模式（完全兼容全部 12 个历史预设别名）：
+可通过 `--preset <NAME>` 或 `brachis.toml` 中的 `preset = "..."` 选择 4 大正交搜索模式（完全兼容全部 12 个历史预设别名）：
 
 | 正交模式 | 存档与搜索拓扑 | 父代选择策略 | 典型适用场景 |
 | --- | --- | --- | --- |
@@ -219,12 +219,12 @@ flowchart LR
 
 ## MCP 服务器与编程智能体
 
-一键为 Antigravity、Claude Code、Codex 与 Cursor 安装内置 [`evolve-mcp`](./skills/evolve-mcp/SKILL.md) 技能：
+一键为 Antigravity、Claude Code、Codex 与 Cursor 安装内置 [`brachis-mcp`](./skills/brachis-mcp/SKILL.md) 技能：
 
 ```bash
-evolve init-skills --target all --scope global
+brachis init-skills --target all --scope global
 # 或仅安装到当前项目工作区：
-evolve init-skills --target all --scope project
+brachis init-skills --target all --scope project
 ```
 
 在 MCP 客户端中注册 `evolve`（`stdio` 模式确保 `stdout` 仅输出纯净 JSON-RPC 帧；HTTP `/mcp` 强制回环绑定并启用 Host/Origin DNS 重绑定校验）：
@@ -232,10 +232,10 @@ evolve init-skills --target all --scope project
 ```json
 {
   "mcpServers": {
-    "evolve": {
-      "command": "evolve",
+    "brachis": {
+  "command": "brachis",
       "args": ["mcp", "--transport", "stdio"],
-      "env": { "EVOLVE_LOG": "warn" }
+      "env": { "BRACHIS_LOG": "warn" }
     }
   }
 }
@@ -244,25 +244,25 @@ evolve init-skills --target all --scope project
 **Codex CLI**（`~/.codex/config.toml`）：
 
 ```toml
-[mcp_servers.evolve]
-command = "evolve"
+[mcp_servers.brachis]
+command = "brachis"
 args = ["mcp", "--transport", "stdio"]
-env = { EVOLVE_LOG = "warn" }
+env = { BRACHIS_LOG = "warn" }
 ```
 
-- **核心演化循环（8 个）**：`evolve_run_init`、`evolve_next_task`、`evolve_evaluate`、`evolve_eval_poll`、`evolve_tpe_suggest`、`evolve_status`、`evolve_search_archive`、`evolve_handoff_brief`。
-- **超网画像与零预算快筛控制面（5 个）**：`evolve_list_runs`、`evolve_profile_task`、`evolve_precheck`、`evolve_submit_observations`、`evolve_supernet`（7 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket`）。
-- **诊断、分支与策略回放（5 个）**：`evolve_probe`、`evolve_record_insight`、`evolve_checkout_branch`、`evolve_dream_replay`、`evolve_promote_policy`。
-- **程序合成与校验导出（5 个）**：`evolve_portfolio_dispatch`（`AutoFolio` 成对悔值 LOOCV，`n >= 4`）、`evolve_adversarial_cegis`、`evolve_extract_primitives`（13 张内置全局微内核知识卡片）、`evolve_eqsat_optimize`（Cranelift 风格 `aegraph` + `egglog 3.0.0`，`source_path` + `function_name`）、`evolve_export_champion`。
-- **外部评测、溯源与事务恢复（8 个）**：`evolve_capabilities`、`evolve_freeze_proposal`、`evolve_commit_external_result`、`evolve_get_receipt`、`evolve_events_since`、`evolve_recovery_state`、`evolve_review_measurement`、`evolve_record_usage`。
-- **无头零 API Key CLI 对等入口**：`evolve tools`、`evolve call`、`evolve resource`、`evolve step`。
-- **8 个按行切片 `evolve://` 资源**（7 个运行级资源 + 1 个静态契约文档）：`summary`、`insights{?lines}`、`programs/{id}/source{?path,lines}`（别名：`candidates/{id}/source{?path,lines}`）、`programs/{id}/diff`、`programs/{id}/profile`、`programs/{id}/log`、`programs/{id}/artifacts` 与 `evolve://docs/evaluator-contract`（通过 1-indexed `?lines=start-end` 将单轮上下文控制在 `<400` token）。
-- **3 个内置提示词**：`evolve_loop`、`evolve_postmortem`、`evolve_flush_restart`。
+- **核心演化循环（8 个）**：`brachis_run_init`、`brachis_next_task`、`brachis_evaluate`、`brachis_eval_poll`、`brachis_tpe_suggest`、`brachis_status`、`brachis_search_archive`、`brachis_handoff_brief`。
+- **超网画像与零预算快筛控制面（5 个）**：`brachis_list_runs`、`brachis_profile_task`、`brachis_precheck`、`brachis_submit_observations`、`brachis_supernet`（7 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket`）。
+- **诊断、分支与策略回放（5 个）**：`brachis_probe`、`brachis_record_insight`、`brachis_checkout_branch`、`brachis_dream_replay`、`brachis_promote_policy`。
+- **程序合成与校验导出（5 个）**：`brachis_portfolio_dispatch`（`AutoFolio` 成对悔值 LOOCV，`n >= 4`）、`brachis_adversarial_cegis`、`brachis_extract_primitives`（13 张内置全局微内核知识卡片）、`brachis_eqsat_optimize`（Cranelift 风格 `aegraph` + `egglog 3.0.0`，`source_path` + `function_name`）、`brachis_export_champion`。
+- **外部评测、溯源与事务恢复（8 个）**：`brachis_capabilities`、`brachis_freeze_proposal`、`brachis_commit_external_result`、`brachis_get_receipt`、`brachis_events_since`、`brachis_recovery_state`、`brachis_review_measurement`、`brachis_record_usage`。
+- **无头零 API Key CLI 对等入口**：`brachis tools`、`brachis call`、`brachis resource`、`brachis step`。
+- **8 个按行切片 `brachis://` 资源**（7 个运行级资源 + 1 个静态契约文档）：`summary`、`insights{?lines}`、`programs/{id}/source{?path,lines}`（别名：`candidates/{id}/source{?path,lines}`）、`programs/{id}/diff`、`programs/{id}/profile`、`programs/{id}/log`、`programs/{id}/artifacts` 与 `brachis://docs/evaluator-contract`（通过 1-indexed `?lines=start-end` 将单轮上下文控制在 `<400` token）。
+- **3 个内置提示词**：`brachis_loop`、`brachis_postmortem`、`brachis_flush_restart`。
 - **跨进程无损恢复与安全护栏**：MCP 服务重启后，任意引用历史 `run_id` 的工具调用都会从 SQLite 透明自动恢复（包含工单、多岛、架构路由与合成表）；所有写入类工具均在原始 JSON 参数层拦截密钥与凭证字段。
 
 ## 配置说明
 
-`evolve-rs` 采用强类型 `evolve.toml` 配置，CLI 与 MCP `evolve_run_init` 均会自动发现并加载工作区 `evolve.toml`（可通过 `config_path` 或显式参数覆盖）。历史 YAML 配置或检查点目录可通过 `evolve migrate <INPUT> -o evolve.toml` 无缝迁移：
+`Brachis` 采用强类型 `brachis.toml` 配置，CLI 与 MCP `brachis_run_init` 均会自动发现并加载工作区 `brachis.toml`（可通过 `config_path` 或显式参数覆盖）。历史 YAML 配置或检查点目录可通过 `brachis migrate <INPUT> -o brachis.toml` 无缝迁移：
 
 ```toml
 preset = "adaptive"
@@ -323,29 +323,29 @@ use_llm_feedback = false
 [prompt]
 diff_based_evolution = true
 full_rewrite_probability = 0.15
-# MCP `evolve_run_init` 默认将多文件工作区的 `max_code_length` 设为 262144 字节（256 KiB），
+# MCP `brachis_run_init` 默认将多文件工作区的 `max_code_length` 设为 262144 字节（256 KiB），
 # 可在此处或工具参数中显式覆盖。
 max_code_length = 262144
 ```
 
 ## CLI 命令参考
 
-全部 15 个子命令均支持全局参数 `--log-level <LEVEL>`（环境变量 `EVOLVE_LOG`，默认 `info`，严格输出至 `stderr`）：
+全部 15 个子命令均支持全局参数 `--log-level <LEVEL>`（环境变量 `BRACHIS_LOG`，默认 `info`，严格输出至 `stderr`）：
 
 | 命令 | 用途 | 关键参数 |
 | --- | --- | --- |
-| `evolve init [DIR]` | 生成 `evolve.toml` 与起步评测脚手架 | `--preset`、`--makefun`、`--name`、`--force` |
-| `evolve run [PROGRAM] [EVALUATOR]` | 执行全自动演化优化 | `-c/--config`、`-o/--output`、`-t/--target-score`、`--preset`、`--iterations`、`--concurrency`、`--resume`、`--run-id`、`--with-ui`、`--ui-bind`、`--provider`、`--model`、`--primary-model`、`--secondary-model`、`--api-base`、`--max-budget-usd`、`--max-total-tokens`、`--state-dir`、`--sandbox <local\|trusted-host\|docker>`、`--docker-image`、`--makefun-manifest`、`--candidate-files`、`--evaluator-args`、`--enforce-change-manifest`、`--dry-run` |
-| `evolve tune <TARGET>` | 使用纯 Rust 扫描 `# EVOLVE-PARAM(...)` 可调常量 | `--eval-cmd`、`--algo <sobol\|tpe\|cmaes\|nsga2\|gp-ego>`、`--trials`、`--startup-trials`、`--objectives`、`--seed`、`--write-best`、`--json` |
-| `evolve bench --entry <PATH>` | `wait4` 净 CPU 基准、四阶段 Amdahl 拆解、Oracle 与 A/B 统计 | `--compare`、`--decompose`、`--input`、`--interpreter`、`--warmup`、`--repeats`、`--null-repeats`、`--timeout-secs`、`--oracle`、`--alpha`、`--sandbox <local\|trusted-host\|docker>`、`--docker-image`、`--makefun-manifest`、`--verify-compliance`、`--json` |
-| `evolve status` | 查看运行进度、存档精英与预算消耗 | `--state-dir`、`--run-id`、`--json` |
-| `evolve inspect` | 查看候选源码、多文件 Diff、洞察或账本切片 | `--state-dir`、`--run-id`、`--candidate`、`--insights`、`--code`、`--diff`、`--events <N>`、`--json` |
-| `evolve migrate <INPUT>` | 转换 YAML/TOML 配置或检查点目录（`metadata.json` + `programs/`） | `-o/--output` |
-| `evolve replay <PATH>` | 重放并校验 SHA-256 哈希链 `ledger.jsonl` 或 SQLite `evolve.db` | `--until-seq`、`--verify`、`--json` |
-| `evolve mcp` | 启动 MCP 服务器（`stdio` 或 Streamable `http`） | `--transport <stdio\|http>`、`--state-dir`、`--bind`、`--with-ui`、`--stateless`、`--legacy-session-mode <true\|false>` |
-| `evolve ui` | 启动嵌入式实时 Web 控制台 | `--dir`、`--bind`、`--poll-ms`、`--run-id` |
-| `evolve init-skills` | 安装内置 `evolve-mcp` 技能并打印客户端配置片段 | `--target <all\|antigravity\|claude\|codex\|cursor>`、`--scope <global\|project>`、`--project-dir`、`--skills-dir` |
-| `evolve tools` / `call` / `resource` / `step` | 31 个 MCP 工具与 8 个 `evolve://` 资源的零 API Key 无头对等入口 | 工具名 / URI 与 JSON 参数 |
+| `brachis init [DIR]` | 生成 `brachis.toml` 与起步评测脚手架 | `--preset`、`--makefun`、`--name`、`--force` |
+| `brachis run [PROGRAM] [EVALUATOR]` | 执行全自动演化优化 | `-c/--config`、`-o/--output`、`-t/--target-score`、`--preset`、`--iterations`、`--concurrency`、`--resume`、`--run-id`、`--with-ui`、`--ui-bind`、`--provider`、`--model`、`--primary-model`、`--secondary-model`、`--api-base`、`--max-budget-usd`、`--max-total-tokens`、`--state-dir`、`--sandbox <local\|trusted-host\|docker>`、`--docker-image`、`--makefun-manifest`、`--candidate-files`、`--evaluator-args`、`--enforce-change-manifest`、`--dry-run` |
+| `brachis tune <TARGET>` | 使用纯 Rust 扫描 `# EVOLVE-PARAM(...)` 可调常量 | `--eval-cmd`、`--algo <sobol\|tpe\|cmaes\|nsga2\|gp-ego>`、`--trials`、`--startup-trials`、`--objectives`、`--seed`、`--write-best`、`--json` |
+| `brachis bench --entry <PATH>` | `wait4` 净 CPU 基准、四阶段 Amdahl 拆解、Oracle 与 A/B 统计 | `--compare`、`--decompose`、`--input`、`--interpreter`、`--warmup`、`--repeats`、`--null-repeats`、`--timeout-secs`、`--oracle`、`--alpha`、`--sandbox <local\|trusted-host\|docker>`、`--docker-image`、`--makefun-manifest`、`--verify-compliance`、`--json` |
+| `brachis status` | 查看运行进度、存档精英与预算消耗 | `--state-dir`、`--run-id`、`--json` |
+| `brachis inspect` | 查看候选源码、多文件 Diff、洞察或账本切片 | `--state-dir`、`--run-id`、`--candidate`、`--insights`、`--code`、`--diff`、`--events <N>`、`--json` |
+| `brachis migrate <INPUT>` | 转换 YAML/TOML 配置或检查点目录（`metadata.json` + `programs/`） | `-o/--output` |
+| `brachis replay <PATH>` | 重放并校验 SHA-256 哈希链 `ledger.jsonl` 或 SQLite `brachis.db` | `--until-seq`、`--verify`、`--json` |
+| `brachis mcp` | 启动 MCP 服务器（`stdio` 或 Streamable `http`） | `--transport <stdio\|http>`、`--state-dir`、`--bind`、`--with-ui`、`--stateless`、`--legacy-session-mode <true\|false>` |
+| `brachis ui` | 启动嵌入式实时 Web 控制台 | `--dir`、`--bind`、`--poll-ms`、`--run-id` |
+| `brachis init-skills` | 安装内置 `brachis-mcp` 技能并打印客户端配置片段 | `--target <all\|antigravity\|claude\|codex\|cursor>`、`--scope <global\|project>`、`--project-dir`、`--skills-dir` |
+| `brachis tools` / `call` / `resource` / `step` | 31 个 MCP 工具与 8 个 `brachis://` 资源的零 API Key 无头对等入口 | 工具名 / URI 与 JSON 参数 |
 
 ## LLM 后端支持
 
@@ -371,7 +371,7 @@ max_code_length = 262144
 
 ## 嵌入式实时控制台
 
-执行 `evolve ui --dir .evolve`，或在 `evolve run` / `evolve mcp --transport http` 中附加 `--with-ui` 复用同一回环端口。所有前端资产（`index.html`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`）通过 `rust-embed` 编译进单一二进制，强制启用严格 CSP（`default-src 'self'`、`X-Frame-Options: DENY`、`nosniff`、`no-referrer`、`no-store`）：
+执行 `brachis ui --dir .brachis`，或在 `brachis run` / `brachis mcp --transport http` 中附加 `--with-ui` 复用同一回环端口。所有前端资产（`index.html`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`）通过 `rust-embed` 编译进单一二进制，强制启用严格 CSP（`default-src 'self'`、`X-Frame-Options: DENY`、`nosniff`、`no-referrer`、`no-store`）：
 
 - **7 大实时视图**：`Overview`（冠军演进曲线 + 四阶段 Amdahl 编译税拆解）、`Architecture & Synthesis`（实时 ProblemRegime 状态机轨迹、PES 因果摘要、专家组合、AST 校验原语库与 CEGIS 反例档案）、`MAP-Elites`（交互式行为特征网格）、`Pareto`（带 `(↑)`/`(↓)` 优化方向标识的前沿散点与明细表）、`Lineage`（多分支谱系树 + 多文件统一/分栏 Diff + 候选详情检查器）、`Islands`（交互式 SVG 角色分化多岛迁移拓扑环）与 `Bandit`（臂可靠性统计 + 死胡同范式台账），原生支持实时 **EN / 中文** 双语切换。
 - **12 个只读 REST 接口 + SSE**：`/api/health`、`/api/runs`、`/api/runs/{id}/snapshot`、`/api/runs/{id}/architecture`、`/api/runs/{id}/programs/{pid}`、`/api/runs/{id}/diff/{pid}`、`/api/runs/{id}/map-elites`、`/api/runs/{id}/pareto`、`/api/runs/{id}/tree`、`/api/runs/{id}/bandit`、`/api/runs/{id}/migrations`、`/api/runs/{id}/insights` 以及 `/events`。

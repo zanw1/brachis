@@ -1,4 +1,4 @@
-# `evolve-rs` Engineering Standards & Invariants
+# `Brachis` Engineering Standards & Invariants
 
 Run `./scripts/ci_check.sh` (or `./scripts/ci_check.sh --full` before release) before finishing any change.
 It enforces formatting (`cargo fmt --all -- --check`), `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `--features gp-ego`, golden-vector parity coverage, `arch_lints`, and git hygiene.
@@ -28,7 +28,7 @@ It enforces formatting (`cargo fmt --all -- --check`), `cargo check --workspace`
 
 ## 2. Zero Dead Code & Zero Unwired Config Invariant
 
-- Every configuration field in `evolve-core/src/config.rs`, every scheduler/controller policy output, and every persisted state blob MUST have a live production consumer (and round-trip persistence across `Governor::open_run`).
+- Every configuration field in `brachis-core/src/config.rs`, every scheduler/controller policy output, and every persisted state blob MUST have a live production consumer (and round-trip persistence across `Governor::open_run`).
 - Never leave stubbed or uncalled helpers, duplicate runner loops, or unread config fields behind. If a field is superseded, wire it cleanly or remove it with coordinated tests.
 
 ## 3. Core Evolutionary & Architecture Invariants
@@ -37,25 +37,25 @@ It enforces formatting (`cargo fmt --all -- --check`), `cargo check --workspace`
   1. `ValidMeasurement` (`EvalStatus::Passed`): always updates Bandit `n_completed` and relative-to-parent reward (`parent_baseline`); never routes valid non-champion measurements into `AsymmetricUcb::update_failed`.
   2. `SteppingStoneAdmit`: admits candidates improving over their branch parent during `R`-step incubation, occupying/improving a MAP-Elites cell, or entering the GEPA Pareto frontier — preserving stepping stones without prematurely guillotining incubating branches.
   3. `ChampionPromote`: strictly requires `EvalTier::Full` AND passes incumbent champion `sample_stats` into `StatisticalPromoteGate` before advancing global `best_score` / `best_candidate_id` / `refs/evo/accepted`.
-- **Pure-Rust Dream-RSI Dual-Mode Engine (`evolve-core::dream`)**:
-  - `BranchGrid W × R` physical branch worktrees under `.evolve/runs/<run_id>/branches/b<idx>/`, 9-state `DirectionCatalog`, 4 `BranchOrigin`s (`New`, `Underexplored`, `Combination`, `Repair`), and `OutcomeClass` (`ConceptualFailure` vs recoverable `ImplementationFailure`).
+- **Pure-Rust Dream-RSI Dual-Mode Engine (`brachis-core::dream`)**:
+  - `BranchGrid W × R` physical branch worktrees under `.brachis/runs/<run_id>/branches/b<idx>/`, 9-state `DirectionCatalog`, 4 `BranchOrigin`s (`New`, `Underexplored`, `Combination`, `Repair`), and `OutcomeClass` (`ConceptualFailure` vs recoverable `ImplementationFailure`).
   - Offline 5-point $\beta \in \{0.0, 0.25, 0.5, 0.75, 1.0\}$ replay evaluator promotes a candidate policy strictly when its replay reward beats the incumbent (`reward_delta > 0.0`).
-  - Wired into both `evolve-llm` (`AutonomousRunner::run_engine`) and `evolve-mcp` (`evolve_checkout_branch`, `evolve_dream_replay`, `evolve_promote_policy`).
-- **Four Pure-Rust Breakthrough Synthesis Engines (`evolve-core::{portfolio,cegis,reformulate,eqsat}`)**:
+  - Wired into both `brachis-llm` (`AutonomousRunner::run_engine`) and `brachis-mcp` (`brachis_checkout_branch`, `brachis_dream_replay`, `brachis_promote_policy`).
+- **Four Pure-Rust Breakthrough Synthesis Engines (`brachis-core::{portfolio,cegis,reformulate,eqsat}`)**:
   - `portfolio`: `HydraPortfolio` (submodular log-speedup, exact Shapley, VBS niche stepping-stone admission), `ResidualCartAnalyzer` (depth `<= 2` weighted clusters), `AutoFolio` pairwise regret LOOCV (`n >= 4`), and exact depth `<= 3` cost-sensitive `DispatcherSynthesizer` with stratified CV.
   - `cegis`: `DualOracleVerifier` (anytime timeout enforcement + complexity regret) and `CounterexampleShrinker` (`ddmin` + numeric bisection) backed by SHA-256 deduplicated `CounterexampleArchive`.
   - `reformulate`: `EvaluatorInspector` (`<240`-char contract digest), `ReformulationCatalog` (8 morphisms avoiding dead ends & sibling tabu), 13 built-in global KB micro-kernel cards, and `VerifiedPrimitiveBank` (MDL anti-unification extraction).
-  - `eqsat`: Cranelift-style `aegraph` + bounded equality saturation (`egglog 3.0.0`, accepting `source_path` + `function_name` on `evolve_eqsat_optimize`) with Datalog domain facts, RVSDG `Loop`/`Gamma`/`Let` LICM hoisting, 4,096-valuation custom rule falsification, and slot-aware `NativeWord64` / `CPythonBigInt` DAG extraction.
-  - Wired atomically into `Governor` / `EngineHandle`, SQLite tables (`portfolio_specialists`, `counterexample_archive`, `verified_primitives`), and 6 synthesis/supernet MCP tools (`evolve_portfolio_dispatch`, `evolve_adversarial_cegis`, `evolve_extract_primitives`, `evolve_eqsat_optimize`, `evolve_export_champion`, `evolve_supernet`; **31 pure Workspace-First MCP tools total**, 4 orthogonal modes: `Adaptive`, `Breakthrough`, `MicroKernel`, `Portfolio`, plus headless zero-API-key CLI parity: `evolve tools`, `evolve call`, `evolve resource`, `evolve step`).
-- **Unified True Supernet (`evolve-core::supernet`) & 3-Layer Anytime-Valid Statistics (`evolve-core::eval`)**:
-  - `TrueSupernetState` integrates `EBR` (unit-RMS sphere + SXM 75% pool), `ASG/FSM-D/Hier-IB` trace automaton, `MaAS/AgentConductor` 14-operator DAG policy, and `SeaEvo/Evade/DGM` strategy space, persisted under `true_supernet_state` and controlled via `evolve_supernet` (7 actions: `inspect`, `gepa_merge`, `mcts_thought_align`, `evolve_strategy`, `reset_window_monitor`, `commit_paradigm`, `release_ticket`).
+  - `eqsat`: Cranelift-style `aegraph` + bounded equality saturation (`egglog 3.0.0`, accepting `source_path` + `function_name` on `brachis_eqsat_optimize`) with Datalog domain facts, RVSDG `Loop`/`Gamma`/`Let` LICM hoisting, 4,096-valuation custom rule falsification, and slot-aware `NativeWord64` / `CPythonBigInt` DAG extraction.
+  - Wired atomically into `Governor` / `EngineHandle`, SQLite tables (`portfolio_specialists`, `counterexample_archive`, `verified_primitives`), and 6 synthesis/supernet MCP tools (`brachis_portfolio_dispatch`, `brachis_adversarial_cegis`, `brachis_extract_primitives`, `brachis_eqsat_optimize`, `brachis_export_champion`, `brachis_supernet`; **31 pure Workspace-First MCP tools total**, 4 orthogonal modes: `Adaptive`, `Breakthrough`, `MicroKernel`, `Portfolio`, plus headless zero-API-key CLI parity: `brachis tools`, `brachis call`, `brachis resource`, `brachis step`).
+- **Unified True Supernet (`brachis-core::supernet`) & 3-Layer Anytime-Valid Statistics (`brachis-core::eval`)**:
+  - `TrueSupernetState` integrates `EBR` (unit-RMS sphere + SXM 75% pool), `ASG/FSM-D/Hier-IB` trace automaton, `MaAS/AgentConductor` 14-operator DAG policy, and `SeaEvo/Evade/DGM` strategy space, persisted under `true_supernet_state` and controlled via `brachis_supernet` (7 actions: `inspect`, `gepa_merge`, `mcts_thought_align`, `evolve_strategy`, `reset_window_monitor`, `commit_paradigm`, `release_ticket`).
   - 3-layer anytime-valid statistics: `E-valuator` sequential gate, `ShiryaevRobertsDetector` / `CusumEDetector` anchor drift detection (`e_detector_state`), and `e-LOND` online FDR control (`online_fdr_state`).
 - **Atomic Persistence & Restart Recovery**:
   - `Governor::commit_evaluated` persists candidate, measurement, MAP-Elites cell, parent `offspring_count`, run state, islands, all scheduler/controller/dream states, Pareto frontier, TPE trial completion, migrated clones, and synthesis state (`portfolio_specialists`, `counterexample_archive`, `verified_primitives`) atomically in one SQLite transaction, and `Governor::open_run` restores them faithfully.
 - **Hard Crate Boundaries (Enforced by `arch_lints`)**:
-  - `evolve-mcp` MUST NOT depend on `evolve-llm`; stdio mode writes JSON-RPC strictly to `stdout` and all logs strictly to `stderr`.
-  - `evolve-ui` MUST NOT depend on `evolve-llm` or `evolve-mcp`, and `assets/*` (including `assets/index.html`, `styles.css`, and `*.js`) must never use `.innerHTML`, `eval(`, `document.write(`, or external asset URLs.
+  - `brachis-mcp` MUST NOT depend on `brachis-llm`; stdio mode writes JSON-RPC strictly to `stdout` and all logs strictly to `stderr`.
+  - `brachis-ui` MUST NOT depend on `brachis-llm` or `brachis-mcp`, and `assets/*` (including `assets/index.html`, `styles.css`, and `*.js`) must never use `.innerHTML`, `eval(`, `document.write(`, or external asset URLs.
 - **Cross-Crate Coordination & Git Hygiene**:
-  - Coordinate edits to `evolve-core/src/{error,model,config,traits}.rs` across all workspace crates.
+  - Coordinate edits to `brachis-core/src/{error,model,config,traits}.rs` across all workspace crates.
   - Never edit `references/*` (read-only upstream reference checkouts).
-  - Never commit or track `target/`, `references/`, `.evolve/`, `*.db-wal`, `*.db-shm`, or `.env`.
+  - Never commit or track `target/`, `references/`, `.brachis/`, `*.db-wal`, `*.db-shm`, or `.env`.

@@ -1,7 +1,0 @@
-interface:
-  display_name: evolve-mcp
-  short_description: Drive the 31-tool pure Workspace-First evolve-mcp server (8 evolve:// resources, 3 prompts) and headless CLI parity with unified True Supernet scheduling, W×R branch worktrees, portfolio/CEGIS/reformulate/EqSat synthesis, verified export, and offline trace-replay policy promotion.
-  brand_color: "#0F766E"
-  default_prompt: "Use $evolve-mcp to initialize or resume a run, profile with evolve_profile_task and evolve_extract_primitives, run evolve_submit_observations on ideation tickets, dry-run with evolve_precheck, evaluate with evolve_evaluate (passing change_manifest and semantic_delta), coordinate via evolve_supernet, verify with evolve_adversarial_cegis / evolve_portfolio_dispatch / evolve_eqsat_optimize, export with evolve_export_champion, and hand off via evolve_handoff_brief on stagnation."
-policy:
-  allow_implicit_invocation: true

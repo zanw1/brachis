@@ -1,11 +1,11 @@
 {
-  "name": "evolve-rs-local",
+  "name": "brachis-local",
   "interface": {
-    "displayName": "evolve-rs Local Plugins"
+    "displayName": "Brachis Local Plugins"
   },
   "plugins": [
     {
-      "name": "evolve-rs",
+      "name": "brachis",
       "source": {
         "source": "local",
         "path": "."
