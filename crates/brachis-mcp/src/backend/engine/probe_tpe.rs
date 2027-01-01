@@ -1246,20 +1246,28 @@ impl EngineMcpBackend {
     ) -> Result<TpeSuggestOutput, BackendError> {
         Self::reject_ser(&params)?;
         let run = self.get_run(&params.run_id).await?;
-        let src = if let Some(ref cid_raw) = params.candidate_id {
+        if params.apply_to_branch && params.branch_index.is_none() {
+            return Err(BackendError::InvalidInput(
+                "apply_to_branch=true requires branch_index".to_owned(),
+            ));
+        }
+        let mut source_files: BTreeMap<String, String> = BTreeMap::new();
+        let mut branch_worktree: Option<PathBuf> = None;
+
+        if let Some(ref cid_raw) = params.candidate_id {
             let cid = Self::parse_cid(cid_raw)?;
             let prog = run.handle.inspect_program(cid).await?.ok_or_else(|| {
                 BackendError::NotFound(format!("candidate {cid_raw} not found for tpe_suggest"))
             })?;
             if !prog.candidate_files.is_empty() {
-                let mut combined = String::new();
-                for content in prog.candidate_files.values() {
-                    combined.push_str(content);
-                    combined.push('\n');
+                for (rel, content) in prog.candidate_files {
+                    source_files.insert(rel, content);
                 }
-                Some(combined)
             } else {
-                Some(prog.code)
+                let ep = prog
+                    .entrypoint_path
+                    .unwrap_or_else(|| "solve.py".to_owned());
+                source_files.insert(ep, prog.code);
             }
         } else if let Some(bidx) = params.branch_index {
             let grid = run.handle.branch_grid_state().await;
@@ -1271,14 +1279,21 @@ impl EngineMcpBackend {
                     "branch_index {bidx} has no materialized worktree"
                 ))
             })?;
+            branch_worktree = Some(wt.clone());
             if let Some(ref rel) = params.source_path {
                 let target = resolve_contained_path_in_root(&wt, rel, "source_path")?;
-                Some(fs::read_to_string(&target).map_err(|e| {
+                let text = fs::read_to_string(&target).map_err(|e| {
                     BackendError::InvalidInput(format!(
                         "failed to read branch source_path {}: {e}",
                         target.display()
                     ))
-                })?)
+                })?;
+                let norm_rel = target
+                    .strip_prefix(&wt)
+                    .unwrap_or(Path::new(rel))
+                    .to_string_lossy()
+                    .into_owned();
+                source_files.insert(norm_rel, text);
             } else {
                 // Scope scanning strictly to active candidate files in the branch worktree
                 // (never sibling baselines, evaluators, or test harnesses).
@@ -1303,17 +1318,15 @@ impl EngineMcpBackend {
                     }
                 }
 
-                let mut found = String::new();
                 for rel in &target_rels {
                     let candidate_file = wt.join(rel);
                     if candidate_file.is_file()
                         && let Ok(text) = fs::read_to_string(&candidate_file)
                     {
-                        found.push_str(&text);
-                        found.push('\n');
+                        source_files.insert(rel.to_string_lossy().into_owned(), text);
                     }
                 }
-                if found.is_empty()
+                if source_files.is_empty()
                     && let Ok(entries) = fs::read_dir(&wt)
                 {
                     let mut fallback_paths: Vec<PathBuf> = entries
@@ -1343,23 +1356,41 @@ impl EngineMcpBackend {
                         if let Ok(text) = fs::read_to_string(&p)
                             && text.contains("EVOLVE-PARAM(")
                         {
-                            found.push_str(&text);
-                            found.push('\n');
+                            let rel = p
+                                .strip_prefix(&wt)
+                                .unwrap_or(&p)
+                                .to_string_lossy()
+                                .into_owned();
+                            source_files.insert(rel, text);
                         }
                     }
                 }
-                (!found.is_empty()).then_some(found)
             }
         } else if let Some(ref raw) = params.source_path {
             let target = resolve_contained_source_path(&run, raw, "source_path").await?;
-            Some(fs::read_to_string(&target).map_err(|e| {
+            let text = fs::read_to_string(&target).map_err(|e| {
                 BackendError::InvalidInput(format!(
                     "failed to read source_path {}: {e}",
                     target.display()
                 ))
-            })?)
-        } else {
+            })?;
+            let rel = target
+                .strip_prefix(&run.workspace_dir)
+                .unwrap_or(Path::new(raw))
+                .to_string_lossy()
+                .into_owned();
+            source_files.insert(rel, text);
+        }
+
+        let src = if source_files.is_empty() {
             None
+        } else {
+            let mut combined = String::new();
+            for content in source_files.values() {
+                combined.push_str(content);
+                combined.push('\n');
+            }
+            Some(combined)
         };
         let space = params.params.map(validate_tpe_space).transpose()?;
         let requested_algorithm = params.algorithm.clone();
@@ -1373,6 +1404,8 @@ impl EngineMcpBackend {
             .as_deref()
             .map(Self::parse_cid)
             .transpose()?;
+        let client_id_for_write = params.client_id.clone();
+        let lease_epoch_for_write = params.lease_epoch;
         let detail = run
             .handle
             .tpe_suggest_with_options(
@@ -1393,13 +1426,52 @@ impl EngineMcpBackend {
             )
             .await
             .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+
+        let want_patched = params.return_patched_source.unwrap_or_else(|| {
+            params.apply_to_branch
+                || (source_files.len() == 1
+                    && (params.source_path.is_some() || params.branch_index.is_some()))
+        });
+        let mut patched_files = BTreeMap::new();
+        let mut patched_source = None;
+        let mut applied_branch_paths = Vec::new();
+        if want_patched && !source_files.is_empty() && !detail.trial.params.is_empty() {
+            let perturbed = brachis_core::code::local_variation::perturb_parameters_files(
+                &source_files,
+                &detail.trial.params,
+                source_files.len() == 1,
+            )
+            .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+            patched_files = perturbed.patched_files;
+            if patched_files.len() == 1 {
+                patched_source = patched_files.values().next().cloned();
+            }
+            if params.apply_to_branch && !patched_files.is_empty() {
+                let _guard = Self::verify_mcp_write_guard(
+                    &run,
+                    brachis_core::storage::WriteAccessCategory::ResearchMutation,
+                    client_id_for_write.as_deref(),
+                    lease_epoch_for_write,
+                    None,
+                )
+                .await?;
+                if let Some(ref wt) = branch_worktree {
+                    applied_branch_paths =
+                        brachis_core::code::local_variation::stage_variation_files_into_worktree(
+                            wt,
+                            &patched_files,
+                        )
+                        .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+                }
+            }
+        }
         Ok(TpeSuggestOutput {
             run_id: params.run_id,
             trial_id: detail.trial.trial_id,
             algorithm: detail.resolved_algorithm.clone(),
             params: detail.trial.params,
             note:
-                "apply values natively and pass tpe_trial_id to brachis_freeze_proposal or brachis_evaluate to close the loop"
+                "apply values natively (or use patched_files / apply_to_branch) and pass tpe_trial_id to brachis_freeze_proposal or brachis_evaluate to close the loop"
                     .to_owned(),
             requested_algorithm,
             resolved_algorithm: Some(detail.resolved_algorithm),
@@ -1412,6 +1484,9 @@ impl EngineMcpBackend {
             committed_revision: (detail.committed_revision > 0)
                 .then_some(detail.committed_revision),
             idempotent_replay: detail.idempotent_replay,
+            patched_files,
+            patched_source,
+            applied_branch_paths,
         })
     }
 }

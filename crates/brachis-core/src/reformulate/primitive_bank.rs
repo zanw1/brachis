@@ -55,6 +55,10 @@ fn default_max_body_size() -> usize {
     DEFAULT_MAX_PRIMITIVE_BODY_SIZE
 }
 
+fn default_weight_one() -> f64 {
+    1.0
+}
+
 /// Reusable stateless primitive extracted by MDL anti-unification (SQLite-serializable).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedPrimitive {
@@ -71,9 +75,18 @@ pub struct ExtractedPrimitive {
     pub mdl_utility: i64,
     pub verified: bool,
     pub verification_note: Option<String>,
-    /// Compact original helper definition retained for static AST verification.
+    /// Compact original helper definition retained for static AST and differential verification.
     #[serde(default)]
     pub raw_source_snippet: Option<String>,
+    /// Peer candidate snippet used for bounded differential equivalence checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_source_snippet: Option<String>,
+    /// Loop/call-site hotness multiplier applied to MDL utility (`>= 1.0`).
+    #[serde(default = "default_weight_one")]
+    pub hotness_factor: f64,
+    /// Average candidate relative speedup multiplier applied to MDL utility (`>= 0.5`).
+    #[serde(default = "default_weight_one")]
+    pub relative_speedup_weight: f64,
 }
 
 /// Configuration thresholds for [`VerifiedPrimitiveBank`].
@@ -108,6 +121,12 @@ pub struct VerifiedPrimitiveBank {
     primitives: Vec<ExtractedPrimitive>,
     #[serde(default)]
     last_stats: PrimitiveExtractionStats,
+    #[serde(default)]
+    candidates_checked_for_adoption: u64,
+    #[serde(default)]
+    candidates_adopting_any: u64,
+    #[serde(default)]
+    per_primitive_adoptions: BTreeMap<String, u64>,
 }
 
 impl Default for VerifiedPrimitiveBank {
@@ -124,6 +143,9 @@ impl VerifiedPrimitiveBank {
             config,
             primitives: Vec::new(),
             last_stats: PrimitiveExtractionStats::default(),
+            candidates_checked_for_adoption: 0,
+            candidates_adopting_any: 0,
+            per_primitive_adoptions: BTreeMap::new(),
         }
     }
 
@@ -181,7 +203,8 @@ impl VerifiedPrimitiveBank {
         self.primitives.retain(predicate);
     }
 
-    /// Parses helper functions from the highest-scoring candidates and extracts MDL primitives.
+    /// Parses helper functions and hot loop blocks from the highest-scoring candidates and
+    /// extracts MDL primitives weighted by `hotness_factor * candidate_relative_speedup`.
     pub fn extract_from_candidates(
         &mut self,
         candidates: &[CandidateSource],
@@ -194,9 +217,16 @@ impl VerifiedPrimitiveBank {
         });
         sorted.truncate(self.config.top_archive_limit);
 
+        let baseline_score = sorted
+            .iter()
+            .map(|c| c.score)
+            .filter(|s| s.is_finite())
+            .fold(f64::INFINITY, f64::min);
+
         let mut stats = PrimitiveExtractionStats::default();
         let mut parsed_fns = Vec::new();
         for cand in sorted {
+            let rel_speedup = compute_candidate_relative_speedup(cand.score, baseline_score);
             let helpers = match cand.language {
                 SourceLang::Python => parse_python_helpers_with_stats(&cand.code, &mut stats),
                 SourceLang::Rust => parse_rust_helpers_with_stats(&cand.code, &mut stats),
@@ -227,6 +257,8 @@ impl VerifiedPrimitiveBank {
                         param_types: helper.param_types,
                         return_type: helper.return_type,
                         raw_source_snippet: helper.raw_source_snippet,
+                        hotness_factor: helper.hotness_factor,
+                        relative_speedup: rel_speedup,
                         tree: normalized,
                     });
                 } else {
@@ -239,19 +271,40 @@ impl VerifiedPrimitiveBank {
         let mut discovered: BTreeMap<String, ExtractedPrimitive> = BTreeMap::new();
 
         // 1. Exact structural matches shared across distinct candidates.
-        let mut exact_groups: BTreeMap<(SourceLang, String), Vec<&ParsedHelper>> = BTreeMap::new();
+        // Keep the hottest representative per `(candidate_id, sexpr)` so a hot loop extracted
+        // from `solve()` is never diluted or shadowed by an identical outer wrapper.
+        let mut exact_groups: BTreeMap<(SourceLang, String), BTreeMap<&str, &ParsedHelper>> =
+            BTreeMap::new();
         for helper in &parsed_fns {
-            exact_groups
+            let entry = exact_groups
                 .entry((helper.language, helper.tree.to_sexpr()))
-                .or_default()
-                .push(helper);
+                .or_default();
+            let cid = helper.candidate_id.as_str();
+            let replace = entry.get(cid).is_none_or(|prev| {
+                helper.hotness_factor > prev.hotness_factor
+                    || ((helper.hotness_factor - prev.hotness_factor).abs() < 1e-9
+                        && helper.name.contains("_hot_loop_")
+                        && !prev.name.contains("_hot_loop_"))
+            });
+            if replace {
+                entry.insert(cid, helper);
+            }
         }
-        for ((lang, sexpr), group) in exact_groups {
-            let cands: BTreeSet<String> = group.iter().map(|h| h.candidate_id.clone()).collect();
-            if cands.len() < self.config.min_candidates {
+        for ((lang, sexpr), by_cand) in exact_groups {
+            if by_cand.len() < self.config.min_candidates {
                 continue;
             }
-            let first = group[0];
+            let group: Vec<&ParsedHelper> = by_cand.values().copied().collect();
+            let cands: BTreeSet<String> = group.iter().map(|h| h.candidate_id.clone()).collect();
+            let first = group
+                .iter()
+                .copied()
+                .max_by(|a, b| a.hotness_factor.total_cmp(&b.hotness_factor))
+                .unwrap_or(group[0]);
+            let peer_snippet = group
+                .iter()
+                .find(|h| h.candidate_id != first.candidate_id)
+                .map(|h| h.raw_source_snippet.clone());
             let body_size = first.tree.size();
             let arity = first.param_types.len();
             let raw_utility = mdl_compression_utility(body_size, arity, cands.len());
@@ -261,7 +314,14 @@ impl VerifiedPrimitiveBank {
             } else {
                 0
             };
-            let utility = raw_utility - call_frame_penalty;
+            let avg_hotness = mean_f64(group.iter().map(|h| h.hotness_factor));
+            let avg_speedup = mean_f64(group.iter().map(|h| h.relative_speedup));
+            let base_util = raw_utility - call_frame_penalty;
+            let utility = if base_util > 0 {
+                ((base_util as f64) * avg_hotness * avg_speedup).round() as i64
+            } else {
+                base_util
+            };
             if utility < self.config.min_utility {
                 continue;
             }
@@ -284,6 +344,9 @@ impl VerifiedPrimitiveBank {
                     verified: false,
                     verification_note: None,
                     raw_source_snippet: Some(first.raw_source_snippet.clone()),
+                    peer_source_snippet: peer_snippet,
+                    hotness_factor: avg_hotness,
+                    relative_speedup_weight: avg_speedup,
                 },
             );
         }
@@ -323,12 +386,15 @@ impl VerifiedPrimitiveBank {
                         param_types: ptypes,
                         return_type: a.return_type.clone(),
                         raw_source_snippet: a.raw_source_snippet.clone(),
+                        peer_source_snippet: (next_hole == 0).then(|| b.raw_source_snippet.clone()),
                     });
             }
         }
 
         for ((lang, sexpr), pat_info) in patterns {
             let mut matching_cands = BTreeSet::new();
+            let mut matched_hotness = Vec::new();
+            let mut matched_speedup = Vec::new();
             for helper in &parsed_fns {
                 if helper.language != lang {
                     continue;
@@ -336,6 +402,8 @@ impl VerifiedPrimitiveBank {
                 let mut bindings = BTreeMap::new();
                 if matches_pattern(&pat_info.tree, &helper.tree, &mut bindings) {
                     matching_cands.insert(helper.candidate_id.clone());
+                    matched_hotness.push(helper.hotness_factor);
+                    matched_speedup.push(helper.relative_speedup);
                 }
             }
             if matching_cands.len() < self.config.min_candidates {
@@ -347,7 +415,14 @@ impl VerifiedPrimitiveBank {
             } else {
                 pat_info.param_types.len()
             };
-            let utility = mdl_compression_utility(body_size, arity, matching_cands.len());
+            let raw_utility = mdl_compression_utility(body_size, arity, matching_cands.len());
+            let avg_hotness = mean_f64(matched_hotness.into_iter());
+            let avg_speedup = mean_f64(matched_speedup.into_iter());
+            let utility = if raw_utility > 0 {
+                ((raw_utility as f64) * avg_hotness * avg_speedup).round() as i64
+            } else {
+                raw_utility
+            };
             if utility < self.config.min_utility {
                 continue;
             }
@@ -367,6 +442,9 @@ impl VerifiedPrimitiveBank {
                 verified: false,
                 verification_note: None,
                 raw_source_snippet: Some(pat_info.raw_source_snippet),
+                peer_source_snippet: pat_info.peer_source_snippet,
+                hotness_factor: avg_hotness,
+                relative_speedup_weight: avg_speedup,
             };
             discovered
                 .entry(id)
@@ -410,6 +488,90 @@ impl VerifiedPrimitiveBank {
         out
     }
 
+    /// Records whether a subsequent candidate `source` adopts any stored primitive (by function
+    /// name/stem or normalized structural S-expression match) and returns matched primitive IDs.
+    pub fn record_candidate_adoption(&mut self, source: &str) -> Vec<String> {
+        self.candidates_checked_for_adoption =
+            self.candidates_checked_for_adoption.saturating_add(1);
+        if self.primitives.is_empty() || source.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut scratch = PrimitiveExtractionStats::default();
+        let py_helpers = parse_python_helpers_with_stats(source, &mut scratch);
+        let rs_helpers = parse_rust_helpers_with_stats(source, &mut scratch);
+        let mut candidate_sexprs: BTreeSet<String> = BTreeSet::new();
+        for (lang, h) in py_helpers
+            .into_iter()
+            .map(|h| (SourceLang::Python, h))
+            .chain(rs_helpers.into_iter().map(|h| (SourceLang::Rust, h)))
+        {
+            let norm = normalize_sexpr_tree(&h.body_expr, &h.params).or_else(|| {
+                (lang == SourceLang::Python)
+                    .then(|| {
+                        super::procedural_norm::normalize_procedural_sexpr(&h.body_lines, &h.params)
+                    })
+                    .flatten()
+            });
+            if let Some(tree) = norm {
+                candidate_sexprs.insert(tree.to_sexpr());
+            }
+        }
+        let mut adopted = Vec::new();
+        for prim in &self.primitives {
+            let suffix = prim.id.strip_prefix("prim_").unwrap_or(&prim.id);
+            let stem = prim
+                .name
+                .strip_suffix(&format!("_{suffix}"))
+                .unwrap_or(&prim.name);
+            let name_hit = source.contains(&format!("{}(", prim.name))
+                || (!stem.is_empty()
+                    && stem.len() >= 3
+                    && !stem.starts_with("solve_hot_loop")
+                    && (source.contains(&format!("def {stem}("))
+                        || source.contains(&format!("fn {stem}("))
+                        || source.contains(&format!("{stem}("))));
+            let sexpr_hit = candidate_sexprs.contains(&prim.body_sexpr);
+            if name_hit || sexpr_hit {
+                adopted.push(prim.id.clone());
+                let cnt = self
+                    .per_primitive_adoptions
+                    .entry(prim.id.clone())
+                    .or_insert(0);
+                *cnt = cnt.saturating_add(1);
+            }
+        }
+        if !adopted.is_empty() {
+            self.candidates_adopting_any = self.candidates_adopting_any.saturating_add(1);
+        }
+        adopted
+    }
+
+    /// Returns realized adoption rate (`candidates_adopting_any / candidates_checked_for_adoption`).
+    #[must_use]
+    pub fn adoption_rate(&self) -> f64 {
+        if self.candidates_checked_for_adoption == 0 {
+            0.0
+        } else {
+            ((self.candidates_adopting_any as f64) / (self.candidates_checked_for_adoption as f64))
+                .clamp(0.0, 1.0)
+        }
+    }
+
+    /// Returns `(candidates_adopting_any, candidates_checked_for_adoption)`.
+    #[must_use]
+    pub const fn adoption_counts(&self) -> (u64, u64) {
+        (
+            self.candidates_adopting_any,
+            self.candidates_checked_for_adoption,
+        )
+    }
+
+    /// Returns per-primitive adoption counts keyed by primitive ID.
+    #[must_use]
+    pub const fn per_primitive_adoptions(&self) -> &BTreeMap<String, u64> {
+        &self.per_primitive_adoptions
+    }
+
     /// Formats a concise textual digest of top primitives for prompt injection.
     #[must_use]
     pub fn format_library_digest(&self, max_items: usize) -> String {
@@ -451,6 +613,7 @@ struct RawHelper {
     body_expr: String,
     body_lines: Vec<String>,
     raw_source_snippet: String,
+    hotness_factor: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -461,6 +624,7 @@ struct AntiUnifiedPattern {
     param_types: Vec<String>,
     return_type: String,
     raw_source_snippet: String,
+    peer_source_snippet: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -471,7 +635,61 @@ struct ParsedHelper {
     param_types: Vec<String>,
     return_type: String,
     raw_source_snippet: String,
+    hotness_factor: f64,
+    relative_speedup: f64,
     tree: SExpr,
+}
+
+fn compute_candidate_relative_speedup(score: f64, baseline_score: f64) -> f64 {
+    if !score.is_finite() || !baseline_score.is_finite() {
+        return 1.0;
+    }
+    if baseline_score > 1e-9 && score > 0.0 {
+        (score / baseline_score).clamp(0.5, 10.0)
+    } else {
+        (1.0 + (score - baseline_score).max(0.0)).clamp(0.5, 10.0)
+    }
+}
+
+fn mean_f64(iter: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for v in iter {
+        if v.is_finite() {
+            sum += v;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        1.0
+    } else {
+        sum / (count as f64)
+    }
+}
+
+fn estimate_helper_hotness(full_source: &str, helper_name: &str, body_lines: &[String]) -> f64 {
+    let loop_lines = body_lines
+        .iter()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("for ") || t.starts_with("while ") || t.starts_with("loop ")
+        })
+        .count();
+    let call_pat = format!("{helper_name}(");
+    let mut in_loop_calls = 0usize;
+    let mut in_loop = false;
+    for line in full_source.lines() {
+        let t = line.trim_start();
+        if t.starts_with("def ") || t.starts_with("fn ") {
+            in_loop = false;
+        } else if t.starts_with("for ") || t.starts_with("while ") || t.starts_with("loop ") {
+            in_loop = true;
+        }
+        if in_loop && t.contains(&call_pat) && !t.starts_with("def ") && !t.starts_with("fn ") {
+            in_loop_calls += 1;
+        }
+    }
+    (1.0 + 0.5 * (loop_lines as f64) + 0.5 * (in_loop_calls as f64)).clamp(1.0, 5.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -614,6 +832,7 @@ fn parse_python_helpers_with_stats(
                     stats.rejected_impure += 1;
                 } else if indented_body.len() > MAX_HELPER_BODY_LINES {
                     stats.rejected_too_long += 1;
+                    extract_monolithic_py_hot_loops(&name, &indented_body, &mut helpers, stats);
                 } else {
                     let min_body_indent = indented_body
                         .iter()
@@ -631,16 +850,35 @@ fn parse_python_helpers_with_stats(
                     let body_expr = trimmed_body_lines.join(" ; ");
                     if is_impure_or_unsupported_helper(&body_expr, SourceLang::Python) {
                         stats.rejected_impure += 1;
+                        if name == "solve" {
+                            extract_monolithic_py_hot_loops(
+                                &name,
+                                &indented_body,
+                                &mut helpers,
+                                stats,
+                            );
+                        }
                     } else {
+                        let hotness_factor =
+                            estimate_helper_hotness(code, &name, &trimmed_body_lines);
                         helpers.push(RawHelper {
-                            name,
+                            name: name.clone(),
                             params,
                             param_types,
                             return_type,
                             body_expr,
                             body_lines: trimmed_body_lines,
                             raw_source_snippet: snippet_lines.join("\n"),
+                            hotness_factor,
                         });
+                        if name == "solve" {
+                            extract_monolithic_py_hot_loops(
+                                &name,
+                                &indented_body,
+                                &mut helpers,
+                                stats,
+                            );
+                        }
                     }
                 }
             }
@@ -719,6 +957,7 @@ fn parse_rust_helpers_with_stats(
                         "fn {name}({params_raw}) -> {return_type} {{\n    {}\n}}",
                         body_lines.join("\n    ")
                     );
+                    let hotness_factor = estimate_helper_hotness(code, &name, &body_lines);
                     helpers.push(RawHelper {
                         name,
                         params,
@@ -727,6 +966,7 @@ fn parse_rust_helpers_with_stats(
                         body_expr: compact,
                         body_lines,
                         raw_source_snippet,
+                        hotness_factor,
                     });
                 }
             }
@@ -734,6 +974,187 @@ fn parse_rust_helpers_with_stats(
         pos = abs + 3 + open + close + 1 + brace_rel + brace_end + 1;
     }
     helpers
+}
+
+fn extract_monolithic_py_hot_loops(
+    parent_name: &str,
+    indented_body: &[(usize, &str)],
+    helpers: &mut Vec<RawHelper>,
+    stats: &mut PrimitiveExtractionStats,
+) {
+    let mut idx = 0usize;
+    let mut block_seq = 0usize;
+    while idx < indented_body.len() {
+        let (loop_ind, raw_line) = indented_body[idx];
+        let trimmed = raw_line.trim();
+        let is_loop = (trimmed.starts_with("for ") || trimmed.starts_with("while "))
+            && trimmed.ends_with(':');
+        if !is_loop {
+            idx += 1;
+            continue;
+        }
+        let mut end = idx + 1;
+        while end < indented_body.len() && indented_body[end].0 > loop_ind {
+            end += 1;
+        }
+        let block = &indented_body[idx..end];
+        if block.len() >= 2 && block.len() <= MAX_HELPER_BODY_LINES {
+            let trimmed_lines: Vec<String> =
+                block.iter().map(|(_, l)| l.trim().to_owned()).collect();
+            let joined = trimmed_lines.join(" ; ");
+            if !is_impure_or_unsupported_helper(&joined, SourceLang::Python) {
+                let (params, out_var) = infer_py_loop_block_io(&trimmed_lines);
+                if !params.is_empty()
+                    && let Some(ret_var) = out_var
+                {
+                    let helper_name = format!("{parent_name}_hot_loop_{block_seq}");
+                    block_seq += 1;
+                    stats.helpers_seen += 1;
+                    let mut snippet_lines = Vec::with_capacity(block.len() + 3);
+                    snippet_lines.push(format!("def {helper_name}({}):", params.join(", ")));
+                    let mut norm_body_lines = Vec::with_capacity(block.len() + 2);
+                    // Include an immediate preceding scalar accumulator init if present (`acc = 0`).
+                    let mut init_line_opt = None;
+                    if idx > 0 {
+                        let prev = indented_body[idx - 1].1.trim();
+                        if let Some((lhs, rhs)) = prev.split_once('=')
+                            && !rhs.starts_with('=')
+                            && lhs.trim() == ret_var
+                            && !rhs.contains('(')
+                        {
+                            init_line_opt = Some(prev.to_owned());
+                        }
+                    }
+                    let mut effective_params = params.clone();
+                    if let Some(init_line) = init_line_opt {
+                        effective_params.retain(|p| p != &ret_var);
+                        if !effective_params.is_empty() {
+                            snippet_lines[0] =
+                                format!("def {helper_name}({}):", effective_params.join(", "));
+                            snippet_lines.push(format!("    {init_line}"));
+                            norm_body_lines.push(init_line);
+                        }
+                    }
+                    let final_params = if effective_params.is_empty() {
+                        params
+                    } else {
+                        effective_params
+                    };
+                    let mut nested_loops = 0usize;
+                    for &(ind, bl) in block {
+                        let rel = ind.saturating_sub(loop_ind);
+                        let t = bl.trim();
+                        if t.starts_with("for ") || t.starts_with("while ") {
+                            nested_loops += 1;
+                        }
+                        snippet_lines.push(format!("    {}{}", " ".repeat(rel), t));
+                        norm_body_lines.push(t.to_owned());
+                    }
+                    snippet_lines.push(format!("    return {ret_var}"));
+                    norm_body_lines.push(format!("return {ret_var}"));
+                    let param_types = vec!["any".to_owned(); final_params.len()];
+                    let hotness = (1.5 + 0.75 * (nested_loops.max(1) as f64)).clamp(1.5, 5.0);
+                    helpers.push(RawHelper {
+                        name: helper_name,
+                        params: final_params,
+                        param_types,
+                        return_type: "any".to_owned(),
+                        body_expr: norm_body_lines.join(" ; "),
+                        body_lines: norm_body_lines,
+                        raw_source_snippet: snippet_lines.join("\n"),
+                        hotness_factor: hotness,
+                    });
+                }
+            }
+        }
+        idx = end;
+    }
+}
+
+fn infer_py_loop_block_io(lines: &[String]) -> (Vec<String>, Option<String>) {
+    let mut local_bound: BTreeSet<String> = BTreeSet::new();
+    let mut free_inputs: Vec<String> = Vec::new();
+    let mut out_var: Option<String> = None;
+
+    for line in lines {
+        let trimmed = line.trim();
+        let toks = tokenize_code(trimmed);
+        if let Some(after_for) = trimmed.strip_prefix("for ")
+            && let Some((lhs, rhs)) = after_for.split_once(" in ")
+        {
+            for t in tokenize_code(rhs.trim_end_matches(':')) {
+                if is_ident(&t)
+                    && !is_reserved_or_builtin(&t)
+                    && !local_bound.contains(&t)
+                    && !free_inputs.contains(&t)
+                {
+                    free_inputs.push(t);
+                }
+            }
+            for t in tokenize_code(lhs) {
+                if is_ident(&t) && !is_reserved_or_builtin(&t) {
+                    local_bound.insert(t);
+                }
+            }
+            continue;
+        }
+        // Detect augmented update `acc += ...` or `acc |= ...` as natural loop output.
+        for op in ["+=", "-=", "*=", "|=", "&=", "^="] {
+            if let Some((lhs, rhs)) = trimmed.split_once(op) {
+                let target = lhs.trim();
+                if is_ident(target) {
+                    if !local_bound.contains(target) && !free_inputs.contains(&target.to_owned()) {
+                        free_inputs.push(target.to_owned());
+                    }
+                    out_var = Some(target.to_owned());
+                    for t in tokenize_code(rhs) {
+                        if is_ident(&t)
+                            && !is_reserved_or_builtin(&t)
+                            && !local_bound.contains(&t)
+                            && !free_inputs.contains(&t)
+                        {
+                            free_inputs.push(t);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && !rhs.starts_with('=')
+            && !lhs.ends_with(['=', '!', '<', '>', '+', '-', '*', '|', '&', '^'])
+        {
+            let target = lhs.trim();
+            for t in tokenize_code(rhs) {
+                if is_ident(&t)
+                    && !is_reserved_or_builtin(&t)
+                    && !local_bound.contains(&t)
+                    && !free_inputs.contains(&t)
+                {
+                    free_inputs.push(t);
+                }
+            }
+            if is_ident(target) {
+                local_bound.insert(target.to_owned());
+                if out_var.is_none() {
+                    out_var = Some(target.to_owned());
+                }
+            }
+            continue;
+        }
+        for (i, tok) in toks.iter().enumerate() {
+            let is_attr = i > 0 && toks[i - 1] == ".";
+            if !is_attr
+                && is_ident(tok)
+                && !is_reserved_or_builtin(tok)
+                && !local_bound.contains(tok)
+                && !free_inputs.contains(tok)
+            {
+                free_inputs.push(tok.clone());
+            }
+        }
+    }
+    (free_inputs, out_var)
 }
 
 fn parse_param_list(raw: &str, lang: SourceLang) -> (Vec<String>, Vec<String>) {

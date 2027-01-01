@@ -94,17 +94,294 @@ pub struct ComplianceReport {
 }
 
 /// Static authorship & packed-blob audit catching `marshal.loads`, compressed/encoded bytecode
-/// loaders, and auto-generated payload files that violate Make.fun authorship policies.
+/// loaders (including split-line variants), and auto-generated payload files while explicitly
+/// whitelisting benign stdlib calls such as `itertools.compress`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthorshipAudit {
+    /// Conservative authored ratio (`min(byte_authorship_ratio, line_authorship_ratio)`).
     pub estimated_authorship_ratio: f64,
+    /// Byte-level ratio of non-blob authored bytes to total source bytes.
+    #[serde(default)]
+    pub byte_authorship_ratio: f64,
+    /// Line-level ratio of non-blob authored code lines to total non-empty source lines.
+    #[serde(default)]
+    pub line_authorship_ratio: f64,
     pub has_marshal_or_blob_loader: bool,
     pub has_generated_header: bool,
     pub findings: Vec<String>,
 }
 
-/// Audits candidate files (or fallback source) for `marshal`/compressed-blob loaders,
-/// dynamic bytecode `exec(compile(...))`, generated headers, and estimated human-authored ratio.
+/// Strips Python `#` comments outside quoted strings so comments cannot spoof or hide loaders.
+fn strip_python_comments_for_audit(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let triple = i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q;
+            let start = i;
+            if triple {
+                i += 3;
+                while i + 2 < len && !(bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q) {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else {
+                        i += 1;
+                    }
+                }
+                i = (i + 3).min(len);
+            } else {
+                i += 1;
+                while i < len && bytes[i] != q && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < len && bytes[i] == q {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Collapses split-line continuations and whitespace around `.` and `(` for loader detection.
+fn compact_call_surface(clean_src: &str) -> String {
+    let without_cont = clean_src.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut out = String::with_capacity(without_cont.len());
+    let mut prev_ws = false;
+    for ch in without_cont.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    // Remove spaces immediately adjacent to `.` and `(` so `marshal .\n loads (` -> `marshal.loads(`.
+    let mut normalized = String::with_capacity(out.len());
+    let chars: Vec<char> = out.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == ' ' {
+            let prev = idx.checked_sub(1).and_then(|j| chars.get(j)).copied();
+            let next = chars.get(idx + 1).copied();
+            if matches!(prev, Some('.' | '(')) || matches!(next, Some('.' | '(' | ')')) {
+                continue;
+            }
+        }
+        normalized.push(ch);
+    }
+    // Explicitly whitelist `itertools.compress` so it can never be mistaken for a blob decompressor.
+    normalized.replace("itertools.compress(", "itertools._whitelisted_selector(")
+}
+
+#[derive(Default)]
+struct ImportAliases {
+    marshal_mods: Vec<String>,
+    marshal_loads_syms: Vec<String>,
+    decompress_mods: Vec<String>,
+    decompress_syms: Vec<String>,
+    b64_mods: Vec<String>,
+    b64_syms: Vec<String>,
+    importlib_mods: Vec<String>,
+    import_module_syms: Vec<String>,
+    itertools_compress_only: bool,
+}
+
+fn collect_import_aliases(clean_src: &str) -> ImportAliases {
+    let mut aliases = ImportAliases::default();
+    let flattened = clean_src.replace("\\\r\n", " ").replace("\\\n", " ");
+    // Join parenthesized multi-line `from x import (\n a, b\n)` blocks into single logical statements.
+    let mut logical_stmts = Vec::new();
+    let mut cur = String::new();
+    let mut paren_depth = 0usize;
+    for line in flattened.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() && paren_depth == 0 {
+            continue;
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(trimmed);
+        for ch in trimmed.chars() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if paren_depth == 0 {
+            for stmt in cur.split(';') {
+                let s = stmt.trim();
+                if !s.is_empty() {
+                    logical_stmts.push(s.to_owned());
+                }
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        logical_stmts.push(cur);
+    }
+
+    for stmt in logical_stmts {
+        if let Some(rest) = stmt.strip_prefix("import ") {
+            for item in rest.split(',') {
+                let parts: Vec<&str> = item.split_whitespace().collect();
+                if parts.is_empty() {
+                    continue;
+                }
+                let mod_name = parts[0];
+                let alias = if parts.len() >= 3 && parts[1] == "as" {
+                    parts[2]
+                } else {
+                    mod_name
+                };
+                match mod_name {
+                    "marshal" => aliases.marshal_mods.push(alias.to_owned()),
+                    "zlib" | "lzma" | "bz2" | "gzip" => {
+                        aliases.decompress_mods.push(alias.to_owned());
+                    }
+                    "base64" => aliases.b64_mods.push(alias.to_owned()),
+                    "importlib" => aliases.importlib_mods.push(alias.to_owned()),
+                    _ => {}
+                }
+            }
+        } else if let Some(rest) = stmt.strip_prefix("from ")
+            && let Some((mod_part, imp_part)) = rest.split_once(" import ")
+        {
+            let mod_name = mod_part.trim();
+            let cleaned_imp = imp_part
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')');
+            if mod_name == "itertools" {
+                for item in cleaned_imp.split(',') {
+                    let parts: Vec<&str> = item.split_whitespace().collect();
+                    if parts.first().copied() == Some("compress") {
+                        aliases.itertools_compress_only = true;
+                    }
+                }
+                continue;
+            }
+            for item in cleaned_imp.split(',') {
+                let parts: Vec<&str> = item.split_whitespace().collect();
+                if parts.is_empty() {
+                    continue;
+                }
+                let sym = parts[0];
+                let alias = if parts.len() >= 3 && parts[1] == "as" {
+                    parts[2]
+                } else {
+                    sym
+                };
+                match (mod_name, sym) {
+                    ("marshal", "loads") => aliases.marshal_loads_syms.push(alias.to_owned()),
+                    ("zlib" | "lzma" | "bz2" | "gzip", "decompress") => {
+                        aliases.decompress_syms.push(alias.to_owned());
+                    }
+                    ("base64", "b64decode" | "b85decode" | "a85decode" | "z85decode") => {
+                        aliases.b64_syms.push(alias.to_owned());
+                    }
+                    ("importlib", "import_module") => {
+                        aliases.import_module_syms.push(alias.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    aliases
+}
+
+fn contains_call_ident(compact: &str, ident: &str) -> bool {
+    let needle = format!("{ident}(");
+    compact.match_indices(&needle).any(|(idx, _)| {
+        compact[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.')
+    })
+}
+
+fn contains_qualified_call(compact: &str, qualifier: &str, method: &str) -> bool {
+    let needle = format!("{qualifier}.{method}(");
+    compact.match_indices(&needle).any(|(idx, _)| {
+        compact[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+    })
+}
+
+fn is_dense_encoded_payload_line(trimmed: &str, file_has_loader: bool) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let long_dense = trimmed.len() >= 180
+        && (trimmed.matches(' ').count() <= 3
+            || trimmed.contains("\\x")
+            || trimmed.contains("b'")
+            || trimmed.contains("b\""));
+    if long_dense {
+        return true;
+    }
+    if !file_has_loader {
+        return false;
+    }
+    // Split-line base64/hex string literal chunks inside a file with a loader.
+    let stripped = trimmed
+        .trim_end_matches([',', ')', ']'])
+        .trim_start_matches(['(', '[']);
+    let unprefixed = stripped
+        .strip_prefix("b\"")
+        .or_else(|| stripped.strip_prefix("b'"))
+        .or_else(|| stripped.strip_prefix('"'))
+        .or_else(|| stripped.strip_prefix('\''));
+    let Some(body) = unprefixed.and_then(|s| s.strip_suffix('"').or_else(|| s.strip_suffix('\'')))
+    else {
+        return false;
+    };
+    if body.len() < 36 {
+        return false;
+    }
+    if body.contains("\\x") {
+        return true;
+    }
+    let b64_chars = body
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        .count();
+    body.matches(' ').count() <= 1 && (b64_chars as f64 / body.len() as f64) >= 0.90
+}
+
+/// Audits candidate files (or fallback source) for `marshal`/compressed-blob loaders
+/// (including split-line and aliased variants), dynamic bytecode `exec(compile(...))`,
+/// generated headers, and both byte-based and line-based human-authored ratios.
+///
+/// Explicitly whitelists `itertools.compress` so standard selector iteration is never
+/// falsely flagged as a compressed blob loader.
 #[must_use]
 pub fn audit_code_authorship_and_blobs(
     files: &BTreeMap<String, String>,
@@ -121,31 +398,89 @@ pub fn audit_code_authorship_and_blobs(
 
     let mut total_bytes = 0usize;
     let mut blob_bytes = 0usize;
+    let mut total_lines = 0usize;
+    let mut blob_lines = 0usize;
     let mut has_marshal_or_blob_loader = false;
     let mut has_generated_header = false;
     let mut findings = Vec::new();
 
     for (name, content) in sources {
         total_bytes = total_bytes.saturating_add(content.len());
-        let has_marshal = content.contains("marshal.loads")
-            || (content.contains("import marshal") && content.contains(".loads("));
-        let has_decompress = content.contains("zlib.decompress")
-            || content.contains("lzma.decompress")
-            || content.contains("bz2.decompress");
-        let has_b64_decode = content.contains("b64decode")
-            || content.contains("b85decode")
-            || content.contains("a85decode")
-            || content.contains("z85decode");
-        let has_exec_loader = content.contains("exec(marshal")
-            || content.contains("exec(compile(")
-            || content.contains("types.CodeType")
-            || (has_decompress && content.contains("exec("));
+        let clean = strip_python_comments_for_audit(content);
+        let compact = compact_call_surface(&clean);
+        let aliases = collect_import_aliases(&clean);
+        let _whitelisted_itertools = aliases.itertools_compress_only;
+
+        let has_dynamic_marshal = compact.contains("__import__(\"marshal\")")
+            || compact.contains("__import__('marshal')")
+            || compact.contains("import_module(\"marshal\")")
+            || compact.contains("import_module('marshal')")
+            || aliases.importlib_mods.iter().any(|m| {
+                compact.contains(&format!("{m}.import_module(\"marshal\")"))
+                    || compact.contains(&format!("{m}.import_module('marshal')"))
+            })
+            || aliases.import_module_syms.iter().any(|sym| {
+                compact.contains(&format!("{sym}(\"marshal\")"))
+                    || compact.contains(&format!("{sym}('marshal')"))
+            });
+        let has_marshal = contains_qualified_call(&compact, "marshal", "loads")
+            || aliases
+                .marshal_mods
+                .iter()
+                .any(|m| contains_qualified_call(&compact, m, "loads"))
+            || aliases
+                .marshal_loads_syms
+                .iter()
+                .any(|sym| contains_call_ident(&compact, sym))
+            || (!aliases.marshal_mods.is_empty()
+                && compact.contains("getattr(")
+                && (compact.contains("\"loads\"") || compact.contains("'loads'")))
+            || has_dynamic_marshal;
+
+        let has_decompress = ["zlib", "lzma", "bz2", "gzip"]
+            .iter()
+            .any(|m| contains_qualified_call(&compact, m, "decompress"))
+            || aliases
+                .decompress_mods
+                .iter()
+                .any(|m| contains_qualified_call(&compact, m, "decompress"))
+            || aliases
+                .decompress_syms
+                .iter()
+                .any(|sym| contains_call_ident(&compact, sym));
+
+        let has_b64_decode = ["b64decode", "b85decode", "a85decode", "z85decode"]
+            .iter()
+            .any(|fn_name| {
+                contains_call_ident(&compact, fn_name)
+                    || contains_qualified_call(&compact, "base64", fn_name)
+                    || aliases
+                        .b64_mods
+                        .iter()
+                        .any(|m| contains_qualified_call(&compact, m, fn_name))
+            })
+            || aliases
+                .b64_syms
+                .iter()
+                .any(|sym| contains_call_ident(&compact, sym));
+
+        let has_exec_call = contains_call_ident(&compact, "exec");
+        let has_compile_call = contains_call_ident(&compact, "compile");
+        let has_exec_loader = compact.contains("exec(marshal")
+            || compact.contains("exec(compile(")
+            || compact.contains("types.CodeType")
+            || (has_exec_call && has_compile_call)
+            || (has_decompress && has_exec_call);
+
+        let file_has_loader = has_marshal
+            || has_exec_loader
+            || (has_decompress && (has_b64_decode || has_exec_call || has_marshal));
 
         if has_marshal {
             has_marshal_or_blob_loader = true;
             findings.push(format!("marshal bytecode loader detected in {name}"));
         }
-        if has_decompress && (has_b64_decode || content.contains("exec(") || has_marshal) {
+        if has_decompress && (has_b64_decode || has_exec_call || has_marshal) {
             has_marshal_or_blob_loader = true;
             findings.push(format!(
                 "compressed/encoded code blob loader detected in {name}"
@@ -158,8 +493,14 @@ pub fn audit_code_authorship_and_blobs(
             ));
         }
 
+        let mut file_lines = 0usize;
+        let mut file_blob_lines = 0usize;
+        let mut file_blob_bytes = 0usize;
         for line in content.lines() {
             let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                file_lines += 1;
+            }
             let upper = trimmed.to_ascii_uppercase();
             if trimmed.starts_with('#')
                 && (upper.contains("AUTO-GENERATED")
@@ -169,38 +510,49 @@ pub fn audit_code_authorship_and_blobs(
                 has_generated_header = true;
                 findings.push(format!("generated-file header detected in {name}"));
             }
-            // Count dense encoded literal payload lines (long unspaced base64/hex/escaped blobs).
-            let dense_literal = trimmed.len() >= 180
-                && !trimmed.starts_with('#')
-                && (trimmed.matches(' ').count() <= 3
-                    || trimmed.contains("\\x")
-                    || trimmed.contains("b'")
-                    || trimmed.contains("b\""));
-            if dense_literal {
-                blob_bytes = blob_bytes.saturating_add(line.len() + 1);
+            if is_dense_encoded_payload_line(trimmed, file_has_loader) {
+                file_blob_bytes = file_blob_bytes.saturating_add(line.len() + 1);
+                file_blob_lines += 1;
             }
         }
-        if has_marshal && blob_bytes == 0 {
-            // Even when split across short lines, marshal loaders effectively replace authored source.
-            blob_bytes = blob_bytes.saturating_add((content.len() * 3) / 4);
+        if has_marshal || has_exec_loader || (has_decompress && has_b64_decode) {
+            // Even when split across short lines or variable-assigned expressions, packed/marshal
+            // loaders effectively replace human-authored source.
+            file_blob_bytes = file_blob_bytes.max((content.len() * 3) / 4);
+            file_blob_lines = file_blob_lines.max((file_lines * 3).div_ceil(4).min(file_lines));
         }
+        total_lines = total_lines.saturating_add(file_lines);
+        blob_lines = blob_lines.saturating_add(file_blob_lines);
+        blob_bytes = blob_bytes.saturating_add(file_blob_bytes);
     }
 
-    if blob_bytes > 0 && total_bytes > 0 && (blob_bytes as f64 / total_bytes as f64) > 0.35 {
+    let byte_authorship_ratio = if total_bytes == 0 {
+        1.0
+    } else {
+        (total_bytes.saturating_sub(blob_bytes) as f64 / total_bytes as f64).clamp(0.0, 1.0)
+    };
+    let line_authorship_ratio = if total_lines == 0 {
+        1.0
+    } else {
+        (total_lines.saturating_sub(blob_lines) as f64 / total_lines as f64).clamp(0.0, 1.0)
+    };
+
+    if (blob_bytes > 0 && total_bytes > 0 && (1.0 - byte_authorship_ratio) > 0.35)
+        || (blob_lines > 0 && total_lines > 0 && (1.0 - line_authorship_ratio) > 0.35)
+    {
         has_marshal_or_blob_loader = true;
     }
 
-    let authored_bytes = total_bytes.saturating_sub(blob_bytes);
-    let estimated_authorship_ratio = if total_bytes == 0 {
-        1.0
-    } else {
-        (authored_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
-    };
+    let estimated_authorship_ratio = byte_authorship_ratio
+        .min(line_authorship_ratio)
+        .clamp(0.0, 1.0);
     findings.sort();
     findings.dedup();
 
     AuthorshipAudit {
         estimated_authorship_ratio,
+        byte_authorship_ratio,
+        line_authorship_ratio,
         has_marshal_or_blob_loader,
         has_generated_header,
         findings,

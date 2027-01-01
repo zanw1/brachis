@@ -1,7 +1,7 @@
 //! Shared supernet DTOs and declarative strategy policy validation contract
 //! spanning core, MCP, CLI, and LLM orchestration layers.
 
-use super::operator_dag::OperatorNode;
+use super::operator_dag::{OperatorNode, SupernetCreditStats};
 use super::trace_automaton::HierIbCluster;
 use crate::model::{AdaptiveSignal, StrategyPolicy, WindowMetrics};
 use crate::selection::evox::{RhaiPolicySandbox, StrategyPolicyIr, validate_policy_ir};
@@ -57,6 +57,9 @@ pub enum SupernetActionKind {
     ReleaseTicket,
     /// Read-only inspection of current supernet state.
     Inspect,
+    /// Deterministic zero-LLM candidate variation (`gepa_merge`, `perturb_params`, `aegraph_simplify`)
+    /// with optional direct staging into a branch worktree.
+    VaryCandidate,
 }
 
 /// Typed request envelope for invoking a supernet action across MCP/CLI/LLM surfaces.
@@ -92,6 +95,9 @@ pub struct SupernetActionReceipt {
 /// Read-only inspection snapshot exposing EBR, automaton, DAG policy, and strategy metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SupernetInspectionDto {
+    /// Active supernet execution mode (`lightweight_bandit` default vs `full_telemetry`).
+    #[serde(default)]
+    pub mode: super::TrueSupernetMode,
     /// Number of online EBR updates applied.
     pub ebr_updates: u64,
     /// Current convergence residual threshold `delta_conv`.
@@ -120,6 +126,9 @@ pub struct SupernetInspectionDto {
     pub strategy_candidate_count: usize,
     /// Counts of candidates per strategy cluster.
     pub strategy_cluster_counts: BTreeMap<String, u64>,
+    /// Ticket-scoped supernet execution rate and per-operator win rates.
+    #[serde(default)]
+    pub supernet_credit_stats: SupernetCreditStats,
 }
 
 /// Validates a [`StrategyPolicy`] via [`validate_policy_ir`] and, when present,

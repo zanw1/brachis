@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 use super::Governor;
 use super::branches::write_program_files_to_dir;
+use super::gate_diagnostics::PreGateReport;
+use super::presets::PresetRacingDefaults;
 use super::types::FAST_PROXY_YARDSTICK;
 
 pub(super) struct PairedBaselineGuard(PathBuf);
@@ -63,7 +65,9 @@ struct PairedBridgeOptions {
     paired_baseline_entrypoint: Option<String>,
     baseline_score: Option<f64>,
     required_e_threshold: Option<f64>,
+    cegis_cases_file: Option<PathBuf>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    racing_defaults: Option<PresetRacingDefaults>,
 }
 
 pub(super) enum EvalPlan {
@@ -73,6 +77,9 @@ pub(super) enum EvalPlan {
 
 impl Governor {
     pub(super) fn recommended_tier(&self) -> EvalTier {
+        if self.config.evaluator.paired_interleaved_eval {
+            return EvalTier::Full;
+        }
         if self.profile.enable_yardstick
             && self.yardstick.is_active(FAST_PROXY_YARDSTICK)
             && self.config.evaluator.cascade_evaluation
@@ -134,7 +141,18 @@ impl Governor {
                     paired_baseline_guard = Some(PairedBaselineGuard(stage_dir));
                 }
             }
-            if (staged_dir.is_some() || cancel_flag.is_some() || self.progress.best_score.is_some())
+            let cegis_path =
+                crate::cegis::cegis_smoke_cases_path(&self.config.state_dir, self.run_id.as_str());
+            let cegis_cases_file = cegis_path.is_file().then_some(cegis_path);
+            let racing = self.effective_racing_defaults();
+            let racing_differs = racing.paired_abba_repeats
+                != self.config.evaluator.paired_abba_repeats
+                || racing.max_abba_pairs != self.config.metrology.max_abba_pairs;
+            if (staged_dir.is_some()
+                || cancel_flag.is_some()
+                || self.progress.best_score.is_some()
+                || cegis_cases_file.is_some()
+                || racing_differs)
                 && let Some(built) = build_py_or_docker_evaluator(
                     &self.config,
                     PairedBridgeOptions {
@@ -146,7 +164,9 @@ impl Governor {
                             .metrology
                             .enable_online_fdr
                             .then(|| self.online_fdr.next_e_threshold()),
+                        cegis_cases_file,
                         cancel_flag,
+                        racing_defaults: Some(racing),
                     },
                 )
             {
@@ -185,18 +205,18 @@ impl Governor {
         pre_evaluated: Option<EvalReport>,
         tier_override: Option<EvalTier>,
         overrides: EvalPlanOverrides,
-    ) -> Result<(PreGateVerdict, EvalPlan)> {
+    ) -> Result<(PreGateReport, EvalPlan)> {
         if self.hard_stops.halted {
             return Err(self
                 .precheck_hard_stops()
                 .err()
                 .unwrap_or_else(|| BrachisError::InvalidState("run halted".to_owned())));
         }
-        let pre_gate = self.run_pre_gate(
+        let pre_gate_report = self.pre_gate_report(
             proposal,
             proposal.parent_id.and_then(|id| self.archive.get(id)),
         );
-        let plan = if let PreGateVerdict::Reject { ref reasons } = pre_gate {
+        let plan = if let PreGateVerdict::Reject { ref reasons } = pre_gate_report.verdict {
             EvalPlan::Immediate(Box::new(reject_report(
                 proposal.id,
                 reasons.join("; "),
@@ -216,7 +236,7 @@ impl Governor {
                 overrides,
             )?
         };
-        Ok((pre_gate, plan))
+        Ok((pre_gate_report, plan))
     }
 
     pub(super) fn should_escalate_fast_to_full(&self, report: &EvalReport) -> bool {
@@ -392,12 +412,20 @@ fn build_py_or_docker_evaluator(
         dcfg.enable_artifacts = config.evaluator.enable_artifacts;
         dcfg.baseline_score = opts.baseline_score;
         dcfg.paired_baseline_dir = opts.paired_baseline_dir;
+        let eff_abba_repeats = opts
+            .racing_defaults
+            .map_or(config.evaluator.paired_abba_repeats, |r| {
+                r.paired_abba_repeats
+            });
+        let eff_max_abba_pairs = opts
+            .racing_defaults
+            .map_or(config.metrology.max_abba_pairs, |r| r.max_abba_pairs);
         dcfg.paired_abba_repeats = if config.evaluator.paired_interleaved_eval {
-            config.evaluator.paired_abba_repeats
+            eff_abba_repeats
         } else {
             0
         };
-        dcfg.max_abba_pairs = Some(config.metrology.max_abba_pairs);
+        dcfg.max_abba_pairs = Some(eff_max_abba_pairs);
         dcfg.hedged_eb_alpha = config.metrology.hedged_eb_alpha;
         dcfg.min_paired_samples = config.evaluator.min_paired_samples;
         dcfg.required_e_threshold = opts.required_e_threshold;
@@ -438,8 +466,16 @@ fn build_python_bridge_from_config(
     writable_dirs.extend(config.evaluator.sandbox_writable_dirs.iter().cloned());
     let local_sandbox = SandboxProfile::restricted(writable_dirs)
         .with_unix_sockets(config.evaluator.allow_unix_sockets.iter().cloned());
+    let eff_abba_repeats = opts
+        .racing_defaults
+        .map_or(config.evaluator.paired_abba_repeats, |r| {
+            r.paired_abba_repeats
+        });
+    let eff_max_abba_pairs = opts
+        .racing_defaults
+        .map_or(config.metrology.max_abba_pairs, |r| r.max_abba_pairs);
     let abba_blocks = if config.evaluator.paired_interleaved_eval {
-        config.evaluator.paired_abba_repeats
+        eff_abba_repeats
     } else {
         0
     };
@@ -470,10 +506,18 @@ fn build_python_bridge_from_config(
     });
     bridge = bridge
         .with_sequential_abba_config(
-            config.metrology.max_abba_pairs,
+            eff_max_abba_pairs,
             config.metrology.hedged_eb_alpha,
             config.evaluator.min_paired_samples,
         )
+        .with_tiered_racing(crate::eval::tiered_racing::TieredRacingConfig {
+            max_abba_pairs: eff_max_abba_pairs,
+            alpha: config.metrology.hedged_eb_alpha,
+            futility_alpha: config.metrology.futility_alpha,
+            deadline_reserve_ratio: config.metrology.abba_deadline_reserve_ratio,
+            ..crate::eval::tiered_racing::TieredRacingConfig::default()
+        })
+        .with_cegis_cases_file(opts.cegis_cases_file)
         .with_required_e_threshold(opts.required_e_threshold);
     if !is_trusted {
         bridge = bridge.with_sandbox(local_sandbox);
@@ -622,7 +666,9 @@ pub(super) fn default_evaluator_from_config(
                     paired_baseline_entrypoint: None,
                     baseline_score: None,
                     required_e_threshold: None,
+                    cegis_cases_file: None,
                     cancel_flag: None,
+                    racing_defaults: None,
                 },
             ) {
                 return Some(bridge);

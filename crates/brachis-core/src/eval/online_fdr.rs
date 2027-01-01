@@ -14,8 +14,42 @@ const ZETA_PARTIAL_SUM_TERMS: usize = 2048;
 const MIN_ALPHA_T: f64 = 1e-12;
 const MAX_CALIBRATED_E_VALUE: f64 = 1e12;
 const EXHAUSTED_THRESHOLD: f64 = 1e300;
+const EPOCH_FLAT_TOP_MASS: f64 = 0.95;
+const EPOCH_OVERFLOW_TAIL_MASS: f64 = 0.05;
+const MAX_EPOCH_HORIZON: u64 = 10_000;
+/// Default flat-top epoch horizon preventing late-run `alpha_t` starvation.
+pub const DEFAULT_EPOCH_HORIZON: u64 = 40;
 /// Default admissible calibrator exponent for [`p_value_to_conservative_e_value`].
 pub const DEFAULT_CALIBRATOR_KAPPA: f64 = 0.5;
+
+/// Spending schedule mode controlling per-step significance allocation in [`ELondController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ELondMode {
+    /// Non-starving flat-top epoch weights (`0.95 / H` for steps `1..=H`, `0.05` convergent tail
+    /// if the epoch runs past `H`), strictly satisfying `sum gamma_k <= 1.0` per epoch.
+    EpochFlatTop {
+        /// Nominal tests per epoch before optional [`ELondController::reset_epoch`] (default `40`).
+        epoch_horizon: u64,
+    },
+    /// Classic Xu & Ramdas (AISTATS 2024) p-series decay `gamma_t = c / t^s`.
+    ClassicPowerDecay,
+    /// Alpha-investing wealth schedule (`W(t) = W(t-1) - alpha_t + R_t * alpha`, `W(t) >= 0`).
+    ELordWealth,
+}
+
+fn default_classic_mode() -> ELondMode {
+    ELondMode::ClassicPowerDecay
+}
+
+fn sanitize_mode(mode: ELondMode) -> ELondMode {
+    match mode {
+        ELondMode::EpochFlatTop { epoch_horizon } => ELondMode::EpochFlatTop {
+            epoch_horizon: epoch_horizon.clamp(1, MAX_EPOCH_HORIZON),
+        },
+        other => other,
+    }
+}
 /// Recorded outcome of a single sequential online FDR test.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OnlineFdrDecision {
@@ -171,6 +205,10 @@ pub struct ELondConfig {
     pub alpha_max: f64,
     /// Convergent p-series decay exponent `s > 1` for `gamma_t = c / t^s`.
     pub gamma_exponent: f64,
+    /// Spending schedule mode (defaults to [`ELondMode::ClassicPowerDecay`] for backwards parity;
+    /// use [`ELondController::new_epoch_default`] for non-starving `EpochFlatTop { epoch_horizon: 40 }`).
+    #[serde(default = "default_classic_mode")]
+    pub mode: ELondMode,
 }
 impl Default for ELondConfig {
     fn default() -> Self {
@@ -178,6 +216,7 @@ impl Default for ELondConfig {
             alpha: 0.05,
             alpha_max: 0.25,
             gamma_exponent: 1.6,
+            mode: default_classic_mode(),
         }
     }
 }
@@ -189,40 +228,115 @@ impl ELondConfig {
             alpha: sanitize_prob(self.alpha, 0.05),
             alpha_max: sanitize_prob(self.alpha_max, 0.25),
             gamma_exponent: sanitize_exponent(self.gamma_exponent),
+            mode: sanitize_mode(self.mode),
         }
     }
 }
-/// Exact online FDR controller under arbitrary dependence (e-LOND, Xu & Ramdas AISTATS 2024).
-///
-/// Allocates `alpha_t = min(alpha_max, alpha * gamma_t * (R(t - 1) + 1))` with `sum gamma_t <= 1.0`,
-/// and rejects the null (promotes the candidate) iff `e_t >= 1 / alpha_t`.
+/// Exact online FDR controller under arbitrary dependence (e-LOND, Xu & Ramdas AISTATS 2024),
+/// extended with non-starving flat-top epoch weights ([`ELondMode::EpochFlatTop`]) and
+/// alpha-investing wealth scheduling ([`ELondMode::ELordWealth`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ELondController {
     config: ELondConfig,
     gamma_normalizer: f64,
     state: FdrTracker,
+    #[serde(default)]
+    epoch_steps: u64,
+    #[serde(default)]
+    epoch_index: u64,
+    #[serde(default)]
+    wealth: Option<f64>,
 }
 impl ELondController {
     /// Creates a new e-LOND controller with an analytically bounded p-series normalizer.
     #[must_use]
     pub fn new(config: ELondConfig) -> Self {
         let cfg = config.sanitized();
+        let initial_wealth = matches!(cfg.mode, ELondMode::ELordWealth).then_some(0.5 * cfg.alpha);
         Self {
             config: cfg,
             gamma_normalizer: 1.0 / zeta_upper_bound(cfg.gamma_exponent),
             state: FdrTracker::new(),
+            epoch_steps: 0,
+            epoch_index: 0,
+            wealth: initial_wealth,
         }
+    }
+    /// Creates an e-LOND controller defaulting to non-starving
+    /// [`ELondMode::EpochFlatTop`] with `epoch_horizon = 40`.
+    #[must_use]
+    pub fn new_epoch_default(mut config: ELondConfig) -> Self {
+        config.mode = ELondMode::EpochFlatTop {
+            epoch_horizon: DEFAULT_EPOCH_HORIZON,
+        };
+        Self::new(config)
+    }
+    /// Returns the currently active spending schedule mode.
+    #[must_use]
+    pub const fn mode(&self) -> ELondMode {
+        self.config.mode
+    }
+    /// Switches the spending schedule mode cleanly without clearing cumulative history.
+    pub fn set_mode(&mut self, mode: ELondMode) {
+        self.config.mode = sanitize_mode(mode);
+        if matches!(self.config.mode, ELondMode::ELordWealth) && self.wealth.is_none() {
+            self.wealth = Some(0.5 * self.config.alpha);
+        }
+    }
+    /// Starts a fresh flat-top epoch (resetting `epoch_steps = 0`) while preserving cumulative
+    /// `tests_run`, `discoveries`, and decision history.
+    pub fn reset_epoch(&mut self) {
+        self.epoch_steps = 0;
+        self.epoch_index = self.epoch_index.saturating_add(1);
+        if matches!(self.config.mode, ELondMode::ELordWealth) {
+            let floor = 0.5 * self.config.alpha;
+            self.wealth = Some(self.wealth.unwrap_or(floor).max(floor));
+        }
+    }
+    /// Returns the number of tests run within the current epoch.
+    #[must_use]
+    pub const fn epoch_steps(&self) -> u64 {
+        self.epoch_steps
+    }
+    /// Returns the zero-based epoch counter incremented by [`Self::reset_epoch`].
+    #[must_use]
+    pub const fn epoch_index(&self) -> u64 {
+        self.epoch_index
     }
     /// Returns the significance budget `alpha_t` that will be assigned to the next test.
     #[must_use]
     pub fn next_alpha_threshold(&self) -> f64 {
-        let g = gamma_weight(
-            self.state.tests_run + 1,
-            self.config.gamma_exponent,
-            self.gamma_normalizer,
-        );
-        (self.config.alpha * g * (self.state.discoveries as f64 + 1.0))
-            .clamp(MIN_ALPHA_T, self.config.alpha_max)
+        match self.config.mode {
+            ELondMode::ClassicPowerDecay => {
+                let g = gamma_weight(
+                    self.state.tests_run + 1,
+                    self.config.gamma_exponent,
+                    self.gamma_normalizer,
+                );
+                (self.config.alpha * g * (self.state.discoveries as f64 + 1.0))
+                    .clamp(MIN_ALPHA_T, self.config.alpha_max)
+            }
+            ELondMode::EpochFlatTop { epoch_horizon } => {
+                let h = epoch_horizon.clamp(1, MAX_EPOCH_HORIZON);
+                let step = self.epoch_steps + 1;
+                let g = if step <= h {
+                    EPOCH_FLAT_TOP_MASS / (h as f64)
+                } else {
+                    EPOCH_OVERFLOW_TAIL_MASS
+                        * gamma_weight(step - h, self.config.gamma_exponent, self.gamma_normalizer)
+                };
+                (self.config.alpha * g * (self.state.discoveries as f64 + 1.0))
+                    .clamp(MIN_ALPHA_T, self.config.alpha_max)
+            }
+            ELondMode::ELordWealth => {
+                let w = self.wealth.unwrap_or(0.5 * self.config.alpha);
+                if w <= 0.0 {
+                    return 0.0;
+                }
+                let spend = (w * 0.15).min(w * 0.5);
+                spend.clamp(0.0, self.config.alpha_max)
+            }
+        }
     }
     /// Returns the rejection threshold `1 / alpha_t` required for the next sequential test.
     #[must_use]
@@ -234,10 +348,21 @@ impl ELondController {
             EXHAUSTED_THRESHOLD
         }
     }
-    /// Evaluates one sequential e-value against the e-LOND rejection rule `e_t >= 1 / alpha_t`.
+    /// Evaluates one sequential e-value against the active rejection rule `e_t >= 1 / alpha_t`.
     pub fn test_e_value(&mut self, e_value: f64) -> OnlineFdrDecision {
         let alpha_t = self.next_alpha_threshold();
-        self.state.record(alpha_t, e_value)
+        let decision = self.state.record(alpha_t, e_value);
+        self.epoch_steps = self.epoch_steps.saturating_add(1);
+        if matches!(self.config.mode, ELondMode::ELordWealth) {
+            let cur = self.wealth.unwrap_or(0.5 * self.config.alpha);
+            let reward = if decision.rejected {
+                self.config.alpha
+            } else {
+                0.0
+            };
+            self.wealth = Some((cur - alpha_t + reward).max(0.0));
+        }
+        decision
     }
     /// Calibrates a p-value via [`p_value_to_conservative_e_value`] and tests it with e-LOND.
     pub fn test_p_value_calibrated(&mut self, p_value: f64, kappa: f64) -> OnlineFdrDecision {
@@ -247,11 +372,24 @@ impl ELondController {
     ///
     /// Leaves `tests_run` intact so future `gamma_t` spending weights remain conservative and valid.
     pub fn rollback_discovery(&mut self) {
+        let had_rejected = self.state.last_rejected;
         self.state.rollback_latest_discovery();
+        if had_rejected
+            && !self.state.last_rejected
+            && matches!(self.config.mode, ELondMode::ELordWealth)
+            && let Some(cur) = self.wealth
+        {
+            self.wealth = Some((cur - self.config.alpha).max(0.0));
+        }
     }
-    /// Resets sequential test counts and decision history back to step zero.
+    /// Resets sequential test counts, epoch progress, wealth, and decision history back to step zero.
     pub fn reset(&mut self) {
         self.state.reset();
+        self.epoch_steps = 0;
+        self.epoch_index = 0;
+        if matches!(self.config.mode, ELondMode::ELordWealth) {
+            self.wealth = Some(0.5 * self.config.alpha);
+        }
     }
 }
 /// Configuration for the optional mFDR-oriented [`ELordWealthController`].

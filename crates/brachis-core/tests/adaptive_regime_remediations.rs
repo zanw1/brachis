@@ -216,7 +216,8 @@ def evaluate(path):
     let evaluator = PythonBridgeEvaluator::new(&eval_nested, Duration::from_secs(10))
         .with_paired_baseline_dir(Some(baseline_dir))
         .with_paired_baseline_entrypoint(Some("solver.py".to_owned()))
-        .with_paired_abba_repeats(2);
+        .with_paired_abba_repeats(2)
+        .with_sequential_abba_config(0, 0.05, 2);
 
     let prop = mk_proposal(None, 0, None, "SCALE = 2.0\n");
     let sandbox = SandboxHandle {
@@ -886,7 +887,7 @@ fn eqsat_python_cse_and_warm_start_contiguous_tpe_trial_ids() {
         ..EqSatConfig::default()
     });
     let rep = opt
-        .optimize("((1 << v) ^ ((1 << v) | mask))")
+        .optimize("(((a + b) * c) ^ ((a + b) + d))")
         .expect("eqsat optimize");
     let cse = rep
         .python_cse_code
@@ -895,7 +896,7 @@ fn eqsat_python_cse_and_warm_start_contiguous_tpe_trial_ids() {
     assert!(cse.contains("_cse0 :="), "expected walrus binding: {cse}");
     assert!(
         rep.cost_delta > 0.0,
-        "CSE deduplication of repeated (1 << v) must report positive cost_delta: {rep:?}"
+        "CSE deduplication of repeated (a + b) must report positive cost_delta: {rep:?}"
     );
 
     let native_opt = EqSatOptimizer::new(EqSatConfig {

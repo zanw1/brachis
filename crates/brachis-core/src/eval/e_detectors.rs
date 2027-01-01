@@ -212,6 +212,64 @@ impl EValuatorMonitor {
             (self.mixture_futile.iter().sum::<f64>() * inv_n).clamp(MIN_EVIDENCE, MAX_EVIDENCE);
         self.finalize_step_verdict()
     }
+    /// Observes one symmetric ABBA/BAAB block `(c1, b1, c2, b2)` with optional scale-free
+    /// log-ratio transformation (safe linear fallback if any observation is `<= 0`) and
+    /// predictable scale so block 1 never collapses to pure sign when `prior_scale` is available.
+    pub fn observe_symmetric_abba_block_log_mixture(
+        &mut self,
+        c1: f64,
+        b1: f64,
+        c2: f64,
+        b2: f64,
+        higher_is_better: bool,
+        prior_scale: Option<f64>,
+    ) -> EValuatorVerdict {
+        if !c1.is_finite() || !b1.is_finite() || !c2.is_finite() || !b2.is_finite() {
+            return self.last_verdict;
+        }
+        let sign = if higher_is_better { 1.0 } else { -1.0 };
+        let use_log = c1 > 0.0 && b1 > 0.0 && c2 > 0.0 && b2 > 0.0;
+        let d_b = if use_log {
+            sign * ((c1.ln() + c2.ln()) - (b1.ln() + b2.ln()))
+        } else {
+            sign * ((c1 + c2) - (b1 + b2))
+        };
+        let eff_prior = prior_scale
+            .filter(|s| s.is_finite() && *s > 1e-9)
+            .or_else(|| use_log.then_some(super::tiered_racing::DEFAULT_LOG_RATIO_PRIOR_SCALE));
+        let scale = super::tiered_racing::compute_predictable_block_scale(
+            &self.block_diffs,
+            &self.abs_block_diffs,
+            d_b,
+            eff_prior,
+        );
+        if self.block_diffs.len() >= MAX_BLOCK_HISTORY {
+            self.block_diffs.remove(0);
+        }
+        self.block_diffs.push(d_b);
+        if self.abs_block_diffs.len() >= MAX_BLOCK_HISTORY {
+            self.abs_block_diffs.remove(0);
+        }
+        self.abs_block_diffs.push(d_b.abs());
+        let x = (d_b / scale).tanh();
+        for (j, &lam) in super::tiered_racing::ABBA_RACING_MIXTURE_LAMBDAS
+            .iter()
+            .enumerate()
+        {
+            let f_plus = (1.0 + lam * x).clamp(MIN_STEP_E_VALUE, MAX_STEP_E_VALUE);
+            let f_minus = (1.0 - lam * x).clamp(MIN_STEP_E_VALUE, MAX_STEP_E_VALUE);
+            self.mixture_improve[j] =
+                (self.mixture_improve[j] * f_plus).clamp(MIN_EVIDENCE, MAX_EVIDENCE);
+            self.mixture_futile[j] =
+                (self.mixture_futile[j] * f_minus).clamp(MIN_EVIDENCE, MAX_EVIDENCE);
+        }
+        let inv_n = 1.0 / super::tiered_racing::ABBA_RACING_MIXTURE_LAMBDAS.len() as f64;
+        self.evidence_improve =
+            (self.mixture_improve.iter().sum::<f64>() * inv_n).clamp(MIN_EVIDENCE, MAX_EVIDENCE);
+        self.evidence_futile =
+            (self.mixture_futile.iter().sum::<f64>() * inv_n).clamp(MIN_EVIDENCE, MAX_EVIDENCE);
+        self.finalize_step_verdict()
+    }
     /// Observes a log-likelihood surprise ratio `log(p_1 / p_0)`; ignores non-finite values.
     pub fn observe_surprise_ratio(&mut self, log_likelihood_ratio: f64) -> EValuatorVerdict {
         if !log_likelihood_ratio.is_finite() {

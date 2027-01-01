@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use brachis_core::eqsat::CostTarget;
+use brachis_core::cegis::OutputToleranceMode;
+use brachis_core::eqsat::{AegraphLang, CostTarget};
 use brachis_core::portfolio::DispatchTargetLang;
 use brachis_core::reformulate::SourceLang;
 use schemars::JsonSchema;
@@ -73,6 +74,56 @@ impl CostTargetArg {
         match self {
             Self::NativeWord64 => CostTarget::NativeWord64,
             Self::CpythonBigint => CostTarget::CPythonBigInt,
+        }
+    }
+}
+
+/// Source language selector for multi-language `aegraph` + `eqsat` lifting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AegraphLangArg {
+    #[default]
+    Python,
+    Rust,
+    C,
+    Cpp,
+    Cuda,
+    Go,
+}
+
+impl AegraphLangArg {
+    /// Converts this schema enum into `brachis_core::eqsat::AegraphLang`.
+    #[must_use]
+    pub const fn into_core(self) -> AegraphLang {
+        match self {
+            Self::Python => AegraphLang::Python,
+            Self::Rust => AegraphLang::Rust,
+            Self::C => AegraphLang::C,
+            Self::Cpp => AegraphLang::Cpp,
+            Self::Cuda => AegraphLang::Cuda,
+            Self::Go => AegraphLang::Go,
+        }
+    }
+}
+
+/// Output comparison tolerance mode for `brachis_adversarial_cegis`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputToleranceModeArg {
+    #[default]
+    Exact,
+    FloatRtol,
+    WhitespaceNormalized,
+}
+
+impl OutputToleranceModeArg {
+    /// Converts this schema enum into `brachis_core::cegis::OutputToleranceMode`.
+    #[must_use]
+    pub const fn into_core(self) -> OutputToleranceMode {
+        match self {
+            Self::Exact => OutputToleranceMode::Exact,
+            Self::FloatRtol => OutputToleranceMode::FloatRtol,
+            Self::WhitespaceNormalized => OutputToleranceMode::WhitespaceNormalized,
         }
     }
 }
@@ -244,11 +295,15 @@ pub struct PortfolioDispatchOutput {
     pub autofolio_loocv: Option<AutoFolioLoocvSummaryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_tax_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_sample_cv_warning: Option<String>,
     pub persisted: bool,
 }
 
 /// Input parameters for `brachis_adversarial_cegis`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AdversarialCegisParams {
     #[serde(alias = "session_id")]
     pub run_id: String,
@@ -256,7 +311,7 @@ pub struct AdversarialCegisParams {
     pub candidate_id: Option<String>,
     #[serde(default)]
     pub branch_index: Option<usize>,
-    #[serde(default)]
+    #[serde(default, alias = "source_path")]
     pub target_path: Option<String>,
     #[serde(default)]
     pub seed_candidate_id: Option<String>,
@@ -286,6 +341,14 @@ pub struct AdversarialCegisParams {
     pub python_bin: Option<String>,
     #[serde(default)]
     pub complexity_fuzz: bool,
+    #[serde(default)]
+    pub tolerance_mode: OutputToleranceModeArg,
+    #[serde(default)]
+    pub float_rtol: Option<f64>,
+    #[serde(default)]
+    pub enable_mutation_hunt: bool,
+    #[serde(default)]
+    pub max_mutation_evals: Option<usize>,
     #[serde(default)]
     pub client_id: Option<String>,
     #[serde(default)]
@@ -319,6 +382,12 @@ pub struct AdversarialCegisOutput {
     pub persisted_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_back_edge_hits: Option<u64>,
+    #[serde(default)]
+    pub regret_violations: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latched_cases_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_target_kind: Option<String>,
 }
 
 /// Optional extra candidate source submitted to `brachis_extract_primitives`.
@@ -396,6 +465,10 @@ pub struct ExtractPrimitivesOutput {
     pub diagnostics: Option<PrimitiveExtractionStatsDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub global_kb_cards: Vec<crate::types_supernet::MicroKernelCardDto>,
+    #[serde(default)]
+    pub adoption_rate: f64,
+    #[serde(default)]
+    pub adopted_candidates: u64,
     pub persisted: bool,
 }
 
@@ -422,7 +495,7 @@ pub struct RuleFalsificationDto {
 }
 
 /// Input parameters for `brachis_eqsat_optimize`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct EqSatOptimizeParams {
     #[serde(default, alias = "session_id")]
     pub run_id: Option<String>,
@@ -432,6 +505,8 @@ pub struct EqSatOptimizeParams {
     pub source_path: Option<String>,
     #[serde(default)]
     pub function_name: Option<String>,
+    #[serde(default)]
+    pub language: Option<AegraphLangArg>,
     #[serde(default)]
     pub target: CostTargetArg,
     #[serde(default)]
@@ -446,6 +521,23 @@ pub struct EqSatOptimizeParams {
     pub iter_limit: Option<usize>,
     #[serde(default)]
     pub time_limit_ms: Option<u64>,
+    #[serde(default)]
+    pub verify_python: Option<bool>,
+}
+
+/// One improved expression discovered during multi-expression `aegraph` + `eqsat` optimization.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EqSatExprImprovementDto {
+    pub input_sexpr: String,
+    pub optimized_sexpr: String,
+    pub python_code: String,
+    pub rust_code: String,
+    pub input_cost: f64,
+    pub optimized_cost: f64,
+    pub cost_delta: f64,
+    pub cse_cost_delta: f64,
+    pub rewrite_cost_delta: f64,
+    pub hotness_score: usize,
 }
 
 /// Optimal S-expression, rendered Python/Rust kernels, and falsification counterexamples.
@@ -463,6 +555,10 @@ pub struct EqSatOptimizeOutput {
     pub input_cost: f64,
     pub optimized_cost: f64,
     pub cost_delta: f64,
+    #[serde(default)]
+    pub cse_cost_delta: f64,
+    #[serde(default)]
+    pub rewrite_cost_delta: f64,
     pub iterations: usize,
     pub egraph_nodes: usize,
     pub egraph_classes: usize,
@@ -479,6 +575,18 @@ pub struct EqSatOptimizeOutput {
     pub estimated_peak_locals: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub page_fault_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub improved_expressions: Vec<EqSatExprImprovementDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_equiv: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_speedup_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empirical_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_warnings: Vec<String>,
 }
 
 /// Input parameters for `brachis_export_champion`.

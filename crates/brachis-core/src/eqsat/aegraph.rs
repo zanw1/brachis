@@ -6,6 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::cost::CostTarget;
+use super::multilang_lift::{
+    InferredDomainFacts, RankedExtractedExpr, check_multilang_allocations,
+    extract_hotness_ranked_exprs, format_c_family_or_go_hoist, infer_domain_facts,
+    lift_c_family_or_go_function, render_c_family_or_go_stmt,
+};
+
 #[path = "aegraph_helpers.rs"]
 mod aegraph_helpers;
 use aegraph_helpers::*;
@@ -17,6 +24,67 @@ pub enum AegraphLang {
     #[default]
     Python,
     Rust,
+    C,
+    Cpp,
+    Cuda,
+    Go,
+}
+
+impl AegraphLang {
+    /// Returns the canonical `snake_case` language identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::Rust => "rust",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Cuda => "cuda",
+            Self::Go => "go",
+        }
+    }
+
+    /// Detects [`AegraphLang`] from a source file extension (case-insensitive, without leading dot).
+    #[must_use]
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "py" | "pyi" => Some(Self::Python),
+            "rs" => Some(Self::Rust),
+            "c" | "h" => Some(Self::C),
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
+            "cu" | "cuh" => Some(Self::Cuda),
+            "go" => Some(Self::Go),
+            _ => None,
+        }
+    }
+
+    /// Parses a language name string (e.g. `"python"`, `"rust"`, `"c"`, `"cpp"`, `"c++"`, `"cuda"`, `"go"`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "python" | "py" => Some(Self::Python),
+            "rust" | "rs" => Some(Self::Rust),
+            "c" => Some(Self::C),
+            "cpp" | "c++" | "cxx" => Some(Self::Cpp),
+            "cuda" | "cu" => Some(Self::Cuda),
+            "go" | "golang" => Some(Self::Go),
+            _ => None,
+        }
+    }
+
+    /// Returns the default `egglog` cost target for this language.
+    #[must_use]
+    pub const fn default_cost_target(self) -> CostTarget {
+        match self {
+            Self::Python => CostTarget::CPythonBigInt,
+            Self::Rust | Self::C | Self::Cpp | Self::Cuda | Self::Go => CostTarget::NativeWord64,
+        }
+    }
 }
 
 /// Dense identifier inside an [`AeArena`].
@@ -161,8 +229,15 @@ pub struct AegraphReport {
     pub rematerialized_count: usize,
     pub load_fast_check_preinits: usize,
     pub page_fault_warnings: Vec<String>,
-    /// Pure expressions suitable for `crate::eqsat::EqSatOptimizer::optimize_with_rules`.
+    /// Pure expressions suitable for `crate::eqsat::EqSatOptimizer::optimize_with_rules`,
+    /// ranked descending by `(loop_depth^2 * occurrences).max(1)`.
     pub extracted_exprs: Vec<String>,
+    /// Detailed hotness-ranked expression records (`loop_depth`, `occurrences`, `hotness_score`).
+    #[serde(default)]
+    pub ranked_extracted_exprs: Vec<RankedExtractedExpr>,
+    /// Auto-inferred variable domain facts (`non_negative`, `positive`, `power_of_two`, `bitmask_width`).
+    #[serde(default)]
+    pub inferred_domain_facts: InferredDomainFacts,
     /// Positive = speedup savings; negative = uneliminated page-fault penalty.
     pub estimated_cost_delta: f64,
     pub estimated_peak_locals: usize,
@@ -171,12 +246,19 @@ pub struct AegraphReport {
 const PY_ALLOCS: &str = ".split(|use 64 KiB buffer|25;[0] *|hoist buffer|30;list(|reuse list|18;dict(|reuse dict|18;set(|reuse bitmask|18;sys.stdin.read(|stream 64 KiB|35";
 const RS_ALLOCS: &str = ".split(|reuse cursor|10;vec![|hoist `Vec`|24;Vec::|hoist `Vec`|20;HashMap::|hoist `HashMap`|24";
 
-/// Extracts Python `def <name>(...):` or Rust `fn <name>(...)` into an [`AegraphFunc`].
+/// Extracts a Python `def`, Rust `fn`, C/C++ function, CUDA `__global__`/`__device__` kernel,
+/// or Go `func` into an [`AegraphFunc`].
 pub fn lift_function_from_source(
     source: &str,
     name: &str,
     lang: AegraphLang,
 ) -> Result<AegraphFunc, String> {
+    if matches!(
+        lang,
+        AegraphLang::C | AegraphLang::Cpp | AegraphLang::Cuda | AegraphLang::Go
+    ) {
+        return lift_c_family_or_go_function(source, name, lang);
+    }
     let lines: Vec<&str> = source.lines().collect();
     let is_py = lang == AegraphLang::Python;
     let (py, rs) = (format!("def {name}("), format!("fn {name}"));
@@ -399,8 +481,29 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
         func.loop_body.clone(),
         func.language == AegraphLang::Python,
     );
-    // Capture pure expressions before LICM replaces hoisted assignments with comments.
-    let extracted_exprs = extract_exprs(&pre, &body, &func.footer_lines, is_py);
+    let is_c_family_or_go = matches!(
+        func.language,
+        AegraphLang::C | AegraphLang::Cpp | AegraphLang::Cuda | AegraphLang::Go
+    );
+    // Capture pure expressions before LICM replaces hoisted assignments with comments,
+    // hotness-ranked by `(loop_depth^2 * occurrences).max(1)`.
+    let mut ranked_extracted_exprs =
+        extract_hotness_ranked_exprs(&pre, &body, &func.footer_lines, func.language);
+    if ranked_extracted_exprs.is_empty() && !is_c_family_or_go {
+        for expr in extract_exprs(&pre, &body, &func.footer_lines, is_py) {
+            ranked_extracted_exprs.push(RankedExtractedExpr {
+                expr,
+                max_loop_depth: 1,
+                occurrences: 1,
+                hotness_score: 1,
+            });
+        }
+    }
+    let extracted_exprs: Vec<String> = ranked_extracted_exprs
+        .iter()
+        .map(|r| r.expr.clone())
+        .collect();
+    let inferred_domain_facts = infer_domain_facts(func);
     let mut live: BTreeSet<String> = func
         .params
         .iter()
@@ -471,6 +574,8 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
     let asgn = |t: &str, r: &str| {
         if is_py {
             format!("{pad}{t} = {r}")
+        } else if is_c_family_or_go {
+            format_c_family_or_go_hoist(&pad, t, r, None, func.language)
         } else {
             format!("{pad}let {t} = {r};")
         }
@@ -669,14 +774,25 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
                         };
                         (body[idx].target, body[idx].text) = (None, stub);
                     } else if safe_direct_hoist {
-                        hoisted.push(format_hoist_assign(
-                            is_py,
-                            &pad,
-                            &t,
-                            code_rhs,
-                            is_mut_decl,
-                            var_type.as_deref(),
-                        ));
+                        let hoist_line = if is_c_family_or_go {
+                            format_c_family_or_go_hoist(
+                                &pad,
+                                &t,
+                                code_rhs,
+                                var_type.as_deref(),
+                                func.language,
+                            )
+                        } else {
+                            format_hoist_assign(
+                                is_py,
+                                &pad,
+                                &t,
+                                code_rhs,
+                                is_mut_decl,
+                                var_type.as_deref(),
+                            )
+                        };
+                        hoisted.push(hoist_line);
                         variant.remove(&t);
                         hoist += 1;
                         delta += 10.0;
@@ -732,14 +848,17 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
         }
     }
     let mut footer_lines = func.footer_lines.clone();
-    let skip_eqsat_for_non_i64 =
-        !is_py && rust_func_uses_non_i64_int(&func.header_lines, &pre, &body, &footer_lines);
+    let skip_eqsat_for_non_i64 = func.language == AegraphLang::Rust
+        && rust_func_uses_non_i64_int(&func.header_lines, &pre, &body, &footer_lines);
     let eqsat_rewrites = if skip_eqsat_for_non_i64 {
         Vec::new()
     } else {
-        crate::eqsat::compute_safe_eqsat_rewrites(&extracted_exprs, func.language, |e| {
-            !walk_idents(e, None, is_py).1.is_empty()
-        })
+        crate::eqsat::compute_safe_eqsat_rewrites_with_facts(
+            &extracted_exprs,
+            func.language,
+            &inferred_domain_facts,
+            |e| !walk_idents(e, None, is_py).1.is_empty(),
+        )
     };
     if !eqsat_rewrites.is_empty() {
         apply_expr_rewrites_to_stmts(&mut pre, &eqsat_rewrites, is_py);
@@ -749,36 +868,49 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
     }
     let mut page_fault_warnings = Vec::new();
     if cfg.penalize_minor_page_faults {
-        let pats = if is_py { PY_ALLOCS } else { RS_ALLOCS };
-        for s in &body {
-            if let Some(parts) = pats
-                .split(';')
-                .map(|r| r.split('|').collect::<Vec<_>>())
-                .find(|v| s.text.contains(v[0]))
-            {
-                delta -= parts[2].parse::<f64>().unwrap_or(0.0);
-                page_fault_warnings.push(format!(
-                    "line {}: `{}` triggers gVisor Systrap minor page faults; {}",
-                    s.line_index + 1,
-                    parts[0],
-                    parts[1]
-                ));
+        if is_c_family_or_go {
+            let (ml_warns, ml_penalty) = check_multilang_allocations(&body, func.language);
+            delta -= ml_penalty;
+            page_fault_warnings.extend(ml_warns);
+        } else {
+            let pats = if is_py { PY_ALLOCS } else { RS_ALLOCS };
+            for s in &body {
+                if let Some(parts) = pats
+                    .split(';')
+                    .map(|r| r.split('|').collect::<Vec<_>>())
+                    .find(|v| s.text.contains(v[0]))
+                {
+                    delta -= parts[2].parse::<f64>().unwrap_or(0.0);
+                    page_fault_warnings.push(format!(
+                        "line {}: `{}` triggers gVisor Systrap minor page faults; {}",
+                        s.line_index + 1,
+                        parts[0],
+                        parts[1]
+                    ));
+                }
             }
         }
     }
+    let render_any = |s: &SsaStmt| {
+        if is_c_family_or_go {
+            render_c_family_or_go_stmt(s, func.language)
+        } else {
+            render_stmt(s, is_py)
+        }
+    };
     let mut out = func.header_lines.clone();
     let doc_end = if is_py {
         leading_py_docstring_end(&pre)
     } else {
         0
     };
-    out.extend(pre[..doc_end].iter().map(|s| render_stmt(s, is_py)));
+    out.extend(pre[..doc_end].iter().map(&render_any));
     out.extend(preinit_lines);
-    out.extend(pre[doc_end..].iter().map(|s| render_stmt(s, is_py)));
+    out.extend(pre[doc_end..].iter().map(&render_any));
     out.extend(hoisted);
     if let Some(ref lh) = func.loop_header {
         out.push(lh.clone());
-        out.extend(body.iter().map(|s| render_stmt(s, is_py)));
+        out.extend(body.iter().map(&render_any));
     }
     out.extend(footer_lines);
     AegraphReport {
@@ -789,6 +921,8 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
         load_fast_check_preinits: preinits,
         page_fault_warnings,
         extracted_exprs,
+        ranked_extracted_exprs,
+        inferred_domain_facts,
         estimated_cost_delta: normalize_zero(delta),
         estimated_peak_locals: live.len(),
     }

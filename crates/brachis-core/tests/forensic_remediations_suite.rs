@@ -899,6 +899,8 @@ fn d11_d15_paired_gates_guard_metrics_and_ablation_unverified() {
         rejected_count: 0,
         best_score: Some(50.0),
         best_candidate_id: None,
+        best_observed_score: Some(50.0),
+        best_observed_candidate_id: None,
         baseline_score: Some(50.0),
         stagnation_steps: 0,
         total_cost_usd: 0.0,

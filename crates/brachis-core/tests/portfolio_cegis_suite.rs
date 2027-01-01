@@ -543,6 +543,7 @@ fn cegis_anytime_timeout_kills_infinite_python_loop() {
         grace_period: Duration::from_millis(25),
         max_capture_bytes: 64 * 1024,
         certificate_verifier: None,
+        ..OracleConfig::default()
     });
 
     assert_eq!(verifier.anytime_timeout(2.0), Duration::from_millis(50));
@@ -605,6 +606,7 @@ print("SUM", sum(nums))
         grace_period: Duration::from_millis(25),
         max_capture_bytes: 64 * 1024,
         certificate_verifier: None,
+        ..OracleConfig::default()
     });
     let shrinker = CounterexampleShrinker::new(ShrinkerConfig {
         max_oracle_evals: 200,
@@ -674,6 +676,7 @@ sys.exit(1)
             "python3",
             vec!["-c".into(), cert_script.into()],
         )),
+        ..OracleConfig::default()
     });
 
     let seed = CommandTarget::new("python3", vec!["-c".into(), "print('10')".into()]);

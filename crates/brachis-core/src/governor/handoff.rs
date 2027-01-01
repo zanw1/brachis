@@ -166,8 +166,14 @@ impl EngineHandle {
                 ..Default::default()
             })
             .await?;
+        let gate_counts = self.gate_attribution_summary().await;
+        let proxy_mirage = self.proxy_mirage_state().await;
+        let pending_confirm = self.pending_confirm_candidates().await;
+        let op_weights = self.operator_bandit_weights().await;
         let gov = self.inner.lock().await;
         let p = &gov.progress;
+        let speedup = gov.speedup_vs_seed();
+        let latched_cegis = gov.latched_cegis_count();
         let top = gov.archive.top_k(&IslandScope::Global, 3);
         let specialist_pair = gov.find_specialist_pair();
         let (bottlenecks, compile_tax_pct) =
@@ -213,6 +219,34 @@ impl EngineHandle {
             rec.next_step.target_object_id.as_deref().unwrap_or("none"),
             rec.next_step.reason,
         );
+        if let Some(sp) = speedup {
+            head.push_str(&format!(
+                "- Speedup vs Seed: `{:.2}x` (`{:.2}ms` -> `{:.2}ms`)\n",
+                sp.speedup, sp.seed_ms, sp.best_ms
+            ));
+        }
+        if proxy_mirage.mirage_detected {
+            head.push_str(&format!(
+                "- **ANOMALY (Proxy Mirage)**: `proxy_mirage_events={}` (consecutive=`{}`)\n",
+                proxy_mirage.mirage_events, proxy_mirage.consecutive_mirages
+            ));
+        }
+        let pending_ids_preview: Vec<String> = pending_confirm
+            .iter()
+            .take(3)
+            .map(|c| c.candidate_id.to_string())
+            .collect();
+        head.push_str(&format!(
+            "- Confirm Queue: `{}` ({}) | Proxy Mirage Events: `{}` | Latched CEGIS: `{}`\n",
+            pending_confirm.len(),
+            if pending_ids_preview.is_empty() {
+                "none".to_owned()
+            } else {
+                pending_ids_preview.join(", ")
+            },
+            proxy_mirage.mirage_events,
+            latched_cegis,
+        ));
         if !rec.next_step.forbidden_actions.is_empty() {
             head.push_str(&format!(
                 "- **Forbidden**: `{}`\n",
@@ -241,6 +275,40 @@ impl EngineHandle {
             directive.evals_since_meaningful_gain,
             directive.reason,
         );
+        if !gate_counts.is_empty() {
+            let mut ranked_gates: Vec<(&String, &super::gate_diagnostics::GateCountSummary)> =
+                gate_counts.iter().collect();
+            ranked_gates
+                .sort_by(|(ka, va), (kb, vb)| vb.total().cmp(&va.total()).then_with(|| ka.cmp(kb)));
+            let summary = ranked_gates
+                .into_iter()
+                .take(5)
+                .map(|(g, c)| {
+                    format!(
+                        "{g}(rej={},def={},warn={})",
+                        c.hard_rejects, c.defers, c.warnings
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("- Gate Attribution: {summary}\n"));
+        }
+        if let Some(role_map) = op_weights
+            .get("champion_refinement")
+            .or_else(|| op_weights.values().next())
+        {
+            let mut ops: Vec<(&String, &f64)> = role_map.iter().collect();
+            ops.sort_by(|(ka, va), (kb, vb)| vb.total_cmp(va).then_with(|| ka.cmp(kb)));
+            let rendered = ops
+                .into_iter()
+                .take(4)
+                .map(|(op, w)| format!("{op}={w:.2}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !rendered.is_empty() {
+                out.push_str(&format!("- Operator Bandit Weights: {rendered}\n"));
+            }
+        }
         if let Some(ref b) = directive.target_bottleneck {
             out.push_str(&format!("- Target bottleneck: `{b}`\n"));
         }

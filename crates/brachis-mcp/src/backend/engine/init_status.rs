@@ -39,6 +39,13 @@ fn collect_init_warnings(cfg: &EvolutionConfig, run_id: &str) -> Vec<String> {
         tracing::warn!(run_id, "{msg}");
         warnings.push(msg);
     }
+    if let Some(msg) =
+        brachis_core::governor::recommended_islands(cfg.max_iterations, cfg.database.num_islands)
+            .warning
+    {
+        tracing::warn!(run_id, "{msg}");
+        warnings.push(msg);
+    }
     warnings
 }
 
@@ -852,6 +859,22 @@ impl EngineMcpBackend {
             cfg.evaluator.sandbox_mode.as_str().to_owned(),
         );
         let has_evaluator_path = cfg.evaluator_file.is_some();
+        let should_eval_seed = !exec_mode.is_external()
+            && params
+                .evaluate_seed
+                .unwrap_or(has_evaluator_path && params.seed_metrics.is_none());
+        // Pre-validate evaluator presence and seed files BEFORE creating SQLite run records so
+        // invalid `brachis_run_init` requests never leak orphan runs into the state database.
+        if should_eval_seed && !has_evaluator_path && self.default_evaluator.is_none() {
+            return Err(BackendError::InvalidInput(
+                "configuration error: no evaluator configured for evaluate_seed=true; set evaluator_path or configure evaluator_file in brachis.toml".to_owned(),
+            ));
+        }
+        let preloaded_seed_files = if !exec_mode.is_external() && !seed_paths.is_empty() {
+            Some(read_workspace_files(&ws, &seed_paths)?)
+        } else {
+            None
+        };
         let handle = EngineHandle::init_run(cfg.clone()).await?;
         if let Some(cadence) = params.pivot_cadence {
             handle.set_pivot_cadence(cadence).await;
@@ -863,15 +886,10 @@ impl EngineMcpBackend {
             handle.set_evaluator(Arc::clone(eval)).await;
         }
         let run_id = handle.run_id().as_str().to_owned();
-        let should_eval_seed = !exec_mode.is_external()
-            && params
-                .evaluate_seed
-                .unwrap_or(has_evaluator_path && params.seed_metrics.is_none());
         let mut seed_evaluated = false;
 
         // In strict `external` mode, never admit unverified workspace seed candidates silently (`Section 2.2`, `R02`).
-        let seed_id = if !exec_mode.is_external() && !seed_paths.is_empty() {
-            let files = read_workspace_files(&ws, &seed_paths)?;
+        let seed_id = if let Some(files) = preloaded_seed_files {
             let ep = seed_paths[0].clone();
             let entry_code = files.get(&ep).cloned().unwrap_or_default();
             let candidate_files = if seed_paths.len() > 1 || !params.candidate_paths.is_empty() {
@@ -1200,7 +1218,34 @@ impl EngineMcpBackend {
         } else {
             (p.total_evaluations as f64 * arch.saturation.effective_eval_ratio).round() as u64
         };
-        Ok(StatusOutput {
+        let gate_attribution_summary: BTreeMap<String, GateCountSummaryDto> = run
+            .handle
+            .gate_attribution_summary()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), GateCountSummaryDto::from(v)))
+            .collect();
+        let speedup_vs_seed = run
+            .handle
+            .speedup_vs_seed()
+            .await
+            .map(|s| SpeedupVsSeedDto {
+                speedup: round_dp(s.speedup, 3),
+                seed_ms: round_dp(s.seed_ms, 3),
+                best_ms: round_dp(s.best_ms, 3),
+            });
+        let operator_bandit_weights = run.handle.operator_bandit_weights().await;
+        let pending_confirm_ids: Vec<String> = run
+            .handle
+            .pending_confirm_candidates()
+            .await
+            .into_iter()
+            .map(|c| c.candidate_id.to_string())
+            .collect();
+        let pending_confirm_count = pending_confirm_ids.len();
+        let mirage = run.handle.proxy_mirage_state().await;
+        let latched_cegis_count = run.handle.latched_cegis_count().await;
+        let mut out = StatusOutput {
             session_id: run_id.clone(),
             summary_uri: format!("brachis://runs/{run_id}/summary"),
             run_id,
@@ -1233,8 +1278,18 @@ impl EngineMcpBackend {
             halt_reason,
             status,
             lifecycle_state,
+            gate_attribution_summary,
+            speedup_vs_seed,
+            operator_bandit_weights,
+            pending_confirm_count,
+            pending_confirm_ids,
+            proxy_mirage_detected: mirage.mirage_detected,
+            proxy_mirage_events: mirage.mirage_events,
+            latched_cegis_count,
             binary_stale_warning: crate::server::check_binary_staleness(),
-        })
+        };
+        enforce_status_token_budget(&mut out);
+        Ok(out)
     }
 
     pub(super) async fn search_archive_impl(
@@ -1471,5 +1526,324 @@ impl EngineMcpBackend {
                 Ok(("application/json".to_owned(), slice_lines(&rendered, lines)))
             }
         }
+    }
+}
+
+/// Keeps top-`k` highest-weight operators per role inside a bandit weight map, rounding to 2 dp.
+fn trim_bandit_ops(
+    weights: &mut BTreeMap<String, BTreeMap<String, f64>>,
+    top_k: usize,
+    primary_role_only: bool,
+) {
+    if primary_role_only && weights.len() > 1 {
+        let keep_key = if weights.contains_key("champion_refinement") {
+            "champion_refinement".to_owned()
+        } else if let Some(first) = weights.keys().next() {
+            first.clone()
+        } else {
+            return;
+        };
+        weights.retain(|k, _| k == &keep_key);
+    }
+    for ops in weights.values_mut() {
+        let mut ranked: Vec<(String, f64)> = ops
+            .iter()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        *ops = ranked
+            .into_iter()
+            .take(top_k)
+            .map(|(k, v)| (k, (v * 100.0).round() / 100.0))
+            .collect();
+    }
+}
+
+/// Collapses multi-role bandit weights into a single `"global"` entry keeping the top-`k`
+/// aggregated operators rounded to 2 decimal places so weights are never wiped under tight budgets.
+fn collapse_bandit_weights_global(
+    weights: &mut BTreeMap<String, BTreeMap<String, f64>>,
+    top_k: usize,
+) {
+    if weights.is_empty() {
+        return;
+    }
+    let role_count = weights.len() as f64;
+    let mut agg: BTreeMap<String, f64> = BTreeMap::new();
+    for ops in weights.values() {
+        for (op, &w) in ops {
+            if w.is_finite() {
+                *agg.entry(op.clone()).or_insert(0.0) += w / role_count;
+            }
+        }
+    }
+    let mut ranked: Vec<(String, f64)> = agg.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let compact: BTreeMap<String, f64> = ranked
+        .into_iter()
+        .take(top_k)
+        .map(|(k, v)| (k, (v * 100.0).round() / 100.0))
+        .collect();
+    weights.clear();
+    if !compact.is_empty() {
+        weights.insert("global".to_owned(), compact);
+    }
+}
+
+/// Trims `gate_attribution_summary` to at most `cap` gates ordered by highest total count.
+fn trim_gate_attribution_summary(summary: &mut BTreeMap<String, GateCountSummaryDto>, cap: usize) {
+    if summary.len() <= cap {
+        return;
+    }
+    let mut ranked: Vec<(String, GateCountSummaryDto)> = summary
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    ranked.sort_by(|a, b| {
+        let ta = a.1.hard_rejects + a.1.defers + a.1.warnings;
+        let tb = b.1.hard_rejects + b.1.defers + b.1.warnings;
+        tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
+    });
+    *summary = ranked.into_iter().take(cap).collect();
+}
+
+/// Enforces the `<400`-token MCP budget on `StatusOutput` by compacting `regime_reason`,
+/// `best.metrics`, `gate_attribution_summary`, and `pending_confirm_ids` while NEVER wiping
+/// non-empty `operator_bandit_weights` (retaining at least `"global"` top-3 ops rounded to 2 dp).
+fn enforce_status_token_budget(output: &mut StatusOutput) {
+    const TARGET_MAX_TOKENS: usize = 395;
+    let within_budget = |out: &StatusOutput| {
+        serde_json::to_string(out).is_ok_and(|json| estimate_tokens(&json) <= TARGET_MAX_TOKENS)
+    };
+    if within_budget(output) {
+        return;
+    }
+    if let Some(ref mut reason) = output.regime_reason
+        && reason.chars().count() > 96
+    {
+        *reason = compact_excerpt(reason, 96);
+    }
+    if within_budget(output) {
+        return;
+    }
+    if let Some(ref mut best) = output.best
+        && !best.metrics.is_empty()
+    {
+        let dims = &output.feature_dimensions;
+        best.metrics.retain(|k, _| dims.iter().any(|d| d == k));
+    }
+    if within_budget(output) {
+        return;
+    }
+    if output.pending_confirm_ids.len() > 3 {
+        output.pending_confirm_ids.truncate(3);
+    }
+    trim_gate_attribution_summary(&mut output.gate_attribution_summary, 3);
+    if within_budget(output) {
+        return;
+    }
+    trim_bandit_ops(&mut output.operator_bandit_weights, 3, false);
+    if within_budget(output) {
+        return;
+    }
+    collapse_bandit_weights_global(&mut output.operator_bandit_weights, 3);
+    if within_budget(output) {
+        return;
+    }
+    if let Some(ref mut best) = output.best {
+        best.metrics.clear();
+    }
+    trim_gate_attribution_summary(&mut output.gate_attribution_summary, 2);
+    if output.pending_confirm_ids.len() > 1 {
+        output.pending_confirm_ids.truncate(1);
+    }
+    if let Some(ref mut reason) = output.regime_reason
+        && reason.chars().count() > 80
+    {
+        *reason = compact_excerpt(reason, 80);
+    }
+    if within_budget(output) {
+        return;
+    }
+    output.pending_confirm_ids.clear();
+    if within_budget(output) {
+        return;
+    }
+    if output
+        .saturation_status
+        .as_ref()
+        .is_some_and(|s| s.advice == "continue")
+    {
+        output.saturation_status = None;
+    }
+    if within_budget(output) {
+        return;
+    }
+    trim_gate_attribution_summary(&mut output.gate_attribution_summary, 1);
+    if within_budget(output) {
+        return;
+    }
+    output.saturation_status = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_token_budget_preserves_non_empty_operator_bandit_weights_under_400_tokens() {
+        let mut weights = BTreeMap::new();
+        for role in [
+            "champion_refinement",
+            "orthogonal_exploration",
+            "synergistic_fusion",
+        ] {
+            let mut ops = BTreeMap::new();
+            ops.insert("diff".to_owned(), 0.3456);
+            ops.insert("rewrite".to_owned(), 0.2512);
+            ops.insert("crossover".to_owned(), 0.1844);
+            ops.insert("hyperparam_tune".to_owned(), 0.1188);
+            ops.insert("architectural_pivot".to_owned(), 0.06);
+            ops.insert("merge_specialists".to_owned(), 0.04);
+            weights.insert(role.to_owned(), ops);
+        }
+        let mut gates = BTreeMap::new();
+        for (idx, g) in [
+            "novelty",
+            "bytecode",
+            "racing_deadline",
+            "guard_metrics",
+            "ast_bloat",
+            "online_fdr",
+        ]
+        .iter()
+        .enumerate()
+        {
+            gates.insert(
+                (*g).to_owned(),
+                GateCountSummaryDto {
+                    hard_rejects: (idx as u64) + 1,
+                    defers: 2,
+                    warnings: 1,
+                },
+            );
+        }
+        let mut best_metrics = BTreeMap::new();
+        best_metrics.insert("combined_score".to_owned(), 42.5);
+        best_metrics.insert("code_bytes".to_owned(), 2048.0);
+        best_metrics.insert("code_kb".to_owned(), 2.0);
+        best_metrics.insert("main_kb".to_owned(), 2.0);
+        best_metrics.insert("ast_tokens".to_owned(), 320.0);
+        best_metrics.insert("complexity".to_owned(), 10.0);
+        let mut out = StatusOutput {
+            session_id: "budget-status-run".to_owned(),
+            run_id: "budget-status-run".to_owned(),
+            name: "budget-status-run".to_owned(),
+            iteration: 25,
+            num_programs: 26,
+            current_island: 0,
+            island_generations: vec![12, 8, 6],
+            island_sizes: vec![10, 8, 8],
+            feature_dimensions: vec!["code_kb".to_owned(), "complexity".to_owned()],
+            accepted_count: 14,
+            rejected_count: 12,
+            stagnation_steps: 2,
+            best_score: Some(42.5),
+            best_candidate_id: Some("01900000-0000-7000-8000-000000000001".to_owned()),
+            best: Some(ProgramMeta {
+                id: "01900000-0000-7000-8000-000000000001".to_owned(),
+                parent_id: Some("01900000-0000-7000-8000-000000000000".to_owned()),
+                island_id: 0,
+                generation: 12,
+                score: Some(42.5),
+                status: "passed".to_owned(),
+                acceptance_state: Some("champion".to_owned()),
+                is_migrant: false,
+                variation_op: Some("diff".to_owned()),
+                metrics: best_metrics,
+                source_uri:
+                    "brachis://runs/budget-status-run/programs/01900000-0000-7000-8000-000000000001/source"
+                        .to_owned(),
+            }),
+            max_iterations: Some(100),
+            total_evaluations: Some(26),
+            valid_evaluations: Some(20),
+            effective_eval_ratio: Some(0.769),
+            active_regime: Some("cold_start_micro_constant".to_owned()),
+            regime_reason: Some(
+                "switched parametric_continuous -> cold_start_micro_constant after compile_tax exceeded 22.0% across sustained evaluations"
+                    .to_owned(),
+            ),
+            saturation_status: Some(SaturationStatusMcpDto {
+                valid_evals_since_champion: 2,
+                pregate_rejected_streak: 0,
+                valid_evaluations: 20,
+                effective_eval_ratio: 0.769,
+                recent_best_rel_gain: 0.12,
+                advice: "continue".to_owned(),
+                reason: "steady progress".to_owned(),
+            }),
+            gap_ratio_eta: Some(1.42),
+            total_tokens: Some(42000),
+            total_cost_usd: Some(0.1845),
+            elapsed_wall_secs: Some(320),
+            halted: false,
+            halt_reason: None,
+            status: "running".to_owned(),
+            lifecycle_state: Some("running".to_owned()),
+            gate_attribution_summary: gates,
+            speedup_vs_seed: Some(SpeedupVsSeedDto {
+                speedup: 2.45,
+                seed_ms: 120.0,
+                best_ms: 49.0,
+            }),
+            operator_bandit_weights: weights,
+            pending_confirm_count: 4,
+            pending_confirm_ids: vec![
+                "01900000-0000-7000-8000-000000000011".to_owned(),
+                "01900000-0000-7000-8000-000000000012".to_owned(),
+                "01900000-0000-7000-8000-000000000013".to_owned(),
+                "01900000-0000-7000-8000-000000000014".to_owned(),
+            ],
+            proxy_mirage_detected: true,
+            proxy_mirage_events: 3,
+            latched_cegis_count: 2,
+            summary_uri: "brachis://runs/budget-status-run/summary".to_owned(),
+            binary_stale_warning: None,
+        };
+        enforce_status_token_budget(&mut out);
+        let serialized = serde_json::to_string(&out).expect("serialize status");
+        let tokens = estimate_tokens(&serialized);
+        assert!(
+            tokens < 400,
+            "expected compacted StatusOutput < 400 tokens, got {tokens} ({serialized})"
+        );
+        assert!(
+            !out.operator_bandit_weights.is_empty(),
+            "operator_bandit_weights must never be wiped when non-empty"
+        );
+        let global = out
+            .operator_bandit_weights
+            .get("global")
+            .expect("tight budget should collapse weights to global top-3");
+        assert_eq!(global.len(), 3);
+        assert_eq!(global.get("diff"), Some(&0.35));
+        assert_eq!(global.get("rewrite"), Some(&0.25));
+        assert_eq!(global.get("crossover"), Some(&0.18));
+        assert!(
+            out.regime_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("cold_start_micro_constant")
+        );
     }
 }

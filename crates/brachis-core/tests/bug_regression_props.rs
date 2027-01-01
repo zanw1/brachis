@@ -703,6 +703,7 @@ proptest! {
         let progress = GlobalProgress {
             run_id: RunId::from_slug("g"), iteration: 1, max_iterations: 10, total_evaluations: 1,
             accepted_count: 1, rejected_count: 0, best_score: Some(1.0), best_candidate_id: None,
+            best_observed_score: Some(1.0), best_observed_candidate_id: None,
             baseline_score: Some(1.0), stagnation_steps: 0, total_cost_usd: 0.0, islands: Vec::new(),
         };
         // Paired replicates: clearly improved -> Accept.

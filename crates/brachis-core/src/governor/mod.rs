@@ -3,19 +3,30 @@
 //! used identically by `brachis-llm`, `brachis-mcp`, `brachis-ui`, and `brachis-cli`.
 
 mod acceptance;
+mod acceptance_diagnostics;
+#[cfg(test)]
+mod acceptance_tests;
 pub mod adaptive_arch;
 pub mod attribution;
 mod branches;
 pub mod bytecode_audit;
 pub mod cleanroom;
 mod commit;
+mod commit_post_gates;
+mod commit_telemetry;
 mod eval_plan;
 pub mod external_eval;
 pub mod external_freeze;
+pub mod gate_diagnostics;
 mod handle;
+mod handle_queries;
+mod handle_tpe;
 mod handoff;
 pub mod invalidation;
 mod pregate;
+mod pregate_novelty;
+#[cfg(test)]
+mod pregate_tests;
 mod presets;
 mod recovery;
 pub mod recovery_machine;
@@ -23,6 +34,7 @@ mod schedule;
 pub mod supernet;
 mod supernet_ops;
 mod synthesis;
+pub mod two_stage_promote;
 mod types;
 
 use std::collections::BTreeMap;
@@ -45,7 +57,8 @@ use crate::model::{
 use crate::portfolio::HydraPortfolio;
 use crate::reformulate::{EvaluatorContractDigest, VerifiedPrimitiveBank};
 use crate::selection::{
-    AdaEvolveController, ParadigmScheduler, RhaiPolicySandbox, UnifiedParentSelector, WindowMonitor,
+    AdaEvolveController, OperatorBandit, ParadigmScheduler, RhaiPolicySandbox,
+    UnifiedParentSelector, WindowMonitor,
 };
 use crate::storage::actor::PersistenceHandle;
 use crate::storage::blobs::sanitize_segment;
@@ -65,7 +78,8 @@ pub use self::attribution::{
 };
 pub use self::bytecode_audit::{
     BytecodeAuditReport, BytecodePolicy, BytecodeVerdict, FunctionBytecodeStats,
-    audit_python_sources, evaluate_bytecode_policy,
+    TieredBytecodePolicy, audit_python_sources, evaluate_bytecode_policy,
+    evaluate_bytecode_policy_with_parent,
 };
 pub use self::cleanroom::{
     CleanroomFunctionQuota, CleanroomSpecArtifact, CleanroomSpecInput, compile_cleanroom_spec,
@@ -76,12 +90,21 @@ pub use self::external_eval::{
     CommitExternalResultRequest, ExternalPairedRoundSample, ExternalResultReceipt,
 };
 pub use self::external_freeze::{FreezeProposalReceipt, FreezeProposalRequest};
-pub use self::handle::{EngineHandle, NextTaskOptions, TpeSuggestOptions, TpeSuggestionDetail};
+pub use self::gate_diagnostics::{
+    GATE_COUNTS_STATE_KEY, GateCountSummary, GateDiagnosticEntry, GateSeverity,
+    PROXY_MIRAGE_STATE_KEY, PreGateReport, ProxyMirageState, SpeedupVsSeed, accumulate_gate_counts,
+    parent_bytecode_cache_len,
+};
+pub use self::handle::{EngineHandle, NextTaskOptions};
+pub use self::handle_tpe::{TpeSuggestOptions, TpeSuggestionDetail};
 pub use self::invalidation::{
     MEASUREMENT_TRUST_KEY, MeasurementReviewReceipt, MeasurementReviewRequest,
     MeasurementTrustState, ReviewAction,
 };
-pub use self::presets::{BanditKind, PresetProfile, preset_profile};
+pub use self::presets::{
+    BanditKind, IslandBudgetRecommendation, MIN_ITERATIONS_PER_ISLAND, PresetBytecodeDefaults,
+    PresetProfile, PresetRacingDefaults, preset_profile, recommended_islands,
+};
 pub use self::recovery_machine::{
     ClaimLeaseReceipt, ClaimLeaseRequest, MatchedHistoricalFailure, NextRecoveryAction,
     PrepareAttemptRequest, ReconcileJobOutcome, ReconcileJobRequest, RecordUsageReceipt,
@@ -90,15 +113,21 @@ pub use self::recovery_machine::{
     RecoveryStateSnapshot, RecoveryUnprocessedGroup, SetLifecycleReceipt, SetLifecycleRequest,
 };
 pub use self::supernet::{
-    ALGORITHMIC_GAP_THRESHOLD, CompositeSketch, FirstOrderObservation, LOCK_DEFENSE_THRESHOLD,
-    MIN_FIRST_ORDER_OBSERVATIONS, PlanSearchTree, ProgressiveDisclosureContext, SemanticDelta,
-    SupernetTier, TaskProfile, TaskProfileInput, TicketPhase, build_progressive_disclosure,
-    build_task_profile, compute_gap_ratio_eta, route_supernet_tier,
+    ALGORITHMIC_GAP_THRESHOLD, CompositeSketch, DualEtaMetrics, FirstOrderObservation,
+    LOCK_DEFENSE_THRESHOLD, MIN_FIRST_ORDER_OBSERVATIONS, PlanSearchTree,
+    ProgressiveDisclosureContext, SemanticDelta, SupernetTier, TaskProfile, TaskProfileInput,
+    TaskProfileRefreshInput, TicketPhase, build_progressive_disclosure, build_task_profile,
+    build_task_profile_with_aspiration, compute_dual_eta, compute_gap_ratio_eta,
+    route_supernet_tier,
 };
 pub use self::supernet_ops::{PrecheckOutput, ProfileTaskOutput, ProfileTaskRequest};
 pub use self::synthesis::{
     ExportChampionOutput, ExportChampionRequest, ExportKind, ExportedFileEntry,
     ExtractPrimitivesBundle, collect_instance_costs, extract_instance_features,
+};
+pub use self::two_stage_promote::{
+    CONFIRM_QUEUE_STATE_KEY, ConfirmCandidateEntry, ConfirmPromotionQueue,
+    DEFAULT_CONFIRM_APPROACH_RATIO, DEFAULT_CONFIRM_QUEUE_CAPACITY,
 };
 pub use self::types::{
     BranchCheckoutRequest, BranchCheckoutResult, CommitResult, FailedAttemptSummary,
@@ -126,6 +155,8 @@ pub struct Governor {
     archive: CompositeArchiveIndex,
     selector: UnifiedParentSelector,
     scheduler: Box<dyn ArmScheduler<IslandId>>,
+    operator_bandit: OperatorBandit,
+    confirm_queue: ConfirmPromotionQueue,
     adaevolve: AdaEvolveController,
     window_monitor: WindowMonitor,
     yardstick: YardstickRegistry,
@@ -210,6 +241,18 @@ impl Governor {
     #[must_use]
     pub fn scheduler(&self) -> &dyn ArmScheduler<IslandId> {
         self.scheduler.as_ref()
+    }
+
+    /// Returns the online per-island-role variation operator bandit.
+    #[must_use]
+    pub fn operator_bandit(&self) -> &OperatorBandit {
+        &self.operator_bandit
+    }
+
+    /// Returns effective statistical racing defaults derived from the active preset profile.
+    #[must_use]
+    pub const fn effective_racing_defaults(&self) -> PresetRacingDefaults {
+        self.profile.racing_defaults
     }
 
     /// Returns the zero-grid Dominated Novelty Search (`DNS`) archive.

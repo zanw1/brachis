@@ -152,6 +152,7 @@ fn base_cegis_params(run_id: &str) -> AdversarialCegisParams {
         complexity_fuzz: false,
         client_id: None,
         lease_epoch: None,
+        ..Default::default()
     }
 }
 

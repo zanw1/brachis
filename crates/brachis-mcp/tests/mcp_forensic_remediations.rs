@@ -418,6 +418,26 @@ async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
     let infix_out = backend
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
+            expr: "((a | b) ^ b)".to_owned(),
+            source_path: None,
+            function_name: None,
+            target: CostTargetArg::CpythonBigint,
+            non_negative_inputs: true,
+            positive_vars: Vec::new(),
+            custom_rules: Vec::new(),
+            node_limit: None,
+            iter_limit: None,
+            time_limit_ms: None,
+            ..Default::default()
+        })
+        .await
+        .expect("python infix eqsat");
+    assert_eq!(infix_out.optimized_sexpr, "(and a (not b))");
+    assert!(infix_out.cost_delta > 0.0);
+
+    let keep_and_not = backend
+        .eqsat_optimize(EqSatOptimizeParams {
+            run_id: None,
             expr: "(a & ~b)".to_owned(),
             source_path: None,
             function_name: None,
@@ -428,11 +448,12 @@ async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
             node_limit: None,
             iter_limit: None,
             time_limit_ms: None,
+            ..Default::default()
         })
         .await
-        .expect("python infix eqsat");
-    assert_eq!(infix_out.optimized_sexpr, "(xor (or a b) b)");
-    assert!(infix_out.cost_delta > 0.0);
+        .expect("python infix and_not untouched");
+    assert_eq!(keep_and_not.optimized_sexpr, "(and a (not b))");
+    assert!(keep_and_not.cost_delta.abs() < 1e-9);
 
     let neg_out = backend
         .eqsat_optimize(EqSatOptimizeParams {
@@ -447,6 +468,7 @@ async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
             node_limit: None,
             iter_limit: None,
             time_limit_ms: None,
+            ..Default::default()
         })
         .await
         .expect("unary neg eqsat");
@@ -518,6 +540,7 @@ os._exit(0)
             complexity_fuzz: false,
             client_id: None,
             lease_epoch: None,
+            ..Default::default()
         })
         .await
         .expect("cegis makefun_dir with os._exit(0)");
@@ -950,7 +973,7 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
     let eq_out = backend
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
-            expr: "((1 << v) ^ ((1 << v) | mask))".into(),
+            expr: "((a ^ b) + ((a ^ b) | mask))".into(),
             source_path: None,
             function_name: None,
             target: CostTargetArg::CpythonBigint,
@@ -960,6 +983,7 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
             node_limit: None,
             iter_limit: None,
             time_limit_ms: None,
+            ..Default::default()
         })
         .await
         .expect("eqsat cse");
@@ -1289,6 +1313,7 @@ os._exit(0)
             complexity_fuzz: false,
             client_id: None,
             lease_epoch: None,
+            ..Default::default()
         })
         .await
         .expect("cegis branch_index=0");
@@ -1516,6 +1541,7 @@ async fn cross_dataset_re_evaluation_mints_distinct_measurement_ids_and_preserve
             baseline_id: Some(seed_frozen.candidate_id.clone()),
             dataset_version: None,
             n_startup_trials: Some(1),
+            ..Default::default()
         })
         .await
         .expect("tpe_suggest");

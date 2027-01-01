@@ -46,8 +46,14 @@ pub struct FinalSimMcpDto {
     pub dev_compile_tax_pct: f64,
     pub final_compile_tax_pct: f64,
     pub dev_k100_trigger_prob: f64,
+    pub rival_submitted_earlier: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_win_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_win_prob_low: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_win_prob_high: Option<f64>,
+    pub compile_ms_estimated: bool,
     pub meets_confidence_gate: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -65,9 +71,42 @@ impl From<&FinalSimulationReport> for FinalSimMcpDto {
             dev_compile_tax_pct: round2(r.dev_compile_tax_pct),
             final_compile_tax_pct: round2(r.final_compile_tax_pct),
             dev_k100_trigger_prob: round3(r.dev_k100_trigger_prob),
+            rival_submitted_earlier: r.rival_submitted_earlier,
             final_win_prob: r.final_win_prob.map(round3),
+            final_win_prob_low: r.final_win_prob_low.map(round3),
+            final_win_prob_high: r.final_win_prob_high.map(round3),
+            compile_ms_estimated: r.compile_ms_estimated,
             meets_confidence_gate: r.meets_confidence_gate,
             warnings: r.warnings.clone(),
+        }
+    }
+}
+
+/// Structured machine-readable gate attribution record returned by `brachis_precheck` and `brachis_evaluate`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GateDiagnosticDto {
+    pub gate: String,
+    pub severity: String,
+    pub metric: String,
+    pub observed: String,
+    pub threshold: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_baseline: Option<String>,
+    pub remediation_hint: String,
+    pub config_key: String,
+}
+
+impl From<&brachis_core::governor::GateDiagnosticEntry> for GateDiagnosticDto {
+    fn from(d: &brachis_core::governor::GateDiagnosticEntry) -> Self {
+        Self {
+            gate: d.gate.clone(),
+            severity: d.severity.as_str().to_owned(),
+            metric: d.metric.clone(),
+            observed: d.observed.clone(),
+            threshold: d.threshold.clone(),
+            parent_baseline: d.parent_baseline.clone(),
+            remediation_hint: d.remediation_hint.clone(),
+            config_key: d.config_key.clone(),
         }
     }
 }
@@ -247,6 +286,8 @@ pub struct ProfileTaskParams {
     #[serde(default)]
     pub target_steady_ms: Option<f64>,
     #[serde(default)]
+    pub rival_final_cloud_ms: Option<f64>,
+    #[serde(default)]
     pub compile_load_ms_per_proc: Option<f64>,
     #[serde(default)]
     pub solve_ms_per_instance: Option<f64>,
@@ -264,6 +305,16 @@ pub struct ProfileTaskParams {
     pub final_invocations: Option<usize>,
     #[serde(default)]
     pub final_instances_per_file: Option<usize>,
+    #[serde(default)]
+    pub relative_cv: Option<f64>,
+    #[serde(default)]
+    pub session_drift_ms: Option<f64>,
+    #[serde(default)]
+    pub machine_interaction_cv: Option<f64>,
+    #[serde(default)]
+    pub gvisor_tick_ms: Option<f64>,
+    #[serde(default)]
+    pub final_rounds: Option<usize>,
     #[serde(default)]
     pub client_id: Option<String>,
     #[serde(default)]
@@ -355,6 +406,8 @@ pub struct PrecheckOutput {
     pub hard_rejections: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_diagnostics: Vec<GateDiagnosticDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytecode_audit: Option<BytecodeAuditSummaryDto>,
 }
@@ -449,6 +502,8 @@ pub enum SupernetActionArg {
     ReleaseTicket,
     /// Read-only inspection of current supernet state.
     Inspect,
+    /// Deterministic zero-LLM candidate variation (`gepa_merge`, `perturb_params`, `aegraph_simplify`).
+    VaryCandidate,
 }
 
 impl SupernetActionArg {
@@ -463,6 +518,7 @@ impl SupernetActionArg {
             Self::CommitParadigm => SupernetActionKind::CommitParadigm,
             Self::ReleaseTicket => SupernetActionKind::ReleaseTicket,
             Self::Inspect => SupernetActionKind::Inspect,
+            Self::VaryCandidate => SupernetActionKind::VaryCandidate,
         }
     }
 
@@ -477,6 +533,7 @@ impl SupernetActionArg {
             SupernetActionKind::CommitParadigm => Self::CommitParadigm,
             SupernetActionKind::ReleaseTicket => Self::ReleaseTicket,
             SupernetActionKind::Inspect => Self::Inspect,
+            SupernetActionKind::VaryCandidate => Self::VaryCandidate,
         }
     }
 }

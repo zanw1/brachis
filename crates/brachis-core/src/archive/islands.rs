@@ -31,6 +31,7 @@ pub struct IslandManager {
     topology: MigrationTopology,
     islands: Vec<BTreeSet<CandidateId>>,
     island_generations: Vec<u64>,
+    island_eval_counts: Vec<u64>,
     migration_interval: u64,
     migration_rate: f64,
     max_islands: usize,
@@ -56,6 +57,7 @@ impl IslandManager {
             topology,
             islands: vec![BTreeSet::new(); count],
             island_generations: vec![0; count],
+            island_eval_counts: vec![0; count],
             migration_interval,
             migration_rate,
             max_islands: count.max(8),
@@ -134,13 +136,69 @@ impl IslandManager {
 
     /// Registers `candidate_id` on `island_id`, growing island slots if needed.
     pub fn insert(&mut self, island_id: IslandId, cid: CandidateId, generation: u64) {
+        self.insert_program(island_id, cid, generation, false);
+    }
+
+    /// Registers `candidate_id` on `island_id` while excluding migrated clones (`is_migrant == true`)
+    /// from local generation and evaluation counters.
+    pub fn insert_program(
+        &mut self,
+        island_id: IslandId,
+        cid: CandidateId,
+        generation: u64,
+        is_migrant: bool,
+    ) {
         let idx = island_id.index();
         while self.islands.len() <= idx {
             self.islands.push(BTreeSet::new());
             self.island_generations.push(0);
+            self.island_eval_counts.push(0);
         }
-        self.islands[idx].insert(cid);
-        self.island_generations[idx] = self.island_generations[idx].max(generation);
+        let _inserted = self.islands[idx].insert(cid);
+        if !is_migrant {
+            self.island_generations[idx] = self.island_generations[idx].max(generation);
+        }
+    }
+
+    /// Records a local evaluation on `island_id`, ignoring migrated clones (`is_migrant == true`).
+    pub fn record_evaluation(&mut self, island_id: IslandId, is_migrant: bool) {
+        if is_migrant {
+            return;
+        }
+        let idx = island_id.index();
+        while self.island_eval_counts.len() <= idx {
+            self.island_eval_counts.push(0);
+        }
+        self.island_eval_counts[idx] = self.island_eval_counts[idx].saturating_add(1);
+    }
+
+    /// Returns non-migrant local evaluation counts per island.
+    #[must_use]
+    pub fn island_eval_counts(&self) -> &[u64] {
+        &self.island_eval_counts
+    }
+
+    /// Returns total non-migrant local evaluations across all islands.
+    #[must_use]
+    pub fn total_non_migrant_evaluations(&self) -> u64 {
+        self.island_eval_counts.iter().copied().sum()
+    }
+
+    /// Returns per-island member counts excluding migrated clones (`program.migrant == true`).
+    #[must_use]
+    pub fn non_migrant_sizes(&self, store: &CandidateStore) -> BTreeMap<IslandId, usize> {
+        self.islands
+            .iter()
+            .enumerate()
+            .map(|(i, members)| {
+                let count = members
+                    .iter()
+                    .filter_map(|id| store.get(id))
+                    .filter(|p| !p.migrant)
+                    .count();
+                (IslandId::new(i), count)
+            })
+            .collect()
     }
 
     /// Removes `candidate_id` from all islands.
@@ -178,6 +236,7 @@ impl IslandManager {
         let id = IslandId::new(self.islands.len());
         self.islands.push(BTreeSet::new());
         self.island_generations.push(0);
+        self.island_eval_counts.push(0);
         self.last_spawn_iteration = iteration;
         id
     }

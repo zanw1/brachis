@@ -517,23 +517,13 @@ impl Governor {
         ResidualCartAnalyzer::new().analyze(&obs).into_iter().next()
     }
 
-    /// Extracts up to 3 slowest `(instance_id, cost_ms)` pairs from the top residual cluster,
-    /// portfolio VBS, or champion instance timings.
+    /// Extracts up to 3 slowest `(instance_id, cost_ms)` pairs, prioritizing global VBS /
+    /// champion instance timings so top bottlenecks are never hidden by a CART leaf split.
     #[must_use]
     pub(super) fn compute_slowest_instances(
         &self,
         top_cluster: Option<&ResidualCluster>,
     ) -> Vec<(String, f64)> {
-        if let Some(cluster) = top_cluster
-            && !cluster.slowest_instances.is_empty()
-        {
-            return cluster
-                .slowest_instances
-                .iter()
-                .take(MAX_SLOWEST_INSTANCES)
-                .cloned()
-                .collect();
-        }
         let mut pairs: Vec<(String, f64)> = {
             let eval = self.portfolio.evaluate();
             if !eval.per_instance_vbs_ms.is_empty() {
@@ -542,6 +532,15 @@ impl Governor {
                 && let Some(costs) = collect_instance_costs(rep)
             {
                 costs.into_iter().collect()
+            } else if let Some(cluster) = top_cluster
+                && !cluster.slowest_instances.is_empty()
+            {
+                return cluster
+                    .slowest_instances
+                    .iter()
+                    .take(MAX_SLOWEST_INSTANCES)
+                    .cloned()
+                    .collect();
             } else {
                 Vec::new()
             }
@@ -625,9 +624,7 @@ impl Governor {
             return None;
         }
         let accepted_count = self.progress.accepted_count;
-        if accepted_count < 2
-            || (!accepted_count.is_multiple_of(4) && !self.primitive_bank.primitives().is_empty())
-        {
+        if accepted_count < 4 || !accepted_count.is_multiple_of(4) {
             return None;
         }
         let sources = self.collect_elite_candidate_sources(AUTO_EXTRACT_LIMIT);

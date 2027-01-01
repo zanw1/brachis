@@ -1281,6 +1281,7 @@ async fn round6_mutating_tools_enforce_exclusive_write_lease() {
                 complexity_fuzz: false,
                 client_id: Some("intruder".to_owned()),
                 lease_epoch: None,
+                ..Default::default()
             })
             .await
             .is_err(),

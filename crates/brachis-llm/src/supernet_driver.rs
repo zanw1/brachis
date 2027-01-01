@@ -902,54 +902,28 @@ pub(crate) async fn maybe_inject_autofolio_hint(
     }
 }
 
-/// Detects whether candidate source targets Python or Rust for `aegraph` elaboration.
+/// Detects whether candidate source targets a supported `aegraph` language.
 #[must_use]
 pub(crate) fn detect_aegraph_lang(lang: &str, entrypoint: Option<&str>) -> Option<AegraphLang> {
-    let low = lang.to_ascii_lowercase();
-    if low.contains("python") || low == "py" || entrypoint.is_some_and(|p| p.ends_with(".py")) {
-        return Some(AegraphLang::Python);
+    if let Some(ep) = entrypoint
+        && let Some(ext) = std::path::Path::new(ep)
+            .extension()
+            .and_then(|e| e.to_str())
+        && let Some(detected) = AegraphLang::from_extension(ext)
+    {
+        return Some(detected);
     }
-    if low.contains("rust") || low == "rs" || entrypoint.is_some_and(|p| p.ends_with(".rs")) {
-        return Some(AegraphLang::Rust);
-    }
-    None
+    AegraphLang::from_name(lang)
 }
 
-/// Picks the hottest `def` / `fn` name matching bottleneck labels, common entrypoints, or first found.
+/// Picks the hottest function name matching bottleneck labels, common entrypoints, or first found.
 #[must_use]
 pub(crate) fn find_hottest_function_name(
     source: &str,
     lang: AegraphLang,
     bottlenecks: &[BottleneckItem],
 ) -> Option<String> {
-    let mut names = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        let rest = match lang {
-            AegraphLang::Python => trimmed
-                .strip_prefix("async def ")
-                .or_else(|| trimmed.strip_prefix("def ")),
-            AegraphLang::Rust => {
-                let after_vis = trimmed
-                    .strip_prefix("pub(crate) ")
-                    .or_else(|| trimmed.strip_prefix("pub "))
-                    .unwrap_or(trimmed);
-                after_vis
-                    .strip_prefix("async fn ")
-                    .or_else(|| after_vis.strip_prefix("fn "))
-            }
-        };
-        let Some(after_kw) = rest else {
-            continue;
-        };
-        let name: String = after_kw
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
+    let names = brachis_core::eqsat::detect_multilang_function_names(source, lang);
     if names.is_empty() {
         return None;
     }

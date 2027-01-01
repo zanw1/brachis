@@ -851,6 +851,8 @@ fn statistical_gates_monte_carlo_null_calibration() {
         rejected_count: 0,
         best_score: Some(0.5),
         best_candidate_id: None,
+        best_observed_score: Some(0.5),
+        best_observed_candidate_id: None,
         baseline_score: Some(0.5),
         stagnation_steps: 0,
         total_cost_usd: 0.0,

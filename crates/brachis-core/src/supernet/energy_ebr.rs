@@ -28,13 +28,81 @@ pub enum EnergyActivation {
     Softplus,
 }
 
-/// Ordered 8-dimensional latent state summarizing search dynamics:
-/// `[log_gap_eta, pareto_deficit, compile_tax_share, slot_page_pressure,
-///   strategy_saturation, attribution_residual, neg_evolvability, trace_surprise]`.
+/// Ordered 8-dimensional latent state summarizing live search dynamics:
+/// `[gap_eta_norm, ast_size_ratio_norm, compile_tax_share, stepping_stone_deficit,
+///   stagnation_norm, diversity_deficit, accept_deficit, pregate_flag]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LatentState {
     /// Raw latent coordinate vector prior to RMS sphere projection.
     pub raw: [f64; ENERGY_DIM],
+}
+
+/// Typed input bundle for building the live 8-dimensional decision/commit latent state vector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecisionLatentInput {
+    /// Optional gap ratio `eta = incumbent_steady_ms / target_steady_ms`.
+    pub gap_ratio_eta: Option<f64>,
+    /// Live AST/code size ratio of current candidate/champion relative to seed (`1.0` = parity).
+    pub ast_size_ratio: f64,
+    /// Measured compile/import tax share in `[0.0, 100.0]`.
+    pub compile_tax_pct: f64,
+    /// Rolling-window stepping-stone hit rate in `[0.0, 1.0]`.
+    pub stepping_stone_hit_rate: f64,
+    /// Consecutive stagnation steps.
+    pub stagnation_steps: u64,
+    /// Normalized archive diversity in `[0.0, 1.0]`.
+    pub diversity: f64,
+    /// Cumulative acceptance rate in `[0.0, 1.0]`.
+    pub accepted_rate: f64,
+    /// Whether the evaluated attempt was rejected by PreGate (`false` at decision time).
+    pub pregate_rejected: bool,
+}
+
+/// Builds a bounded 8-dimensional latent state vector using live `ast_size_ratio` and
+/// `stepping_stone_hit_rate` features (zero hardcoded placeholder constants).
+#[must_use]
+pub fn build_decision_latent_vector(input: &DecisionLatentInput) -> [f64; ENERGY_DIM] {
+    let gap = input
+        .gap_ratio_eta
+        .filter(|e| e.is_finite())
+        .map_or(0.5, |e| ((e - 1.0) / 2.0).clamp(0.0, 1.0));
+    let ast_ratio_norm = if input.ast_size_ratio.is_finite() {
+        (input.ast_size_ratio.max(0.0) / 2.5).clamp(0.0, 1.0)
+    } else {
+        0.4
+    };
+    let norm_tax = if input.compile_tax_pct.is_finite() {
+        (input.compile_tax_pct / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hit_deficit = if input.stepping_stone_hit_rate.is_finite() {
+        1.0 - input.stepping_stone_hit_rate.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let stag = (input.stagnation_steps as f64 / 20.0).clamp(0.0, 1.0);
+    let div_deficit = if input.diversity.is_finite() {
+        1.0 - input.diversity.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let acc_deficit = if input.accepted_rate.is_finite() {
+        1.0 - input.accepted_rate.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let pregate_f = if input.pregate_rejected { 1.0 } else { 0.0 };
+    [
+        gap,
+        ast_ratio_norm,
+        norm_tax,
+        hit_deficit,
+        stag,
+        div_deficit,
+        acc_deficit,
+        pregate_f,
+    ]
 }
 
 impl Default for LatentState {

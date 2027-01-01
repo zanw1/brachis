@@ -1,233 +1,24 @@
 //! Statistical and integrity acceptance gates using `statrs 0.19`.
+
+use std::collections::BTreeMap;
+
 use crate::model::{
     EvalReport, EvalStatus, EvalTier, GateDecision, GlobalProgress, Program, SampleStats,
 };
 use crate::traits::AcceptanceGate;
-use serde::{Deserialize, Serialize};
-use statrs::distribution::{ContinuousCDF, Normal, StudentsT};
-use std::collections::BTreeMap;
 
-/// Summary returned by two-sample Welch's t-test.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WelchResult {
-    pub mean_candidate: f64,
-    pub mean_baseline: f64,
-    pub diff: f64,
-    pub t_stat: f64,
-    pub df: f64,
-    pub p_value: f64,
-    pub ci_low: f64,
-    pub ci_high: f64,
-    pub significant: bool,
-}
-/// Summary returned by Mann-Whitney U test (tie-corrected normal approx or exact small-n).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MannWhitneyResult {
-    pub u_stat: f64,
-    pub z_score: f64,
-    pub p_value: f64,
-    pub exact: bool,
-    pub significant: bool,
-}
-/// Summary returned by the Robbins normal-mixture information-clock e-process.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EProcessStep {
-    pub t: usize,
-    pub sum_z: f64,
-    pub info_clock: f64,
-    pub boundary_stat: f64,
-    pub e_value: f64,
-    pub threshold: f64,
-    pub rejected_null: bool,
-}
-
-/// Runs Welch's two-sample t-test with Welch-Satterthwaite degrees of freedom and 95% CI.
-pub fn welch_ttest(
-    candidate: &[f64],
-    baseline: &[f64],
-    alpha: f64,
-    one_sided: bool,
-    higher_is_better: bool,
-) -> Option<WelchResult> {
-    if candidate.len() < 2
-        || baseline.len() < 2
-        || candidate.iter().chain(baseline).any(|x| !x.is_finite())
-    {
-        return None;
-    }
-    let (n1, n2) = (candidate.len() as f64, baseline.len() as f64);
-    let (m1, m2) = (
-        candidate.iter().sum::<f64>() / n1,
-        baseline.iter().sum::<f64>() / n2,
-    );
-    let (se1, se2) = (
-        candidate.iter().map(|x| (x - m1).powi(2)).sum::<f64>() / ((n1 - 1.0) * n1),
-        baseline.iter().map(|x| (x - m2).powi(2)).sum::<f64>() / ((n2 - 1.0) * n2),
-    );
-    let (diff, se_sum) = (if higher_is_better { m1 - m2 } else { m2 - m1 }, se1 + se2);
-    if se_sum <= 0.0 {
-        let sig = if one_sided { diff > 0.0 } else { diff != 0.0 };
-        let t_stat = if diff > 0.0 {
-            f64::INFINITY
-        } else if diff < 0.0 {
-            f64::NEG_INFINITY
-        } else {
-            0.0
-        };
-        return Some(WelchResult {
-            mean_candidate: m1,
-            mean_baseline: m2,
-            diff,
-            t_stat,
-            df: n1 + n2 - 2.0,
-            p_value: if sig { 0.0 } else { 1.0 },
-            ci_low: diff,
-            ci_high: diff,
-            significant: sig,
-        });
-    }
-    let df = (se_sum * se_sum)
-        / ((se1 * se1) / (n1 - 1.0) + (se2 * se2) / (n2 - 1.0)).max(f64::MIN_POSITIVE);
-    let (se, dist) = (se_sum.sqrt(), StudentsT::new(0.0, 1.0, df).ok()?);
-    let t_stat = diff / se;
-    let p_value = if one_sided {
-        1.0 - dist.cdf(t_stat)
-    } else {
-        2.0 * (1.0 - dist.cdf(t_stat.abs()))
-    }
-    .clamp(0.0, 1.0);
-    let t_crit = dist.inverse_cdf(0.975);
-    Some(WelchResult {
-        mean_candidate: m1,
-        mean_baseline: m2,
-        diff,
-        t_stat,
-        df,
-        p_value,
-        ci_low: diff - t_crit * se,
-        ci_high: diff + t_crit * se,
-        significant: p_value < alpha && (!one_sided || diff > 0.0),
-    })
-}
-
-/// Runs the Mann-Whitney U test (exact DP for untied `n1 + n2 <= 16`, tie-corrected normal otherwise).
-pub fn mann_whitney_u(
-    candidate: &[f64],
-    baseline: &[f64],
-    alpha: f64,
-    one_sided: bool,
-    higher_is_better: bool,
-) -> Option<MannWhitneyResult> {
-    let (n1, n2) = (candidate.len(), baseline.len());
-    if n1 == 0 || n2 == 0 || candidate.iter().chain(baseline).any(|x| !x.is_finite()) {
-        return None;
-    }
-    let sign = if higher_is_better { 1.0 } else { -1.0 };
-    let mut tagged: Vec<(f64, bool)> = candidate
-        .iter()
-        .map(|&x| (sign * x, true))
-        .chain(baseline.iter().map(|&y| (sign * y, false)))
-        .collect();
-    tagged.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (total_n, mut rank_sum_a, mut tie_term, mut has_ties, mut i) =
-        (n1 + n2, 0.0, 0.0, false, 0usize);
-    while i < total_n {
-        let mut j = i + 1;
-        while j < total_n && tagged[j].0 == tagged[i].0 {
-            j += 1;
-        }
-        let count = j - i;
-        if count > 1 {
-            has_ties = true;
-            let t = count as f64;
-            tie_term += t * t * t - t;
-        }
-        for item in &tagged[i..j] {
-            if item.1 {
-                rank_sum_a += (i + 1 + j) as f64 * 0.5;
-            }
-        }
-        i = j;
-    }
-    let (u1, mu, nf) = (
-        rank_sum_a - (n1 * (n1 + 1)) as f64 * 0.5,
-        (n1 * n2) as f64 * 0.5,
-        total_n as f64,
-    );
-    let var_u = if total_n > 1 {
-        ((n1 * n2) as f64 / 12.0) * (nf + 1.0 - tie_term / (nf * (nf - 1.0)))
-    } else {
-        0.0
-    };
-    if !has_ties && total_n <= 16 {
-        let (u_int, counts) = (u1.round() as usize, exact_u_counts(n1, n2));
-        let (total_ways, tail_hi) = (
-            counts.iter().sum::<f64>(),
-            counts[u_int..=(n1 * n2)].iter().sum::<f64>(),
-        );
-        let p_value = if one_sided {
-            tail_hi / total_ways
-        } else {
-            2.0 * tail_hi.min(counts[..=u_int].iter().sum::<f64>()) / total_ways
-        }
-        .clamp(0.0, 1.0);
-        return Some(MannWhitneyResult {
-            u_stat: u1,
-            z_score: if var_u > 0.0 {
-                (u1 - mu) / var_u.sqrt()
-            } else {
-                0.0
-            },
-            p_value,
-            exact: true,
-            significant: p_value < alpha && (!one_sided || u1 > mu),
-        });
-    }
-    if var_u <= 0.0 {
-        return Some(MannWhitneyResult {
-            u_stat: u1,
-            z_score: 0.0,
-            p_value: 1.0,
-            exact: false,
-            significant: false,
-        });
-    }
-    let z_score = (u1 - mu) / var_u.sqrt();
-    let normal = Normal::new(0.0, 1.0).ok()?;
-    let p_value = if one_sided {
-        1.0 - normal.cdf(z_score)
-    } else {
-        2.0 * (1.0 - normal.cdf(z_score.abs()))
-    }
-    .clamp(0.0, 1.0);
-    Some(MannWhitneyResult {
-        u_stat: u1,
-        z_score,
-        p_value,
-        exact: false,
-        significant: p_value < alpha && (!one_sided || z_score > 0.0),
-    })
-}
-
-fn exact_u_counts(n1: usize, n2: usize) -> Vec<f64> {
-    let max_u = n1 * n2;
-    let mut dp = vec![vec![0.0f64; max_u + 1]; n1 + 1];
-    dp[0][0] = 1.0;
-    for total in 1..=(n1 + n2) {
-        for k in (1..=n1.min(total)).rev() {
-            for u in (total - k)..=max_u {
-                dp[k][u] += dp[k - 1][u - (total - k)];
-            }
-        }
-    }
-    dp[n1].clone()
-}
+pub use super::eprocess::{EProcessStep, InfoClockEProcess};
+pub use super::nonparametric::{
+    MannWhitneyResult, TukeyOutlierReport, WelchResult, classify_paired_diff_outliers,
+    classify_tukey_outliers, mann_whitney_u, welch_ttest,
+};
 
 fn is_new_best(progress: &GlobalProgress, score: f64, hib: bool) -> bool {
     progress
         .best_score
         .is_none_or(|b| if hib { score > b } else { score < b })
 }
+
 fn check_preconditions(ratchet: &HardScalarRatchet, report: &EvalReport) -> Option<GateDecision> {
     if report.status != EvalStatus::Passed {
         return Some(GateDecision::Reject {
@@ -252,6 +43,7 @@ fn check_preconditions(ratchet: &HardScalarRatchet, report: &EvalReport) -> Opti
     }
     None
 }
+
 fn stat_decision(
     sig: bool,
     score: f64,
@@ -282,6 +74,7 @@ pub struct HardScalarRatchet {
     pub require_integrity: bool,
     pub compare_against_best: bool,
 }
+
 impl Default for HardScalarRatchet {
     fn default() -> Self {
         Self {
@@ -292,6 +85,7 @@ impl Default for HardScalarRatchet {
         }
     }
 }
+
 impl AcceptanceGate for HardScalarRatchet {
     fn decide(
         &self,
@@ -347,6 +141,7 @@ pub struct FixedSampleWelch {
     pub higher_is_better: bool,
     pub baseline_samples: Vec<f64>,
 }
+
 impl FixedSampleWelch {
     /// Creates a new Welch gate comparing `metric_key` samples against `baseline_samples`.
     pub fn new(
@@ -364,6 +159,7 @@ impl FixedSampleWelch {
             baseline_samples,
         }
     }
+
     /// Evaluates candidate samples directly against the stored baseline.
     pub fn test(&self, candidate_samples: &[f64]) -> Option<WelchResult> {
         welch_ttest(
@@ -375,6 +171,7 @@ impl FixedSampleWelch {
         )
     }
 }
+
 impl AcceptanceGate for FixedSampleWelch {
     fn decide(
         &self,
@@ -420,6 +217,7 @@ pub struct MannWhitneyUGate {
     pub higher_is_better: bool,
     pub baseline_samples: Vec<f64>,
 }
+
 impl MannWhitneyUGate {
     /// Creates a new Mann-Whitney U gate comparing `metric_key` samples against `baseline_samples`.
     pub fn new(
@@ -437,6 +235,7 @@ impl MannWhitneyUGate {
             baseline_samples,
         }
     }
+
     /// Evaluates candidate samples directly against the stored baseline.
     pub fn test(&self, candidate_samples: &[f64]) -> Option<MannWhitneyResult> {
         mann_whitney_u(
@@ -448,6 +247,7 @@ impl MannWhitneyUGate {
         )
     }
 }
+
 impl AcceptanceGate for MannWhitneyUGate {
     fn decide(
         &self,
@@ -484,7 +284,8 @@ impl AcceptanceGate for MannWhitneyUGate {
     }
 }
 
-/// Runs Welch's t-test and Mann-Whitney U on paired replicate samples; falls back to [`HardScalarRatchet`].
+/// Runs paired sequential e-value, paired Yuen/t-test, or unpaired Welch + Mann-Whitney U;
+/// falls back to [`HardScalarRatchet`] when replicate arrays are absent.
 #[derive(Debug, Clone)]
 pub struct StatisticalPromoteGate {
     pub alpha: f64,
@@ -493,6 +294,7 @@ pub struct StatisticalPromoteGate {
     pub min_paired_samples: usize,
     pub fallback: HardScalarRatchet,
 }
+
 impl Default for StatisticalPromoteGate {
     fn default() -> Self {
         Self {
@@ -504,6 +306,7 @@ impl Default for StatisticalPromoteGate {
         }
     }
 }
+
 /// Outcome of Layer 1 (`ValidMeasurement`) orthogonal acceptance validation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MeasurementValidity {
@@ -567,6 +370,60 @@ pub const fn is_champion_eligible_tier(tier: EvalTier) -> bool {
     matches!(tier, EvalTier::Full | EvalTier::Holdout | EvalTier::Final)
 }
 
+/// Returns `true` when an evaluation timed out mid-block and was only partially salvaged,
+/// which strictly forbids Champion promotion to prevent right-censoring selection bias.
+#[must_use]
+pub fn is_timed_out_mid_block(report: &EvalReport) -> bool {
+    if report.status == EvalStatus::TimedOut {
+        return true;
+    }
+    if report
+        .measurements
+        .scalar_scores
+        .get("timed_out_mid_block")
+        .copied()
+        .is_some_and(|v| v.is_finite() && v > 0.5)
+    {
+        return true;
+    }
+    report
+        .evidence
+        .raw_json
+        .as_ref()
+        .and_then(|v| v.get("timed_out_mid_block"))
+        .is_some_and(|flag| flag.as_bool() == Some(true) || flag.as_f64().is_some_and(|n| n > 0.5))
+}
+
+fn extract_report_scalar(report: &EvalReport, key: &str) -> Option<f64> {
+    report
+        .measurements
+        .scalar_scores
+        .get(key)
+        .copied()
+        .or_else(|| {
+            report
+                .evidence
+                .raw_json
+                .as_ref()
+                .and_then(|v| v.get(key))
+                .and_then(serde_json::Value::as_f64)
+        })
+        .filter(|v| v.is_finite())
+}
+
+fn is_abba_optional_stopping(report: &EvalReport) -> bool {
+    if extract_report_scalar(report, "abba_optional_stopping").is_some_and(|v| v > 0.5) {
+        return true;
+    }
+    report
+        .evidence
+        .raw_json
+        .as_ref()
+        .and_then(|v| v.get("abba_optional_stopping"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 impl StatisticalPromoteGate {
     /// Creates a statistical promotion gate wrapping a [`HardScalarRatchet`] fallback.
     #[must_use]
@@ -604,6 +461,12 @@ impl StatisticalPromoteGate {
     ) -> GateDecision {
         if let Some(rej) = check_preconditions(&self.fallback, report) {
             return rej;
+        }
+        if is_timed_out_mid_block(report) {
+            return GateDecision::Reject {
+                reason: "timed_out_mid_block: partial ABBA samples salvaged for diagnostics only; champion promotion forbidden".into(),
+                hard_stop: false,
+            };
         }
         if let Some(paired_err) = inspect_explicit_paired_violation(report, self.min_paired_samples)
         {
@@ -668,6 +531,12 @@ impl StatisticalPromoteGate {
         {
             return None;
         }
+        if is_timed_out_mid_block(report) {
+            return Some(GateDecision::Reject {
+                reason: "timed_out_mid_block: partial ABBA samples salvaged for diagnostics only; champion promotion forbidden".into(),
+                hard_stop: false,
+            });
+        }
         let (cand_rounds, base_rounds) = extract_paired_round_ids(report);
         let invocations = extract_evaluator_invocations(report);
         if let Err(err) = crate::eval::paired_gates::verify_paired_sample_integrity_with_invocations(
@@ -684,37 +553,39 @@ impl StatisticalPromoteGate {
             });
         }
         let verified_multi = invocations.is_some_and(|inv| inv >= 2 * cand.len());
-        let pt = crate::eval::paired_gates::paired_ttest_with_invocations(
+        let pt_opt = crate::eval::paired_gates::paired_ttest_with_invocations(
             cand,
             base,
             self.alpha,
             self.one_sided,
             hib,
             verified_multi,
-        )?;
-        let wx = crate::eval::paired_gates::wilcoxon_signed_rank(
+        );
+        let wx_opt = crate::eval::paired_gates::wilcoxon_signed_rank(
             cand,
             base,
             self.alpha,
             self.one_sided,
             hib,
-        )?;
-        let (score, score_hib) = report
-            .primary_score
-            .filter(|s| s.is_finite())
-            .map_or((pt.mean_diff, hib), |s| (s, self.fallback.higher_is_better));
+        );
         let mut diffs: Vec<f64> = cand
             .iter()
             .zip(base.iter())
             .map(|(c, b)| if hib { c - b } else { b - c })
             .collect();
+        let outliers = classify_tukey_outliers(&diffs);
+        let diag_outliers = outliers
+            .diagnostic_tag()
+            .map_or_else(String::new, |tag| format!(", {tag}"));
+        let mean_diff = diffs.iter().sum::<f64>() / (diffs.len() as f64);
         diffs.sort_by(f64::total_cmp);
         let median_diff = if diffs.len() % 2 == 1 {
             diffs[diffs.len() / 2]
         } else {
             0.5 * (diffs[diffs.len() / 2 - 1] + diffs[diffs.len() / 2])
         };
-        let yuen_note = if cand.len() >= 6 {
+        let hl_shift = super::sequential_cs::hodges_lehmann_shift(&diffs).unwrap_or(median_diff);
+        let yuen_opt = if cand.len() >= 6 {
             let (yc, yb): (Vec<f64>, Vec<f64>) = if hib {
                 (cand.to_vec(), base.to_vec())
             } else {
@@ -727,29 +598,82 @@ impl StatisticalPromoteGate {
         } else {
             None
         };
-        let yuen_ok =
-            yuen_note.is_none_or(|y| y.p_one_sided_gt < self.alpha && y.trimmed_mean_diff > 0.0);
-        let hl_shift = super::sequential_cs::hodges_lehmann_shift(&diffs).unwrap_or(median_diff);
-        let sig = if cand.len() >= 6 {
-            pt.significant && wx.significant && yuen_ok && hl_shift > 0.0
-        } else {
-            pt.significant && median_diff > 0.0
-        };
-        let yuen_suffix = yuen_note.map_or_else(String::new, |y| {
+        let (score, score_hib) = report
+            .primary_score
+            .filter(|s| s.is_finite())
+            .map_or((mean_diff, hib), |s| (s, self.fallback.higher_is_better));
+
+        let diag_pt = pt_opt.as_ref().map_or_else(
+            || "t=na".to_owned(),
+            |pt| format!("t={:.3} p={:.4}", pt.t_stat, pt.p_value),
+        );
+        let diag_wx = wx_opt.as_ref().map_or_else(
+            || "W+=na".to_owned(),
+            |wx| format!("W+={:.1} p={:.4}", wx.w_plus, wx.p_value),
+        );
+        let diag_yuen = yuen_opt.as_ref().map_or_else(String::new, |y| {
             format!(", Yuen t={:.3} p={:.4}", y.t_stat, y.p_one_sided_gt)
         });
+
+        // Single primary promotion gate (eliminating stacked 4-way fixed-sample vetoes):
+        // 1. Sequential ABBA optional stopping -> anytime-valid sequential e-value only.
+        // 2. Fixed-sample explicit pairs -> paired Yuen (n >= 6) or paired t-test (n < 6) with hl_shift > 0.
+        if is_abba_optional_stopping(report)
+            && let Some(seq_e) = extract_report_scalar(report, "sequential_e_value")
+        {
+            let base_thresh = 1.0 / self.alpha.clamp(1e-9, 1.0);
+            let fdr_thresh =
+                extract_report_scalar(report, "online_fdr_threshold").filter(|v| *v > 0.0);
+            let eff_thresh = fdr_thresh.unwrap_or(base_thresh);
+            let sig = seq_e >= eff_thresh && (hl_shift > 0.0 || mean_diff > 0.0);
+            return Some(stat_decision(
+                sig,
+                score,
+                progress,
+                score_hib,
+                format!(
+                    "paired stat promote (sequential_e, {key}, n={}): e={seq_e:.3} >= {eff_thresh:.2} [diag: {diag_pt}, {diag_wx}{diag_yuen}, hl={hl_shift:.4}{diag_outliers}]",
+                    cand.len()
+                ),
+                format!(
+                    "paired stat reject (sequential_e, {key}, n={}): e={seq_e:.3} < {eff_thresh:.2} [diag: {diag_pt}, {diag_wx}{diag_yuen}, hl={hl_shift:.4}{diag_outliers}]",
+                    cand.len()
+                ),
+            ));
+        }
+
+        let (primary_label, sig) = if cand.len() >= 6 {
+            if let Some(y) = yuen_opt {
+                let p = if self.one_sided {
+                    y.p_one_sided_gt
+                } else {
+                    y.p_two_sided
+                };
+                (
+                    "paired_yuen",
+                    y.trimmed_mean_diff > 0.0 && p < self.alpha && hl_shift > 0.0,
+                )
+            } else {
+                let pt_ok = pt_opt.as_ref().is_some_and(|pt| pt.significant);
+                ("paired_t_fallback", pt_ok && hl_shift > 0.0)
+            }
+        } else {
+            let pt = pt_opt.as_ref()?;
+            ("paired_t", pt.significant && hl_shift > 0.0)
+        };
         Some(stat_decision(
             sig,
             score,
             progress,
             score_hib,
             format!(
-                "paired stat promote ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}{yuen_suffix}, hl={:.4}",
-                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, hl_shift
+                "paired stat promote ({primary_label}, {key}, n={}): {diag_pt}, {diag_wx}{diag_yuen}, hl={hl_shift:.4}{diag_outliers}",
+                cand.len()
             ),
             format!(
-                "paired stat reject ({key}, n={}): t={:.3} p={:.4}, W+={:.1} p={:.4}{yuen_suffix}, hl={:.4} (alpha={:.4})",
-                pt.n, pt.t_stat, pt.p_value, wx.w_plus, wx.p_value, hl_shift, self.alpha
+                "paired stat reject ({primary_label}, {key}, n={}): {diag_pt}, {diag_wx}{diag_yuen}, hl={hl_shift:.4}{diag_outliers} (alpha={:.4})",
+                cand.len(),
+                self.alpha
             ),
         ))
     }
@@ -1001,10 +925,12 @@ fn extract_paired_samples_with_champion(
     }
     None
 }
+
 fn finite_samples(stats: Option<&SampleStats>) -> Option<Vec<f64>> {
     let s = &stats?.samples;
     (s.len() >= 2 && s.iter().all(|v| v.is_finite())).then(|| s.clone())
 }
+
 fn json_samples(val: Option<&serde_json::Value>, key: &str) -> Option<Vec<f64>> {
     let arr = val?.get(key)?.as_array()?;
     let out: Vec<f64> = arr
@@ -1013,6 +939,7 @@ fn json_samples(val: Option<&serde_json::Value>, key: &str) -> Option<Vec<f64>> 
         .collect();
     (out.len() >= 2 && out.len() == arr.len()).then_some(out)
 }
+
 fn extract_paired_samples(
     report: &EvalReport,
     hib: bool,
@@ -1078,6 +1005,7 @@ fn extract_paired_samples(
         hib,
     ))
 }
+
 impl AcceptanceGate for StatisticalPromoteGate {
     fn decide(
         &self,
@@ -1087,6 +1015,12 @@ impl AcceptanceGate for StatisticalPromoteGate {
     ) -> GateDecision {
         if let Some(rej) = check_preconditions(&self.fallback, report) {
             return rej;
+        }
+        if is_timed_out_mid_block(report) {
+            return GateDecision::Reject {
+                reason: "timed_out_mid_block: partial ABBA samples salvaged for diagnostics only; champion promotion forbidden".into(),
+                hard_stop: false,
+            };
         }
         let Some((key, cand, base, hib)) = extract_paired_samples(report, self.higher_is_better)
         else {
@@ -1131,310 +1065,13 @@ impl AcceptanceGate for StatisticalPromoteGate {
     }
 }
 
-/// One active Robbins mixture arm started at a candidate epoch boundary.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct EpochArm {
-    weight: f64,
-    t: usize,
-    sum_z: f64,
-}
-
-const MAX_ACTIVE_EPOCH_ARMS: usize = 32;
-
-/// Anytime-valid Robbins normal-mixture e-process tracked on the information clock.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InfoClockEProcess {
-    m: f64,
-    alpha: f64,
-    sigma: f64,
-    one_sided: bool,
-    t: usize,
-    sum_z: f64,
-    max_e_value: f64,
-    #[serde(default)]
-    epoch_index: u64,
-    #[serde(default)]
-    spent_weight: f64,
-    #[serde(default)]
-    epochs: Vec<EpochArm>,
-}
-impl InfoClockEProcess {
-    /// Initializes a new e-process with prior information `m`, level `alpha`, and noise scale `sigma`.
-    #[must_use]
-    pub fn new(m: f64, alpha: f64, sigma: f64, one_sided: bool) -> Self {
-        Self {
-            m: m.max(1e-6),
-            alpha: alpha.clamp(1e-9, 0.5),
-            sigma: sigma.max(1e-12),
-            one_sided,
-            t: 0,
-            sum_z: 0.0,
-            max_e_value: 1.0,
-            epoch_index: 0,
-            spent_weight: 0.0,
-            epochs: Vec::new(),
-        }
-    }
-    /// Returns prior mixture information parameter `m`.
-    #[must_use]
-    pub const fn prior_info(&self) -> f64 {
-        self.m
-    }
-    /// Returns the significance level `alpha`.
-    #[must_use]
-    pub const fn alpha(&self) -> f64 {
-        self.alpha
-    }
-    /// Returns the noise scale `sigma`.
-    #[must_use]
-    pub const fn sigma(&self) -> f64 {
-        self.sigma
-    }
-    /// Returns `true` when this e-process tests a one-sided positive alternative.
-    #[must_use]
-    pub const fn is_one_sided(&self) -> bool {
-        self.one_sided
-    }
-    /// Returns the number of sequential observations processed so far.
-    #[must_use]
-    pub const fn steps(&self) -> usize {
-        self.t
-    }
-    /// Returns the running standardized sum `sum_z`.
-    #[must_use]
-    pub const fn sum_z(&self) -> f64 {
-        self.sum_z
-    }
-    /// Returns the running maximum e-value observed so far.
-    #[must_use]
-    pub const fn max_e_value(&self) -> f64 {
-        self.max_e_value
-    }
-    /// Returns the Ville rejection threshold `1 / alpha`.
-    #[must_use]
-    pub fn threshold(&self) -> f64 {
-        1.0 / self.alpha
-    }
-    /// Returns persisted `(t, sum_z, max_e_value)` state for lossless checkpointing across run reopen.
-    #[must_use]
-    pub fn state(&self) -> (u64, f64, f64) {
-        (self.t as u64, self.sum_z, self.max_e_value)
-    }
-    /// Restores persisted `(t, sum_z, max_e_value)` state across run reopen.
-    pub fn restore_state(&mut self, t: u64, sum_z: f64, e_value: f64) {
-        self.t = t as usize;
-        self.sum_z = if sum_z.is_finite() { sum_z } else { 0.0 };
-        self.max_e_value = if e_value.is_finite() {
-            e_value.max(1.0)
-        } else {
-            1.0
-        };
-        self.epoch_index = 0;
-        self.spent_weight = 0.0;
-        self.epochs.clear();
-    }
-    /// Exports bit-exact e-process state including candidate-epoch mixture arms.
-    #[must_use]
-    pub fn export_json(&self) -> serde_json::Value {
-        let epochs: Vec<serde_json::Value> = self
-            .epochs
-            .iter()
-            .map(|arm| {
-                serde_json::json!({
-                    "weight_bits": arm.weight.to_bits(),
-                    "t": arm.t as u64,
-                    "sum_z_bits": arm.sum_z.to_bits(),
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "t": self.t as u64,
-            "sum_z": self.sum_z,
-            "sum_z_bits": self.sum_z.to_bits(),
-            "e_value": self.max_e_value,
-            "e_value_bits": self.max_e_value.to_bits(),
-            "epoch_index": self.epoch_index,
-            "spent_weight_bits": self.spent_weight.to_bits(),
-            "epochs": epochs,
-        })
-    }
-    /// Restores bit-exact e-process state, falling back cleanly for legacy snapshots without `epochs`.
-    pub fn restore_json(&mut self, st: &serde_json::Value) {
-        let t = st.get("t").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let sum_z = st
-            .get("sum_z_bits")
-            .and_then(serde_json::Value::as_u64)
-            .map(f64::from_bits)
-            .or_else(|| st.get("sum_z").and_then(serde_json::Value::as_f64))
-            .unwrap_or(0.0);
-        let ev = st
-            .get("e_value_bits")
-            .and_then(serde_json::Value::as_u64)
-            .map(f64::from_bits)
-            .or_else(|| st.get("e_value").and_then(serde_json::Value::as_f64))
-            .unwrap_or(1.0);
-        self.restore_state(t, sum_z, ev);
-        let Some(epoch_arr) = st.get("epochs").and_then(serde_json::Value::as_array) else {
-            return;
-        };
-        let mut parsed = Vec::with_capacity(epoch_arr.len());
-        for item in epoch_arr {
-            let weight = item
-                .get("weight_bits")
-                .and_then(serde_json::Value::as_u64)
-                .map(f64::from_bits)
-                .filter(|v| v.is_finite() && *v >= 0.0);
-            let arm_t = item.get("t").and_then(serde_json::Value::as_u64);
-            let arm_sum_z = item
-                .get("sum_z_bits")
-                .and_then(serde_json::Value::as_u64)
-                .map(f64::from_bits)
-                .filter(|v| v.is_finite());
-            if let (Some(weight), Some(arm_t), Some(arm_sum_z)) = (weight, arm_t, arm_sum_z) {
-                parsed.push(EpochArm {
-                    weight,
-                    t: arm_t as usize,
-                    sum_z: arm_sum_z,
-                });
-            }
-        }
-        let spent_weight = st
-            .get("spent_weight_bits")
-            .and_then(serde_json::Value::as_u64)
-            .map(f64::from_bits)
-            .filter(|v| v.is_finite())
-            .unwrap_or_else(|| parsed.iter().map(|a| a.weight).sum())
-            .clamp(0.0, 1.0);
-        self.epoch_index = st
-            .get("epoch_index")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(parsed.len() as u64);
-        self.spent_weight = spent_weight;
-        self.epochs = parsed;
-    }
-    /// Resets sequential state for a fresh hypothesis test.
-    pub fn reset(&mut self) {
-        self.t = 0;
-        self.sum_z = 0.0;
-        self.max_e_value = 1.0;
-        self.epoch_index = 0;
-        self.spent_weight = 0.0;
-        self.epochs.clear();
-    }
-    /// Opens a fresh Robbins mixture arm with a telescoping convergent weight (`sum w_K <= 1.0`).
-    ///
-    /// At creation the new arm has value `1.0`, so wealth has zero jump across candidate epochs.
-    /// When more than 32 arms exist, the weakest non-primary arm is dropped without refunding its
-    /// weight to cash reserve, preserving supermartingale validity while bounding state size.
-    pub fn begin_candidate_epoch(&mut self) {
-        self.epoch_index = self.epoch_index.saturating_add(1);
-        let k = self.epoch_index;
-        let raw_w = if k == 1 {
-            0.75
-        } else {
-            let prev = (k - 1) as f64;
-            let curr = k as f64;
-            0.25 * (prev.powf(-0.25) - curr.powf(-0.25))
-        };
-        let remaining = (1.0 - self.spent_weight).max(0.0);
-        let w = raw_w.clamp(0.0, remaining);
-        self.spent_weight += w;
-        if self.epochs.len() >= MAX_ACTIVE_EPOCH_ARMS
-            && let Some((drop_idx, _)) = self.epochs.iter().enumerate().skip(1).min_by(|a, b| {
-                let va = a.1.weight * self.robbins_e_value(a.1.t, a.1.sum_z);
-                let vb = b.1.weight * self.robbins_e_value(b.1.t, b.1.sum_z);
-                va.total_cmp(&vb)
-            })
-        {
-            self.epochs.remove(drop_idx);
-        }
-        self.epochs.push(EpochArm {
-            weight: w,
-            t: 0,
-            sum_z: 0.0,
-        });
-    }
-    fn robbins_e_value(&self, t: usize, sum_z: f64) -> f64 {
-        if t == 0 {
-            return 1.0;
-        }
-        let denom = self.m + t as f64;
-        let log_base = 0.5 * (self.m / denom).ln() + (sum_z * sum_z) / (2.0 * denom);
-        if self.one_sided {
-            let phi = Normal::new(0.0, 1.0)
-                .expect("valid standard normal")
-                .cdf(sum_z / denom.sqrt());
-            if phi <= 0.0 {
-                0.0
-            } else {
-                (2.0_f64.ln() + log_base + phi.ln()).min(700.0).exp()
-            }
-        } else {
-            log_base.min(700.0).exp()
-        }
-    }
-    /// Updates the sequential e-process with one new observation delta.
-    pub fn observe(&mut self, delta: f64) -> EProcessStep {
-        let z = if delta.is_finite() {
-            delta / self.sigma
-        } else {
-            0.0
-        };
-        self.t += 1;
-        self.sum_z += z;
-        let (tf, denom) = (self.t as f64, self.m + self.t as f64);
-        let e_val = if self.epochs.is_empty() {
-            self.robbins_e_value(self.t, self.sum_z)
-        } else {
-            for arm in &mut self.epochs {
-                arm.t += 1;
-                arm.sum_z += z;
-            }
-            let cash_reserve = (1.0 - self.spent_weight).max(0.0);
-            let active: f64 = self
-                .epochs
-                .iter()
-                .map(|arm| arm.weight * self.robbins_e_value(arm.t, arm.sum_z))
-                .sum();
-            (cash_reserve + active).min(700.0_f64.exp())
-        };
-        self.max_e_value = self.max_e_value.max(e_val);
-        let threshold = self.threshold();
-        EProcessStep {
-            t: self.t,
-            sum_z: self.sum_z,
-            info_clock: (tf * self.m) / denom,
-            boundary_stat: (self.sum_z * self.m) / denom,
-            e_value: e_val,
-            threshold,
-            rejected_null: e_val >= threshold,
-        }
-    }
-    /// Feeds a full sequence of paired deltas and returns the final step.
-    pub fn test_sequence(&mut self, deltas: &[f64]) -> EProcessStep {
-        self.reset();
-        let mut last = EProcessStep {
-            t: 0,
-            sum_z: 0.0,
-            info_clock: 0.0,
-            boundary_stat: 0.0,
-            e_value: 1.0,
-            threshold: self.threshold(),
-            rejected_null: false,
-        };
-        for &d in deltas {
-            last = self.observe(d);
-        }
-        last
-    }
-}
-
 /// Anti-cheating gate rejecting gains when a null-model ablation retains suspiciously high score.
 #[derive(Debug, Clone)]
 pub struct NullModelAblationGate {
     pub max_null_delta: f64,
     pub hard_stop_on_violation: bool,
 }
+
 impl Default for NullModelAblationGate {
     fn default() -> Self {
         Self {
@@ -1443,6 +1080,7 @@ impl Default for NullModelAblationGate {
         }
     }
 }
+
 impl AcceptanceGate for NullModelAblationGate {
     fn decide(
         &self,
@@ -1480,27 +1118,32 @@ impl AcceptanceGate for NullModelAblationGate {
 pub struct CompositeGate {
     gates: Vec<Box<dyn AcceptanceGate>>,
 }
+
 impl CompositeGate {
     /// Creates an empty composite gate.
     pub fn new() -> Self {
         Self { gates: Vec::new() }
     }
+
     /// Appends a gate to the evaluation chain.
     pub fn push<G: AcceptanceGate + 'static>(mut self, gate: G) -> Self {
         self.gates.push(Box::new(gate));
         self
     }
+
     /// Appends a boxed gate to the evaluation chain.
     pub fn push_boxed(mut self, gate: Box<dyn AcceptanceGate>) -> Self {
         self.gates.push(gate);
         self
     }
 }
+
 impl Default for CompositeGate {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl AcceptanceGate for CompositeGate {
     fn decide(
         &self,
@@ -1524,69 +1167,5 @@ impl AcceptanceGate for CompositeGate {
             score: report.primary_score.unwrap_or(0.0),
             is_new_best: false,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::InfoClockEProcess;
-
-    #[test]
-    fn info_clock_eprocess_does_not_leak_sticky_max_e_value() {
-        let mut ep = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
-        let threshold = ep.threshold();
-        // Drive e_value slightly above threshold (20.0).
-        let mut crossed = None;
-        for _ in 0..8 {
-            let step = ep.observe(2.6);
-            if step.rejected_null {
-                crossed = Some(step);
-                break;
-            }
-        }
-        let hi = crossed.expect("strong positive observations must reject null");
-        assert!(hi.e_value >= threshold);
-        assert!(ep.max_e_value() >= threshold);
-
-        // Subsequent weak observations dilute current e_value below threshold; must NOT inherit max_e_value.
-        let mut weak_zero = None;
-        for _ in 0..50 {
-            let step = ep.observe(0.0);
-            if step.e_value < threshold {
-                weak_zero = Some(step);
-                break;
-            }
-        }
-        let weak_zero =
-            weak_zero.expect("zero observations must eventually dilute below threshold");
-        assert!(
-            !weak_zero.rejected_null,
-            "sticky max_e_value leaked rejected_null=true after delta=0.0: {weak_zero:?}"
-        );
-        assert!(ep.max_e_value() >= threshold);
-
-        // Repeat with negative delta = -0.5 on a fresh e-process.
-        let mut ep_neg = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
-        let mut crossed_neg = false;
-        for _ in 0..8 {
-            if ep_neg.observe(2.6).rejected_null {
-                crossed_neg = true;
-                break;
-            }
-        }
-        assert!(crossed_neg);
-        let mut weak_neg = None;
-        for _ in 0..20 {
-            let step = ep_neg.observe(-0.5);
-            if step.e_value < threshold {
-                weak_neg = Some(step);
-                break;
-            }
-        }
-        let weak_neg = weak_neg.expect("negative observations must dilute below threshold");
-        assert!(
-            !weak_neg.rejected_null,
-            "sticky max_e_value leaked rejected_null=true after delta=-0.5: {weak_neg:?}"
-        );
     }
 }

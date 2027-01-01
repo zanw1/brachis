@@ -9,11 +9,12 @@ pub mod strategy_space;
 pub mod trace_automaton;
 
 pub use energy_ebr::{
-    CalibrationSample, ENERGY_DIM, EbrEnergyState, EnergyActivation, HISTORY_CAP, LatentState,
-    TrajectorySlot, project_rms_sphere,
+    CalibrationSample, DecisionLatentInput, ENERGY_DIM, EbrEnergyState, EnergyActivation,
+    HISTORY_CAP, LatentState, TrajectorySlot, build_decision_latent_vector, project_rms_sphere,
 };
 pub use operator_dag::{
-    ALL_OPERATORS, MaasDagPolicy, OPERATOR_COUNT, OperatorNode, SampledOperatorDag, SupernetContext,
+    ALL_OPERATORS, MaasDagPolicy, OPERATOR_COUNT, OperatorCreditStats, OperatorNode,
+    SampledOperatorDag, SupernetContext, SupernetCreditStats,
 };
 pub use protocol::{
     SupernetActionKind, SupernetActionReceipt, SupernetActionRequest, SupernetInspectionDto,
@@ -30,16 +31,47 @@ pub use trace_automaton::{
 use crate::error::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// SQLite filename storing cross-run supernet priors inside a state directory.
 const GLOBAL_PRIOR_DB: &str = "supernet_priors.db";
 /// Damping factor applied when loading cross-run policy priors so old runs softly guide new ones.
 const PRIOR_LOAD_DECAY: f64 = 0.5;
+/// Maximum active ticket-scoped operator/context bindings retained in memory and SQLite state.
+const MAX_TICKET_BINDINGS: usize = 64;
+
+/// Execution mode for [`TrueSupernetState`], trading off lightweight online bandit updates
+/// against full EBR Riemannian sphere calibration and reverse SXM niche assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrueSupernetMode {
+    /// Default lightweight fast-path: updates ASG `tabu_operators` and `fsm_prefix_priors`,
+    /// ticket-bound MaAS `dag_policy` REINFORCE, and `strategy_space`, while skipping
+    /// decorative `assign_reverse_sxm` and per-commit EBR sphere gradient calibration.
+    #[default]
+    LightweightBandit,
+    /// Full telemetry mode running per-commit EBR sphere calibration and reverse SXM tracking.
+    FullTelemetry,
+}
+
+impl TrueSupernetMode {
+    /// Returns the canonical `snake_case` mode identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LightweightBandit => "lightweight_bandit",
+            Self::FullTelemetry => "full_telemetry",
+        }
+    }
+}
 
 /// Aggregated serializable supernet state persisted across run checkpoints and restarts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrueSupernetState {
+    /// Runtime fast-path vs full-telemetry mode (defaults to [`TrueSupernetMode::LightweightBandit`]).
+    #[serde(default)]
+    pub mode: TrueSupernetMode,
     /// Energy-Based Reasoner parameters, trajectories, and SXM niche pool.
     pub ebr: EbrEnergyState,
     /// Deterministic trace automaton and discriminative transition statistics.
@@ -48,12 +80,16 @@ pub struct TrueSupernetState {
     pub dag_policy: MaasDagPolicy,
     /// Strategy-space descriptors, cluster stagnation, and offspring evolvability.
     pub strategy_space: StrategySpaceState,
-    /// Most recent context used for operator-DAG sampling.
+    /// Most recent context used for operator-DAG sampling (telemetry only; never used for REINFORCE credit).
     #[serde(default)]
     pub last_context: Option<SupernetContext>,
-    /// Most recent sampled operator DAG.
+    /// Most recent sampled operator DAG (telemetry only; never used for REINFORCE credit).
     #[serde(default)]
     pub last_sampled: Option<SampledOperatorDag>,
+    /// Per-ticket `(OperatorNode, SupernetContext)` bindings persisted atomically inside SQLite
+    /// so concurrent or out-of-order commits always credit the exact operator sampled for that ticket.
+    #[serde(default)]
+    pub active_ticket_bindings: BTreeMap<String, (OperatorNode, SupernetContext)>,
 }
 
 impl TrueSupernetState {
@@ -61,6 +97,68 @@ impl TrueSupernetState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Binds `ticket_id` to its exact sampled `(operator, ctx)` and increments sampled telemetry.
+    pub fn bind_ticket(
+        &mut self,
+        ticket_id: impl Into<String>,
+        operator: OperatorNode,
+        ctx: SupernetContext,
+    ) {
+        let tid = ticket_id.into();
+        if tid.is_empty() {
+            return;
+        }
+        self.active_ticket_bindings.insert(tid, (operator, ctx));
+        while self.active_ticket_bindings.len() > MAX_TICKET_BINDINGS {
+            if let Some(oldest) = self.active_ticket_bindings.keys().next().cloned() {
+                self.active_ticket_bindings.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.dag_policy.record_sampled(operator);
+    }
+
+    /// Inspects an active ticket binding without removing it.
+    #[must_use]
+    pub fn get_ticket_binding(&self, ticket_id: &str) -> Option<&(OperatorNode, SupernetContext)> {
+        self.active_ticket_bindings.get(ticket_id)
+    }
+
+    /// Consumes and returns the exact `(OperatorNode, SupernetContext)` bound to `ticket_id`.
+    pub fn take_ticket_binding(
+        &mut self,
+        ticket_id: &str,
+    ) -> Option<(OperatorNode, SupernetContext)> {
+        self.active_ticket_bindings.remove(ticket_id)
+    }
+
+    /// Releases an unbound or abandoned ticket without crediting REINFORCE.
+    pub fn release_ticket_binding(&mut self, ticket_id: &str) -> bool {
+        self.active_ticket_bindings.remove(ticket_id).is_some()
+    }
+
+    /// Credits the exact `(operator, context)` bound to `ticket_id` via REINFORCE.
+    /// Never falls back to global `last_sampled` or `last_context`.
+    pub fn credit_ticket(
+        &mut self,
+        ticket_id: &str,
+        reward: f64,
+        cost: f64,
+        won: bool,
+        stepping_stone: bool,
+    ) -> Option<OperatorNode> {
+        let Some((op, ctx)) = self.take_ticket_binding(ticket_id) else {
+            self.dag_policy.record_unmatched_commit();
+            return None;
+        };
+        self.dag_policy
+            .reinforce_update(&ctx, op, reward, cost, 0.05, 0.02);
+        self.dag_policy
+            .record_credit(op, won, stepping_stone, reward);
+        Some(op)
     }
 
     /// Loads and merges cross-run supernet priors (ASG automaton, decayed MaAS DAG policy, and
@@ -110,9 +208,12 @@ impl TrueSupernetState {
     }
 
     /// Builds a read-only inspection summary of the current supernet state.
+    /// Expensive automaton summaries (`jsd_choke_points`, `compute_hier_ib_clusters`) are
+    /// computed lazily here and never on hot commit/ticket paths.
     #[must_use]
     pub fn inspect(&self) -> SupernetInspectionDto {
         SupernetInspectionDto {
+            mode: self.mode,
             ebr_updates: self.ebr.updates_applied,
             ebr_delta_conv: self.ebr.delta_conv,
             ebr_kappa: self.ebr.kappa,
@@ -127,6 +228,7 @@ impl TrueSupernetState {
             last_active_operator: self.last_sampled.as_ref().map(|s| s.active_operator),
             strategy_candidate_count: self.strategy_space.descriptors.len(),
             strategy_cluster_counts: self.strategy_space.cluster_counts.clone(),
+            supernet_credit_stats: self.dag_policy.credit_stats(),
         }
     }
 

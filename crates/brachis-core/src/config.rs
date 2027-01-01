@@ -161,6 +161,18 @@ pub struct DatabaseConfig {
     /// Disables the local novelty similarity pre-gate while retaining exact SHA-256 deduplication.
     #[serde(default)]
     pub disable_novelty_gate: bool,
+    /// When `true` (default), non-exact novelty/alpha triggers emit soft warnings instead of hard
+    /// rejections (exact SHA-256 duplicates remain hard-rejected).
+    #[serde(default = "default_true")]
+    pub soft_novelty_gate: bool,
+    /// Maximum number of recent archived candidates inspected by the alpha-skeleton clone check
+    /// alongside direct parent, global champion, and active branch head.
+    #[serde(default = "default_novelty_alpha_window")]
+    pub novelty_alpha_window: usize,
+}
+
+const fn default_novelty_alpha_window() -> usize {
+    16
 }
 
 impl Default for DatabaseConfig {
@@ -184,6 +196,8 @@ impl Default for DatabaseConfig {
             embedding_model: None,
             similarity_threshold: None,
             disable_novelty_gate: false,
+            soft_novelty_gate: true,
+            novelty_alpha_window: default_novelty_alpha_window(),
         }
     }
 }
@@ -569,14 +583,18 @@ impl DreamConfig {
 pub struct MetrologyConfig {
     /// Optional Final competition regime parameters for compile-tax dilution & Yuen win-prob simulation.
     pub final_regime: Option<crate::eval::final_sim::FinalRegimeSpec>,
-    /// Optional steady-state cloud runtime (ms) of the target/rival to compute gap-ratio `eta`.
+    /// Optional steady-state cloud runtime (ms) of the target/rival to compute gap-ratio `eta_rival`.
     pub rival_steady_ms: Option<f64>,
+    /// Optional advisory aspiration runtime target (ms) for computing `eta_aspiration` notes.
+    /// Strictly advisory: never triggers `ConceptDiscovery` lockdown.
+    #[serde(default)]
+    pub aspiration_target_ms: Option<f64>,
     /// Whether the target rival submitted earlier (triggering timestamp tie-break loss on statistical ties).
     pub rival_submitted_earlier: bool,
     /// Require typed AHE `ChangeManifest` before evaluation dispatch and block `AccidentalNoiseWin` promotion.
     pub enforce_change_manifest: bool,
-    /// Maximum paired ABBA comparison pairs before inconclusive stop (`HedgedEbSequence` and
-    /// optional-stopping bridge, expanding up to 32 blocks when online FDR requires a higher threshold).
+    /// Hard maximum paired ABBA comparison pairs before inconclusive stop (`DEFAULT_MAX_ABBA_PAIRS` = 12
+    /// pairs = 6 blocks = 24 timing evaluations; strictly bounded, never expanding silently).
     pub max_abba_pairs: usize,
     /// Anytime-valid miscoverage level `alpha` for Hedged-EB confidence sequences.
     pub hedged_eb_alpha: f64,
@@ -584,14 +602,46 @@ pub struct MetrologyConfig {
     pub max_pregate_retries: u32,
     /// Optional compile-tax byte budget enforced by the CPython bytecode auditor.
     pub max_compile_tax_bytes: Option<usize>,
-    /// Whether to hard-reject `co_nlocals > 16` / `LOAD_FAST_CHECK > 0` on hot functions during micro-kernel push.
+    /// Whether to hard-reject hot-loop bytecode quota breaches above `bytecode_hard_max_hot_locals`
+    /// (defaults to `false`; enabled automatically by `Preset::MicroKernel` or explicit config).
+    #[serde(default)]
     pub enforce_bytecode_quotas: bool,
+    /// Soft warning threshold for inner-loop hot local slots (default `16`).
+    #[serde(default = "default_bytecode_warn_hot_locals")]
+    pub bytecode_warn_hot_locals: usize,
+    /// Band threshold above which hot-loop local pressure warns and requires measured gain (default `24`).
+    #[serde(default = "default_bytecode_require_bench_hot_locals")]
+    pub bytecode_require_bench_hot_locals: usize,
+    /// Hard-rejection threshold for inner-loop hot local slots when `enforce_bytecode_quotas = true` (default `32`).
+    #[serde(default = "default_bytecode_hard_max_hot_locals")]
+    pub bytecode_hard_max_hot_locals: usize,
+    /// Consecutive literal-only tweaks permitted during `ConceptDiscovery` before enforcing a structural pivot (default `3`).
+    #[serde(default = "default_concept_literal_quota")]
+    pub concept_literal_quota: u32,
+    /// When `true`, require explicit structural `semantic_delta` metadata during `ConceptDiscovery`;
+    /// when `false` (default), missing or malformed `semantic_delta` emits a soft warning instead.
+    #[serde(default)]
+    pub require_semantic_delta: bool,
     /// Enable arbitrary-dependence online FDR control (`e-LOND`) at Layer-3 promotion.
-    #[serde(default = "default_true")]
+    ///
+    /// Defaults to `false` because standard 12-pair (6-block) ABBA racing uses the single primary
+    /// sequential e-process gate (`e >= 1/alpha = 20.0`, `hl_shift > 0`). Enable for high-budget
+    /// confirmatory runs (`max_abba_pairs >= 16` or fixed-sample `p_value_to_mixture_e_value`).
+    #[serde(default)]
     pub enable_online_fdr: bool,
     /// Target online FDR significance level `alpha` for `e-LOND` promotion gating.
     #[serde(default = "default_online_fdr_alpha")]
     pub online_fdr_alpha: f64,
+    /// Spending schedule mode for `e-LOND` (defaults to `ClassicPowerDecay`, matching
+    /// `ELondConfig::default()`; `EpochFlatTop` and `ELordWealth` remain selectable via config).
+    #[serde(default = "default_online_fdr_mode")]
+    pub online_fdr_mode: crate::eval::ELondMode,
+    /// Futility early-stopping significance level for paired ABBA racing (default `0.05`).
+    #[serde(default = "default_futility_alpha")]
+    pub futility_alpha: f64,
+    /// Remaining-time reserve multiple before launching another ABBA block (default `2.2`).
+    #[serde(default = "default_abba_deadline_reserve_ratio")]
+    pub abba_deadline_reserve_ratio: f64,
     /// Enable Shiryaev-Roberts and CUSUM changepoint e-detectors for baseline anchor drift.
     #[serde(default = "default_true")]
     pub enable_drift_detector: bool,
@@ -604,20 +654,57 @@ fn default_online_fdr_alpha() -> f64 {
     0.05
 }
 
+const fn default_online_fdr_mode() -> crate::eval::ELondMode {
+    crate::eval::ELondMode::ClassicPowerDecay
+}
+
+fn default_futility_alpha() -> f64 {
+    crate::eval::tiered_racing::DEFAULT_FUTILITY_ALPHA
+}
+
+fn default_abba_deadline_reserve_ratio() -> f64 {
+    crate::eval::tiered_racing::DEFAULT_DEADLINE_RESERVE_RATIO
+}
+
+const fn default_bytecode_warn_hot_locals() -> usize {
+    16
+}
+
+const fn default_bytecode_require_bench_hot_locals() -> usize {
+    24
+}
+
+const fn default_bytecode_hard_max_hot_locals() -> usize {
+    32
+}
+
+const fn default_concept_literal_quota() -> u32 {
+    3
+}
+
 impl Default for MetrologyConfig {
     fn default() -> Self {
         Self {
             final_regime: None,
             rival_steady_ms: None,
+            aspiration_target_ms: None,
             rival_submitted_earlier: false,
             enforce_change_manifest: false,
-            max_abba_pairs: 15,
+            max_abba_pairs: crate::eval::tiered_racing::DEFAULT_MAX_ABBA_PAIRS,
             hedged_eb_alpha: 0.05,
             max_pregate_retries: 5,
             max_compile_tax_bytes: None,
-            enforce_bytecode_quotas: true,
-            enable_online_fdr: true,
+            enforce_bytecode_quotas: false,
+            bytecode_warn_hot_locals: default_bytecode_warn_hot_locals(),
+            bytecode_require_bench_hot_locals: default_bytecode_require_bench_hot_locals(),
+            bytecode_hard_max_hot_locals: default_bytecode_hard_max_hot_locals(),
+            concept_literal_quota: default_concept_literal_quota(),
+            require_semantic_delta: false,
+            enable_online_fdr: false,
             online_fdr_alpha: default_online_fdr_alpha(),
+            online_fdr_mode: default_online_fdr_mode(),
+            futility_alpha: default_futility_alpha(),
+            abba_deadline_reserve_ratio: default_abba_deadline_reserve_ratio(),
             enable_drift_detector: true,
             enable_supernet_priors: true,
         }
@@ -712,7 +799,8 @@ impl EvolutionConfig {
     ) -> Result<Self> {
         // Parse into `serde_json::Value` rather than `toml::Value` so `u64` values above
         // `i64::MAX` (e.g. arbitrary `random_seed`) survive two-pass merging intact.
-        let raw_val: serde_json::Value = toml::from_str(input)?;
+        let mut raw_val: serde_json::Value = toml::from_str(input)?;
+        normalize_flat_toml_aliases(&mut raw_val);
         let base_preset = preset_override
             .or_else(|| {
                 raw_val
@@ -808,8 +896,22 @@ impl EvolutionConfig {
         }
     }
 
-    /// Applies orthogonal mode defaults while preserving explicit paths and endpoints.
+    /// Applies orthogonal mode defaults while preserving explicit paths, endpoints, and user racing overrides.
     pub fn apply_preset(&mut self, preset: Preset) {
+        let prev_racing = crate::governor::PresetRacingDefaults::for_preset(self.preset);
+        let next_racing = crate::governor::PresetRacingDefaults::for_preset(preset);
+        let default_abba = EvaluatorConfig::default().paired_abba_repeats;
+        let default_pairs = MetrologyConfig::default().max_abba_pairs;
+        if self.evaluator.paired_abba_repeats == prev_racing.paired_abba_repeats
+            || self.evaluator.paired_abba_repeats == default_abba
+        {
+            self.evaluator.paired_abba_repeats = next_racing.paired_abba_repeats;
+        }
+        if self.metrology.max_abba_pairs == prev_racing.max_abba_pairs
+            || self.metrology.max_abba_pairs == default_pairs
+        {
+            self.metrology.max_abba_pairs = next_racing.max_abba_pairs;
+        }
         self.preset = preset;
         match preset {
             Preset::Adaptive => {
@@ -921,6 +1023,20 @@ impl EvolutionConfig {
                 "metrology.online_fdr_alpha must be finite within [1e-6, 0.5]".to_owned(),
             ));
         }
+        if !self.metrology.futility_alpha.is_finite()
+            || !(1e-6..=0.5).contains(&self.metrology.futility_alpha)
+        {
+            return Err(BrachisError::Validation(
+                "metrology.futility_alpha must be finite within [1e-6, 0.5]".to_owned(),
+            ));
+        }
+        if !self.metrology.abba_deadline_reserve_ratio.is_finite()
+            || self.metrology.abba_deadline_reserve_ratio < 1.0
+        {
+            return Err(BrachisError::Validation(
+                "metrology.abba_deadline_reserve_ratio must be finite and >= 1.0".to_owned(),
+            ));
+        }
         if let Some(b) = self.max_cost_usd
             && (!b.is_finite() || b <= 0.0)
         {
@@ -1014,6 +1130,34 @@ impl EvolutionConfig {
         {
             return Err(BrachisError::Validation(
                 "metrology.hedged_eb_alpha must be within [0.001, 0.5]".to_owned(),
+            ));
+        }
+        if let Some(asp) = self.metrology.aspiration_target_ms
+            && (!asp.is_finite() || asp <= 0.0)
+        {
+            return Err(BrachisError::Validation(
+                "metrology.aspiration_target_ms must be finite and positive".to_owned(),
+            ));
+        }
+        if self.metrology.bytecode_warn_hot_locals == 0 {
+            return Err(BrachisError::Validation(
+                "metrology.bytecode_warn_hot_locals must be greater than 0".to_owned(),
+            ));
+        }
+        if self.metrology.bytecode_warn_hot_locals
+            > self.metrology.bytecode_require_bench_hot_locals
+        {
+            return Err(BrachisError::Validation(
+                "metrology.bytecode_warn_hot_locals must be <= metrology.bytecode_require_bench_hot_locals"
+                    .to_owned(),
+            ));
+        }
+        if self.metrology.bytecode_require_bench_hot_locals
+            > self.metrology.bytecode_hard_max_hot_locals
+        {
+            return Err(BrachisError::Validation(
+                "metrology.bytecode_require_bench_hot_locals must be <= metrology.bytecode_hard_max_hot_locals"
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -1397,6 +1541,85 @@ impl OpenEvolveYaml {
     }
 }
 
+/// Migrates flat top-level `brachis_run_init`-style TOML aliases into their canonical sections
+/// only when the canonical field is absent, preventing silent drops of `evaluator_path`,
+/// `compliance_mode`, `cascade_thresholds`, `feature_dimensions`, and related keys.
+fn normalize_flat_toml_aliases(val: &mut serde_json::Value) {
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+    let top_aliases = [
+        ("evaluator_path", "evaluator_file"),
+        ("initial_program_path", "initial_program"),
+    ];
+    for (alias, canonical) in top_aliases {
+        if !root.contains_key(canonical)
+            && let Some(v) = root.remove(alias)
+        {
+            root.insert(canonical.to_owned(), v);
+        }
+    }
+    let section_aliases: [(&str, &[&str]); 4] = [
+        (
+            "evaluator",
+            &[
+                "sandbox_mode",
+                "timeout_secs",
+                "paired_interleaved_eval",
+                "paired_abba_repeats",
+                "cascade_evaluation",
+                "cascade_thresholds",
+                "max_ast_bloat_ratio",
+                "compliance_mode",
+                "exclusive_benchmark",
+                "python_bin",
+                "guard_metrics",
+            ],
+        ),
+        (
+            "database",
+            &["feature_dimensions", "num_islands", "parent_strategy"],
+        ),
+        ("dream", &["branch_width", "refine_steps", "baseline_mode"]),
+        (
+            "metrology",
+            &[
+                "rival_steady_ms",
+                "aspiration_target_ms",
+                "enforce_bytecode_quotas",
+                "bytecode_warn_hot_locals",
+                "bytecode_require_bench_hot_locals",
+                "bytecode_hard_max_hot_locals",
+                "max_abba_pairs",
+                "futility_alpha",
+                "futility_se_z",
+                "enable_online_fdr",
+                "enforce_change_manifest",
+                "max_compile_tax_bytes",
+            ],
+        ),
+    ];
+    for (section, keys) in section_aliases {
+        let mut moved = Vec::new();
+        for &key in keys {
+            if let Some(v) = root.remove(key) {
+                moved.push((key, v));
+            }
+        }
+        if moved.is_empty() {
+            continue;
+        }
+        let sec = root
+            .entry(section.to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(sec_obj) = sec.as_object_mut() {
+            for (key, v) in moved {
+                sec_obj.entry(key.to_owned()).or_insert(v);
+            }
+        }
+    }
+}
+
 /// Recursively merges explicit keys from `overlay` over `base`.
 fn merge_json_values(base: &mut serde_json::Value, overlay: serde_json::Value) {
     match (base, overlay) {
@@ -1440,6 +1663,30 @@ mod tests {
         assert!((mk.database.migration_rate - 0.15).abs() < 1e-12);
         assert!((mk.prompt.full_rewrite_probability - 0.10).abs() < 1e-12);
         assert!(mk.metrology.enforce_bytecode_quotas);
+        assert_eq!(mk.evaluator.paired_abba_repeats, 3);
+        assert_eq!(
+            mk.metrology.max_abba_pairs,
+            crate::eval::tiered_racing::DEFAULT_MAX_ABBA_PAIRS
+        );
+        assert_eq!(MetrologyConfig::default().max_abba_pairs, 12);
+
+        // Explicit user racing overrides must survive both TOML two-pass merge and apply_preset.
+        let mk_override = EvolutionConfig::from_toml_str(
+            "preset = \"micro_kernel\"\n[evaluator]\npaired_abba_repeats = 4\n[metrology]\nmax_abba_pairs = 16\n",
+        )
+        .expect("parse micro_kernel racing override");
+        assert_eq!(mk_override.evaluator.paired_abba_repeats, 4);
+        assert_eq!(mk_override.metrology.max_abba_pairs, 16);
+        let prof_override = crate::governor::preset_profile(Preset::MicroKernel, &mk_override);
+        assert_eq!(prof_override.racing_defaults.paired_abba_repeats, 4);
+        assert_eq!(prof_override.racing_defaults.max_abba_pairs, 16);
+
+        let mut manual = EvolutionConfig::default();
+        manual.evaluator.paired_abba_repeats = 0;
+        manual.metrology.max_abba_pairs = 8;
+        manual.apply_preset(Preset::MicroKernel);
+        assert_eq!(manual.evaluator.paired_abba_repeats, 0);
+        assert_eq!(manual.metrology.max_abba_pairs, 8);
     }
 
     #[test]
@@ -1457,5 +1704,46 @@ mod tests {
         assert!(cfg.evaluator.allow_unix_sockets.is_empty());
         assert!(cfg.evaluator.sandbox_writable_dirs.is_empty());
         assert_eq!(cfg.prompt.max_code_length, 20_000);
+    }
+
+    #[test]
+    fn flat_toml_aliases_normalize_to_canonical_fields() {
+        let raw = r#"
+evaluator_path = "/tmp/eval.py"
+initial_program_path = "main.py"
+sandbox_mode = "trusted_host"
+timeout_secs = 180
+paired_interleaved_eval = true
+paired_abba_repeats = 3
+cascade_evaluation = true
+cascade_thresholds = [0.2, 0.4]
+max_ast_bloat_ratio = 0.75
+compliance_mode = "makefun_strict"
+feature_dimensions = ["code_kb", "complexity"]
+num_islands = 5
+branch_width = 3
+refine_steps = 4
+"#;
+        let cfg = EvolutionConfig::from_toml_str(raw).expect("parse flat toml");
+        assert_eq!(
+            cfg.evaluator_file.as_deref(),
+            Some(Path::new("/tmp/eval.py"))
+        );
+        assert_eq!(cfg.initial_program.as_deref(), Some(Path::new("main.py")));
+        assert_eq!(cfg.evaluator.sandbox_mode, SandboxMode::TrustedHost);
+        assert_eq!(cfg.evaluator.timeout_secs, 180);
+        assert!(cfg.evaluator.paired_interleaved_eval);
+        assert_eq!(cfg.evaluator.paired_abba_repeats, 3);
+        assert!(cfg.evaluator.cascade_evaluation);
+        assert_eq!(cfg.evaluator.cascade_thresholds, vec![0.2, 0.4]);
+        assert!((cfg.evaluator.max_ast_bloat_ratio - 0.75).abs() < 1e-12);
+        assert_eq!(cfg.evaluator.compliance_mode, ComplianceMode::MakefunStrict);
+        assert_eq!(
+            cfg.database.feature_dimensions,
+            vec!["code_kb", "complexity"]
+        );
+        assert_eq!(cfg.database.num_islands, 5);
+        assert_eq!(cfg.dream.branch_width, 3);
+        assert_eq!(cfg.dream.refine_steps, 4);
     }
 }

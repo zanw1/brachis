@@ -140,6 +140,67 @@ fn build_evaluate_output_from_commit(
         .get("sequential_e_value")
         .copied()
         .filter(|v| v.is_finite());
+    let is_deadline_or_timeout = res.report.status == EvalStatus::TimedOut
+        || res.report.evidence.raw_json.as_ref().is_some_and(|v| {
+            v.get("timed_out_mid_block").and_then(Value::as_bool) == Some(true)
+                || v.get("abba_administrative_stop").and_then(Value::as_bool) == Some(true)
+        })
+        || res
+            .report
+            .measurements
+            .scalar_scores
+            .get("timed_out_mid_block")
+            .is_some_and(|&v| v > 0.0)
+        || res
+            .report
+            .measurements
+            .scalar_scores
+            .get("abba_administrative_stop")
+            .is_some_and(|&v| v > 0.0);
+    let reported_runtime_ms = res
+        .report
+        .measurements
+        .scalar_scores
+        .get("total_ms")
+        .or_else(|| res.report.measurements.scalar_scores.get("runtime_ms"))
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| {
+            res.report
+                .measurements
+                .runtime_ms
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        });
+    let wall_duration_ms = (res.report.duration_ms > 0).then_some(res.report.duration_ms as f64);
+    let runtime_ms = if is_deadline_or_timeout {
+        match (reported_runtime_ms, wall_duration_ms) {
+            (Some(rep_ms), Some(wall_ms)) if rep_ms < wall_ms * 0.5 => Some(wall_ms),
+            (Some(rep_ms), _) => Some(rep_ms),
+            (None, wall) => wall,
+        }
+    } else {
+        reported_runtime_ms
+    }
+    .map(|v| round_dp(v, 3));
+    let abba_pairs = (!res.report.measurements.paired_baseline_samples.is_empty())
+        .then_some(res.report.measurements.paired_baseline_samples.len());
+    let timing_evals = abba_pairs.map(|p| p * 2);
+    let futility_stop = res
+        .report
+        .evidence
+        .raw_json
+        .as_ref()
+        .and_then(|v| v.get("abba_futility_stop"))
+        .and_then(Value::as_bool);
+    let pregate_warnings = match &res.pre_gate {
+        PreGateVerdict::Warn { warnings } => warnings.clone(),
+        _ => Vec::new(),
+    };
+    let gate_diagnostics = res
+        .gate_diagnostics
+        .iter()
+        .map(GateDiagnosticDto::from)
+        .collect();
 
     let output = EvaluateOutput {
         diff_uri: format!("brachis://runs/{}/programs/{cid}/diff", ctx.run_id),
@@ -168,10 +229,13 @@ fn build_evaluate_output_from_commit(
         sha256: ctx.sha256.clone(),
         added_lines: ctx.added_lines,
         removed_lines: ctx.removed_lines,
-        gate_reason: if error_excerpt.is_none() {
-            Some(compact_excerpt(&gate_reason(&res.decision), 180))
-        } else {
-            None
+        gate_reason: {
+            let reason = gate_reason(&res.decision);
+            if !reason.trim().is_empty() {
+                Some(compact_excerpt(&reason, 180))
+            } else {
+                error_excerpt.clone()
+            }
         },
         error_excerpt,
         stepping_stone_reason: res.acceptance.stepping_stone_reason.clone(),
@@ -217,8 +281,19 @@ fn build_evaluate_output_from_commit(
         final_sim: res.final_sim.as_ref().map(FinalSimMcpDto::from),
         roi_ms_per_usd: res.roi_ms_per_usd.map(|v| round_dp(v, 2)),
         sequential_e_value,
+        runtime_ms,
+        abba_pairs,
+        timing_evals,
+        futility_stop,
         gap_ratio_eta: None,
         pregate_retries_remaining: res.pregate_retries_remaining,
+        top_stepping_stones: Vec::new(),
+        recommended_recombination: None,
+        pregate_warnings,
+        gate_diagnostics,
+        pending_confirm_ids: Vec::new(),
+        proxy_mirage_detected: false,
+        proxy_mirage_events: None,
     };
     (output, actual_execution_hash, is_artifact_retest)
 }
@@ -233,6 +308,46 @@ struct EvalParadigmContext<'a> {
     res: &'a CommitResult,
     prev_best: Option<f64>,
     branch_incubating: bool,
+}
+
+/// Keeps serialized `EvaluateOutput` within the `<400`-token MCP budget while preserving
+/// structured `gate_diagnostics`, URIs, and proxy mirage signals.
+fn enforce_evaluate_token_budget(output: &mut EvaluateOutput) {
+    const TARGET_MAX_TOKENS: usize = 395;
+    let within_budget = |out: &EvaluateOutput| {
+        serde_json::to_string(out).is_ok_and(|json| estimate_tokens(&json) <= TARGET_MAX_TOKENS)
+    };
+    if within_budget(output) {
+        return;
+    }
+    if output.error_excerpt.is_some()
+        && let Some(ref mut reason) = output.gate_reason
+        && reason.chars().count() > 80
+    {
+        *reason = compact_excerpt(reason, 80);
+    }
+    if within_budget(output) {
+        return;
+    }
+    for cap in [360_usize, 240, 160, 96] {
+        if let Some(ref mut excerpt) = output.error_excerpt
+            && excerpt.chars().count() > cap
+        {
+            *excerpt = compact_excerpt(excerpt, cap);
+        }
+        if within_budget(output) {
+            return;
+        }
+    }
+    if output.top_stepping_stones.len() > 1 {
+        output.top_stepping_stones.truncate(1);
+        if within_budget(output) {
+            return;
+        }
+    }
+    if !output.top_stepping_stones.is_empty() {
+        output.top_stepping_stones.clear();
+    }
 }
 
 /// Selects up to [`MAX_EVAL_SCALARS`] finite non-size metrics for inline `EvaluateOutput`.
@@ -287,6 +402,7 @@ fn compute_eval_request_hash(params: &EvaluateParams) -> String {
         "tier": params.tier,
         "tpe_trial_id": params.tpe_trial_id,
         "entrypoint_path": params.entrypoint_path,
+        "is_artifact_retest": params.is_artifact_retest,
     });
     sha256_hex(payload.to_string().as_bytes())
 }
@@ -640,8 +756,28 @@ impl EngineMcpBackend {
                     final_sim: None,
                     roi_ms_per_usd: None,
                     sequential_e_value: None,
+                    runtime_ms: None,
+                    abba_pairs: None,
+                    timing_evals: None,
+                    futility_stop: None,
                     gap_ratio_eta: None,
                     pregate_retries_remaining: None,
+                    top_stepping_stones: Vec::new(),
+                    recommended_recombination: None,
+                    pregate_warnings: Vec::new(),
+                    gate_diagnostics: vec![GateDiagnosticDto {
+                        gate: "write_lease".to_owned(),
+                        severity: "hard_reject".to_owned(),
+                        metric: "lease_epoch".to_owned(),
+                        observed: ep.to_string(),
+                        threshold: format!(">= {active_ep}"),
+                        parent_baseline: Some(active_ep.to_string()),
+                        remediation_hint: "call brachis_claim_lease to acquire a current lease_epoch before submitting evaluations".to_owned(),
+                        config_key: "recovery.lease_epoch".to_owned(),
+                    }],
+                    pending_confirm_ids: Vec::new(),
+                    proxy_mirage_detected: false,
+                    proxy_mirage_events: None,
                 });
             }
             if let Some(exp_rev) = params.expected_revision
@@ -1076,6 +1212,9 @@ impl EngineMcpBackend {
                 Value::Bool(params.require_verified_manifest),
             );
         }
+        if params.is_artifact_retest {
+            metadata.insert("is_artifact_retest".to_owned(), Value::Bool(true));
+        }
 
         let mut prop = Self::make_proposal(ProposalDraft {
             parent_id,
@@ -1261,6 +1400,36 @@ impl EngineMcpBackend {
             .and_then(|tp| tp.gap_ratio_eta)
             .filter(|v| v.is_finite())
             .map(|v| round_dp(v, 3));
+        let stones = run.handle.top_stepping_stones(3).await;
+        output.top_stepping_stones = stones
+            .iter()
+            .map(|p| SteppingStoneSummary {
+                id: p.id.to_string(),
+                score: p
+                    .eval_report
+                    .as_ref()
+                    .and_then(|r| r.primary_score)
+                    .or_else(|| p.metrics.get("combined_score").copied())
+                    .filter(|s| s.is_finite())
+                    .map(|s| round_dp(s, 4)),
+                generation: p.generation,
+                paradigm: p.paradigm.clone(),
+                source_uri: format!("brachis://runs/{}/programs/{}/source", params.run_id, p.id),
+            })
+            .collect();
+        output.recommended_recombination = run.handle.recommended_recombination().await;
+        output.pending_confirm_ids = run
+            .handle
+            .pending_confirm_candidates()
+            .await
+            .into_iter()
+            .map(|c| c.candidate_id.to_string())
+            .collect();
+        let mirage = run.handle.proxy_mirage_state().await;
+        output.proxy_mirage_detected = mirage.mirage_detected;
+        output.proxy_mirage_events =
+            (mirage.mirage_events > 0 || mirage.mirage_detected).then_some(mirage.mirage_events);
+        enforce_evaluate_token_budget(&mut output);
 
         let cid = output.candidate_id.clone();
         let post_grid = run.handle.branch_grid_state().await;

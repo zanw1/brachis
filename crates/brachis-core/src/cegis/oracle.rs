@@ -117,6 +117,92 @@ impl CommandTarget {
     }
 }
 
+/// Output comparison policy used by [`DualOracleVerifier`] when no custom certificate verifier
+/// is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputToleranceMode {
+    /// Exact byte-for-byte stdout equality (default).
+    #[default]
+    Exact,
+    /// Token-wise comparison allowing floating-point tokens within `atol + rtol * max(|a|, |b|)`.
+    FloatRtol,
+    /// Token-wise UTF-8 comparison ignoring runs of ASCII whitespace and trailing newlines.
+    WhitespaceNormalized,
+}
+
+impl OutputToleranceMode {
+    /// Returns the canonical `snake_case` mode identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::FloatRtol => "float_rtol",
+            Self::WhitespaceNormalized => "whitespace_normalized",
+        }
+    }
+}
+
+const fn default_float_rtol() -> f64 {
+    1e-6
+}
+
+const fn default_float_atol() -> f64 {
+    1e-9
+}
+
+/// Compares `expected` and `actual` outputs under `mode`.
+#[must_use]
+pub fn outputs_match(
+    expected: &[u8],
+    actual: &[u8],
+    mode: OutputToleranceMode,
+    rtol: f64,
+    atol: f64,
+) -> bool {
+    match mode {
+        OutputToleranceMode::Exact => expected == actual,
+        OutputToleranceMode::WhitespaceNormalized => {
+            match (std::str::from_utf8(expected), std::str::from_utf8(actual)) {
+                (Ok(e), Ok(a)) => e.split_whitespace().eq(a.split_whitespace()),
+                _ => expected.trim_ascii() == actual.trim_ascii(),
+            }
+        }
+        OutputToleranceMode::FloatRtol => {
+            let (Ok(e), Ok(a)) = (std::str::from_utf8(expected), std::str::from_utf8(actual))
+            else {
+                return expected == actual;
+            };
+            let etoks: Vec<&str> = e.split_whitespace().collect();
+            let atoks: Vec<&str> = a.split_whitespace().collect();
+            if etoks.len() != atoks.len() {
+                return false;
+            }
+            let eff_rtol = if rtol.is_finite() && rtol >= 0.0 {
+                rtol
+            } else {
+                default_float_rtol()
+            };
+            let eff_atol = if atol.is_finite() && atol >= 0.0 {
+                atol
+            } else {
+                default_float_atol()
+            };
+            etoks.iter().zip(atoks.iter()).all(|(et, at)| {
+                if et == at {
+                    return true;
+                }
+                match (et.parse::<f64>(), at.parse::<f64>()) {
+                    (Ok(ev), Ok(av)) if ev.is_finite() && av.is_finite() => {
+                        (ev - av).abs() <= eff_atol + eff_rtol * ev.abs().max(av.abs())
+                    }
+                    _ => false,
+                }
+            })
+        }
+    }
+}
+
 /// Configuration knobs governing [`DualOracleVerifier`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OracleConfig {
@@ -130,6 +216,15 @@ pub struct OracleConfig {
     pub max_capture_bytes: usize,
     /// Optional external certificate verifier invoked when exact stdout equality is replaced by proof checking.
     pub certificate_verifier: Option<CommandTarget>,
+    /// Output comparison tolerance mode (`exact`, `float_rtol`, `whitespace_normalized`).
+    #[serde(default)]
+    pub tolerance_mode: OutputToleranceMode,
+    /// Relative tolerance applied when `tolerance_mode == OutputToleranceMode::FloatRtol`.
+    #[serde(default = "default_float_rtol")]
+    pub float_rtol: f64,
+    /// Absolute tolerance applied when `tolerance_mode == OutputToleranceMode::FloatRtol`.
+    #[serde(default = "default_float_atol")]
+    pub float_atol: f64,
 }
 
 impl Default for OracleConfig {
@@ -140,6 +235,9 @@ impl Default for OracleConfig {
             grace_period: Duration::from_millis(30),
             max_capture_bytes: 512 * 1024,
             certificate_verifier: None,
+            tolerance_mode: OutputToleranceMode::Exact,
+            float_rtol: default_float_rtol(),
+            float_atol: default_float_atol(),
         }
     }
 }
@@ -455,7 +553,13 @@ impl DualOracleVerifier {
             );
         }
 
-        if cand_out.stdout == seed_out.stdout {
+        if outputs_match(
+            &seed_out.stdout,
+            &cand_out.stdout,
+            self.config.tolerance_mode,
+            self.config.float_rtol,
+            self.config.float_atol,
+        ) {
             Ok(CegisVerdict::Verified)
         } else {
             Ok(CegisVerdict::WrongOutput {

@@ -3,6 +3,7 @@
 pub mod blocks;
 pub mod diff;
 pub mod diff_novelty;
+pub mod local_variation;
 pub mod merge;
 pub mod novelty;
 pub mod params;
@@ -19,6 +20,11 @@ pub use diff::{
 pub use diff_novelty::{
     LARGE_CANDIDATE_BYTES, MIN_HUNK_DISTINCT_RATIO, changed_hunk_signature,
     changed_region_structural_ratio, hunk_structural_distance, is_large_or_multifile_text,
+};
+pub use local_variation::{
+    AegraphSimplifyOutput, MergeConflict, MergeUnitProvenance, ParameterPerturbOutput,
+    ThreeWayMergeOutput, apply_aegraph_simplify, gepa_three_way_merge, gepa_three_way_merge_scored,
+    perturb_parameters,
 };
 pub use merge::{
     FileMergeMember, MergeResult, MergeTracker, MergeTriplet, ModularCandidate, SourceMergeMember,

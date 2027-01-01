@@ -13,19 +13,36 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static DOCKER_CPUSET_SUPPORT_CACHE: OnceLock<bool> = OnceLock::new();
 
+/// Scope determining where multi-slot benchmark pool lock files reside.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockScope {
+    /// Shared across all runs on the host (derived from `resolve_lock_path`).
+    #[default]
+    GlobalPool,
+    /// Scoped inside each run's `state_dir` for isolated parallel workspaces.
+    PerStateDir,
+}
+
 /// Configuration for host isolation, benchmark serialization, and container resource limits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IsolationConfig {
-    /// Whether full-tier benchmarks serialize via [`GlobalBenchmarkLease`].
+    /// Whether benchmarks coordinate via the tiered lock pool / [`GlobalBenchmarkLease`].
     pub exclusive_benchmark: bool,
     /// Optional explicit filesystem path for the cross-process benchmark lock file.
     pub global_lock_path: Option<PathBuf>,
+    /// Maximum seconds to queue for a benchmark lock lease before timing out (default `600`).
+    pub lock_wait_secs: u64,
+    /// Concurrent slot count for fast/screen benchmarks (`None` => `max(1, min(4, logical_cpus / 2))`).
+    pub benchmark_slots: Option<usize>,
+    /// Lock pool directory scope (`GlobalPool` default, or `PerStateDir`).
+    pub lock_scope: LockScope,
     /// Maximum `load_1m / logical_cpus` ratio before backoff (`<= 0.0` disables).
     pub max_load_ratio: f64,
     /// Maximum seconds to wait for host load to settle below `max_load_ratio`.
     pub max_load_wait_secs: u64,
-    /// Optional CPU pinning set (e.g. `"0"` or `"0-1"`) passed to Docker when supported.
+    /// Optional CPU pinning set (e.g. `"0"` or `"0-1"`) passed to Docker or Linux affinity.
     pub cpuset_cpus: Option<String>,
     /// Whether to probe Linux `perf_event_open` counters when permitted by the kernel.
     pub enable_linux_perf: bool,
@@ -42,6 +59,9 @@ impl Default for IsolationConfig {
         Self {
             exclusive_benchmark: true,
             global_lock_path: None,
+            lock_wait_secs: 600,
+            benchmark_slots: None,
+            lock_scope: LockScope::GlobalPool,
             max_load_ratio: 1.25,
             max_load_wait_secs: 30,
             cpuset_cpus: None,
@@ -50,6 +70,27 @@ impl Default for IsolationConfig {
             docker_memory_mb: 512,
             docker_pids_limit: 128,
         }
+    }
+}
+
+impl IsolationConfig {
+    /// Resolves effective concurrent fast-tier benchmark slot count:
+    /// `benchmark_slots.unwrap_or_else(|| (logical_cpus / 2).clamp(1, 4)).max(1)`.
+    #[must_use]
+    pub fn effective_benchmark_slots(&self) -> usize {
+        if let Some(explicit) = self.benchmark_slots {
+            return explicit.max(1);
+        }
+        let logical = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        (logical / 2).clamp(1, 4)
+    }
+
+    /// Resolves effective lock queueing timeout from `lock_wait_secs` (clamped `>= 1s`).
+    #[must_use]
+    pub fn effective_lock_wait(&self) -> Duration {
+        Duration::from_secs(self.lock_wait_secs.max(1))
     }
 }
 
@@ -535,6 +576,10 @@ mod tests {
         assert!(empty.exclusive_benchmark && !empty.enable_linux_perf);
         assert!((empty.max_load_ratio - 1.25).abs() < f64::EPSILON);
         assert_eq!(empty.max_load_wait_secs, 30);
+        assert_eq!(empty.lock_wait_secs, 600);
+        assert_eq!(empty.benchmark_slots, None);
+        assert_eq!(empty.lock_scope, LockScope::GlobalPool);
+        assert!((1..=4).contains(&empty.effective_benchmark_slots()));
         assert_eq!(empty.docker_memory_mb, 512);
         assert_eq!(empty.docker_pids_limit, 128);
         let partial: IsolationConfig = serde_json::from_str(

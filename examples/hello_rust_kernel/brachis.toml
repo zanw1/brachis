@@ -1,0 +1,15 @@
+run_name = "hello-rust-kernel"
+preset = "micro_kernel"
+max_iterations = 25
+language = "rust"
+initial_program = "kernel.rs"
+evaluator_file = "evaluator.py"
+
+[database]
+num_islands = 2
+feature_dimensions = ["combined_score", "runtime_ms"]
+
+[evaluator]
+timeout_secs = 30
+sandbox_mode = "local"
+paired_interleaved_eval = true

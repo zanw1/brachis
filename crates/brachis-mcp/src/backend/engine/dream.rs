@@ -156,6 +156,19 @@ impl EngineMcpBackend {
             n_traces_scored: cmp.candidate.n_traces_scored,
             should_promote: cmp.should_promote,
             reason: cmp.reason,
+            beta_curve: cmp
+                .candidate
+                .beta_points
+                .into_iter()
+                .map(|bp| DreamBetaPointDto {
+                    beta: round_dp(bp.beta, 4),
+                    mean_budget: round_dp(bp.mean_budget, 4),
+                    mean_attainment: round_dp(bp.mean_attainment, 6),
+                    mean_sequential_rounds: round_dp(bp.mean_sequential_rounds, 4),
+                    n_reached: bp.n_reached,
+                    n_traces: bp.n_traces,
+                })
+                .collect(),
         };
         if let Some(req_id) = params.request_id {
             Self::persist_receipt(&run, req_id, params.client_id, req_hash, &out).await?;

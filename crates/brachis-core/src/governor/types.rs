@@ -393,6 +393,8 @@ pub struct CommitResult {
     pub roi_ms_per_usd: Option<f64>,
     #[serde(default)]
     pub pregate_retries_remaining: Option<u32>,
+    #[serde(default)]
+    pub gate_diagnostics: Vec<super::gate_diagnostics::GateDiagnosticEntry>,
 }
 
 #[derive(Default)]
@@ -448,6 +450,7 @@ pub(super) struct ProgressUpdateContext {
     pub(super) valid_measurement: bool,
     pub(super) accepted: bool,
     pub(super) champion_promoted: bool,
+    pub(super) stepping_stone_progress: bool,
     pub(super) hard_stop_reason: Option<String>,
     pub(super) cost: f64,
     pub(super) tokens_used: u64,

@@ -2,10 +2,7 @@
 //! `SteppingStoneAdmit`, `ChampionPromote`), `InfoClockEProcess` delta extraction,
 //! and progress / circuit-breaker updates.
 
-use std::collections::BTreeMap;
-
 use crate::archive::AdmissionPreview;
-use crate::archive::pareto::is_minimize_objective;
 use crate::dream::BranchSlot;
 use crate::eval::{
     MeasurementValidity, check_guard_metrics, evaluate_measurement_validity,
@@ -13,14 +10,38 @@ use crate::eval::{
 };
 use crate::model::{
     AcceptanceLayers, AcceptanceState, EvalReport, EvalStatus, EvalTier, GateDecision, Program,
-    SampleStats,
 };
 use crate::traits::{AcceptanceGate, ArchiveIndex};
 
 use super::Governor;
+use super::acceptance_diagnostics::{
+    diag_abba_optional_stopping, diag_ast_bloat, diag_guard_metrics, diag_info_clock_eprocess,
+    diag_integrity_gate, diag_measurement_validity, diag_non_full_tier_skip, diag_online_fdr,
+    diag_paired_confirmed_regression, diag_racing_deadline, diag_require_external_pairing,
+    diag_require_measured_gain, diag_required_metrics, diag_statistical_promote_failure,
+    diag_stepping_stone_miss, diag_suspect_quarantine, extract_eprocess_deltas,
+    hydrate_paired_samples_from_raw_json, populate_hedged_eb_bounds,
+};
+use super::gate_diagnostics::{GateDiagnosticEntry, GateSeverity};
 use super::types::ProgressUpdateContext;
 
-const INTERNAL_FDR_DISCOVERY_STEP_KEY: &str = "__internal_fdr_discovery_step";
+pub(super) const INTERNAL_FDR_DISCOVERY_STEP_KEY: &str = "__internal_fdr_discovery_step";
+
+/// Typed input bundle for [`Governor::evaluate_three_layer_acceptance`].
+pub(super) struct AcceptanceEvalInput {
+    pub(super) parent_score: Option<f64>,
+    pub(super) preview: Option<AdmissionPreview>,
+    pub(super) prev_best: Option<f64>,
+    pub(super) require_measured_gain: bool,
+}
+
+/// Complete outcome of orthogonal 3-layer acceptance evaluation including structured diagnostics.
+pub(super) struct AcceptanceOutcome {
+    pub(super) decision: GateDecision,
+    pub(super) layers: AcceptanceLayers,
+    pub(super) hard_stop: bool,
+    pub(super) diagnostics: Vec<GateDiagnosticEntry>,
+}
 
 impl Governor {
     /// Evaluates the 3 orthogonal acceptance layers:
@@ -29,15 +50,22 @@ impl Governor {
         &mut self,
         program: &mut Program,
         report: &mut EvalReport,
-        parent_score: Option<f64>,
-        preview: Option<AdmissionPreview>,
-        prev_best: Option<f64>,
-    ) -> (GateDecision, AcceptanceLayers, bool) {
+        input: AcceptanceEvalInput,
+    ) -> AcceptanceOutcome {
+        let AcceptanceEvalInput {
+            parent_score,
+            preview,
+            prev_best,
+            require_measured_gain,
+        } = input;
+        let mut diagnostics = Vec::new();
+
         // Run configured anti-cheat composite integrity gate (e.g. NullModelAblationGate).
         if let Some(ref gate) = self.integrity_gate
             && let GateDecision::Reject { reason, hard_stop } =
                 gate.decide(program, report, &self.progress)
         {
+            diagnostics.push(diag_integrity_gate(&reason, hard_stop));
             program.acceptance = AcceptanceState::Rejected;
             if report.status == EvalStatus::Passed {
                 report.status = EvalStatus::Rejected;
@@ -45,15 +73,17 @@ impl Governor {
             if report.error_message.is_none() {
                 report.error_message = Some(reason.clone());
             }
-            return (
-                GateDecision::Reject { reason, hard_stop },
-                AcceptanceLayers::default(),
+            return AcceptanceOutcome {
+                decision: GateDecision::Reject { reason, hard_stop },
+                layers: AcceptanceLayers::default(),
                 hard_stop,
-            );
+                diagnostics,
+            };
         }
         let score = match evaluate_measurement_validity(report, true, self.null_ablation_max_delta)
         {
             MeasurementValidity::Invalid { reason, hard_stop } => {
+                diagnostics.push(diag_measurement_validity(report, &reason, hard_stop));
                 program.acceptance = AcceptanceState::Rejected;
                 if report.status == EvalStatus::Passed {
                     report.status = EvalStatus::Rejected;
@@ -61,11 +91,12 @@ impl Governor {
                 if report.error_message.is_none() {
                     report.error_message = Some(reason.clone());
                 }
-                return (
-                    GateDecision::Reject { reason, hard_stop },
-                    AcceptanceLayers::default(),
+                return AcceptanceOutcome {
+                    decision: GateDecision::Reject { reason, hard_stop },
+                    layers: AcceptanceLayers::default(),
                     hard_stop,
-                );
+                    diagnostics,
+                };
             }
             MeasurementValidity::Valid { score } => score,
         };
@@ -87,51 +118,52 @@ impl Governor {
 
         // Hydrate paired sample vectors from `evidence.raw_json` if a custom evaluator populated
         // raw JSON telemetry without copying into `measurements.sample_stats` / `paired_baseline_samples`.
-        if let Some(ref raw) = report.evidence.raw_json {
-            if !report
-                .measurements
-                .sample_stats
-                .contains_key("paired_candidate_samples")
-                && let Some(arr) = raw
-                    .get("paired_candidate_samples")
-                    .and_then(serde_json::Value::as_array)
-            {
-                let vals: Vec<f64> = arr
-                    .iter()
-                    .filter_map(serde_json::Value::as_f64)
-                    .filter(|v| v.is_finite())
-                    .collect();
-                if vals.len() == arr.len() && !vals.is_empty() {
-                    let st = crate::eval::compute_sample_stats(&vals);
-                    report
-                        .measurements
-                        .sample_stats
-                        .entry("samples".to_owned())
-                        .or_insert_with(|| st.clone());
-                    report
-                        .measurements
-                        .sample_stats
-                        .insert("paired_candidate_samples".to_owned(), st);
-                }
+        hydrate_paired_samples_from_raw_json(report);
+
+        // Enforce bytecode `require_measured_gain` when hot inner-loop locals exceed the
+        // benchmark threshold above parent: require strictly positive measured gain over parent
+        // before admitting as stepping stone or promoting to champion.
+        if require_measured_gain
+            && let Some(gain_baseline) = parent_score.or(prev_best).filter(|b| b.is_finite())
+            && score <= gain_baseline
+        {
+            let require_bench = self.config.metrology.bytecode_require_bench_hot_locals;
+            let min_flagged = require_bench.saturating_add(1);
+            let hard_max = self.config.metrology.bytecode_hard_max_hot_locals;
+            diagnostics.push(diag_require_measured_gain(
+                score,
+                gain_baseline,
+                require_bench,
+                hard_max,
+            ));
+            let reason = format!(
+                "bytecode require_measured_gain unmet: score {score:.6} did not beat parent baseline {gain_baseline:.6} while hot inner-loop locals >= {min_flagged} (hard_max={hard_max}) above parent without positive measured gain"
+            );
+            program.acceptance = AcceptanceState::Rejected;
+            if report.error_message.is_none() {
+                report.error_message = Some(reason.clone());
             }
-            if report.measurements.paired_baseline_samples.is_empty()
-                && let Some(arr) = raw
-                    .get("paired_baseline_samples")
-                    .and_then(serde_json::Value::as_array)
-            {
-                let vals: Vec<f64> = arr
-                    .iter()
-                    .filter_map(serde_json::Value::as_f64)
-                    .filter(|v| v.is_finite())
-                    .collect();
-                if vals.len() == arr.len() {
-                    report.measurements.paired_baseline_samples = vals;
-                }
-            }
+            return AcceptanceOutcome {
+                decision: GateDecision::Reject {
+                    reason,
+                    hard_stop: false,
+                },
+                layers: AcceptanceLayers {
+                    valid_measurement: true,
+                    stepping_stone_admitted: false,
+                    champion_promoted: false,
+                    stepping_stone_reason: None,
+                    promotion_reason: None,
+                },
+                hard_stop: false,
+                diagnostics,
+            };
         }
 
         // Layer 3: ChampionPromote — strictly requires Full/Holdout/Final EFFECTIVE tier + statistical check.
-        let mut eproc_deferred_decision = None;
+        let mut deferred_decision: Option<GateDecision> = None;
+        let mut deferred_stepping_reason: Option<String> = None;
+        let mut champ_gate_reject_reason: Option<String> = None;
         let effective_tier = report.effective_eval_tier();
         let suspect_block = !self.trust_state.suspect_candidates.is_empty();
         if is_champion_eligible_tier(effective_tier) && !suspect_block {
@@ -139,34 +171,44 @@ impl Governor {
                 &report.measurements.scalar_scores,
                 &self.config.evaluator.required_metrics,
             ) {
+                diagnostics.push(diag_required_metrics(
+                    &req_err,
+                    &self.config.evaluator.required_metrics,
+                ));
                 program.acceptance = AcceptanceState::Rejected;
                 if report.error_message.is_none() {
                     report.error_message = Some(req_err.clone());
                 }
-                return (
-                    GateDecision::Reject {
+                return AcceptanceOutcome {
+                    decision: GateDecision::Reject {
                         reason: req_err,
                         hard_stop: false,
                     },
-                    AcceptanceLayers {
+                    layers: AcceptanceLayers {
                         valid_measurement: true,
                         stepping_stone_admitted: false,
                         champion_promoted: false,
                         stepping_stone_reason: None,
                         promotion_reason: None,
                     },
-                    false,
-                );
+                    hard_stop: false,
+                    diagnostics,
+                };
             }
             if self.config.evaluator.require_external_pairing
                 && prev_best.is_some()
                 && report.measurements.paired_baseline_samples.is_empty()
             {
-                eproc_deferred_decision = Some(GateDecision::Defer {
+                diagnostics.push(diag_require_external_pairing(prev_best));
+                deferred_decision = Some(GateDecision::Defer {
                     reason: "needs_retest: external paired baseline samples required for champion promotion"
                         .to_owned(),
                     next_tier: EvalTier::Full,
                 });
+                deferred_stepping_reason = Some(
+                    "admitted as stepping stone while champion promotion awaits external paired baseline samples"
+                        .to_owned(),
+                );
             }
             let incumbent_prog = self
                 .trusted_comparison_baseline()
@@ -177,7 +219,7 @@ impl Governor {
             let incumbent_scalars = incumbent_prog
                 .and_then(|p| p.eval_report.as_ref())
                 .map(|r| &r.measurements.scalar_scores);
-            if eproc_deferred_decision.is_none()
+            if deferred_decision.is_none()
                 && !self.config.evaluator.guard_metrics.is_empty()
                 && let Some(inc_sc) = incumbent_scalars
                 && let Err(guard_err) = check_guard_metrics(
@@ -197,46 +239,54 @@ impl Governor {
                 let is_specialist = preview.is_some_and(|d| d.pareto_instance_entered)
                     || self.check_hydra_vbs_gain(program, report).is_some();
                 if is_specialist {
+                    diagnostics.push(diag_guard_metrics(&guard_err, GateSeverity::Warning, true));
                     program.acceptance = AcceptanceState::SteppingStone;
                     let spec_reason = format!(
                         "archived as distribution specialist; global promotion blocked: {guard_err}"
                     );
-                    return (
-                        GateDecision::Accept {
+                    return AcceptanceOutcome {
+                        decision: GateDecision::Accept {
                             reason: spec_reason.clone(),
                             score,
                             is_new_best: false,
                         },
-                        AcceptanceLayers {
+                        layers: AcceptanceLayers {
                             valid_measurement: true,
                             stepping_stone_admitted: true,
                             champion_promoted: false,
                             stepping_stone_reason: Some(spec_reason),
                             promotion_reason: None,
                         },
-                        false,
-                    );
+                        hard_stop: false,
+                        diagnostics,
+                    };
                 }
+                diagnostics.push(diag_guard_metrics(
+                    &guard_err,
+                    GateSeverity::HardReject,
+                    false,
+                ));
                 program.acceptance = AcceptanceState::Rejected;
                 if report.error_message.is_none() {
                     report.error_message = Some(guard_err.clone());
                 }
-                return (
-                    GateDecision::Reject {
+                return AcceptanceOutcome {
+                    decision: GateDecision::Reject {
                         reason: guard_err,
                         hard_stop: false,
                     },
-                    AcceptanceLayers {
+                    layers: AcceptanceLayers {
                         valid_measurement: true,
                         stepping_stone_admitted: false,
                         champion_promoted: false,
                         stepping_stone_reason: None,
                         promotion_reason: None,
                     },
-                    false,
-                );
+                    hard_stop: false,
+                    diagnostics,
+                };
             }
-            if eproc_deferred_decision.is_none() {
+            if deferred_decision.is_none() {
                 let mut progress_for_champ = self.progress.clone();
                 if prev_best.is_none() {
                     progress_for_champ.baseline_score = None;
@@ -279,43 +329,15 @@ impl Governor {
                     && let Some((_, ref cand, ref base, hib, _)) = explicit_paired
                     && cand.len() >= 4
                 {
-                    let alpha_eb = self.config.metrology.hedged_eb_alpha;
-                    let base_ref_mag = (base
-                        .iter()
-                        .copied()
-                        .filter(|v| v.is_finite())
-                        .map(f64::abs)
-                        .sum::<f64>()
-                        / (base.len().max(1) as f64))
-                        .max(1e-6);
-                    let mut eb = crate::eval::HedgedEbSequence::from_reference_magnitude(
-                        crate::eval::HedgedEbConfig {
-                            alpha: alpha_eb,
-                            min_pairs: self.config.evaluator.min_paired_samples.max(2),
-                            max_pairs: self.config.metrology.max_abba_pairs.max(cand.len()),
-                            ..crate::eval::HedgedEbConfig::default()
-                        },
-                        base_ref_mag,
+                    populate_hedged_eb_bounds(
+                        report,
+                        cand,
+                        base,
+                        hib,
+                        self.config.metrology.hedged_eb_alpha,
+                        self.config.evaluator.min_paired_samples,
+                        self.config.metrology.max_abba_pairs,
                     );
-                    let mut last_snap = None;
-                    for (&c, &b) in cand.iter().zip(base.iter()) {
-                        let diff = if hib { c - b } else { b - c };
-                        last_snap = Some(eb.observe(diff));
-                    }
-                    if let Some(snap) = last_snap {
-                        if snap.raw_lower.is_finite() {
-                            report
-                                .measurements
-                                .scalar_scores
-                                .insert("hedged_eb_lower".to_owned(), snap.raw_lower);
-                        }
-                        if snap.raw_upper.is_finite() {
-                            report
-                                .measurements
-                                .scalar_scores
-                                .insert("hedged_eb_upper".to_owned(), snap.raw_upper);
-                        }
-                    }
                 }
                 // Read sequential_e_value AFTER the Rust fallback populates it (P2-1b).
                 let bridge_seq_e = report
@@ -357,10 +379,19 @@ impl Governor {
                     let alpha_threshold = 1.0 / self.champion_gate.alpha.clamp(1e-9, 1.0);
                     if seq_e < alpha_threshold {
                         eproc_deferred = true;
+                        diagnostics.push(diag_abba_optional_stopping(
+                            seq_e,
+                            alpha_threshold,
+                            prev_best,
+                        ));
+                        let reason = format!(
+                            "ABBA optional-stopping sequential e-value {seq_e:.3} below 1/alpha {alpha_threshold:.1}"
+                        );
+                        deferred_stepping_reason = Some(format!(
+                            "admitted as stepping stone while champion promotion awaits ABBA optional-stopping sequential e-value ({seq_e:.3} < {alpha_threshold:.1})"
+                        ));
                         champ_decision = GateDecision::Defer {
-                            reason: format!(
-                                "ABBA optional-stopping sequential e-value {seq_e:.3} below 1/alpha {alpha_threshold:.1}"
-                            ),
+                            reason,
                             next_tier: EvalTier::Full,
                         };
                     }
@@ -381,9 +412,6 @@ impl Governor {
                         && cand.len() >= 2
                         && cand.len() == base.len()
                     {
-                        // Synchronized paired ABBA path: validate directly against Ville threshold
-                        // using the predictable sequential ABBA e-value instead of routing unscaled
-                        // score deltas into the Gaussian accumulator.
                         let paired_e = bridge_seq_e
                             .or_else(|| {
                                 crate::eval::gates::compute_abba_block_mixture_e_value(
@@ -398,10 +426,20 @@ impl Governor {
                         let threshold = eproc.threshold();
                         if is_promote_candidate && paired_e < threshold {
                             eproc_deferred = true;
+                            diagnostics.push(diag_info_clock_eprocess(
+                                paired_e,
+                                threshold,
+                                "paired_abba",
+                                prev_best,
+                            ));
+                            let reason = format!(
+                                "Paired ABBA sequential e-value {paired_e:.3} below Ville threshold {threshold:.1}"
+                            );
+                            deferred_stepping_reason = Some(format!(
+                                "admitted as stepping stone while champion promotion awaits InfoClockEProcess Ville threshold ({paired_e:.3} < {threshold:.1})"
+                            ));
                             champ_decision = GateDecision::Defer {
-                                reason: format!(
-                                    "Paired ABBA sequential e-value {paired_e:.3} below Ville threshold {threshold:.1}"
-                                ),
+                                reason,
                                 next_tier: EvalTier::Full,
                             };
                         }
@@ -417,9 +455,6 @@ impl Governor {
                             .filter(|s| s.is_finite())
                             .collect();
                         let step = if extracted.frozen_incumbent_summary {
-                            // Evaluate unpaired frozen-incumbent summaries per candidate so one
-                            // noisy baseline draw is never accumulated as independent drift across
-                            // dozens of candidates.
                             let mut cand_ep = crate::eval::InfoClockEProcess::new(
                                 eproc.prior_info(),
                                 eproc.alpha(),
@@ -437,10 +472,6 @@ impl Governor {
                             }
                             last
                         } else {
-                            // Open a fresh candidate-epoch Robbins arm with convergent telescoping
-                            // weight so negative valley exploration cannot bury later breakthroughs,
-                            // and cap only the upper tail on one-sided tests to preserve Ville
-                            // supermartingale validity.
                             let mut last = None;
                             if !finite_scaled.is_empty() {
                                 eproc.begin_candidate_epoch();
@@ -459,6 +490,17 @@ impl Governor {
                             eproc_e_value = Some(step.e_value);
                             if is_promote_candidate && !step.rejected_null {
                                 eproc_deferred = true;
+                                let mode_lbl = if extracted.frozen_incumbent_summary {
+                                    "frozen_incumbent"
+                                } else {
+                                    "info_clock"
+                                };
+                                diagnostics.push(diag_info_clock_eprocess(
+                                    step.e_value,
+                                    step.threshold,
+                                    mode_lbl,
+                                    prev_best,
+                                ));
                                 let reason = if extracted.frozen_incumbent_summary {
                                     format!(
                                         "InfoClockEProcess frozen-incumbent e={:.3} below Ville threshold {:.1}",
@@ -470,6 +512,10 @@ impl Governor {
                                         step.e_value, step.threshold, step.t
                                     )
                                 };
+                                deferred_stepping_reason = Some(format!(
+                                    "admitted as stepping stone while champion promotion awaits InfoClockEProcess Ville threshold ({:.3} < {:.1})",
+                                    step.e_value, step.threshold
+                                ));
                                 champ_decision = GateDecision::Defer {
                                     reason,
                                     next_tier: EvalTier::Full,
@@ -541,11 +587,23 @@ impl Governor {
                         )
                     {
                         eproc_deferred = true;
+                        diagnostics.push(diag_online_fdr(
+                            fdr.e_value,
+                            fdr.threshold,
+                            fdr.alpha_t,
+                            fdr.step,
+                            prev_best,
+                        ));
+                        let reason = format!(
+                            "e-LOND online FDR deferred promotion: e={:.3} < {:.2} (alpha_t={:.4}, step={})",
+                            fdr.e_value, fdr.threshold, fdr.alpha_t, fdr.step
+                        );
+                        deferred_stepping_reason = Some(format!(
+                            "admitted as stepping stone while champion promotion awaits e-LOND online FDR threshold (e={:.3} < {:.2}, step={})",
+                            fdr.e_value, fdr.threshold, fdr.step
+                        ));
                         champ_decision = GateDecision::Defer {
-                            reason: format!(
-                                "e-LOND online FDR deferred promotion: e={:.3} < {:.2} (alpha_t={:.4}, step={})",
-                                fdr.e_value, fdr.threshold, fdr.alpha_t, fdr.step
-                            ),
+                            reason,
                             next_tier: EvalTier::Full,
                         };
                     }
@@ -558,8 +616,57 @@ impl Governor {
                         .scalar_scores
                         .insert("e_value".to_owned(), ev);
                 }
+                let abba_admin_stop = report
+                    .evidence
+                    .raw_json
+                    .as_ref()
+                    .and_then(|v| v.get("abba_administrative_stop"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    || report
+                        .measurements
+                        .scalar_scores
+                        .get("abba_administrative_stop")
+                        .copied()
+                        .unwrap_or(0.0)
+                        > 0.5;
+                let abba_futility = report
+                    .evidence
+                    .raw_json
+                    .as_ref()
+                    .and_then(|v| v.get("abba_futility_stop"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let promoted_now = !eproc_deferred
+                    && matches!(
+                        champ_decision,
+                        GateDecision::Accept {
+                            is_new_best: true,
+                            ..
+                        }
+                    );
+                let alpha_threshold = 1.0 / self.champion_gate.alpha.clamp(1e-9, 1.0);
+                let eff_e = eproc_e_value
+                    .or(fdr_e_value)
+                    .or(bridge_seq_e)
+                    .unwrap_or(0.0);
+                if abba_admin_stop
+                    && !abba_futility
+                    && !promoted_now
+                    && !is_pairing_reject
+                    && prev_best.is_some()
+                    && eff_e < alpha_threshold
+                {
+                    diagnostics.push(diag_racing_deadline(
+                        report,
+                        eff_e,
+                        alpha_threshold,
+                        prev_best,
+                        self.config.evaluator.timeout_secs,
+                    ));
+                }
                 if eproc_deferred {
-                    eproc_deferred_decision = Some(champ_decision);
+                    deferred_decision = Some(champ_decision);
                 } else if let GateDecision::Accept {
                     reason,
                     score: acc_score,
@@ -567,63 +674,104 @@ impl Governor {
                 } = champ_decision
                 {
                     program.acceptance = AcceptanceState::Champion;
-                    return (
-                        GateDecision::Accept {
+                    return AcceptanceOutcome {
+                        decision: GateDecision::Accept {
                             reason: reason.clone(),
                             score: acc_score,
                             is_new_best: true,
                         },
-                        AcceptanceLayers {
+                        layers: AcceptanceLayers {
                             valid_measurement: true,
                             stepping_stone_admitted: true,
                             champion_promoted: true,
                             stepping_stone_reason: Some("promoted to global champion".to_owned()),
                             promotion_reason: Some(reason),
                         },
-                        false,
-                    );
-                } else if let GateDecision::Reject { ref reason, .. } = champ_decision
-                    && (reason.starts_with("invalid_pairing:")
-                        || reason.starts_with("insufficient_evidence:"))
-                {
+                        hard_stop: false,
+                        diagnostics,
+                    };
+                } else if is_pairing_reject {
+                    if let Some(diag) = diag_statistical_promote_failure(
+                        &champ_decision,
+                        score,
+                        prev_best,
+                        self.champion_gate.alpha,
+                        self.champion_gate.min_paired_samples,
+                    ) {
+                        diagnostics.push(diag);
+                    }
                     program.acceptance = AcceptanceState::Rejected;
-                    if report.error_message.is_none() {
+                    if let GateDecision::Reject { ref reason, .. } = champ_decision
+                        && report.error_message.is_none()
+                    {
                         report.error_message = Some(reason.clone());
                     }
-                    return (
-                        champ_decision,
-                        AcceptanceLayers {
+                    return AcceptanceOutcome {
+                        decision: champ_decision,
+                        layers: AcceptanceLayers {
                             valid_measurement: true,
                             stepping_stone_admitted: false,
                             champion_promoted: false,
                             stepping_stone_reason: None,
                             promotion_reason: None,
                         },
-                        false,
-                    );
+                        hard_stop: false,
+                        diagnostics,
+                    };
+                } else {
+                    if let Some(diag) = diag_statistical_promote_failure(
+                        &champ_decision,
+                        score,
+                        prev_best,
+                        self.champion_gate.alpha,
+                        self.champion_gate.min_paired_samples,
+                    ) {
+                        diagnostics.push(diag);
+                    }
+                    champ_gate_reject_reason = match &champ_decision {
+                        GateDecision::Reject { reason, .. }
+                        | GateDecision::Defer { reason, .. } => Some(reason.clone()),
+                        _ => None,
+                    };
                 }
             }
-        } else if self.progress.baseline_score.is_none() && !suspect_block {
-            self.progress.baseline_score = Some(score);
-            self.scheduler.set_baseline(score);
-            self.dream_engine.catalog_mut().set_baseline_score(score);
+        } else {
+            if !is_champion_eligible_tier(effective_tier) {
+                diagnostics.push(diag_non_full_tier_skip(effective_tier, score, prev_best));
+            }
+            if suspect_block {
+                diagnostics.push(diag_suspect_quarantine(
+                    self.trust_state.suspect_candidates.len(),
+                ));
+            }
+            if self.progress.baseline_score.is_none() && !suspect_block {
+                self.progress.baseline_score = Some(score);
+                self.scheduler.set_baseline(score);
+                self.dream_engine.catalog_mut().set_baseline_score(score);
+            }
         }
-        if let Some(deferred) = eproc_deferred_decision {
+        if let Some(deferred) = deferred_decision {
+            let reason_for_stone = deferred_stepping_reason.unwrap_or_else(|| match &deferred {
+                GateDecision::Defer { reason, .. } => {
+                    format!(
+                        "admitted as stepping stone while champion promotion deferred: {reason}"
+                    )
+                }
+                _ => "admitted as stepping stone while champion promotion deferred".to_owned(),
+            });
             program.acceptance = AcceptanceState::SteppingStone;
-            return (
-                deferred,
-                AcceptanceLayers {
+            return AcceptanceOutcome {
+                decision: deferred,
+                layers: AcceptanceLayers {
                     valid_measurement: true,
                     stepping_stone_admitted: true,
                     champion_promoted: false,
-                    stepping_stone_reason: Some(
-                        "admitted as stepping stone while champion promotion awaits InfoClockEProcess Ville threshold"
-                            .to_owned(),
-                    ),
+                    stepping_stone_reason: Some(reason_for_stone),
                     promotion_reason: None,
                 },
-                false,
-            );
+                hard_stop: false,
+                diagnostics,
+            };
         }
 
         // Layer 2: SteppingStoneAdmit — enforce quality floor across ALL paths (except genuine
@@ -691,8 +839,44 @@ impl Governor {
             && score >= parent_floor;
         let hydra_niche_win = (meets_quality_floor || pareto_instance_win)
             && self.check_hydra_vbs_gain(program, report).is_some();
+        let champ_proxy = self
+            .best_program()
+            .and_then(|p| p.eval_report.as_ref())
+            .and_then(|r| r.measurements.scalar_scores.get("proxy_score").copied())
+            .filter(|v| v.is_finite());
+        let cand_proxy = report
+            .measurements
+            .scalar_scores
+            .get("proxy_score")
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(score);
         let fast_candidate_exceeds_best = !is_champion_eligible_tier(report.effective_eval_tier())
-            && prev_best.is_none_or(|b| score > b);
+            && match champ_proxy {
+                Some(cp) => cand_proxy > cp,
+                None => false,
+            };
+        let futility_stop_flag = report
+            .evidence
+            .raw_json
+            .as_ref()
+            .and_then(|v| v.get("abba_futility_stop"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let futility_e_val = report
+            .measurements
+            .scalar_scores
+            .get("futility_e_value")
+            .copied()
+            .unwrap_or(0.0);
+        let seq_e_val = report
+            .measurements
+            .scalar_scores
+            .get("sequential_e_value")
+            .copied()
+            .unwrap_or(1.0);
+        let paired_confirmed_regression = !report.measurements.paired_baseline_samples.is_empty()
+            && (futility_stop_flag || (futility_e_val >= 3.0 && seq_e_val < 0.25));
 
         // Parsimony / AST-bloat guard: reject stepping stones that bloat AST tokens beyond
         // `max_ast_bloat_ratio` without >= 0.5% score gain or genuine per-instance specialization.
@@ -700,6 +884,7 @@ impl Governor {
             .parent_id
             .and_then(|pid| self.archive.get(pid))
             .or_else(|| self.best_program());
+        let mut bloat_detail: Option<(f64, f64, f64, f64)> = None;
         let bloat_blocked = if !pareto_instance_win
             && !fast_candidate_exceeds_best
             && !valley_root_incubating
@@ -722,6 +907,7 @@ impl Governor {
                     cand_ast,
                     rel_gain * 100.0
                 ));
+                bloat_detail = Some((ast_growth, ref_ast, cand_ast, rel_gain));
                 true
             } else {
                 false
@@ -730,7 +916,8 @@ impl Governor {
             false
         };
 
-        let stepping_reason = if bloat_blocked {
+        let paired_reg_blocked = paired_confirmed_regression && !valley_root_incubating;
+        let stepping_reason = if bloat_blocked || paired_reg_blocked {
             None
         } else if fast_candidate_exceeds_best {
             Some(
@@ -754,39 +941,101 @@ impl Governor {
 
         if let Some(reason) = stepping_reason {
             program.acceptance = AcceptanceState::SteppingStone;
-            (
-                GateDecision::Accept {
+            AcceptanceOutcome {
+                decision: GateDecision::Accept {
                     reason: reason.to_owned(),
                     score,
                     is_new_best: false,
                 },
-                AcceptanceLayers {
+                layers: AcceptanceLayers {
                     valid_measurement: true,
                     stepping_stone_admitted: true,
                     champion_promoted: false,
                     stepping_stone_reason: Some(reason.to_owned()),
                     promotion_reason: None,
                 },
-                false,
-            )
+                hard_stop: false,
+                diagnostics,
+            }
         } else {
-            program.acceptance = AcceptanceState::Rejected;
-            (
-                GateDecision::Reject {
-                    reason: format!(
+            let reject_reason = if let Some((ast_growth, ref_ast, cand_ast, rel_gain)) =
+                bloat_detail
+            {
+                diagnostics.push(diag_ast_bloat(
+                    ast_growth,
+                    self.config.evaluator.max_ast_bloat_ratio,
+                    ref_ast,
+                    cand_ast,
+                    rel_gain,
+                ));
+                format!(
+                    "AST bloat guard rejected stepping stone: ast_tokens grew +{:.1}% ({:.0} -> {:.0}) with only {:+.2}% score delta",
+                    ast_growth * 100.0,
+                    ref_ast,
+                    cand_ast,
+                    rel_gain * 100.0
+                )
+            } else if paired_reg_blocked {
+                diagnostics.push(diag_paired_confirmed_regression(
+                    futility_stop_flag,
+                    futility_e_val,
+                    seq_e_val,
+                    score,
+                    prev_best,
+                ));
+                if futility_stop_flag {
+                    format!(
+                        "abba_futility_stop blocked stepping stone (score={score:.6}, futility_e={futility_e_val:.3})"
+                    )
+                } else {
+                    format!(
+                        "paired_confirmed_regression blocked stepping stone (score={score:.6}, futility_e={futility_e_val:.3}, seq_e={seq_e_val:.3})"
+                    )
+                }
+            } else {
+                diagnostics.push(diag_stepping_stone_miss(
+                    score,
+                    quality_floor,
+                    parent_score,
+                    effective_tier,
+                    ratio,
+                ));
+                if !is_champion_eligible_tier(effective_tier) {
+                    format!(
+                        "champion promotion skipped on non-full tier ({}) and valid measurement ({score:.6}) did not qualify as stepping stone",
+                        format!("{effective_tier:?}").to_ascii_lowercase()
+                    )
+                } else if suspect_block {
+                    format!(
+                        "champion promotion quarantined by {} unresolved suspect measurements and valid measurement ({score:.6}) did not qualify as stepping stone",
+                        self.trust_state.suspect_candidates.len()
+                    )
+                } else if let Some(ref champ_reason) = champ_gate_reject_reason {
+                    format!(
+                        "{champ_reason}; valid measurement ({score:.6}) did not qualify as stepping stone"
+                    )
+                } else {
+                    format!(
                         "valid measurement ({score:.6}) did not qualify as stepping stone or champion"
-                    ),
+                    )
+                }
+            };
+            program.acceptance = AcceptanceState::Rejected;
+            AcceptanceOutcome {
+                decision: GateDecision::Reject {
+                    reason: reject_reason,
                     hard_stop: false,
                 },
-                AcceptanceLayers {
+                layers: AcceptanceLayers {
                     valid_measurement: true,
                     stepping_stone_admitted: false,
                     champion_promoted: false,
                     stepping_stone_reason: None,
                     promotion_reason: None,
                 },
-                false,
-            )
+                hard_stop: false,
+                diagnostics,
+            }
         }
     }
 
@@ -806,6 +1055,7 @@ impl Governor {
             if let Some(ref mut eproc) = self.eprocess {
                 eproc.reset();
             }
+            self.online_fdr.reset_epoch();
             return;
         }
         if let Some(step_f) = fdr_step_marker
@@ -831,6 +1081,7 @@ impl Governor {
             valid_measurement,
             accepted,
             champion_promoted,
+            stepping_stone_progress,
             hard_stop_reason,
             cost,
             tokens_used,
@@ -853,13 +1104,19 @@ impl Governor {
             })
             .filter(|v| v.is_finite());
 
-        self.progress.iteration = next_iter;
-        self.progress.total_evaluations += 1;
+        if !program.migrant {
+            self.progress.iteration = next_iter;
+            self.progress.total_evaluations += 1;
+            self.win.evals += 1;
+        }
         self.progress.total_cost_usd += cost;
-        self.win.evals += 1;
         self.win.cost_usd += cost;
         if valid_measurement && let Some(score) = report.primary_score.filter(|s| s.is_finite()) {
             self.win.reward_sum += score;
+            if self.progress.best_observed_score.is_none_or(|b| score > b) {
+                self.progress.best_observed_score = Some(score);
+                self.progress.best_observed_candidate_id = Some(program.id);
+            }
         }
 
         if accepted {
@@ -888,7 +1145,7 @@ impl Governor {
             self.hard_stops.halt_reason = Some(reason);
         }
 
-        if !eval_failed {
+        if !eval_failed && !program.migrant {
             // Restrict target_score early stopping strictly to verified Full-tier Champion promotions.
             if champion_promoted
                 && !self.hard_stops.halted
@@ -902,13 +1159,14 @@ impl Governor {
                 ));
             }
             if let Some(val) = stopping_val {
-                if champion_promoted
-                    && self
-                        .hard_stops
-                        .plateau_best
-                        .is_none_or(|b| val - b > self.config.convergence_threshold)
-                {
+                let beats_plateau = self
+                    .hard_stops
+                    .plateau_best
+                    .is_none_or(|b| val - b > self.config.convergence_threshold);
+                if champion_promoted && beats_plateau {
                     self.hard_stops.plateau_best = Some(val);
+                    self.hard_stops.stagnation_steps = 0;
+                } else if stepping_stone_progress {
                     self.hard_stops.stagnation_steps = 0;
                 } else {
                     self.hard_stops.stagnation_steps += 1;
@@ -926,943 +1184,17 @@ impl Governor {
                 ));
             }
         }
-        self.hard_stops.record_outcome(
-            accepted,
-            cost,
-            tokens_used,
-            self.config.max_iterations,
-            None,
-            self.config.max_cost_usd,
-        );
-        self.hard_stops
-            .check_token_limit(self.config.max_total_tokens);
-    }
-}
-
-/// Extracted improvement delta bundle for [`InfoClockEProcess`](crate::eval::InfoClockEProcess).
-struct EprocessDeltaInput {
-    /// Orientation-aligned improvement observations (positive favors candidate).
-    deltas: Vec<f64>,
-    /// Optional empirical noise scale converting deltas to standardized z-units.
-    emp_sigma: Option<f64>,
-    /// True when `deltas` summarizes an unpaired comparison against a frozen noisy incumbent
-    /// sample (`count >= 4`, `std_dev > 1e-6`); evaluated per candidate without accumulating the
-    /// shared frozen baseline error across multiple candidates.
-    frozen_incumbent_summary: bool,
-}
-
-/// Computes the conservative small-sample Student-t variance inflation factor using only
-/// predictable prior incumbent degrees of freedom (`df_b = b_count - 1`).
-fn predictable_baseline_t_factor(b_count: usize) -> f64 {
-    let df_b = b_count.saturating_sub(1) as f64;
-    if df_b <= 6.0 {
-        (df_b / (df_b - 2.0).max(1.0)).sqrt().max(1.35)
-    } else if df_b <= 10.0 {
-        (df_b / (df_b - 2.0)).sqrt().max(1.15)
-    } else {
-        (df_b / (df_b - 2.0)).sqrt()
-    }
-}
-
-/// Extracts orientation-aligned improvement deltas and optional empirical noise scale
-/// for [`InfoClockEProcess`](crate::eval::InfoClockEProcess).
-///
-/// Never mixes incompatible metric keys (e.g. subtracting scalar `combined_score` from raw
-/// `net_cpu_us` microseconds), never fabricates elementwise pairs from unpaired sample arrays,
-/// and never peeks at candidate-batch `std_dev`. When comparing against a noisy frozen incumbent
-/// (`b_st.count >= 4 && b_st.std_dev > 1e-6`), emits a single summary z-statistic scaled solely
-/// by predictable prior baseline spread and `predictable_baseline_t_factor`. Uncalibrated
-/// single-scalar deltas normalize by `best.abs() * 0.5` when `best.abs() > 10.0`.
-fn extract_eprocess_deltas(
-    report: &EvalReport,
-    incumbent_stats: Option<&BTreeMap<String, SampleStats>>,
-    score: f64,
-    best: f64,
-) -> EprocessDeltaInput {
-    const PRIMARY_KEYS: &[&str] = &["combined_score", "primary_score", "score"];
-    const PAIRED_KEYS: &[&str] = &[
-        "combined_score",
-        "primary_score",
-        "score",
-        "net_cpu_us",
-        "cpu_us",
-        "runtime_ms",
-    ];
-    let finite_vec = |st: &SampleStats| -> Vec<f64> {
-        st.samples
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect()
-    };
-
-    if let Some(inc_map) = incumbent_stats {
-        for &key in PAIRED_KEYS {
-            if let (Some(c_st), Some(b_st)) =
-                (report.measurements.sample_stats.get(key), inc_map.get(key))
-            {
-                let c_vals = finite_vec(c_st);
-                let b_vals = finite_vec(b_st);
-                if c_vals.len() >= 2
-                    && b_st.count >= 4
-                    && b_st.std_dev.is_finite()
-                    && b_st.std_dev > 1e-6
-                {
-                    let b_mean = if b_vals.len() >= 2 {
-                        b_vals.iter().sum::<f64>() / b_vals.len() as f64
-                    } else {
-                        b_st.mean
-                    };
-                    if b_mean.is_finite() {
-                        let c_mean = c_vals.iter().sum::<f64>() / c_vals.len() as f64;
-                        let minimize = is_minimize_objective(key);
-                        let diff = if minimize {
-                            b_mean - c_mean
-                        } else {
-                            c_mean - b_mean
-                        };
-                        let se = b_st.std_dev
-                            * ((1.0 / c_vals.len() as f64) + (1.0 / b_st.count as f64)).sqrt();
-                        let t_factor = predictable_baseline_t_factor(b_st.count);
-                        let z = diff / (se * t_factor).max(1e-12);
-                        if z.is_finite() {
-                            return EprocessDeltaInput {
-                                deltas: vec![z],
-                                emp_sigma: Some(1.0),
-                                frozen_incumbent_summary: true,
-                            };
-                        }
-                    }
-                }
-                if c_vals.len() >= 2 && b_vals.len() >= 2 {
-                    let minimize = is_minimize_objective(key);
-                    let inc_mean = b_vals.iter().sum::<f64>() / b_vals.len() as f64;
-                    let scale = if minimize {
-                        inc_mean.abs().max(1.0)
-                    } else {
-                        1.0
-                    };
-                    let deltas = c_vals
-                        .into_iter()
-                        .map(|c| {
-                            if minimize {
-                                (inc_mean - c) / scale
-                            } else {
-                                c - inc_mean
-                            }
-                        })
-                        .collect();
-                    return EprocessDeltaInput {
-                        deltas,
-                        emp_sigma: None,
-                        frozen_incumbent_summary: false,
-                    };
-                }
-            }
+        if !program.migrant {
+            self.hard_stops.record_outcome(
+                accepted,
+                cost,
+                tokens_used,
+                self.config.max_iterations,
+                None,
+                self.config.max_cost_usd,
+            );
+            self.hard_stops
+                .check_token_limit(self.config.max_total_tokens);
         }
-    }
-
-    for &key in PRIMARY_KEYS {
-        if let Some(c_st) = report.measurements.sample_stats.get(key) {
-            let c_vals = finite_vec(c_st);
-            if c_vals.len() >= 2 {
-                return EprocessDeltaInput {
-                    deltas: c_vals.into_iter().map(|c| c - best).collect(),
-                    emp_sigma: None,
-                    frozen_incumbent_summary: false,
-                };
-            }
-        }
-    }
-
-    if let Some(b_st) = incumbent_stats.and_then(|inc_map| {
-        PRIMARY_KEYS.iter().find_map(|&k| {
-            inc_map
-                .get(k)
-                .filter(|b_st| b_st.count >= 4 && b_st.std_dev.is_finite() && b_st.std_dev > 1e-6)
-        })
-    }) {
-        let se = b_st.std_dev * (1.0 + 1.0 / b_st.count as f64).sqrt();
-        let t_factor = predictable_baseline_t_factor(b_st.count);
-        let z = (score - best) / (se * t_factor).max(1e-12);
-        if z.is_finite() {
-            return EprocessDeltaInput {
-                deltas: vec![z],
-                emp_sigma: Some(1.0),
-                frozen_incumbent_summary: true,
-            };
-        }
-    }
-    let delta = if best.abs() > 10.0 {
-        (score - best) / (best.abs() * 0.5)
-    } else {
-        score - best
-    };
-    EprocessDeltaInput {
-        deltas: vec![delta],
-        emp_sigma: None,
-        frozen_incumbent_summary: false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use chrono::Utc;
-
-    use crate::config::{EvolutionConfig, Preset};
-    use crate::eval::compute_sample_stats;
-    use crate::governor::Governor;
-    use crate::model::{
-        CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks, IslandId,
-        MeasurementTensor, Proposal, VariationOpKind,
-    };
-
-    fn mk_prop(code: &str, op: VariationOpKind, parent_id: Option<CandidateId>) -> Proposal {
-        Proposal {
-            id: CandidateId::new(),
-            parent_id,
-            secondary_parent_ids: Vec::new(),
-            island_id: IslandId::new(0),
-            variation_op: op,
-            proposed_code: code.to_owned(),
-            diff_patch: None,
-            rationale: None,
-            thought: None,
-            model: None,
-            cost_usd: None,
-            latency_ms: None,
-            tpe_trial: None,
-            candidate_files: BTreeMap::new(),
-            entrypoint_path: Some("solve.py".to_owned()),
-            paradigm: None,
-            search_mode: None,
-            ticket_id: None,
-            branch_index: None,
-            mcts_node_id: None,
-            tpe_trial_id: None,
-            tokens_used: None,
-            require_structural_change: false,
-            metadata: BTreeMap::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn p2_1b_reads_fallback_sequential_e_value_and_p1_3_observes_negative_symmetrically() {
-        let dir = std::env::temp_dir().join(format!(
-            "evolve-acceptance-round2-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let mut cfg = EvolutionConfig {
-            state_dir: dir.clone(),
-            workspace_dir: dir.clone(),
-            ..EvolutionConfig::default()
-        };
-        cfg.apply_preset(Preset::MicroKernel);
-        cfg.database.disable_novelty_gate = true;
-        cfg.metrology.enable_online_fdr = true;
-        let mut gov = Governor::init_run(cfg).await.expect("init");
-
-        let seed = mk_prop("def solve(): return 1\n", VariationOpKind::Seed, None);
-        let seed_rep = EvalReport {
-            candidate_id: seed.id,
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(1.0),
-            measurements: MeasurementTensor {
-                scalar_scores: BTreeMap::from([("combined_score".to_owned(), 1.0)]),
-                ..MeasurementTensor::default()
-            },
-            evidence: EvalEvidence::default(),
-            integrity: IntegrityChecks::default(),
-            duration_ms: 1,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        };
-        let sc = gov
-            .evaluate_and_commit(seed, Some(seed_rep))
-            .await
-            .expect("seed");
-
-        // Negative 3-sample candidate submitted while eproc.steps() == 0 must observe all 3 samples (n:n).
-        let neg = mk_prop(
-            "def solve(): return 0\n",
-            VariationOpKind::Diff,
-            Some(sc.candidate_id),
-        );
-        let neg_samples = vec![0.4, 0.5, 0.6];
-        let mut neg_rep = EvalReport {
-            candidate_id: neg.id,
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(0.5),
-            measurements: MeasurementTensor {
-                scalar_scores: BTreeMap::from([("combined_score".to_owned(), 0.5)]),
-                sample_stats: BTreeMap::from([(
-                    "combined_score".to_owned(),
-                    compute_sample_stats(&neg_samples),
-                )]),
-                ..MeasurementTensor::default()
-            },
-            evidence: EvalEvidence::default(),
-            integrity: IntegrityChecks::default(),
-            duration_ms: 1,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        };
-        neg_rep.evidence.raw_json = Some(serde_json::json!({"evaluator_invocations": 6}));
-        let _ = gov
-            .evaluate_and_commit(neg, Some(neg_rep))
-            .await
-            .expect("neg");
-        assert_eq!(gov.eprocess().unwrap().state().0, 3);
-        assert!(gov.eprocess().unwrap().state().1 < 0.0);
-
-        // Explicit paired 4-sample candidate with abba_optional_stopping=1.0 and NO pre-populated
-        // sequential_e_value must feed the Rust fallback sequential_e_value (> 0) into e-LOND.
-        let cand = mk_prop(
-            "def solve(): return 5\n",
-            VariationOpKind::Diff,
-            Some(sc.candidate_id),
-        );
-        let c_samps = vec![5.0, 5.1, 5.2, 5.05];
-        let b_samps = vec![1.0, 1.05, 0.98, 1.02];
-        let cand_rep = EvalReport {
-            candidate_id: cand.id,
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(5.09),
-            measurements: MeasurementTensor {
-                scalar_scores: BTreeMap::from([
-                    ("combined_score".to_owned(), 5.09),
-                    ("abba_optional_stopping".to_owned(), 1.0),
-                ]),
-                sample_stats: BTreeMap::from([(
-                    "paired_candidate_samples".to_owned(),
-                    compute_sample_stats(&c_samps),
-                )]),
-                paired_baseline_samples: b_samps,
-                ..MeasurementTensor::default()
-            },
-            evidence: EvalEvidence {
-                raw_json: Some(serde_json::json!({"evaluator_invocations": 8})),
-                ..EvalEvidence::default()
-            },
-            integrity: IntegrityChecks::default(),
-            duration_ms: 1,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        };
-        let committed = gov
-            .evaluate_and_commit(cand, Some(cand_rep))
-            .await
-            .expect("cand");
-        let seq_e = committed.report.measurements.scalar_scores["sequential_e_value"];
-        let fdr_e = committed.report.measurements.scalar_scores["online_fdr_e_value"];
-        assert!(
-            seq_e > 1.0,
-            "expected computed fallback sequential_e_value > 1, got {seq_e}"
-        );
-        assert!(
-            (fdr_e - seq_e).abs() < 1e-12,
-            "online_fdr_e_value ({fdr_e}) must read fallback sequential_e_value ({seq_e})"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn epoch_eprocess_controls_left_skewed_null_and_recovers_from_deep_valley() {
-        use crate::eval::InfoClockEProcess;
-
-        // 1. Left-skewed zero-mean unit-variance null: P(+0.4472136)=5/6, P(-2.236068)=1/6.
-        // Without negative-tail clipping, empirical Ville false-alarm rate stays <= alpha (0.05 + MC tol).
-        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next_u64 = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let trials = 600usize;
-        let mut false_alarms = 0usize;
-        for _ in 0..trials {
-            let mut ep = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
-            let mut rejected = false;
-            for _cand in 0..30 {
-                ep.begin_candidate_epoch();
-                for _samp in 0..4 {
-                    let z = if next_u64() % 6 == 0 {
-                        -2.236_068_f64
-                    } else {
-                        0.447_213_6_f64
-                    };
-                    if ep.observe(z.min(8.0)).rejected_null {
-                        rejected = true;
-                        break;
-                    }
-                }
-                if rejected {
-                    break;
-                }
-            }
-            if rejected {
-                false_alarms += 1;
-            }
-        }
-        let far = false_alarms as f64 / trials as f64;
-        assert!(
-            far <= 0.075,
-            "left-skewed null false-alarm rate {far:.4} exceeded 0.075 ({false_alarms}/{trials})"
-        );
-
-        // 2. Deep valley recovery: 15 consecutive -10*sigma candidates followed by one +8*sigma
-        // 6-sample breakthrough must cross Ville threshold (20.0) on its first Full evaluation.
-        let mut ep = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
-        for _ in 0..15 {
-            ep.begin_candidate_epoch();
-            for _ in 0..6 {
-                let _ = ep.observe(-10.0);
-            }
-        }
-        let snapshot = ep.export_json();
-        let mut restored = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
-        restored.restore_json(&snapshot);
-        assert_eq!(restored.export_json(), snapshot);
-
-        restored.begin_candidate_epoch();
-        let mut last = None;
-        for _ in 0..6 {
-            last = Some(restored.observe(8.0));
-        }
-        let step = last.expect("breakthrough step");
-        assert!(
-            step.rejected_null,
-            "epoch mixture must recover from deep valley on first breakthrough: {step:?}"
-        );
-    }
-
-    #[test]
-    fn unpaired_eprocess_null_monte_carlo_controls_false_promotions() {
-        use super::extract_eprocess_deltas;
-        use crate::eval::InfoClockEProcess;
-
-        let mut seed: u64 = 0x51A7_E0C1_9E37_79B9;
-        let mut next_u = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            ((seed >> 11) as f64 / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12)
-        };
-        let mut next_normal = || {
-            let (u1, u2) = (next_u(), next_u());
-            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-        };
-
-        let trials = 2_000usize;
-        let n = 6usize;
-        let candidates = 15usize;
-        let mut false_promotions = 0usize;
-        for _ in 0..trials {
-            let mut ep = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
-            let mut rejected = false;
-            for _ in 0..candidates {
-                let c_vals: Vec<f64> = (0..n).map(|_| 10.0 + next_normal()).collect();
-                let b_vals: Vec<f64> = (0..n).map(|_| 10.0 + next_normal()).collect();
-                let c_mean = c_vals.iter().sum::<f64>() / n as f64;
-                let b_mean = b_vals.iter().sum::<f64>() / n as f64;
-                let cand_rep = EvalReport {
-                    candidate_id: CandidateId::new(),
-                    status: EvalStatus::Passed,
-                    tier: EvalTier::Full,
-                    primary_score: Some(c_mean),
-                    measurements: MeasurementTensor {
-                        sample_stats: BTreeMap::from([(
-                            "combined_score".to_owned(),
-                            compute_sample_stats(&c_vals),
-                        )]),
-                        ..MeasurementTensor::default()
-                    },
-                    evidence: EvalEvidence::default(),
-                    integrity: IntegrityChecks::default(),
-                    duration_ms: 0,
-                    evaluated_at: Utc::now(),
-                    error_message: None,
-                };
-                let inc_stats =
-                    BTreeMap::from([("combined_score".to_owned(), compute_sample_stats(&b_vals))]);
-                let extracted =
-                    extract_eprocess_deltas(&cand_rep, Some(&inc_stats), c_mean, b_mean);
-                let scale_factor = extracted.emp_sigma.map_or(1.0, |s| ep.sigma() / s);
-                let upper_cap = 8.0 * ep.sigma();
-                ep.begin_candidate_epoch();
-                let mut last = None;
-                for d in extracted.deltas {
-                    last = Some(ep.observe((d * scale_factor).min(upper_cap)));
-                }
-                if last.is_some_and(|s| s.rejected_null) {
-                    rejected = true;
-                    break;
-                }
-            }
-            false_promotions += usize::from(rejected);
-        }
-        let fpr = false_promotions as f64 / trials as f64;
-        assert!(
-            fpr <= 0.055,
-            "unpaired i.i.d. N(10,1) n=6 x15 null FPR {fpr:.4} exceeded 0.055 ({false_promotions}/{trials})"
-        );
-    }
-
-    #[test]
-    fn single_scalar_large_magnitude_delta_is_normalized() {
-        use super::extract_eprocess_deltas;
-
-        let rep = EvalReport {
-            candidate_id: CandidateId::new(),
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(1005.0),
-            measurements: MeasurementTensor::default(),
-            evidence: EvalEvidence::default(),
-            integrity: IntegrityChecks::default(),
-            duration_ms: 0,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        };
-        let large = extract_eprocess_deltas(&rep, None, 1005.0, 1000.0);
-        assert!(large.emp_sigma.is_none());
-        assert!(!large.frozen_incumbent_summary);
-        assert_eq!(large.deltas.len(), 1);
-        assert!((large.deltas[0] - 0.01).abs() < 1e-12);
-
-        let small = extract_eprocess_deltas(&rep, None, 2.8, 1.0);
-        assert!(small.emp_sigma.is_none());
-        assert!(!small.frozen_incumbent_summary);
-        assert!((small.deltas[0] - 1.8).abs() < 1e-12);
-    }
-
-    #[tokio::test]
-    async fn finalize_promotion_accounting_resets_only_on_promotion_and_rolls_back_fdr() {
-        let dir = std::env::temp_dir().join(format!(
-            "evolve-finalize-accounting-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let mut cfg = EvolutionConfig {
-            state_dir: dir.clone(),
-            workspace_dir: dir.clone(),
-            ..EvolutionConfig::default()
-        };
-        cfg.apply_preset(Preset::MicroKernel);
-        cfg.metrology.enable_online_fdr = true;
-        let mut gov = Governor::init_run(cfg).await.expect("init");
-
-        // Record one e-process observation and one e-LOND discovery.
-        let _ = gov.eprocess.as_mut().unwrap().observe(3.0);
-        let thr = gov.online_fdr.next_e_threshold();
-        let d = gov.online_fdr.test_e_value(thr + 1.0);
-        assert!(d.rejected && gov.online_fdr.discoveries() == 1);
-
-        let mut report = EvalReport {
-            candidate_id: CandidateId::new(),
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(2.0),
-            measurements: MeasurementTensor {
-                scalar_scores: BTreeMap::from([
-                    (
-                        super::INTERNAL_FDR_DISCOVERY_STEP_KEY.to_owned(),
-                        d.step as f64,
-                    ),
-                    ("online_fdr_discoveries".to_owned(), 1.0),
-                ]),
-                ..MeasurementTensor::default()
-            },
-            evidence: EvalEvidence::default(),
-            integrity: IntegrityChecks::default(),
-            duration_ms: 0,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        };
-
-        // Post-hoc veto must preserve eprocess, roll back e-LOND discovery, and strip marker.
-        gov.finalize_promotion_accounting(&mut report, false);
-        assert_eq!(gov.eprocess().unwrap().state().0, 1);
-        assert_eq!(gov.online_fdr().discoveries(), 0);
-        assert_eq!(
-            report
-                .measurements
-                .scalar_scores
-                .get("online_fdr_discoveries"),
-            Some(&0.0)
-        );
-        assert!(
-            !report
-                .measurements
-                .scalar_scores
-                .contains_key(super::INTERNAL_FDR_DISCOVERY_STEP_KEY)
-        );
-
-        // Confirmed promotion must reset eprocess and strip marker.
-        report
-            .measurements
-            .scalar_scores
-            .insert(super::INTERNAL_FDR_DISCOVERY_STEP_KEY.to_owned(), 999.0);
-        gov.finalize_promotion_accounting(&mut report, true);
-        assert_eq!(gov.eprocess().unwrap().state().0, 0);
-        assert!(
-            !report
-                .measurements
-                .scalar_scores
-                .contains_key(super::INTERNAL_FDR_DISCOVERY_STEP_KEY)
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn full_tier_incumbent_comparison_populates_e_value_fallback() {
-        let dir = std::env::temp_dir().join(format!(
-            "evolve-evalue-fallback-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let mut cfg = EvolutionConfig {
-            state_dir: dir.clone(),
-            workspace_dir: dir.clone(),
-            ..EvolutionConfig::default()
-        };
-        // Adaptive preset keeps eprocess disabled so we exercise fdr_e_value / bridge_seq_e fallbacks.
-        cfg.apply_preset(Preset::Adaptive);
-        cfg.database.disable_novelty_gate = true;
-        cfg.metrology.enable_online_fdr = false;
-        let mut gov = Governor::init_run(cfg).await.expect("init");
-        assert!(gov.eprocess().is_none());
-
-        let seed = mk_prop("def solve(): return 1\n", VariationOpKind::Seed, None);
-        let seed_rep = EvalReport {
-            candidate_id: seed.id,
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(1.0),
-            measurements: MeasurementTensor {
-                scalar_scores: BTreeMap::from([("combined_score".to_owned(), 1.0)]),
-                ..MeasurementTensor::default()
-            },
-            evidence: EvalEvidence::default(),
-            integrity: IntegrityChecks::default(),
-            duration_ms: 1,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        };
-        let sc = gov
-            .evaluate_and_commit(seed, Some(seed_rep))
-            .await
-            .expect("seed");
-
-        let cand = mk_prop(
-            "def solve(): return 2\n",
-            VariationOpKind::Diff,
-            Some(sc.candidate_id),
-        );
-        let cand_rep = EvalReport {
-            candidate_id: cand.id,
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(2.0),
-            measurements: MeasurementTensor {
-                scalar_scores: BTreeMap::from([
-                    ("combined_score".to_owned(), 2.0),
-                    ("sequential_e_value".to_owned(), 7.5),
-                ]),
-                ..MeasurementTensor::default()
-            },
-            evidence: EvalEvidence::default(),
-            integrity: IntegrityChecks::default(),
-            duration_ms: 1,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        };
-        let committed = gov
-            .evaluate_and_commit(cand, Some(cand_rep))
-            .await
-            .expect("cand");
-        assert_eq!(
-            committed.report.measurements.scalar_scores.get("e_value"),
-            Some(&7.5)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn mk_score_report(id: CandidateId, score: f64, extra: &[(&str, f64)]) -> EvalReport {
-        let mut scalar_scores = BTreeMap::from([("combined_score".to_owned(), score)]);
-        for &(k, v) in extra {
-            scalar_scores.insert(k.to_owned(), v);
-        }
-        EvalReport {
-            candidate_id: id,
-            status: EvalStatus::Passed,
-            tier: EvalTier::Full,
-            primary_score: Some(score),
-            measurements: MeasurementTensor {
-                scalar_scores,
-                ..MeasurementTensor::default()
-            },
-            evidence: EvalEvidence::default(),
-            integrity: IntegrityChecks::default(),
-            duration_ms: 1,
-            evaluated_at: Utc::now(),
-            error_message: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn optional_stopping_without_eprocess_or_fdr_enforces_sequential_e_value() {
-        let dir = std::env::temp_dir().join(format!(
-            "evolve-opt-stop-guard-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let mut cfg = EvolutionConfig {
-            state_dir: dir.clone(),
-            workspace_dir: dir.clone(),
-            ..EvolutionConfig::default()
-        };
-        cfg.apply_preset(Preset::Adaptive);
-        cfg.database.disable_novelty_gate = true;
-        cfg.metrology.enable_online_fdr = false;
-        let mut gov = Governor::init_run(cfg).await.expect("init");
-        assert!(gov.eprocess().is_none());
-
-        let seed = mk_prop("def solve(): return 1\n", VariationOpKind::Seed, None);
-        let seed_rep = mk_score_report(seed.id, 1.0, &[]);
-        let sc = gov
-            .evaluate_and_commit(seed, Some(seed_rep))
-            .await
-            .expect("seed");
-
-        let weak = mk_prop(
-            "def solve(): return 2\n",
-            VariationOpKind::Diff,
-            Some(sc.candidate_id),
-        );
-        let weak_rep = mk_score_report(
-            weak.id,
-            2.0,
-            &[("abba_optional_stopping", 1.0), ("sequential_e_value", 3.0)],
-        );
-        let weak_res = gov
-            .evaluate_and_commit(weak, Some(weak_rep))
-            .await
-            .expect("weak");
-        assert!(
-            matches!(weak_res.decision, crate::model::GateDecision::Defer { .. }),
-            "expected Defer when sequential_e_value=3.0 < 20.0, got {:?}",
-            weak_res.decision
-        );
-        assert!(!weak_res.acceptance.champion_promoted);
-
-        let strong = mk_prop(
-            "def solve(): return 3\n",
-            VariationOpKind::Diff,
-            Some(sc.candidate_id),
-        );
-        let strong_rep = mk_score_report(
-            strong.id,
-            3.0,
-            &[
-                ("abba_optional_stopping", 1.0),
-                ("sequential_e_value", 25.0),
-            ],
-        );
-        let strong_res = gov
-            .evaluate_and_commit(strong, Some(strong_rep))
-            .await
-            .expect("strong");
-        assert!(
-            strong_res.acceptance.champion_promoted,
-            "expected promotion when sequential_e_value=25.0 >= 20.0, got {:?}",
-            strong_res.decision
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn micro_kernel_python_bridge_paired_abba_promotes_breakthrough_single_eval() {
-        let dir = std::env::temp_dir().join(format!(
-            "evolve-mk-paired-abba-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let mut cfg = EvolutionConfig {
-            state_dir: dir.clone(),
-            workspace_dir: dir.clone(),
-            ..EvolutionConfig::default()
-        };
-        cfg.apply_preset(Preset::MicroKernel);
-        cfg.database.disable_novelty_gate = true;
-        let mut gov = Governor::init_run(cfg).await.expect("init");
-
-        let seed = mk_prop("def solve(): return 0.5\n", VariationOpKind::Seed, None);
-        let seed_rep = mk_score_report(seed.id, 0.50, &[]);
-        let sc = gov
-            .evaluate_and_commit(seed, Some(seed_rep))
-            .await
-            .expect("seed");
-        assert!(sc.acceptance.champion_promoted);
-
-        let base_samps = vec![
-            0.50, 0.49, 0.51, 0.50, 0.495, 0.505, 0.50, 0.498, 0.502, 0.50, 0.499, 0.501,
-        ];
-        let cand_samps = vec![
-            0.98, 0.97, 0.99, 0.98, 0.975, 0.985, 0.98, 0.978, 0.982, 0.98, 0.979, 0.981,
-        ];
-        let cand = mk_prop(
-            "def solve(): return 0.98\n",
-            VariationOpKind::Diff,
-            Some(sc.candidate_id),
-        );
-        let mut cand_rep = mk_score_report(
-            cand.id,
-            0.98,
-            &[
-                ("sequential_e_value", 61.49),
-                ("abba_optional_stopping", 1.0),
-            ],
-        );
-        cand_rep.measurements.sample_stats.insert(
-            "paired_candidate_samples".to_owned(),
-            compute_sample_stats(&cand_samps),
-        );
-        cand_rep.measurements.paired_baseline_samples = base_samps;
-        cand_rep.evidence.raw_json = Some(serde_json::json!({"evaluator_invocations": 24}));
-        let committed = gov
-            .evaluate_and_commit(cand, Some(cand_rep))
-            .await
-            .expect("cand");
-        assert!(
-            committed.acceptance.champion_promoted,
-            "paired ABBA +96% breakthrough (e=61.49 > 45.72) must promote on first eval: {:?}",
-            committed.decision
-        );
-        assert_eq!(gov.progress().best_score, Some(0.98));
-        assert_eq!(
-            committed.report.measurements.scalar_scores.get("e_value"),
-            Some(&61.49)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn frozen_incumbent_unpaired_monte_carlo_null_fpr_bounded() {
-        use super::extract_eprocess_deltas;
-        use crate::eval::InfoClockEProcess;
-
-        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
-        let mut next_u = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            ((seed >> 11) as f64 / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12)
-        };
-        let mut next_normal = || {
-            let (u1, u2) = (next_u(), next_u());
-            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-        };
-
-        let (trials, candidates, n_b, n_c) = (200usize, 100usize, 8usize, 8usize);
-        let mut false_promotions = 0usize;
-
-        for _ in 0..trials {
-            let b_vals: Vec<f64> = (0..n_b).map(|_| 10.0 + next_normal()).collect();
-            let b_mean = b_vals.iter().sum::<f64>() / n_b as f64;
-            let inc_stats =
-                BTreeMap::from([("combined_score".to_owned(), compute_sample_stats(&b_vals))]);
-            let ep = InfoClockEProcess::new(4.0, 0.05, 1.0, true);
-            let mut rejected = false;
-            for _ in 0..candidates {
-                let c_vals: Vec<f64> = (0..n_c).map(|_| 10.0 + next_normal()).collect();
-                let c_mean = c_vals.iter().sum::<f64>() / n_c as f64;
-                let mut cand_rep = mk_score_report(CandidateId::new(), c_mean, &[]);
-                cand_rep
-                    .measurements
-                    .sample_stats
-                    .insert("combined_score".to_owned(), compute_sample_stats(&c_vals));
-                let extracted =
-                    extract_eprocess_deltas(&cand_rep, Some(&inc_stats), c_mean, b_mean);
-                assert!(extracted.frozen_incumbent_summary);
-                assert_eq!(extracted.deltas.len(), 1);
-                let scale_factor = extracted.emp_sigma.map_or(1.0, |s| ep.sigma() / s);
-                let upper_cap = 8.0 * ep.sigma();
-                let mut cand_ep = InfoClockEProcess::new(
-                    ep.prior_info(),
-                    ep.alpha(),
-                    ep.sigma(),
-                    ep.is_one_sided(),
-                );
-                let mut last = None;
-                for d in extracted.deltas {
-                    last = Some(cand_ep.observe((d * scale_factor).min(upper_cap)));
-                }
-                if last.is_some_and(|s| s.rejected_null) {
-                    rejected = true;
-                    break;
-                }
-            }
-            false_promotions += usize::from(rejected);
-        }
-        let fpr = false_promotions as f64 / trials as f64;
-        assert!(
-            fpr <= 0.05,
-            "frozen-incumbent null FPR {fpr:.4} exceeded 0.05 ({false_promotions}/{trials})"
-        );
-
-        // Confirm live Governor does not accumulate frozen-incumbent summaries into persistent eproc.
-        let dir = std::env::temp_dir().join(format!(
-            "evolve-frozen-inc-gov-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let mut cfg = EvolutionConfig {
-            state_dir: dir.clone(),
-            workspace_dir: dir.clone(),
-            ..EvolutionConfig::default()
-        };
-        cfg.apply_preset(Preset::MicroKernel);
-        cfg.database.disable_novelty_gate = true;
-        cfg.metrology.enable_online_fdr = false;
-        let mut gov = Governor::init_run(cfg).await.expect("init");
-
-        let b_vals = vec![9.5, 9.8, 10.1, 10.2, 9.9, 10.0, 10.3, 10.2];
-        let seed = mk_prop("def solve(): return 10\n", VariationOpKind::Seed, None);
-        let mut seed_rep = mk_score_report(seed.id, 10.0, &[]);
-        seed_rep
-            .measurements
-            .sample_stats
-            .insert("combined_score".to_owned(), compute_sample_stats(&b_vals));
-        let sc = gov
-            .evaluate_and_commit(seed, Some(seed_rep))
-            .await
-            .expect("seed");
-        let c_vals = vec![10.1, 10.2, 10.3, 10.15, 10.25, 10.2, 10.1, 10.3];
-        let cand = mk_prop(
-            "def solve(): return 10.2\n",
-            VariationOpKind::Diff,
-            Some(sc.candidate_id),
-        );
-        let mut cand_rep = mk_score_report(cand.id, 10.2, &[]);
-        cand_rep
-            .measurements
-            .sample_stats
-            .insert("combined_score".to_owned(), compute_sample_stats(&c_vals));
-        let res = gov
-            .evaluate_and_commit(cand, Some(cand_rep))
-            .await
-            .expect("cand");
-        assert!(!res.acceptance.champion_promoted);
-        assert_eq!(gov.eprocess().unwrap().state().0, 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

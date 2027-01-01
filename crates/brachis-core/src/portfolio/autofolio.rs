@@ -1,7 +1,10 @@
 //! AutoFolio-style cost-sensitive pairwise regret selector (JAIR 2015) with Leave-One-Out
 //! cross-validation accounting for feature extraction costs and specialist compile tax.
 
-use crate::portfolio::dispatcher::DispatchTargetLang;
+use crate::portfolio::dispatcher::{
+    DispatchTargetLang, MIN_VBS_GAP_FOR_DISPATCH, RELAXED_SMALL_SAMPLE_CV_FACTOR,
+    SINGLE_SOLVER_DOMINANT_NOTICE, STRICT_LARGE_SAMPLE_CV_FACTOR, derive_basic_instance_features,
+};
 use crate::portfolio::hydra::{PortfolioMember, canonical_instance_key};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,6 +139,8 @@ pub struct AutoFolioCvReport {
     pub vbs_cost_ms: f64,
     pub single_best_member_id: String,
     pub single_best_cost_ms: f64,
+    #[serde(default)]
+    pub vbs_gap_ratio: f64,
     pub raw_loocv_runtime_ms: f64,
     pub total_feature_cost_ms: f64,
     pub compile_tax_ms: f64,
@@ -146,6 +151,10 @@ pub struct AutoFolioCvReport {
     pub per_instance_predictions: BTreeMap<String, String>,
     pub emitted_python: String,
     pub emitted_rust: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_sample_cv_warning: Option<String>,
 }
 
 /// Trains a pairwise regret-weighted AutoFolio model across all member pairs.
@@ -230,7 +239,8 @@ pub fn evaluate_autofolio_loocv(
     instance_features: &BTreeMap<String, BTreeMap<String, f64>>,
     cfg: &AutoFolioConfig,
 ) -> AutoFolioCvReport {
-    let instances = align_instances(members, instance_features);
+    let effective_features = derive_basic_instance_features(members, instance_features);
+    let instances = align_instances(members, &effective_features);
     let n = instances.len();
     if members.is_empty() || n == 0 {
         return empty_cv_report(members.len());
@@ -238,14 +248,22 @@ pub fn evaluate_autofolio_loocv(
 
     let (vbs_cost_ms, single_best_member_id, single_best_cost_ms) =
         compute_oracle_baselines(members, &instances);
-    if n < MIN_LOOCV_INSTANCES || members.len() < 2 {
+    let vbs_gap_ratio = if single_best_cost_ms > EPS {
+        ((single_best_cost_ms - vbs_cost_ms).max(0.0)) / single_best_cost_ms
+    } else {
+        0.0
+    };
+    if n < MIN_LOOCV_INSTANCES || members.len() < 2 || vbs_gap_ratio < MIN_VBS_GAP_FOR_DISPATCH {
         let fb = single_member_model(members, &single_best_member_id, cfg);
+        let dispatch_notice = (vbs_gap_ratio < MIN_VBS_GAP_FOR_DISPATCH)
+            .then(|| SINGLE_SOLVER_DOMINANT_NOTICE.to_owned());
         return AutoFolioCvReport {
             fold_count: 0,
             member_count: members.len(),
             vbs_cost_ms,
             single_best_member_id,
             single_best_cost_ms,
+            vbs_gap_ratio,
             raw_loocv_runtime_ms: single_best_cost_ms,
             total_feature_cost_ms: 0.0,
             compile_tax_ms: 0.0,
@@ -256,6 +274,8 @@ pub fn evaluate_autofolio_loocv(
             per_instance_predictions: BTreeMap::new(),
             emitted_python: fb.emit_code(DispatchTargetLang::Python),
             emitted_rust: fb.emit_code(DispatchTargetLang::Rust),
+            dispatch_notice,
+            small_sample_cv_warning: None,
         };
     }
 
@@ -270,13 +290,13 @@ pub fn evaluate_autofolio_loocv(
         let train_features: BTreeMap<String, BTreeMap<String, f64>> = instances
             .iter()
             .filter(|id| *id != held_out)
-            .filter_map(|id| instance_features.get(id).map(|f| (id.clone(), f.clone())))
+            .filter_map(|id| effective_features.get(id).map(|f| (id.clone(), f.clone())))
             .collect();
         let chosen_id = match fit_autofolio(members, &train_features, cfg) {
             Some(model) => {
                 fold_feats.extend(model.used_features.iter().cloned());
                 model
-                    .predict_member_id(&instance_features[held_out])
+                    .predict_member_id(&effective_features[held_out])
                     .to_owned()
             }
             None => single_best_member_id.clone(),
@@ -289,7 +309,7 @@ pub fn evaluate_autofolio_loocv(
         preds.insert(held_out.clone(), chosen_id);
     }
 
-    let full_model = fit_autofolio(members, instance_features, cfg)
+    let full_model = fit_autofolio(members, &effective_features, cfg)
         .unwrap_or_else(|| single_member_model(members, &single_best_member_id, cfg));
     let used_features = if full_model.used_features.is_empty() {
         fold_feats
@@ -304,6 +324,16 @@ pub fn evaluate_autofolio_loocv(
     let compile_tax_ms = sanitize_non_neg(cfg.compile_tax_ms_per_specialist)
         * (used_specialists.len().saturating_sub(1) as f64);
     let loocv_cost_ms = raw_loocv_runtime_ms + total_feature_cost_ms + compile_tax_ms;
+    let (cv_factor, small_sample_cv_warning) = if n >= 10 {
+        (STRICT_LARGE_SAMPLE_CV_FACTOR, None)
+    } else {
+        (
+            RELAXED_SMALL_SAMPLE_CV_FACTOR,
+            Some(format!(
+                "small_sample_cv_warning: n={n} (< 10) evaluated with LOO CV; gather >= 10 instances for strict 0.95x gate"
+            )),
+        )
+    };
 
     AutoFolioCvReport {
         fold_count: n,
@@ -311,16 +341,19 @@ pub fn evaluate_autofolio_loocv(
         vbs_cost_ms,
         single_best_member_id,
         single_best_cost_ms,
+        vbs_gap_ratio,
         raw_loocv_runtime_ms,
         total_feature_cost_ms,
         compile_tax_ms,
         loocv_cost_ms,
-        beats_single_best: loocv_cost_ms + EPS < single_best_cost_ms,
+        beats_single_best: loocv_cost_ms <= single_best_cost_ms * cv_factor - EPS,
         used_features,
         used_specialists,
         per_instance_predictions: preds,
         emitted_python: full_model.emit_code(DispatchTargetLang::Python),
         emitted_rust: full_model.emit_code(DispatchTargetLang::Rust),
+        dispatch_notice: None,
+        small_sample_cv_warning,
     }
 }
 
@@ -547,6 +580,7 @@ fn empty_cv_report(member_count: usize) -> AutoFolioCvReport {
         vbs_cost_ms: 0.0,
         single_best_member_id: String::new(),
         single_best_cost_ms: 0.0,
+        vbs_gap_ratio: 0.0,
         raw_loocv_runtime_ms: 0.0,
         total_feature_cost_ms: 0.0,
         compile_tax_ms: 0.0,
@@ -557,6 +591,8 @@ fn empty_cv_report(member_count: usize) -> AutoFolioCvReport {
         per_instance_predictions: BTreeMap::new(),
         emitted_python: String::new(),
         emitted_rust: String::new(),
+        dispatch_notice: None,
+        small_sample_cv_warning: None,
     }
 }
 

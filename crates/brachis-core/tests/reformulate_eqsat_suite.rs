@@ -285,13 +285,23 @@ fn eqsat_cpython_rewrites_and_not_and_lsb_bit_len() {
         time_limit_ms: MAX_TIME_LIMIT_MS,
     });
 
+    let xor_or_report = optimizer
+        .optimize("(xor (or a b) b)")
+        .expect("optimize xor-or to and-not");
+    assert_eq!(xor_or_report.optimized_sexpr, "(and a (not b))");
+    assert_eq!(xor_or_report.python_code, "(a & (~b))");
+    assert!((xor_or_report.input_cost - 3.2).abs() < 1e-6);
+    assert!((xor_or_report.optimized_cost - 2.8).abs() < 1e-6);
+    assert!((xor_or_report.cost_delta - 0.4).abs() < 1e-6);
+
     let and_not_report = optimizer
         .optimize("(and a (not b))")
-        .expect("optimize and-not");
-    assert_eq!(and_not_report.optimized_sexpr, "(xor (or a b) b)");
-    assert_eq!(and_not_report.python_code, "((a | b) ^ b)");
-    assert!((and_not_report.input_cost - 22.0).abs() < 1e-6);
-    assert!((and_not_report.optimized_cost - 3.2).abs() < 1e-6);
+        .expect("keep and-not untouched");
+    assert_eq!(and_not_report.optimized_sexpr, "(and a (not b))");
+    assert_eq!(and_not_report.python_code, "(a & (~b))");
+    assert!((and_not_report.input_cost - 2.8).abs() < 1e-6);
+    assert!((and_not_report.optimized_cost - 2.8).abs() < 1e-6);
+    assert!(and_not_report.cost_delta.abs() < 1e-9);
 
     let lsb_report = optimizer
         .optimize("(bit_len (and x (sub 0 x)))")
@@ -319,8 +329,8 @@ fn eqsat_cpython_rewrites_and_not_and_lsb_bit_len() {
     // Verify multiplication strength reduction under CPythonBigInt.
     let mul_report = optimizer.optimize("(mul a 2)").expect("optimize mul 2");
     assert_eq!(mul_report.optimized_sexpr, "(shl a 1)");
-    assert!((mul_report.input_cost - 40.0).abs() < 1e-6);
-    assert!((mul_report.optimized_cost - 2.0).abs() < 1e-6);
+    assert!((mul_report.input_cost - 7.2).abs() < 1e-6);
+    assert!((mul_report.optimized_cost - 1.7).abs() < 1e-6);
 
     // Shared-subexpression DAG cost charges identical subexpressions once.
     let shared_expr = "(add (xor a b) (xor a b))".parse().expect("parse expr");
@@ -1015,14 +1025,14 @@ fn p2_pure_return_extraction_eqsat_writeback_and_no_neg_zero() {
         !(div_rep.estimated_cost_delta == 0.0 && div_rep.estimated_cost_delta.is_sign_negative())
     );
 
-    let mix_fn = "def mix_bit_kernel(a, b):\n    return (a & ~b)\n";
+    let mix_fn = "def mix_bit_kernel(a, b):\n    return ((a | b) ^ b)\n";
     let mix_rep = elaborate_aegraph(
         &lift_function_from_source(mix_fn, "mix_bit_kernel", AegraphLang::Python).expect("lift"),
         &ElaborationConfig::default(),
     );
-    assert!(mix_rep.extracted_exprs.iter().any(|e| e == "(a & ~b)"));
+    assert!(mix_rep.extracted_exprs.iter().any(|e| e == "((a | b) ^ b)"));
     assert!(
-        mix_rep.optimized_source.contains("((a | b) ^ b)"),
+        mix_rep.optimized_source.contains("(a & (~b))"),
         "expected writeback in optimized_source:\n{}",
         mix_rep.optimized_source
     );

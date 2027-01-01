@@ -640,6 +640,31 @@ impl EngineMcpBackend {
             || "pending".to_owned(),
             |r| format!("{:?}", r.status).to_ascii_lowercase(),
         );
+        let acceptance_state = Some(
+            match p.acceptance {
+                brachis_core::model::AcceptanceState::Champion => "champion",
+                brachis_core::model::AcceptanceState::SteppingStone => "stepping_stone",
+                brachis_core::model::AcceptanceState::Rejected => "rejected",
+                brachis_core::model::AcceptanceState::Pending => "pending",
+            }
+            .to_owned(),
+        );
+        let variation_op = p
+            .metadata
+            .get("executed_supernet_operator")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .filter(|_| {
+                matches!(
+                    p.variation_op,
+                    None | Some(brachis_core::model::VariationOpKind::Manual)
+                )
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                p.variation_op
+                    .map(|op| format!("{op:?}").to_ascii_lowercase())
+            });
         ProgramMeta {
             id: p.id.to_string(),
             parent_id: p.parent_id.map(|id| id.to_string()),
@@ -647,9 +672,9 @@ impl EngineMcpBackend {
             generation: p.generation,
             score,
             status,
-            variation_op: p
-                .variation_op
-                .map(|op| format!("{op:?}").to_ascii_lowercase()),
+            acceptance_state,
+            is_migrant: p.migrant,
+            variation_op,
             metrics: p.metrics.clone(),
             source_uri: format!("brachis://runs/{run_id}/programs/{}/source", p.id),
         }

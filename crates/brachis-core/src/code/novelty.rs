@@ -81,12 +81,28 @@ impl NoveltyPolicy {
     }
 }
 
+/// Minimum structural distance between changed hunks required for changed-hunk novelty override.
+pub const CHANGED_HUNK_MIN_DIST: f64 = 0.04;
+
+/// Number of most recent archive hunks inspected alongside parent/champion in changed-hunk override.
+pub const RECENT_HUNK_COMPARE_WINDOW: usize = 8;
+
+/// Scoped parent/champion context for localized changed-hunk novelty override.
+#[derive(Debug, Clone, Copy)]
+pub struct HunkNoveltyContext<'a> {
+    pub parent_code: Option<&'a str>,
+    pub parent_id: Option<CandidateId>,
+    pub champion_id: Option<CandidateId>,
+    pub op: VariationOpKind,
+    pub language: &'a str,
+}
+
 /// Default operator-conditioned novelty policy.
 pub const fn policy_for_operator(op: VariationOpKind) -> NoveltyPolicy {
     use VariationOpKind as O;
     match op {
         O::E1Explore | O::FullRewrite => NoveltyPolicy::Strict {
-            max_similarity: 0.90,
+            max_similarity: 0.97,
         },
         O::Diff
         | O::Crossover
@@ -95,7 +111,7 @@ pub const fn policy_for_operator(op: VariationOpKind) -> NoveltyPolicy {
         | O::MctsExpand
         | O::Merge3Way
         | O::GepaMerge => NoveltyPolicy::Relaxed {
-            max_similarity: 0.97,
+            max_similarity: 0.985,
         },
         O::Seed
         | O::M2Parameter
@@ -642,7 +658,7 @@ impl Default for NoveltyIndex {
     fn default() -> Self {
         Self {
             policy: NoveltyPolicy::Strict {
-                max_similarity: 0.90,
+                max_similarity: 0.97,
             },
             use_op_policy: true,
             shingle_size: 3,
@@ -730,9 +746,8 @@ impl NoveltyIndex {
     }
 
     /// Checks `code` against the index using exact SHA-256 lookup, LSH bands, and changed-hunk
-    /// structural override so surgical optimizations with high global similarity (`>= 0.90`,
-    /// including `> 0.985`) pass when their modified hunk is distinct, while exact duplicates
-    /// and repeated identical hunks are still rejected.
+    /// structural override (`min_hunk_dist = 0.04`) scoped to parent, champion, and the last 8
+    /// recent hunks rather than the entire archive history.
     pub fn check_with_hunk(
         &self,
         code: &str,
@@ -740,17 +755,31 @@ impl NoveltyIndex {
         op: VariationOpKind,
         language: &str,
     ) -> LocalNoveltyReport {
-        let mut rep = self.check(code, op);
+        self.check_with_hunk_scoped(
+            code,
+            HunkNoveltyContext {
+                parent_code,
+                parent_id: None,
+                champion_id: None,
+                op,
+                language,
+            },
+        )
+    }
+
+    /// Checks `code` with explicit parent/champion scoping and parent-relative structural
+    /// exemption so localized algorithmic edits are compared only against parent, champion,
+    /// closest neighbor, and the last [`RECENT_HUNK_COMPARE_WINDOW`] hunks.
+    pub fn check_with_hunk_scoped(
+        &self,
+        code: &str,
+        ctx: HunkNoveltyContext<'_>,
+    ) -> LocalNoveltyReport {
+        let mut rep = self.check(code, ctx.op);
         if rep.is_novel || self.contains_exact(code) {
             return rep;
         }
-        let eligible_size =
-            code.len() >= 128 || crate::code::diff_novelty::is_large_or_multifile_text(code);
-        let sim_in_range = rep.max_similarity >= 0.90;
-        if !eligible_size || !sim_in_range {
-            return rep;
-        }
-        let base_text = parent_code.or_else(|| {
+        let base_text = ctx.parent_code.or_else(|| {
             rep.closest_id
                 .and_then(|cid| self.entries.iter().find(|(id, _, _)| *id == cid))
                 .map(|(_, _, text)| text.as_str())
@@ -758,17 +787,49 @@ impl NoveltyIndex {
         let Some(base) = base_text else {
             return rep;
         };
-        let cand_sig = crate::code::diff_novelty::changed_hunk_signature(base, code, language);
+        let min_hunk_dist = CHANGED_HUNK_MIN_DIST;
+        let cand_sig = crate::code::diff_novelty::changed_hunk_signature(base, code, ctx.language);
         if cand_sig.is_empty() {
             return rep;
         }
-        // Structural-change enforcement (`require_structural_change` / `ArchitecturalPivot`) is
-        // handled separately by `PreGate`. Any non-exact distinct changed hunk or distinct literal
-        // tweak passes regardless of whether the bandit ticket sampled `Diff` or `E1Explore`.
-        let min_hunk_dist = 0.12;
-        let literal_tweak = is_literal_only_diff(base, code, language);
-        let distinct_from_all = literal_tweak
-            || self.hunk_sigs.iter().enumerate().all(|(idx, prev_sig)| {
+        let parent_structural_exempt = ctx.parent_code.is_some_and(|p| {
+            crate::code::diff_novelty::changed_region_structural_ratio(
+                &BTreeMap::new(),
+                p,
+                &BTreeMap::new(),
+                code,
+                ctx.language,
+            ) >= min_hunk_dist
+        });
+        let eligible_size = code.len() >= 128
+            || crate::code::diff_novelty::is_large_or_multifile_text(code)
+            || parent_structural_exempt;
+        let sim_in_range = rep.max_similarity >= 0.90;
+        if !eligible_size || !sim_in_range {
+            return rep;
+        }
+
+        // Scope hunk comparisons to parent + champion + closest neighbor + last 8 recent hunks.
+        let recent_start = self
+            .hunk_sigs
+            .len()
+            .saturating_sub(RECENT_HUNK_COMPARE_WINDOW);
+        let mut scoped_indices: Vec<usize> = (recent_start..self.hunk_sigs.len()).collect();
+        for target_id in [ctx.parent_id, ctx.champion_id, rep.closest_id]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(pos) = self.entries.iter().position(|(id, _, _)| *id == target_id) {
+                scoped_indices.push(pos);
+            }
+        }
+        scoped_indices.sort_unstable();
+        scoped_indices.dedup();
+
+        let literal_tweak = is_literal_only_diff(base, code, ctx.language);
+        let distinct_from_scoped = literal_tweak
+            || scoped_indices.iter().all(|&idx| {
+                let prev_sig = &self.hunk_sigs[idx];
                 if !prev_sig.is_empty() {
                     crate::code::diff_novelty::hunk_structural_distance(&cand_sig, prev_sig)
                         >= min_hunk_dist
@@ -778,20 +839,28 @@ impl NoveltyIndex {
                         &self.entries[idx].2,
                         &BTreeMap::new(),
                         code,
-                        language,
+                        ctx.language,
                     );
                     region_ratio >= min_hunk_dist || self.entries[idx].2 != code
                 } else {
                     true
                 }
             });
-        if distinct_from_all {
+        if distinct_from_scoped {
             rep.is_novel = true;
-            rep.reason = format!(
-                "novel via changed-hunk override (global_sim={:.3}, hunk_distinct>={:.0}%)",
-                rep.max_similarity,
-                min_hunk_dist * 100.0
-            );
+            rep.reason = if parent_structural_exempt && !literal_tweak {
+                format!(
+                    "novel via parent-relative changed-hunk override (global_sim={:.3}, hunk_distinct>={:.0}%)",
+                    rep.max_similarity,
+                    min_hunk_dist * 100.0
+                )
+            } else {
+                format!(
+                    "novel via changed-hunk override (global_sim={:.3}, hunk_distinct>={:.0}%)",
+                    rep.max_similarity,
+                    min_hunk_dist * 100.0
+                )
+            };
         }
         rep
     }

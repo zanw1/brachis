@@ -12,9 +12,13 @@ use crate::config::{EvolutionConfig, Preset};
 use crate::error::Result;
 use crate::model::{IslandId, VariationOpKind};
 use crate::selection::{
-    AsymmetricUcb, DecayedMagnitudeUcb, FixedWeighted, ParentStrategyKind, ThompsonSampler,
+    AsymmetricUcb, BREAKTHROUGH_OPERATORS, DecayedMagnitudeUcb, FixedWeighted, ParentStrategyKind,
+    ThompsonSampler,
 };
 use crate::traits::ArmScheduler;
+
+/// Minimum recommended evaluation budget per evolutionary island before clamping/warning.
+pub const MIN_ITERATIONS_PER_ISLAND: u64 = 10;
 
 /// Multi-armed bandit family selected by a preset profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +30,110 @@ pub enum BanditKind {
     DecayedMagnitudeUcb,
 }
 
-/// Complete algorithm wiring derived from one of the 12 [`Preset`] variants.
+/// Coordinated CPython bytecode gate defaults attached to a [`PresetProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetBytecodeDefaults {
+    /// Hard-enforces parent-relative hot-local quotas (`true` for `MicroKernel`; soft warn otherwise).
+    pub enforce_parent_relative_quotas: bool,
+    /// Soft warning threshold on hot inner-loop local slots.
+    pub warn_hot_locals: usize,
+    /// Threshold requiring measured gain before admitting hot-local growth.
+    pub require_bench_hot_locals: usize,
+    /// Hard ceiling on hot inner-loop local slots when quotas are enforced.
+    pub hard_max_hot_locals: usize,
+}
+
+/// Coordinated paired statistical racing defaults attached to a [`PresetProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetRacingDefaults {
+    /// Default engine-managed ABBA paired interleaving repeat blocks.
+    pub paired_abba_repeats: usize,
+    /// Hard maximum paired ABBA comparison pairs before inconclusive stop.
+    pub max_abba_pairs: usize,
+}
+
+impl PresetRacingDefaults {
+    /// Canonical preset-level paired ABBA racing defaults before explicit user overrides.
+    #[must_use]
+    pub const fn for_preset(preset: Preset) -> Self {
+        match preset {
+            Preset::MicroKernel => Self {
+                paired_abba_repeats: 3,
+                max_abba_pairs: crate::eval::tiered_racing::DEFAULT_MAX_ABBA_PAIRS,
+            },
+            Preset::Adaptive | Preset::Breakthrough | Preset::Portfolio => Self {
+                paired_abba_repeats: 2,
+                max_abba_pairs: crate::eval::tiered_racing::DEFAULT_MAX_ABBA_PAIRS,
+            },
+        }
+    }
+
+    /// Resolves effective paired ABBA racing settings, honoring non-default overrides from `cfg`.
+    #[must_use]
+    pub fn resolve_with_config(self, cfg: &EvolutionConfig) -> Self {
+        let default_abba = crate::config::EvaluatorConfig::default().paired_abba_repeats;
+        let default_pairs = crate::config::MetrologyConfig::default().max_abba_pairs;
+        Self {
+            paired_abba_repeats: if cfg.evaluator.paired_abba_repeats != default_abba {
+                cfg.evaluator.paired_abba_repeats
+            } else {
+                self.paired_abba_repeats
+            },
+            max_abba_pairs: if cfg.metrology.max_abba_pairs != default_pairs {
+                cfg.metrology.max_abba_pairs
+            } else {
+                self.max_abba_pairs
+            },
+        }
+    }
+}
+
+/// Effective island-to-budget check produced by [`recommended_islands`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IslandBudgetRecommendation {
+    pub configured_islands: usize,
+    pub recommended_islands: usize,
+    pub iterations_per_island: u64,
+    pub clamped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Computes the effective island count for `max_iterations` vs `configured_islands`,
+/// clamping and emitting an actionable warning whenever `max_iterations / configured_islands < 10`.
+#[must_use]
+pub fn recommended_islands(
+    max_iterations: u64,
+    configured_islands: usize,
+) -> IslandBudgetRecommendation {
+    let configured = configured_islands.max(1);
+    let iters_per_island = max_iterations / configured as u64;
+    let max_supported = (max_iterations / MIN_ITERATIONS_PER_ISLAND).max(1) as usize;
+    if configured > max_supported {
+        let clamped_to = max_supported.max(1);
+        IslandBudgetRecommendation {
+            configured_islands: configured,
+            recommended_islands: clamped_to,
+            iterations_per_island: iters_per_island,
+            clamped: true,
+            warning: Some(format!(
+                "budget_island_mismatch: max_iterations={max_iterations} across {configured} islands yields only {iters_per_island} iters/island (< {MIN_ITERATIONS_PER_ISLAND}); recommend clamping num_islands to {clamped_to}"
+            )),
+        }
+    } else {
+        IslandBudgetRecommendation {
+            configured_islands: configured,
+            recommended_islands: configured,
+            iterations_per_island: iters_per_island,
+            clamped: false,
+            warning: None,
+        }
+    }
+}
+
+/// Complete 4-axis algorithm wiring derived from one of the 4 orthogonal [`Preset`] modes:
+/// parent/bandit + operator pool, bytecode gate defaults, statistical racing defaults,
+/// and island-to-budget matching.
 #[derive(Debug, Clone)]
 pub struct PresetProfile {
     pub preset: Preset,
@@ -34,6 +141,10 @@ pub struct PresetProfile {
     pub parent_strategy: ParentStrategyKind,
     pub bandit_kind: BanditKind,
     pub default_op: VariationOpKind,
+    pub operator_pool: Vec<VariationOpKind>,
+    pub bytecode_defaults: PresetBytecodeDefaults,
+    pub racing_defaults: PresetRacingDefaults,
+    pub island_budget: IslandBudgetRecommendation,
     pub strict_empty_scope: bool,
     pub enable_null_ablation_gate: bool,
     pub enable_window_monitor: bool,
@@ -64,6 +175,24 @@ impl PresetProfile {
             },
             bandit_kind: BanditKind::FixedWeighted,
             default_op: VariationOpKind::Diff,
+            operator_pool: vec![
+                VariationOpKind::Diff,
+                VariationOpKind::E1Explore,
+                VariationOpKind::M1Modify,
+                VariationOpKind::Crossover,
+                VariationOpKind::M3Simplify,
+            ],
+            bytecode_defaults: PresetBytecodeDefaults {
+                enforce_parent_relative_quotas: false,
+                warn_hot_locals: 16,
+                require_bench_hot_locals: 24,
+                hard_max_hot_locals: 32,
+            },
+            racing_defaults: PresetRacingDefaults {
+                paired_abba_repeats: cfg.evaluator.paired_abba_repeats.max(1),
+                max_abba_pairs: cfg.metrology.max_abba_pairs.max(4),
+            },
+            island_budget: recommended_islands(cfg.max_iterations, cfg.database.num_islands),
             strict_empty_scope: false,
             enable_null_ablation_gate: false,
             enable_window_monitor: false,
@@ -90,6 +219,7 @@ pub fn preset_profile(preset: Preset, cfg: &EvolutionConfig) -> PresetProfile {
         Preset::Adaptive => {
             p.parent_strategy = ParentStrategyKind::SigmoidMadWeighted { lambda: 1.0 };
             p.bandit_kind = BanditKind::DecayedMagnitudeUcb;
+            p.bytecode_defaults.enforce_parent_relative_quotas = false;
         }
         Preset::Breakthrough => {
             p.archive_view.migration_topology = MigrationTopology::AdaEvolveRing;
@@ -101,6 +231,8 @@ pub fn preset_profile(preset: Preset, cfg: &EvolutionConfig) -> PresetProfile {
             };
             p.bandit_kind = BanditKind::DecayedMagnitudeUcb;
             p.default_op = VariationOpKind::E1Explore;
+            p.operator_pool = BREAKTHROUGH_OPERATORS.to_vec();
+            p.bytecode_defaults.enforce_parent_relative_quotas = false;
         }
         Preset::MicroKernel => {
             p.archive_view.frontier_type = FrontierType::Objective;
@@ -109,6 +241,14 @@ pub fn preset_profile(preset: Preset, cfg: &EvolutionConfig) -> PresetProfile {
             };
             p.parent_strategy = ParentStrategyKind::SigmoidMadWeighted { lambda: 1.4 };
             p.bandit_kind = BanditKind::AsymmetricUcb;
+            p.operator_pool = vec![
+                VariationOpKind::Diff,
+                VariationOpKind::M3Simplify,
+                VariationOpKind::M1Modify,
+                VariationOpKind::M2Parameter,
+                VariationOpKind::E1Explore,
+            ];
+            p.bytecode_defaults.enforce_parent_relative_quotas = true;
             p.strict_empty_scope = false;
             p.use_eprocess_gate = true;
         }
@@ -116,8 +256,17 @@ pub fn preset_profile(preset: Preset, cfg: &EvolutionConfig) -> PresetProfile {
             p.parent_strategy = ParentStrategyKind::ParetoFrequency;
             p.bandit_kind = BanditKind::ThompsonSampler;
             p.default_op = VariationOpKind::Diff;
+            p.operator_pool = vec![
+                VariationOpKind::E1Explore,
+                VariationOpKind::Crossover,
+                VariationOpKind::GepaMerge,
+                VariationOpKind::Diff,
+                VariationOpKind::M1Modify,
+            ];
+            p.bytecode_defaults.enforce_parent_relative_quotas = false;
         }
     }
+    p.racing_defaults = PresetRacingDefaults::for_preset(preset).resolve_with_config(cfg);
     if let Some(ref name) = cfg.database.parent_strategy
         && let Some(parsed) = parse_parent_strategy(name, cfg)
     {

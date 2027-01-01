@@ -3,20 +3,25 @@ pub(crate) mod bridge_telemetry;
 pub mod contract;
 pub mod docker;
 pub mod e_detectors;
+pub mod eprocess;
 pub mod final_sim;
 pub mod gates;
 pub mod isolation;
 pub mod llm_judge;
 pub mod makefun;
 pub mod manifest;
+pub mod nonparametric;
 pub mod online_fdr;
 pub mod paired_gates;
 pub mod pep669_profiler;
 pub mod profiler;
 pub mod protocol;
 pub mod python_bridge;
+pub(crate) mod python_bridge_report;
 pub mod sandbox;
 pub mod sequential_cs;
+pub mod slot_pool;
+pub mod tiered_racing;
 pub mod timing;
 pub mod yardstick;
 pub use docker::{DockerEvalConfig, DockerEvaluator, docker_available, docker_available_async};
@@ -26,19 +31,22 @@ pub use e_detectors::{
     sub_gaussian_mixture_e_value,
 };
 pub use final_sim::{
-    DecomposedTiming, FinalRegimeSpec, FinalSimulationReport, simulate_final_regime,
+    DecomposedTiming, DecomposedTimingEstimate, FinalRegimeSpec, FinalSimulationReport,
+    compute_hierarchical_pair_sigma, simulate_final_regime, simulate_final_regime_with_estimate,
+    simulate_final_regime_with_paired_samples, wilson_95_interval,
 };
 pub use gates::{
     CompositeGate, EProcessStep, FixedSampleWelch, HardScalarRatchet, InfoClockEProcess,
     MannWhitneyResult, MannWhitneyUGate, MeasurementValidity, NullModelAblationGate,
-    StatisticalPromoteGate, WelchResult, evaluate_measurement_validity, is_champion_eligible_tier,
-    mann_whitney_u, welch_ttest,
+    StatisticalPromoteGate, TukeyOutlierReport, WelchResult, classify_paired_diff_outliers,
+    classify_tukey_outliers, evaluate_measurement_validity, is_champion_eligible_tier,
+    is_timed_out_mid_block, mann_whitney_u, welch_ttest,
 };
 pub use isolation::{
     DockerResourceFlags, GlobalBenchmarkLease, HardwarePerfSnapshot, HostLoadSnapshot,
-    IsolationConfig, detect_cgroup_partition, docker_resource_args, probe_docker_cpuset_support,
-    resolve_lock_path, sample_hardware_perf, sample_host_load, unsupported_perf_snapshot,
-    wait_for_host_load,
+    IsolationConfig, LockScope, detect_cgroup_partition, docker_resource_args,
+    probe_docker_cpuset_support, resolve_lock_path, sample_hardware_perf, sample_host_load,
+    unsupported_perf_snapshot, wait_for_host_load,
 };
 pub use llm_judge::{
     BUILTIN_LLM_SCORE_BOUNDS, LlmFeedbackEvaluator, LlmFeedbackJudge, LlmJudgeOutput,
@@ -51,8 +59,8 @@ pub use makefun::{
     harmonic_mean, harmonic_mean_clamped, verify_compliance,
 };
 pub use online_fdr::{
-    DEFAULT_CALIBRATOR_KAPPA, ELondConfig, ELondController, ELordWealthConfig,
-    ELordWealthController, OnlineFdrDecision, p_value_to_conservative_e_value,
+    DEFAULT_CALIBRATOR_KAPPA, DEFAULT_EPOCH_HORIZON, ELondConfig, ELondController, ELondMode,
+    ELordWealthConfig, ELordWealthController, OnlineFdrDecision, p_value_to_conservative_e_value,
 };
 pub use paired_gates::{
     PairedTestResult, WilcoxonResult, check_guard_metrics, paired_ttest, wilcoxon_signed_rank,
@@ -73,6 +81,17 @@ pub use sandbox::{
 pub use sequential_cs::{
     HedgedEbConfig, HedgedEbDecision, HedgedEbSequence, HedgedEbSnapshot, YuenPairedResult,
     hodges_lehmann_shift, yuen_paired_trimmed_ttest,
+};
+pub use slot_pool::{
+    BenchmarkLeaseMode, BenchmarkSlotLease, ThreadTuningOutcome, apply_benchmark_thread_tuning,
+    parse_cpuset_spec, resolve_pool_dir,
+};
+pub use tiered_racing::{
+    ABBA_RACING_MIXTURE_LAMBDAS, ABBA_TIMING_ONLY_ENV, AKELLY_MAX_LAMBDA, AKELLY_VARIANCE_EPS,
+    AbbaBlockRecord, AbbaRacingSession, AbbaRacingVerdict, DEFAULT_DEADLINE_RESERVE_RATIO,
+    DEFAULT_FUTILITY_ALPHA, DEFAULT_FUTILITY_SE_Z, DEFAULT_LOG_RATIO_PRIOR_SCALE,
+    DEFAULT_MAX_ABBA_PAIRS, OracleVerificationCache, RacingTier, SalvagedAbbaData,
+    TieredRacingConfig, compute_predictable_block_scale, read_salvaged_abba_blocks,
 };
 pub use timing::{
     BoundedTimingRunner, DecomposeOptions, DecomposeReport, NullCalibrator, ProcessSpec,

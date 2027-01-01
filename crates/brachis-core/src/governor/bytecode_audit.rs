@@ -7,9 +7,14 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::MetrologyConfig;
 use crate::eval::timing::{ProcessSpec, run_timed_process_blocking};
 
+use super::gate_diagnostics::{GateDiagnosticEntry, GateSeverity};
+
 const DEFAULT_MAX_HOT_LOCALS: usize = 16;
+const DEFAULT_REQUIRE_BENCH_HOT_LOCALS: usize = 24;
+const DEFAULT_HARD_MAX_HOT_LOCALS: usize = 32;
 
 /// Static AST and CPython bytecode metrics for a single Python function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +30,17 @@ pub struct FunctionBytecodeStats {
     /// Local variable names at slot indices `>= 16` (`co_varnames[16:]`), excluded from
     /// CPython `LOAD_FAST_LOAD_FAST` superinstruction fusion.
     pub overflowing_locals: Vec<String>,
+    /// Distinct fast local variable names touched by bytecode inside nested-loop line spans.
+    #[serde(default)]
+    pub inner_loop_hot_locals: usize,
+    /// Local variable names at slot indices `>= 16` actually referenced by bytecode instructions
+    /// inside nested-loop line spans (`LOAD_FAST`, `LOAD_FAST_LOAD_FAST`, `STORE_FAST`,
+    /// `LOAD_FAST_CHECK`), excluding cold setup/teardown locals outside the inner loop.
+    #[serde(default)]
+    pub inner_loop_overflow_locals: Vec<String>,
+    /// Number of `LOAD_FAST_CHECK` opcodes inside nested-loop line spans.
+    #[serde(default)]
+    pub inner_loop_load_fast_check_count: usize,
     /// Number of `LOAD_FAST_CHECK` opcodes inside this function's code object.
     pub load_fast_check_count: usize,
     /// Sorted unique source line numbers where `LOAD_FAST_CHECK` appears.
@@ -41,6 +57,35 @@ pub struct FunctionBytecodeStats {
     pub has_nested_loop: bool,
     /// Whether this function directly invokes itself recursively.
     pub is_recursive: bool,
+}
+
+impl FunctionBytecodeStats {
+    /// Returns effective hot-loop local slot pressure: for nested-loop functions, inspects only
+    /// inner-loop bytecode references (`16 + inner_loop_overflow_locals.len()` when slots `>= 16`
+    /// are touched in the inner loop, or `inner_loop_hot_locals.min(16)` when zero overflowing
+    /// slots are touched inside nested loops); for non-nested hot functions, uses `co_nlocals`.
+    #[must_use]
+    pub fn effective_hot_locals(&self) -> usize {
+        if self.has_nested_loop {
+            if self.inner_loop_overflow_locals.is_empty() {
+                self.inner_loop_hot_locals.min(16)
+            } else {
+                16 + self.inner_loop_overflow_locals.len()
+            }
+        } else {
+            self.co_nlocals
+        }
+    }
+
+    /// Returns the list of overflowing local names relevant to hot-loop evaluation.
+    #[must_use]
+    pub fn active_overflow_locals(&self) -> &[String] {
+        if self.has_nested_loop {
+            self.inner_loop_overflow_locals.as_slice()
+        } else {
+            self.overflowing_locals.as_slice()
+        }
+    }
 }
 
 /// Complete static + bytecode audit report across a candidate's Python source files.
@@ -64,6 +109,27 @@ pub struct BytecodeAuditReport {
     pub skipped: bool,
     /// Human-readable reason when [`Self::skipped`] is `true`.
     pub skip_reason: Option<String>,
+}
+
+impl BytecodeAuditReport {
+    /// Returns the maximum [`FunctionBytecodeStats::effective_hot_locals`] across hot functions.
+    #[must_use]
+    pub fn max_hot_locals(&self, extra_hot_names: &[String]) -> Option<usize> {
+        self.functions
+            .iter()
+            .filter(|f| f.is_hot_candidate || extra_hot_names.iter().any(|name| name == &f.name))
+            .map(FunctionBytecodeStats::effective_hot_locals)
+            .max()
+    }
+
+    /// Finds the matching parent function stats by `(file, name)` first, then by `name`.
+    #[must_use]
+    pub fn find_function(&self, file: &str, name: &str) -> Option<&FunctionBytecodeStats> {
+        self.functions
+            .iter()
+            .find(|f| f.file == file && f.name == name)
+            .or_else(|| self.functions.iter().find(|f| f.name == name))
+    }
 }
 
 /// Policy thresholds controlling whether bytecode findings are hard errors or soft warnings.
@@ -97,13 +163,89 @@ impl Default for BytecodePolicy {
     }
 }
 
+/// Parent-relative tiered bytecode policy separating soft warnings (`warn_hot_locals`),
+/// measured-gain bands (`require_bench_hot_locals`), and hard rejections (`hard_max_hot_locals`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TieredBytecodePolicy {
+    /// When `true`, breaches above `hard_max_hot_locals` (and newly introduced `LOAD_FAST_CHECK`,
+    /// raw-split, or compile-tax breaches) produce hard violations; when `false`, soft warnings.
+    pub enforce_hard: bool,
+    /// Soft warning threshold for hot-loop local slots (default `16`).
+    pub warn_hot_locals: usize,
+    /// Band upper bound where hot-loop locals warn and require measured gain (default `24`).
+    pub require_bench_hot_locals: usize,
+    /// Hard-rejection threshold when `enforce_hard == true` (default `32`).
+    pub hard_max_hot_locals: usize,
+    /// Whether `LOAD_FAST_CHECK` inside hot functions is flagged (default `true`).
+    pub forbid_load_fast_check_in_hot: bool,
+    /// Optional upper bound on total Python source bytes ("compile tax").
+    pub max_compile_tax_bytes: Option<usize>,
+    /// Whether unbounded `.read().split()` sites are flagged (default `true`).
+    pub forbid_raw_split: bool,
+    /// Additional function names to treat as hot candidates alongside loop/recursive functions.
+    pub hot_function_names: Vec<String>,
+}
+
+impl Default for TieredBytecodePolicy {
+    fn default() -> Self {
+        Self {
+            enforce_hard: false,
+            warn_hot_locals: DEFAULT_MAX_HOT_LOCALS,
+            require_bench_hot_locals: DEFAULT_REQUIRE_BENCH_HOT_LOCALS,
+            hard_max_hot_locals: DEFAULT_HARD_MAX_HOT_LOCALS,
+            forbid_load_fast_check_in_hot: true,
+            max_compile_tax_bytes: None,
+            forbid_raw_split: true,
+            hot_function_names: Vec::new(),
+        }
+    }
+}
+
+impl TieredBytecodePolicy {
+    /// Builds a [`TieredBytecodePolicy`] directly from [`MetrologyConfig`] and hard-enforcement flag.
+    #[must_use]
+    pub fn from_metrology(metrology: &MetrologyConfig, enforce_hard: bool) -> Self {
+        Self {
+            enforce_hard,
+            warn_hot_locals: metrology.bytecode_warn_hot_locals,
+            require_bench_hot_locals: metrology.bytecode_require_bench_hot_locals,
+            hard_max_hot_locals: metrology.bytecode_hard_max_hot_locals,
+            forbid_load_fast_check_in_hot: true,
+            max_compile_tax_bytes: metrology.max_compile_tax_bytes,
+            forbid_raw_split: true,
+            hot_function_names: Vec::new(),
+        }
+    }
+
+    /// Converts a legacy [`BytecodePolicy`] preserving its single `max_hot_locals` cutoff.
+    #[must_use]
+    pub fn from_legacy(policy: &BytecodePolicy) -> Self {
+        Self {
+            enforce_hard: policy.enforce_hard,
+            warn_hot_locals: policy.max_hot_locals,
+            require_bench_hot_locals: policy.max_hot_locals,
+            hard_max_hot_locals: policy.max_hot_locals,
+            forbid_load_fast_check_in_hot: policy.forbid_load_fast_check_in_hot,
+            max_compile_tax_bytes: policy.max_compile_tax_bytes,
+            forbid_raw_split: policy.forbid_raw_split,
+            hot_function_names: policy.hot_function_names.clone(),
+        }
+    }
+}
+
 /// Policy evaluation verdict separating blocking errors from advisory directives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BytecodeVerdict {
     /// Blocking violations (syntax errors, or policy breaches when `enforce_hard == true`).
     pub hard_violations: Vec<String>,
-    /// Non-blocking directives emitted when `enforce_hard == false`.
+    /// Non-blocking directives emitted when soft or within warning tiers.
     pub warnings: Vec<String>,
+    /// `true` when hot-loop local pressure entered the measured-gain band above parent baseline.
+    #[serde(default)]
+    pub require_measured_gain: bool,
+    /// Structured per-finding diagnostics carrying observed/threshold/parent/config metadata.
+    #[serde(default)]
+    pub diagnostics: Vec<GateDiagnosticEntry>,
     /// Underlying audit report produced by [`audit_python_sources`].
     pub report: BytecodeAuditReport,
 }
@@ -158,7 +300,7 @@ def collect_raw_split_sites(tree, fname):
             scan_expr(node.value, rv)
             rv.add(node.target.id) if is_unbounded_read_call(node.value) else rv.discard(node.target.id)
             return
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("split", "splitlines"):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "split":
             r = node.func.value
             if is_unbounded_read_call(r) or (isinstance(r, ast.Name) and r.id in rv):
                 add_site(node.lineno)
@@ -170,15 +312,26 @@ def collect_raw_split_sites(tree, fname):
     return sites
 
 def analyze_function_ast(fn):
-    fn_name, st = fn.name, {"nodes": 1, "nested": False, "rec": False}
+    fn_name = fn.name
+    st = {"nodes": 1, "nested": False, "rec": False, "inner_spans": []}
+    def record_span(node):
+        lo = getattr(node, "lineno", None)
+        hi = getattr(node, "end_lineno", lo) or lo
+        if lo is not None:
+            st["inner_spans"].append((lo, hi))
     def walk(node, depth):
         for ch in ast.iter_child_nodes(node):
             st["nodes"] += 1
             if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 continue
-            nd = depth + 1 if isinstance(ch, (ast.For, ast.AsyncFor, ast.While)) else depth
-            if nd >= 2 or (isinstance(ch, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and depth + len(ch.generators) >= 2):
+            is_loop = isinstance(ch, (ast.For, ast.AsyncFor, ast.While))
+            nd = depth + 1 if is_loop else depth
+            if is_loop and nd >= 2:
                 st["nested"] = True
+                record_span(ch)
+            elif isinstance(ch, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and depth + len(ch.generators) >= 2:
+                st["nested"] = True
+                record_span(ch)
             if isinstance(ch, ast.Call):
                 c = ch.func
                 if (isinstance(c, ast.Name) and c.id == fn_name) or (isinstance(c, ast.Attribute) and c.attr == fn_name and isinstance(c.value, ast.Name) and c.value.id in ("self", "cls")):
@@ -188,7 +341,7 @@ def analyze_function_ast(fn):
         st["nodes"] += 1
         if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             walk(s, 1 if isinstance(s, (ast.For, ast.AsyncFor, ast.While)) else 0)
-    return st["nodes"], st["nested"], st["rec"]
+    return st["nodes"], st["nested"], st["rec"], st["inner_spans"]
 
 def collect_code_objects(root):
     by_q, by_nl = {}, {}
@@ -201,6 +354,9 @@ def collect_code_objects(root):
     walk(root)
     return by_q, by_nl
 
+SINGLE_FAST_OPS = ("LOAD_FAST", "STORE_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_AND_CLEAR")
+DUAL_FAST_OPS = ("LOAD_FAST_LOAD_FAST", "STORE_FAST_LOAD_FAST", "STORE_FAST_STORE_FAST")
+
 def collect_functions(tree, root_code, fname):
     by_q, by_nl = collect_code_objects(root_code)
     out = []
@@ -210,21 +366,45 @@ def collect_functions(tree, root_code, fname):
                 qn = f"{qp}.{s.name}" if qp else s.name
                 lines = [s.lineno] + ([s.decorator_list[0].lineno] if s.decorator_list else [])
                 co = next((by_q.get((qn, ln)) or by_nl.get((s.name, ln)) for ln in lines if (qn, ln) in by_q or (s.name, ln) in by_nl), None)
-                nodes, nested, rec = analyze_function_ast(s)
-                lfc_ln, lfc, lflf, ins_cnt = set(), 0, 0, 0
+                nodes, nested, rec, inner_spans = analyze_function_ast(s)
+                lfc_ln, lfc, inner_lfc, lflf, ins_cnt = set(), 0, 0, 0, 0
+                inner_locals, inner_overflow = set(), set()
                 if co is not None:
+                    var_slot = {nm: idx for idx, nm in enumerate(co.co_varnames)}
+                    cur_ln = co.co_firstlineno
                     for ins in dis.get_instructions(co):
                         ins_cnt += 1
+                        pos = getattr(ins, "positions", None)
+                        if pos is not None and pos.lineno is not None:
+                            cur_ln = pos.lineno
+                        elif getattr(ins, "starts_line", None) is not None:
+                            cur_ln = ins.starts_line
+                        in_inner = cur_ln is not None and any(lo <= cur_ln <= hi for lo, hi in inner_spans)
                         if ins.opname == "LOAD_FAST_CHECK":
                             lfc += 1
-                            pos = getattr(ins, "positions", None)
-                            lfc_ln.add(pos.lineno if pos and pos.lineno is not None else co.co_firstlineno)
+                            lfc_ln.add(cur_ln if cur_ln is not None else co.co_firstlineno)
+                            if in_inner:
+                                inner_lfc += 1
                         elif ins.opname == "LOAD_FAST_LOAD_FAST":
                             lflf += 1
+                        if in_inner:
+                            if ins.opname in SINGLE_FAST_OPS and isinstance(ins.argval, str):
+                                inner_locals.add(ins.argval)
+                                if var_slot.get(ins.argval, -1) >= 16:
+                                    inner_overflow.add(ins.argval)
+                            elif ins.opname in DUAL_FAST_OPS and isinstance(ins.argval, tuple):
+                                for nm in ins.argval:
+                                    if isinstance(nm, str):
+                                        inner_locals.add(nm)
+                                        if var_slot.get(nm, -1) >= 16:
+                                            inner_overflow.add(nm)
                 out.append({
                     "file": fname, "name": s.name, "lineno": s.lineno,
                     "co_nlocals": co.co_nlocals if co else 0,
                     "overflowing_locals": list(co.co_varnames[16:]) if co else [],
+                    "inner_loop_hot_locals": len(inner_locals),
+                    "inner_loop_overflow_locals": sorted(inner_overflow),
+                    "inner_loop_load_fast_check_count": inner_lfc,
                     "load_fast_check_count": lfc, "load_fast_check_lines": sorted(lfc_ln),
                     "load_fast_load_fast_count": lflf, "total_instructions": ins_cnt,
                     "ast_nodes": nodes, "is_hot_candidate": nested or rec,
@@ -378,50 +558,123 @@ pub fn audit_python_sources(
     }
 }
 
-/// Evaluates a [`BytecodeAuditReport`] against a [`BytecodePolicy`], separating blocking
+/// Evaluates a [`BytecodeAuditReport`] against a legacy [`BytecodePolicy`], separating blocking
 /// `hard_violations` from advisory `warnings` with actionable 16-slot split directives.
 #[must_use]
 pub fn evaluate_bytecode_policy(
     report: &BytecodeAuditReport,
     policy: &BytecodePolicy,
 ) -> BytecodeVerdict {
+    evaluate_bytecode_policy_with_parent(report, None, &TieredBytecodePolicy::from_legacy(policy))
+}
+
+/// Evaluates a [`BytecodeAuditReport`] using parent-relative and tiered severity gating.
+///
+/// For every hot function:
+/// - If `cand_hot_locals <= max(warn_hot_locals, parent_hot_locals)` -> PASS (zero warnings or rejects).
+/// - If exceeding parent baseline and within `(warn..=require_bench]` -> `Warning`.
+/// - If exceeding parent baseline and within `(require_bench..=hard_max]` -> `Warning` +
+///   `require_measured_gain = true`.
+/// - If exceeding parent baseline and `> hard_max` -> `HardReject` when `enforce_hard == true`,
+///   else `Warning` + `require_measured_gain = true`.
+#[must_use]
+pub fn evaluate_bytecode_policy_with_parent(
+    report: &BytecodeAuditReport,
+    parent_report: Option<&BytecodeAuditReport>,
+    policy: &TieredBytecodePolicy,
+) -> BytecodeVerdict {
     let mut hard_violations = Vec::new();
     let mut warnings = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut require_measured_gain = false;
 
     if let Some(err) = &report.syntax_error {
-        hard_violations.push(format!("syntax error: {err}"));
+        let msg = format!("syntax error: {err}");
+        hard_violations.push(msg.clone());
+        diagnostics.push(GateDiagnosticEntry {
+            gate: "bytecode".to_owned(),
+            severity: GateSeverity::HardReject,
+            metric: "syntax_error".to_owned(),
+            observed: err.clone(),
+            threshold: "valid Python AST".to_owned(),
+            parent_baseline: None,
+            remediation_hint: "fix the Python syntax error before evaluation".to_owned(),
+            config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+        });
     }
 
     if report.skipped {
         return BytecodeVerdict {
             hard_violations,
             warnings,
+            require_measured_gain,
+            diagnostics,
             report: report.clone(),
         };
     }
 
-    let mut record = |msg: String| {
-        if policy.enforce_hard {
-            hard_violations.push(msg);
-        } else {
-            warnings.push(msg);
-        }
-    };
+    let parent_valid = parent_report.filter(|p| !p.skipped && p.syntax_error.is_none());
 
     if let Some(max_bytes) = policy.max_compile_tax_bytes
         && report.total_source_bytes > max_bytes
     {
-        record(format!(
+        let parent_bytes = parent_valid.map(|p| p.total_source_bytes);
+        let msg = format!(
             "compile tax: total Python source size {} bytes exceeds max_compile_tax_bytes {}",
             report.total_source_bytes, max_bytes
-        ));
+        );
+        let is_hard =
+            policy.enforce_hard && parent_bytes.is_none_or(|pb| report.total_source_bytes > pb);
+        let severity = if is_hard {
+            hard_violations.push(msg);
+            GateSeverity::HardReject
+        } else {
+            warnings.push(msg);
+            GateSeverity::Warning
+        };
+        diagnostics.push(GateDiagnosticEntry {
+            gate: "bytecode".to_owned(),
+            severity,
+            metric: "total_source_bytes".to_owned(),
+            observed: report.total_source_bytes.to_string(),
+            threshold: format!("<= {max_bytes}"),
+            parent_baseline: parent_bytes.map(|b| b.to_string()),
+            remediation_hint: format!(
+                "trim cold code or raise metrology.max_compile_tax_bytes above {}",
+                report.total_source_bytes
+            ),
+            config_key: "metrology.max_compile_tax_bytes".to_owned(),
+        });
     }
 
     if policy.forbid_raw_split {
+        let parent_raw_count = parent_valid.map_or(0, |p| p.raw_split_sites.len());
+        let inherited_only =
+            parent_valid.is_some() && report.raw_split_sites.len() <= parent_raw_count;
         for site in &report.raw_split_sites {
-            record(site.clone());
+            let is_hard = policy.enforce_hard && !inherited_only;
+            let severity = if is_hard {
+                hard_violations.push(site.clone());
+                GateSeverity::HardReject
+            } else {
+                warnings.push(site.clone());
+                GateSeverity::Warning
+            };
+            diagnostics.push(GateDiagnosticEntry {
+                gate: "bytecode".to_owned(),
+                severity,
+                metric: "raw_split_sites".to_owned(),
+                observed: site.clone(),
+                threshold: "0 unbounded .read().split() sites".to_owned(),
+                parent_baseline: parent_valid.map(|p| p.raw_split_sites.len().to_string()),
+                remediation_hint:
+                    "stream input in 64KiB chunks instead of whole-file .read().split()".to_owned(),
+                config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+            });
         }
     }
+
+    let parent_max_hot = parent_valid.and_then(|p| p.max_hot_locals(&policy.hot_function_names));
 
     for func in &report.functions {
         let is_hot = func.is_hot_candidate
@@ -433,41 +686,164 @@ pub fn evaluate_bytecode_policy(
             continue;
         }
 
-        if func.co_nlocals > policy.max_hot_locals {
-            let overflow = if func.overflowing_locals.is_empty() {
+        let parent_fn = parent_valid.and_then(|p| p.find_function(&func.file, &func.name));
+        let parent_hot_locals = parent_fn
+            .map(FunctionBytecodeStats::effective_hot_locals)
+            .or(parent_max_hot);
+        let cand_hot_locals = func.effective_hot_locals();
+        let effective_pass_cap = policy.warn_hot_locals.max(parent_hot_locals.unwrap_or(0));
+
+        if cand_hot_locals > effective_pass_cap {
+            let overflow_slice = func.active_overflow_locals();
+            let overflow = if overflow_slice.is_empty() {
                 "none".to_owned()
             } else {
-                func.overflowing_locals.join(", ")
+                overflow_slice.join(", ")
             };
-            record(format!(
-                "{}:{}: hot function `{}` uses {} local slots (max_hot_locals={}), overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]; split cold setup/IO into a helper so the hot loop stays <= {} locals",
-                func.file,
-                func.lineno,
-                func.name,
-                func.co_nlocals,
-                policy.max_hot_locals,
-                overflow,
-                policy.max_hot_locals
-            ));
+            let metric_name = if func.has_nested_loop {
+                "inner_loop_hot_locals"
+            } else {
+                "co_nlocals"
+            };
+            let parent_note =
+                parent_hot_locals.map_or_else(String::new, |p| format!(", parent_hot_locals={p}"));
+
+            if cand_hot_locals > policy.hard_max_hot_locals {
+                let msg = format!(
+                    "{}:{}: hot function `{}` uses {} local slots (hard_max={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); split cold setup/IO into a helper so the hot loop stays <= {} locals",
+                    func.file,
+                    func.lineno,
+                    func.name,
+                    cand_hot_locals,
+                    policy.hard_max_hot_locals,
+                    parent_note,
+                    overflow,
+                    policy.warn_hot_locals
+                );
+                let severity = if policy.enforce_hard {
+                    hard_violations.push(msg);
+                    GateSeverity::HardReject
+                } else {
+                    require_measured_gain = true;
+                    warnings.push(msg);
+                    GateSeverity::Warning
+                };
+                diagnostics.push(GateDiagnosticEntry {
+                    gate: "bytecode".to_owned(),
+                    severity,
+                    metric: metric_name.to_owned(),
+                    observed: cand_hot_locals.to_string(),
+                    threshold: format!("<= {} (hard_max)", policy.hard_max_hot_locals),
+                    parent_baseline: parent_hot_locals.map(|n| n.to_string()),
+                    remediation_hint: format!(
+                        "split cold setup/IO out of `{}` (overflowing: [{overflow}]) or tune metrology.bytecode_hard_max_hot_locals / metrology.enforce_bytecode_quotas",
+                        func.name
+                    ),
+                    config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+                });
+            } else if cand_hot_locals > policy.require_bench_hot_locals {
+                require_measured_gain = true;
+                let msg = format!(
+                    "{}:{}: hot function `{}` uses {} local slots (require_bench_band={}..={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); requires measured runtime gain or split into <= {} locals",
+                    func.file,
+                    func.lineno,
+                    func.name,
+                    cand_hot_locals,
+                    policy.require_bench_hot_locals + 1,
+                    policy.hard_max_hot_locals,
+                    parent_note,
+                    overflow,
+                    policy.warn_hot_locals
+                );
+                warnings.push(msg);
+                diagnostics.push(GateDiagnosticEntry {
+                    gate: "bytecode".to_owned(),
+                    severity: GateSeverity::Warning,
+                    metric: metric_name.to_owned(),
+                    observed: cand_hot_locals.to_string(),
+                    threshold: format!(
+                        "<= {} (require_measured_gain band <= {})",
+                        policy.require_bench_hot_locals, policy.hard_max_hot_locals
+                    ),
+                    parent_baseline: parent_hot_locals.map(|n| n.to_string()),
+                    remediation_hint: format!(
+                        "verify measured speedup for `{}` or split overflowing locals [{overflow}] into a cold helper",
+                        func.name
+                    ),
+                    config_key: "metrology.bytecode_require_bench_hot_locals".to_owned(),
+                });
+            } else {
+                let msg = format!(
+                    "{}:{}: hot function `{}` uses {} local slots (warn={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); split cold setup/IO into a helper so the hot loop stays <= {} locals",
+                    func.file,
+                    func.lineno,
+                    func.name,
+                    cand_hot_locals,
+                    policy.warn_hot_locals,
+                    parent_note,
+                    overflow,
+                    policy.warn_hot_locals
+                );
+                warnings.push(msg);
+                diagnostics.push(GateDiagnosticEntry {
+                    gate: "bytecode".to_owned(),
+                    severity: GateSeverity::Warning,
+                    metric: metric_name.to_owned(),
+                    observed: cand_hot_locals.to_string(),
+                    threshold: format!("<= {} (warn)", policy.warn_hot_locals),
+                    parent_baseline: parent_hot_locals.map(|n| n.to_string()),
+                    remediation_hint: format!(
+                        "consider isolating cold locals [{overflow}] outside `{}` for CPython 3.13 LOAD_FAST_LOAD_FAST fusion",
+                        func.name
+                    ),
+                    config_key: "metrology.bytecode_warn_hot_locals".to_owned(),
+                });
+            }
         }
 
-        if policy.forbid_load_fast_check_in_hot && func.load_fast_check_count > 0 {
+        let parent_lfc = parent_fn.map_or(0, |pf| pf.load_fast_check_count);
+        if policy.forbid_load_fast_check_in_hot
+            && func.load_fast_check_count > 0
+            && (parent_valid.is_none() || func.load_fast_check_count > parent_lfc)
+        {
             let lines = func
                 .load_fast_check_lines
                 .iter()
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            record(format!(
+            let msg = format!(
                 "{}:{}: hot function `{}` emits {} LOAD_FAST_CHECK guard(s) at line(s) [{}]; initialize conditionally-assigned locals before the loop or isolate setup into a 16-slot helper",
                 func.file, func.lineno, func.name, func.load_fast_check_count, lines
-            ));
+            );
+            let severity = if policy.enforce_hard {
+                hard_violations.push(msg);
+                GateSeverity::HardReject
+            } else {
+                warnings.push(msg);
+                GateSeverity::Warning
+            };
+            diagnostics.push(GateDiagnosticEntry {
+                gate: "bytecode".to_owned(),
+                severity,
+                metric: "load_fast_check_count".to_owned(),
+                observed: func.load_fast_check_count.to_string(),
+                threshold: "0".to_owned(),
+                parent_baseline: parent_valid.map(|_| parent_lfc.to_string()),
+                remediation_hint: format!(
+                    "initialize conditionally-assigned locals before the hot loop in `{}` (lines [{lines}])",
+                    func.name
+                ),
+                config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+            });
         }
     }
 
     BytecodeVerdict {
         hard_violations,
         warnings,
+        require_measured_gain,
+        diagnostics,
         report: report.clone(),
     }
 }

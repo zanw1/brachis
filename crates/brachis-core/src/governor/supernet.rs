@@ -71,6 +71,36 @@ pub struct TaskProfile {
     pub notes: Vec<String>,
 }
 
+/// Decoupled rival-versus-aspiration gap ratios.
+///
+/// Only [`Self::eta_rival`] controls [`SupernetTier`] transitions (such as entering
+/// [`SupernetTier::ConceptDiscovery`]); [`Self::eta_aspiration`] is strictly advisory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DualEtaMetrics {
+    /// Gap ratio `incumbent_steady_ms / rival_steady_ms`; solely controls tier transitions.
+    pub eta_rival: Option<f64>,
+    /// Advisory gap ratio `incumbent_steady_ms / aspiration_target_ms`; never triggers lockdown.
+    pub eta_aspiration: Option<f64>,
+    /// Optional human-readable advisory note for `eta_aspiration`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspiration_note: Option<String>,
+}
+
+/// Inputs for refreshing a [`TaskProfile`] when promoted or observed steady-state runtimes improve.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TaskProfileRefreshInput {
+    /// Steady-state runtime (ms) of the promoted global champion, if available.
+    pub best_promoted_ms: Option<f64>,
+    /// Best observed steady-state runtime (ms) across valid evaluations (including stepping stones).
+    pub best_observed_ms: Option<f64>,
+    /// Optional rival steady-state runtime (ms) used to compute gating `eta_rival`.
+    pub rival_steady_ms: Option<f64>,
+    /// Optional aspiration runtime target (ms) used for advisory `eta_aspiration` notes only.
+    pub aspiration_target_ms: Option<f64>,
+    /// Current global stagnation step counter.
+    pub stagnation_steps: u64,
+}
+
 /// Computes `eta = incumbent_ms / target_ms` when both are strictly positive finite values.
 #[must_use]
 pub fn compute_gap_ratio_eta(incumbent_ms: Option<f64>, target_ms: Option<f64>) -> Option<f64> {
@@ -79,11 +109,38 @@ pub fn compute_gap_ratio_eta(incumbent_ms: Option<f64>, target_ms: Option<f64>) 
     Some(inc / tgt)
 }
 
-/// Classifies the active [`SupernetTier`] from gap ratio `eta` (and optional compile-tax/stagnation).
+/// Computes decoupled `eta_rival = incumbent / rival` (controls `SupernetTier::ConceptDiscovery`
+/// only) and `eta_aspiration = incumbent / aspiration` (advisory note only).
+#[must_use]
+pub fn compute_dual_eta(
+    incumbent_ms: Option<f64>,
+    rival_ms: Option<f64>,
+    aspiration_ms: Option<f64>,
+) -> DualEtaMetrics {
+    let eta_rival = compute_gap_ratio_eta(incumbent_ms, rival_ms);
+    let eta_aspiration = compute_gap_ratio_eta(incumbent_ms, aspiration_ms);
+    let aspiration_note = eta_aspiration.map(|e| {
+        format!(
+            "advisory eta_aspiration={e:.2}x (aspiration_target_ms={:.3}ms; advisory only, never triggers concept_discovery lockdown)",
+            aspiration_ms.unwrap_or_default()
+        )
+    });
+    DualEtaMetrics {
+        eta_rival,
+        eta_aspiration,
+        aspiration_note,
+    }
+}
+
+/// Classifies the active [`SupernetTier`] from rival gap ratio `eta_rival`.
+///
+/// When `gap_ratio_eta` is `None` (no rival benchmark), stagnation never triggers hard
+/// `ConceptDiscovery` lockdown; the run remains in [`SupernetTier::MicroArchPush`] with an
+/// advisory diagnose/profile note emitted by [`build_task_profile`].
 #[must_use]
 pub fn route_supernet_tier(
     gap_ratio_eta: Option<f64>,
-    global_stagnation_steps: u64,
+    _global_stagnation_steps: u64,
 ) -> SupernetTier {
     if let Some(eta) = gap_ratio_eta {
         if eta > ALGORITHMIC_GAP_THRESHOLD {
@@ -94,11 +151,113 @@ pub fn route_supernet_tier(
         }
         return SupernetTier::MicroArchPush;
     }
-    if global_stagnation_steps >= 6 {
-        SupernetTier::ConceptDiscovery
-    } else {
-        SupernetTier::MicroArchPush
+    SupernetTier::MicroArchPush
+}
+
+impl TaskProfile {
+    /// Computes decoupled `(eta_rival, eta_aspiration)` for this profile.
+    #[must_use]
+    pub fn dual_eta(
+        &self,
+        rival_steady_ms: Option<f64>,
+        aspiration_target_ms: Option<f64>,
+    ) -> DualEtaMetrics {
+        compute_dual_eta(
+            self.incumbent_steady_ms,
+            rival_steady_ms.or(self.target_steady_ms),
+            aspiration_target_ms,
+        )
     }
+
+    /// Tracks steady-state improvements from either promoted champion or `best_observed_ms`,
+    /// recomputes `eta_rival` (`gap_ratio_eta`) and `supernet_tier` from rival target only, and
+    /// refreshes advisory `eta_aspiration` / stagnation diagnose notes.
+    pub fn refresh_incumbent(&mut self, input: TaskProfileRefreshInput) -> DualEtaMetrics {
+        let positive = |opt: Option<f64>| opt.filter(|v| v.is_finite() && *v > 0.0);
+        let best_new = match (
+            positive(input.best_promoted_ms),
+            positive(input.best_observed_ms),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(new_ms) = best_new {
+            self.incumbent_steady_ms = Some(match positive(self.incumbent_steady_ms) {
+                Some(cur) => cur.min(new_ms),
+                None => new_ms,
+            });
+        }
+        if let Some(rival) = positive(input.rival_steady_ms) {
+            self.target_steady_ms = Some(rival);
+        }
+        let dual = self.dual_eta(input.rival_steady_ms, input.aspiration_target_ms);
+        self.gap_ratio_eta = dual.eta_rival;
+        self.supernet_tier = route_supernet_tier(dual.eta_rival, input.stagnation_steps);
+
+        if let Some(e) = dual.eta_rival {
+            let updated = format!(
+                "gap_ratio_eta={e:.2}x routed to {}",
+                self.supernet_tier.as_str()
+            );
+            if let Some(slot) = self
+                .notes
+                .iter_mut()
+                .find(|n| n.starts_with("gap_ratio_eta="))
+            {
+                *slot = updated;
+            } else {
+                self.notes.push(updated);
+            }
+        } else if input.stagnation_steps >= 6 {
+            let diag = format!(
+                "stagnation_steps={} without rival target: staying in micro_arch_push; diagnose/profile hot bottlenecks instead of forcing concept_discovery lockdown",
+                input.stagnation_steps
+            );
+            if let Some(slot) = self
+                .notes
+                .iter_mut()
+                .find(|n| n.starts_with("stagnation_steps="))
+            {
+                *slot = diag;
+            } else {
+                self.notes.push(diag);
+            }
+        }
+
+        if let Some(ref asp_note) = dual.aspiration_note {
+            if let Some(slot) = self
+                .notes
+                .iter_mut()
+                .find(|n| n.starts_with("advisory eta_aspiration="))
+            {
+                *slot = asp_note.clone();
+            } else {
+                self.notes.push(asp_note.clone());
+            }
+        }
+        dual
+    }
+}
+
+/// Classifies a lightweight [`TaskProfile`] and attaches an advisory-only `eta_aspiration` note
+/// when `aspiration_target_ms` is supplied (never affecting `supernet_tier` or lockdown).
+#[must_use]
+pub fn build_task_profile_with_aspiration(
+    input: TaskProfileInput<'_>,
+    aspiration_target_ms: Option<f64>,
+) -> TaskProfile {
+    let mut profile = build_task_profile(input);
+    let dual = compute_dual_eta(
+        input.incumbent_steady_ms,
+        input.target_steady_ms,
+        aspiration_target_ms,
+    );
+    if let Some(note) = dual.aspiration_note {
+        profile.notes.push(note);
+    }
+    profile
 }
 
 /// Classifies a lightweight [`TaskProfile`] from metadata, timing decomposition, and keywords.
@@ -142,6 +301,11 @@ pub fn build_task_profile(input: TaskProfileInput<'_>) -> TaskProfile {
     let mut notes = Vec::new();
     if let Some(e) = eta {
         notes.push(format!("gap_ratio_eta={e:.2}x routed to {}", tier.as_str()));
+    } else if input.stagnation_steps >= 6 {
+        notes.push(format!(
+            "stagnation_steps={} without rival target: staying in micro_arch_push; diagnose/profile hot bottlenecks instead of forcing concept_discovery lockdown",
+            input.stagnation_steps
+        ));
     }
     if input.compile_tax_pct >= 25.0 {
         notes.push(format!(
@@ -452,7 +616,7 @@ mod tests {
             route_supernet_tier(Some(1.02), 0),
             SupernetTier::LockDefense
         );
-        assert_eq!(route_supernet_tier(None, 6), SupernetTier::ConceptDiscovery);
+        assert_eq!(route_supernet_tier(None, 6), SupernetTier::MicroArchPush);
     }
 
     #[test]

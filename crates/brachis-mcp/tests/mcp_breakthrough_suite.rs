@@ -333,6 +333,7 @@ async fn adversarial_cegis_catches_wrong_output_and_timeout_and_persists() {
             complexity_fuzz: false,
             client_id: None,
             lease_epoch: None,
+            ..Default::default()
         })
         .await
         .expect("cegis wrong");
@@ -363,6 +364,7 @@ async fn adversarial_cegis_catches_wrong_output_and_timeout_and_persists() {
             complexity_fuzz: false,
             client_id: None,
             lease_epoch: None,
+            ..Default::default()
         })
         .await
         .expect("cegis loop");
@@ -487,7 +489,7 @@ async fn eqsat_optimize_rewrites_and_not_and_falsifies_unsound_rule() {
     let out = backend
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
-            expr: "(and a (not b))".to_owned(),
+            expr: "(xor (or a b) b)".to_owned(),
             source_path: None,
             function_name: None,
             target: CostTargetArg::CpythonBigint,
@@ -502,13 +504,14 @@ async fn eqsat_optimize_rewrites_and_not_and_falsifies_unsound_rule() {
             node_limit: None,
             iter_limit: None,
             time_limit_ms: None,
+            ..Default::default()
         })
         .await
         .expect("eqsat_optimize");
 
-    assert_eq!(out.optimized_sexpr, "(xor (or a b) b)");
-    assert_eq!(out.python_code, "((a | b) ^ b)");
-    assert!(out.cost_delta > 10.0);
+    assert_eq!(out.optimized_sexpr, "(and a (not b))");
+    assert_eq!(out.python_code, "(a & (~b))");
+    assert!(out.cost_delta > 0.3 && out.rewrite_cost_delta > 0.3);
     assert_eq!(out.rejected_custom_rules.len(), 1);
     assert_eq!(out.rejected_custom_rules[0].rule_name, "unsound_and_to_or");
 }
@@ -1024,6 +1027,7 @@ async fn cegis_argv_protocol_passes_sys_argv1_and_blocks_path_escapes() {
             complexity_fuzz: true,
             client_id: None,
             lease_epoch: None,
+            ..Default::default()
         })
         .await
         .expect("cegis argv");
@@ -1068,6 +1072,7 @@ async fn cegis_argv_protocol_passes_sys_argv1_and_blocks_path_escapes() {
                 complexity_fuzz: false,
                 client_id: None,
                 lease_epoch: None,
+                ..Default::default()
             })
             .await
             .expect_err("cegis must block escaped target_path");

@@ -19,6 +19,63 @@ use crate::eqsat::rules::{EXPR_CTORS, value_to_string};
 /// Fixed-point multiplier mapping fractional costs (`1.6`) into exact integer millicost (`1_600`).
 pub const MILLICOST_SCALE: f64 = 1_000.0;
 
+// Calibrated CPython 3.13 BigInt operation millicost constants measured via `timeit` on
+// CPython 3.13.5 across 64-bit and 256-bit integers (`Add`/`Sub` = `1_200` baseline, ~13 ns/op):
+// - `Add`/`Sub`/`Neg`: ~1.00x baseline (`1_200`)
+// - `Not`: ~1.04x baseline (`1_250`, single `UNARY_INVERT` bytecode)
+// - `And`/`Or`/`Xor`: ~1.25x baseline (`1_600`)
+// - `Shl`/`Shr`: ~1.35x baseline (`1_700`)
+// - `And(a, Not(b))`: ~2.33x baseline (`2_800`, 25.09 ns on 30b / 35.67 ns on 120b) vs `(a | b) ^ b`: ~2.67x (`3_200`, 27.30 ns / 36.19 ns) vs `a ^ (a & b)`: ~2.92x (`3_500`, 28.02 ns)
+// - `BitLen`: ~1.00x baseline (`1_200`); `Popcnt` (`int.bit_count()`): ~0.92x (`1_100`)
+// - `ClearLsb` (`a & (a-1)`): `2_800` (matches unfolded `And` + `Sub` with zero phantom delta)
+// - `PackTriple` (`((w<<28)|(u<<14)|v)`): `6_600` (matches unfolded shifts + ors, zero phantom delta)
+// - `IsolateLsb` (`a & -a`): ~3.00x (`3_600`)
+// - `(a ^ (a-1)).bit_length()`: ~2.50x (`3_000`) vs `(a & -a).bit_length()`: ~4.00x (`4_800`)
+// - `Mul` (256-bit multi-limb BigInt): ~6.00x baseline (`7_200`, strength-reduced to `Shl` for pow2)
+// - `FloorDiv`/`FloorMod`: ~3.50x (`4_200`); `Div`/`Rem`: ~3.75x (`4_500`)
+// - `Select`/`Gamma`: ~1.50x (`1_800`); `Let` tuple-binding: `2_400`; `AbsDiff`: `3_000`; `Min`/`Max`: `4_200`
+/// Calibrated CPython 3.13 millicost for `Add` / `Sub` / `Neg` (~1.00x reference).
+pub const CPYTHON_ADD_SUB_MILLICOST: u64 = 1_200;
+/// Calibrated CPython 3.13 millicost for `And` / `Or` / `Xor` (~1.25x reference).
+pub const CPYTHON_BITWISE_MILLICOST: u64 = 1_600;
+/// Calibrated CPython 3.13 millicost for `Shl` / `Shr` (~1.35x reference).
+pub const CPYTHON_SHIFT_MILLICOST: u64 = 1_700;
+/// Calibrated CPython 3.13 millicost for unary bitwise `Not` (single `UNARY_INVERT`).
+pub const CPYTHON_NOT_MILLICOST: u64 = 1_250;
+/// Calibrated CPython 3.13 millicost for `a & ~b` pattern (~2.33x reference; measured faster than `(a | b) ^ b` and `a ^ (a & b)` on CPython 3.13.5).
+pub const CPYTHON_AND_NOT_PATTERN_MILLICOST: u64 = 2_800;
+/// Calibrated CPython 3.13 millicost for `(a | b) ^ b` pattern (~2.67x reference).
+pub const CPYTHON_XOR_OR_PATTERN_MILLICOST: u64 = 3_200;
+/// Calibrated CPython 3.13 millicost for `a ^ (a & b)` pattern (~2.92x reference).
+pub const CPYTHON_XOR_AND_PATTERN_MILLICOST: u64 = 3_500;
+/// Calibrated CPython 3.13 millicost for `(a ^ (a - 1)).bit_length()` (~2.50x reference).
+pub const CPYTHON_LSB_XOR_BITLEN_MILLICOST: u64 = 3_000;
+/// Calibrated CPython 3.13 millicost for multi-limb BigInt `Mul` (~6.00x reference).
+pub const CPYTHON_MUL_MILLICOST: u64 = 7_200;
+/// Calibrated CPython 3.13 millicost for `FloorDiv` / `FloorMod` (~3.50x reference).
+pub const CPYTHON_FLOORDIV_MOD_MILLICOST: u64 = 4_200;
+/// Calibrated CPython 3.13 millicost for `Div` / `Rem` (~3.75x reference).
+pub const CPYTHON_DIV_REM_MILLICOST: u64 = 4_500;
+/// Calibrated CPython 3.13 millicost for `IsolateLsb` (`a & -a`, ~3.00x reference).
+pub const CPYTHON_ISOLATE_LSB_MILLICOST: u64 = 3_600;
+/// Calibrated CPython 3.13 millicost for `ClearLsb` (`a & (a - 1)` — matches unfolded `And` + `Sub`).
+pub const CPYTHON_CLEAR_LSB_MILLICOST: u64 = CPYTHON_BITWISE_MILLICOST + CPYTHON_ADD_SUB_MILLICOST;
+/// Calibrated CPython 3.13 millicost for `PackTriple` (matches unfolded `2 * Shl + 2 * Or`).
+pub const CPYTHON_PACK_TRIPLE_MILLICOST: u64 =
+    2 * CPYTHON_SHIFT_MILLICOST + 2 * CPYTHON_BITWISE_MILLICOST;
+/// Calibrated CPython 3.13 millicost for expression-level `Let` tuple binding `((x := v), body)[1]`.
+pub const CPYTHON_LET_MILLICOST: u64 = 2_400;
+/// Calibrated CPython 3.13 millicost for builtin `min(a, b)` / `max(a, b)` calls.
+pub const CPYTHON_MIN_MAX_MILLICOST: u64 = 4_200;
+/// Calibrated CPython 3.13 millicost for `abs(a - b)`.
+pub const CPYTHON_ABS_DIFF_MILLICOST: u64 = 3_000;
+/// Calibrated CPython 3.13 millicost for inline `t if c else f` (`Select` / `Gamma`).
+pub const CPYTHON_SELECT_MILLICOST: u64 = 1_800;
+/// Calibrated CPython 3.13 millicost for `int.bit_length()` (~1.00x reference).
+pub const CPYTHON_BIT_LEN_MILLICOST: u64 = 1_200;
+/// Calibrated CPython 3.13 millicost for `int.bit_count()` (~0.92x reference).
+pub const CPYTHON_POPCNT_MILLICOST: u64 = 1_100;
+
 /// Target execution runtime used to price `KernelLang` expressions and lower code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,8 +230,21 @@ struct RawEnode {
     children: Vec<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DagCostSet {
+    costs: BTreeMap<Value, u64>,
+    total: u64,
+}
+
+impl DagCostSet {
+    fn from_map(costs: BTreeMap<Value, u64>) -> Self {
+        let total = costs.values().fold(0_u64, |acc, &v| acc.saturating_add(v));
+        Self { costs, total }
+    }
+}
+
 /// Deterministically extracts the minimum-cost DAG from `root` in an `egglog` e-graph using
-/// integer millicosts and canonical lexicographic tie-breaking.
+/// `extraction-gym`-style shared-subterm [`DagCostSet`] union tracking and canonical tie-breaking.
 #[must_use]
 pub fn extract_best_dag(egraph: &EGraph, root: Value, target: CostTarget) -> (KernelExpr, f64) {
     let mut all_enodes: Vec<RawEnode> = Vec::new();
@@ -206,7 +276,7 @@ pub fn extract_best_dag(egraph: &EGraph, root: Value, target: CostTarget) -> (Ke
         by_class.entry(node.eclass).or_default().push(node);
     }
 
-    let mut best_cost: BTreeMap<Value, u64> = BTreeMap::new();
+    let mut best_sets: BTreeMap<Value, DagCostSet> = BTreeMap::new();
     let mut best_rank: BTreeMap<Value, (u8, String)> = BTreeMap::new();
     let mut best_node: BTreeMap<Value, &RawEnode> = BTreeMap::new();
     let mut topo_rank: BTreeMap<Value, usize> = BTreeMap::new();
@@ -216,25 +286,28 @@ pub fn extract_best_dag(egraph: &EGraph, root: Value, target: CostTarget) -> (Ke
     for _ in 0..max_iters {
         let mut changed = false;
         for enode in &all_enodes {
-            let Some(cost) = egraph_enode_millicost(egraph, enode, &by_class, &best_cost, target)
+            let Some(cost_set) =
+                egraph_enode_cost_set(egraph, enode, &by_class, &best_sets, target)
             else {
                 continue;
             };
+            let cost = cost_set.total;
             let child_topo = max_child_topo(enode, &topo_rank);
             let tie = enode_tie_key(egraph, enode, &by_class, &best_rank);
-            let replace = match (best_cost.get(&enode.eclass), best_rank.get(&enode.eclass)) {
+            let replace = match (best_sets.get(&enode.eclass), best_rank.get(&enode.eclass)) {
                 (None, _) => true,
-                (Some(&prev_c), Some(prev_tie)) => {
-                    cost < prev_c || (cost == prev_c && &tie < prev_tie)
+                (Some(prev_s), Some(prev_tie)) => {
+                    cost < prev_s.total || (cost == prev_s.total && &tie < prev_tie)
                 }
-                (Some(&prev_c), None) => cost < prev_c,
+                (Some(prev_s), None) => cost < prev_s.total,
             };
             if replace {
-                let prev_cost = best_cost.insert(enode.eclass, cost);
+                let prev_total = best_sets.get(&enode.eclass).map(|s| s.total);
+                best_sets.insert(enode.eclass, cost_set);
                 best_rank.insert(enode.eclass, tie);
                 best_node.insert(enode.eclass, enode);
                 // Advance topo rank only on initial discovery or strict cost drop so ties terminate.
-                if prev_cost.is_none_or(|p| cost < p) {
+                if prev_total.is_none_or(|p| cost < p) {
                     rank_seq += 1;
                     topo_rank.insert(enode.eclass, rank_seq.max(child_topo + 1));
                     changed = true;
@@ -248,16 +321,17 @@ pub fn extract_best_dag(egraph: &EGraph, root: Value, target: CostTarget) -> (Ke
 
     let mut chosen: BTreeMap<Value, &RawEnode> = BTreeMap::new();
     for (&cid, nodes) in &by_class {
-        let Some(&opt_c) = best_cost.get(&cid) else {
+        let Some(opt_set) = best_sets.get(&cid) else {
             continue;
         };
+        let opt_c = opt_set.total;
         let t_rnk = topo_rank.get(&cid).copied().unwrap_or(usize::MAX);
         let mut winner: Option<((u8, String), &RawEnode)> = None;
         for &n in nodes {
-            let Some(c) = egraph_enode_millicost(egraph, n, &by_class, &best_cost, target) else {
+            let Some(cs) = egraph_enode_cost_set(egraph, n, &by_class, &best_sets, target) else {
                 continue;
             };
-            if c != opt_c {
+            if cs.total != opt_c {
                 continue;
             }
             if max_child_topo(n, &topo_rank) >= t_rnk && !is_leaf_ctor(n.ctor) {
@@ -418,82 +492,167 @@ fn ctor_to_op_name(ctor: &str) -> &'static str {
     }
 }
 
-fn egraph_enode_millicost(
+fn merge_cost_sets(
+    eclass: Value,
+    kids: &[Value],
+    best_sets: &BTreeMap<Value, DagCostSet>,
+) -> Option<BTreeMap<Value, u64>> {
+    let mut merged = BTreeMap::new();
+    for &ch in kids {
+        let cs = best_sets.get(&ch)?;
+        if cs.costs.contains_key(&eclass) {
+            return None;
+        }
+        for (&k, &v) in &cs.costs {
+            merged.entry(k).or_insert(v);
+        }
+    }
+    Some(merged)
+}
+
+fn find_not_inner(by_class: &BTreeMap<Value, Vec<&RawEnode>>, cid: Value) -> Option<Value> {
+    by_class
+        .get(&cid)?
+        .iter()
+        .find(|n| n.ctor == "Not")
+        .map(|n| n.children[0])
+}
+
+fn find_partner_other(
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    op_cid: Value,
+    partner: Value,
+    op_ctor: &str,
+) -> Option<Value> {
+    for n in by_class.get(&op_cid)? {
+        if n.ctor == op_ctor && (n.children[0] == partner || n.children[1] == partner) {
+            return Some(if n.children[0] == partner {
+                n.children[1]
+            } else {
+                n.children[0]
+            });
+        }
+    }
+    None
+}
+
+fn find_xor_sub_one_base(
+    egraph: &EGraph,
+    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
+    xor_cid: Value,
+) -> Option<Value> {
+    for n in by_class.get(&xor_cid)? {
+        if n.ctor == "Xor" {
+            let (a, b) = (n.children[0], n.children[1]);
+            if class_is_sub_one_of(egraph, by_class, b, a) {
+                return Some(a);
+            }
+            if class_is_sub_one_of(egraph, by_class, a, b) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+fn egraph_enode_cost_set(
     egraph: &EGraph,
     node: &RawEnode,
     by_class: &BTreeMap<Value, Vec<&RawEnode>>,
-    best_cost: &BTreeMap<Value, u64>,
+    best_sets: &BTreeMap<Value, DagCostSet>,
     target: CostTarget,
-) -> Option<u64> {
+) -> Option<DagCostSet> {
     if is_leaf_ctor(node.ctor) {
-        return Some(0);
+        let mut costs = BTreeMap::new();
+        costs.insert(node.eclass, 0);
+        return Some(DagCostSet::from_map(costs));
     }
     let expr_start = usize::from(node.ctor == "Let");
-    let mut child_costs = [0_u64; 3];
     let expr_kids = &node.children[expr_start..];
-    for (i, ch) in expr_kids.iter().enumerate() {
-        child_costs[i] = *best_cost.get(ch)?;
+    for &ch in expr_kids {
+        let cs = best_sets.get(&ch)?;
+        if cs.costs.contains_key(&node.eclass) {
+            return None;
+        }
     }
     if node.ctor == "Loop" && expr_kids.len() == 3 {
-        let model = KernelCostModel::new(target);
-        return Some(model.fold(
-            "Loop",
-            &child_costs[..3],
-            ctor_base_millicost("Loop", target),
-        ));
+        let mut merged = merge_cost_sets(node.eclass, expr_kids, best_sets)?;
+        let body_total = best_sets.get(&expr_kids[2])?.total;
+        let loop_self =
+            ctor_base_millicost("Loop", target).saturating_add(body_total.saturating_mul(3));
+        merged.insert(node.eclass, loop_self);
+        return Some(DagCostSet::from_map(merged));
     }
     if target == CostTarget::CPythonBigInt {
         if node.ctor == "And" {
             let (a, b) = (expr_kids[0], expr_kids[1]);
-            if class_has_ctor(by_class, a, "Not") || class_has_ctor(by_class, b, "Not") {
-                let strip = |cid: Value| -> u64 {
-                    by_class
-                        .get(&cid)
-                        .and_then(|ns| {
-                            ns.iter()
-                                .find(|n| n.ctor == "Not")
-                                .and_then(|n| best_cost.get(&n.children[0]).copied())
-                        })
-                        .unwrap_or_else(|| best_cost.get(&cid).copied().unwrap_or(0))
+            // Fuse at most ONE `Not` operand so `(and a (not b))` = 2_800 while
+            // `(and (not a) (not b))` = 2_800 + 1_250 = 4_050 (matching `local_pattern_millicost`).
+            let fused_not = find_not_inner(by_class, b)
+                .map(|b_in| (a, b_in, b))
+                .or_else(|| find_not_inner(by_class, a).map(|a_in| (b, a_in, a)));
+            if let Some((keep, inner, not_cid)) = fused_not
+                && let Some(mut merged) = merge_cost_sets(node.eclass, &[keep, inner], best_sets)
+            {
+                let self_cost = if merged.contains_key(&not_cid) {
+                    CPYTHON_AND_NOT_PATTERN_MILLICOST.saturating_sub(CPYTHON_NOT_MILLICOST)
+                } else {
+                    CPYTHON_AND_NOT_PATTERN_MILLICOST
                 };
-                return Some(22_000_u64.saturating_add(strip(a)).saturating_add(strip(b)));
+                merged.insert(node.eclass, self_cost);
+                return Some(DagCostSet::from_map(merged));
             }
-            if class_is_negation_of(egraph, by_class, b, a) {
-                return Some(12_000_u64.saturating_add(child_costs[0]));
+            if class_is_negation_of(egraph, by_class, b, a)
+                && let Some(mut merged) = merge_cost_sets(node.eclass, &[a], best_sets)
+            {
+                merged.insert(node.eclass, CPYTHON_ISOLATE_LSB_MILLICOST);
+                return Some(DagCostSet::from_map(merged));
             }
-            if class_is_negation_of(egraph, by_class, a, b) {
-                return Some(12_000_u64.saturating_add(child_costs[1]));
+            if class_is_negation_of(egraph, by_class, a, b)
+                && let Some(mut merged) = merge_cost_sets(node.eclass, &[b], best_sets)
+            {
+                merged.insert(node.eclass, CPYTHON_ISOLATE_LSB_MILLICOST);
+                return Some(DagCostSet::from_map(merged));
             }
         }
         if node.ctor == "Xor" {
             let (a, b) = (expr_kids[0], expr_kids[1]);
-            if let Some(base) = class_partner_cost(by_class, a, b, "Or", best_cost)
-                .or_else(|| class_partner_cost(by_class, b, a, "Or", best_cost))
+            if let Some((other, partner)) = find_partner_other(by_class, a, b, "Or")
+                .map(|o| (o, b))
+                .or_else(|| find_partner_other(by_class, b, a, "Or").map(|o| (o, a)))
+                && let Some(mut merged) = merge_cost_sets(node.eclass, &[other, partner], best_sets)
             {
-                return Some(3_200_u64.saturating_add(base));
+                merged.insert(node.eclass, CPYTHON_XOR_OR_PATTERN_MILLICOST);
+                return Some(DagCostSet::from_map(merged));
             }
-            if let Some(base) = class_partner_cost(by_class, a, b, "And", best_cost)
-                .or_else(|| class_partner_cost(by_class, b, a, "And", best_cost))
+            if let Some((other, partner)) = find_partner_other(by_class, a, b, "And")
+                .map(|o| (o, b))
+                .or_else(|| find_partner_other(by_class, b, a, "And").map(|o| (o, a)))
+                && let Some(mut merged) = merge_cost_sets(node.eclass, &[other, partner], best_sets)
             {
-                return Some(3_600_u64.saturating_add(base));
+                merged.insert(node.eclass, CPYTHON_XOR_AND_PATTERN_MILLICOST);
+                return Some(DagCostSet::from_map(merged));
             }
         }
         if node.ctor == "Sub"
-            && let Some(base) =
-                class_partner_cost(by_class, expr_kids[0], expr_kids[1], "Or", best_cost)
+            && let Some(other) = find_partner_other(by_class, expr_kids[0], expr_kids[1], "Or")
+            && let Some(mut merged) =
+                merge_cost_sets(node.eclass, &[other, expr_kids[1]], best_sets)
         {
-            return Some(3_600_u64.saturating_add(base));
+            merged.insert(node.eclass, CPYTHON_XOR_AND_PATTERN_MILLICOST);
+            return Some(DagCostSet::from_map(merged));
         }
         if node.ctor == "BitLen"
-            && let Some(xc) = class_xor_sub_one_cost(egraph, by_class, expr_kids[0], best_cost)
+            && let Some(base) = find_xor_sub_one_base(egraph, by_class, expr_kids[0])
+            && let Some(mut merged) = merge_cost_sets(node.eclass, &[base], best_sets)
         {
-            return Some(3_000_u64.saturating_add(xc));
+            merged.insert(node.eclass, CPYTHON_LSB_XOR_BITLEN_MILLICOST);
+            return Some(DagCostSet::from_map(merged));
         }
     }
-    let child_sum = child_costs[..expr_kids.len()]
-        .iter()
-        .fold(0_u64, |acc, &c| acc.saturating_add(c));
-    Some(ctor_base_millicost(node.ctor, target).saturating_add(child_sum))
+    let mut merged = merge_cost_sets(node.eclass, expr_kids, best_sets)?;
+    merged.insert(node.eclass, ctor_base_millicost(node.ctor, target));
+    Some(DagCostSet::from_map(merged))
 }
 
 fn class_has_ctor(by_class: &BTreeMap<Value, Vec<&RawEnode>>, cid: Value, ctor: &str) -> bool {
@@ -530,50 +689,6 @@ fn class_is_negation_of(
     })
 }
 
-fn class_partner_cost(
-    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
-    op_cid: Value,
-    partner: Value,
-    op_ctor: &str,
-    best_cost: &BTreeMap<Value, u64>,
-) -> Option<u64> {
-    for n in by_class.get(&op_cid)? {
-        if n.ctor == op_ctor && (n.children[0] == partner || n.children[1] == partner) {
-            let other = if n.children[0] == partner {
-                n.children[1]
-            } else {
-                n.children[0]
-            };
-            return Some(
-                best_cost
-                    .get(&other)?
-                    .saturating_add(*best_cost.get(&partner)?),
-            );
-        }
-    }
-    None
-}
-
-fn class_xor_sub_one_cost(
-    egraph: &EGraph,
-    by_class: &BTreeMap<Value, Vec<&RawEnode>>,
-    xor_cid: Value,
-    best_cost: &BTreeMap<Value, u64>,
-) -> Option<u64> {
-    for n in by_class.get(&xor_cid)? {
-        if n.ctor == "Xor" {
-            let (a, b) = (n.children[0], n.children[1]);
-            if class_is_sub_one_of(egraph, by_class, b, a) {
-                return best_cost.get(&a).copied();
-            }
-            if class_is_sub_one_of(egraph, by_class, a, b) {
-                return best_cost.get(&b).copied();
-            }
-        }
-    }
-    None
-}
-
 fn class_is_sub_one_of(
     egraph: &EGraph,
     by_class: &BTreeMap<Value, Vec<&RawEnode>>,
@@ -596,6 +711,18 @@ fn enode_tie_key(
     best_rank: &BTreeMap<Value, (u8, String)>,
 ) -> (u8, String) {
     let order_pref = match node.ctor {
+        "And" => {
+            let (a, b) = (node.children[0], node.children[1]);
+            let a_not = class_has_ctor(by_class, a, "Not");
+            let b_not = class_has_ctor(by_class, b, "Not");
+            if !a_not && b_not {
+                0
+            } else if a_not && !b_not {
+                2
+            } else {
+                1
+            }
+        }
         "Xor" => {
             let (a, b) = (node.children[0], node.children[1]);
             let a_or = class_has_ctor(by_class, a, "Or");
@@ -655,27 +782,51 @@ fn local_pattern_millicost(
                 if matches!(nodes[*a], KernelLang::Not(_))
                     || matches!(nodes[*b], KernelLang::Not(_))
                 {
-                    return 22_000 - 14_000;
+                    return CPYTHON_AND_NOT_PATTERN_MILLICOST - CPYTHON_NOT_MILLICOST;
                 }
                 if is_expr_negation_of(&nodes[*b], *a, nodes, keys)
                     || is_expr_negation_of(&nodes[*a], *b, nodes, keys)
                 {
-                    return 12_000 - 1_200;
+                    return CPYTHON_ISOLATE_LSB_MILLICOST - CPYTHON_ADD_SUB_MILLICOST;
                 }
+            }
+            KernelLang::Xor([a, b])
+                if expr_is_ctor_partner(*a, *b, nodes, keys, "or")
+                    || expr_is_ctor_partner(*b, *a, nodes, keys, "or") =>
+            {
+                return CPYTHON_XOR_OR_PATTERN_MILLICOST.saturating_sub(CPYTHON_BITWISE_MILLICOST);
             }
             KernelLang::Xor([a, b])
                 if expr_is_ctor_partner(*a, *b, nodes, keys, "and")
                     || expr_is_ctor_partner(*b, *a, nodes, keys, "and") =>
             {
-                return 2_000;
+                return CPYTHON_XOR_AND_PATTERN_MILLICOST.saturating_sub(CPYTHON_BITWISE_MILLICOST);
             }
             KernelLang::Sub([a, b]) if expr_is_ctor_partner(*a, *b, nodes, keys, "or") => {
-                return 2_000;
+                return CPYTHON_XOR_AND_PATTERN_MILLICOST.saturating_sub(CPYTHON_BITWISE_MILLICOST);
+            }
+            KernelLang::BitLen(inner) if is_expr_xor_sub_one(&nodes[*inner], nodes, keys) => {
+                return CPYTHON_LSB_XOR_BITLEN_MILLICOST
+                    .saturating_sub(CPYTHON_BITWISE_MILLICOST + CPYTHON_ADD_SUB_MILLICOST);
             }
             _ => {}
         }
     }
     ctor_base_millicost(node.egglog_ctor(), target)
+}
+
+fn is_expr_xor_sub_one(node: &KernelLang, nodes: &[KernelLang], keys: &[String]) -> bool {
+    let KernelLang::Xor([a, b]) = node else {
+        return false;
+    };
+    let is_sub_one = |sub_idx: usize, x_idx: usize| {
+        matches!(
+            nodes[sub_idx],
+            KernelLang::Sub([lhs, rhs])
+                if keys[lhs] == keys[x_idx] && matches!(nodes[rhs], KernelLang::Const(1))
+        )
+    };
+    is_sub_one(*b, *a) || is_sub_one(*a, *b)
 }
 
 fn is_expr_negation_of(node: &KernelLang, x: usize, nodes: &[KernelLang], keys: &[String]) -> bool {
@@ -707,27 +858,26 @@ pub(crate) fn ctor_base_millicost(ctor: &str, target: CostTarget) -> u64 {
     match target {
         CostTarget::CPythonBigInt => match ctor {
             "Const" | "Var" => 0,
-            "And" | "Or" | "Xor" => 1_600,
-            "Not" => 14_000,
-            "Neg" | "Add" | "Sub" => 1_200,
-            "Shl" | "Shr" => 2_000,
-            "BitLen" => 200,
-            "ClearLsb" => 2_800,
-            "IsolateLsb" => 12_000,
-            "Popcnt" => 2_200,
-            "WordPopcnt" => 3_800,
-            "Tzcnt" => 5_000,
-            "WordTzcnt" => 7_000,
-            "LsbIndexPlus1" => 4_000,
-            "Mul" => 40_000,
-            "FloorDiv" | "FloorMod" => 44_000,
-            "Div" | "Rem" => 45_000,
-            "Min" | "Max" => 3_500,
-            "AbsDiff" => 4_500,
-            "Select" | "Gamma" => 3_000,
-            // Reward 64-bit packed sort key (`unsafe_long_compare` fast path) over shifts+ors.
-            "PackTriple" => 4_000,
-            "Let" => 400,
+            "And" | "Or" | "Xor" => CPYTHON_BITWISE_MILLICOST,
+            "Not" => CPYTHON_NOT_MILLICOST,
+            "Neg" | "Add" | "Sub" => CPYTHON_ADD_SUB_MILLICOST,
+            "Shl" | "Shr" => CPYTHON_SHIFT_MILLICOST,
+            "BitLen" => CPYTHON_BIT_LEN_MILLICOST,
+            "ClearLsb" => CPYTHON_CLEAR_LSB_MILLICOST,
+            "IsolateLsb" => CPYTHON_ISOLATE_LSB_MILLICOST,
+            "Popcnt" => CPYTHON_POPCNT_MILLICOST,
+            "WordPopcnt" => 2_200,
+            "Tzcnt" => 4_200,
+            "WordTzcnt" => 4_800,
+            "LsbIndexPlus1" => 3_900,
+            "Mul" => CPYTHON_MUL_MILLICOST,
+            "FloorDiv" | "FloorMod" => CPYTHON_FLOORDIV_MOD_MILLICOST,
+            "Div" | "Rem" => CPYTHON_DIV_REM_MILLICOST,
+            "Min" | "Max" => CPYTHON_MIN_MAX_MILLICOST,
+            "AbsDiff" => CPYTHON_ABS_DIFF_MILLICOST,
+            "Select" | "Gamma" => CPYTHON_SELECT_MILLICOST,
+            "PackTriple" => CPYTHON_PACK_TRIPLE_MILLICOST,
+            "Let" => CPYTHON_LET_MILLICOST,
             "Loop" => 1_000,
             _ => 1_000,
         },

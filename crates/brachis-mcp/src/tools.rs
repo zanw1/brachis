@@ -87,7 +87,7 @@ fn build_evaluate_tool() -> Tool {
 
     Tool::new(
         "brachis_evaluate",
-        "Read workspace-relative candidate_paths edited natively by the client (or checked-out branch worktree), SHA-256 hash, diff per file, run evaluator+profiler, apply 3-layer orthogonal acceptance gates (ValidMeasurement / SteppingStoneAdmit / ChampionPromote), and return compact deltas, bottlenecks, and resource_links. Supports ticket_id, branch_index, secondary_parent_ids, paradigm/search_mode/MCTS/TPE closed loops and async_mode with cooperative cancellation.",
+        "Read workspace-relative candidate_paths edited natively by the client (or checked-out branch worktree), SHA-256 hash, diff per file, run evaluator+profiler, apply 3-layer orthogonal acceptance gates (ValidMeasurement / SteppingStoneAdmit / ChampionPromote) with end-to-end structured gate_diagnostics across all layers (PreGate, tiered bytecode require_measured_gain, Layer 1/2/3, racing_deadline on abba_administrative_stop, stale-lease) and Proxy Mirage Guard (proxy_mirage_detected / proxy_mirage_events), and return compact deltas, bottlenecks, and resource_links. Fast/Smoke -> Full tier escalations are automatically exempted from exact-SHA novelty rejection (emitting a soft confirm_tier_escalation warning without marking is_artifact_retest); pass explicit is_artifact_retest=true to mark deliberate retests. Supports ticket_id, branch_index, secondary_parent_ids, paradigm/search_mode/MCTS/TPE closed loops and async_mode with cooperative cancellation.",
         schema_for_object::<EvaluateParams>(),
     )
     .with_raw_output_schema(Arc::new(merged))
@@ -122,7 +122,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<CommitExternalResultParams, CommitExternalResultOutput>(
             "brachis_commit_external_result",
-            "Verify and settle external executor evidence in a single atomic SQLite transaction through the 3-layer acceptance core (runtime manifest check, paired-round t-test + Wilcoxon, guard_metrics specialist archiving, effective_tier promotion gate, TPE feedback, and persisted receipt).",
+            "Verify and settle external executor evidence in a single atomic SQLite transaction through the 3-layer acceptance core (runtime manifest check, single primary promotion gate — anytime-valid sequential e-process under ABBA optional stopping or paired Yuen trimmed t-test at n>=6 / paired t-test at n<6 with Hodges-Lehmann shift > 0 and Tukey IQR outlier tagging — guard_metrics specialist archiving, effective_tier promotion gate, structured gate_diagnostics, TPE feedback, and persisted receipt).",
             "Commit Verified External Evaluation Result",
             false,
             false,
@@ -146,7 +146,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<RunInitParams, RunInitOutput>(
             "brachis_run_init",
-            "Initialize a Workspace-First evolution run without modifying workspace files. Automatically loads `<workspace_dir>/brachis.toml` (or explicit `config_path`), overlays MCP parameters (`paired_interleaved_eval`, `paired_abba_repeats` — use `3` for n=6 dual paired-t + Wilcoxon promotion, `guard_metrics` — map of metric name to max allowed relative regression ratio vs champion e.g. `0.25` = max +25% latency regression, `migration_interval`, `cascade_*`, `novelty_threshold`, `disable_novelty_gate`, `compliance_mode`, `adaptive_arch_enabled`, etc.), handles existing run_id collisions via `if_exists` (`fresh_slug`|`resume`|`reset`|`error`), and echoes `effective_config`.",
+            "Initialize a Workspace-First evolution run without modifying workspace files. Automatically loads `<workspace_dir>/brachis.toml` (or explicit `config_path`, supporting flat top-level aliases for `[metrology]` keys such as `rival_steady_ms`, `aspiration_target_ms`, `max_abba_pairs`, `enforce_bytecode_quotas`, `enable_online_fdr`, `enforce_change_manifest`, plus top-level `guard_metrics`), overlays MCP parameters (`paired_interleaved_eval`, `paired_abba_repeats` — single primary promotion gate: anytime-valid sequential e-process/aKelly betting under ABBA optional stopping with default `max_abba_pairs=12`, or fixed-sample paired Yuen trimmed t-test at `n>=6` via `paired_abba_repeats=3` / paired t-test at `n<6` with Hodges-Lehmann shift > 0, `guard_metrics` — map of metric name to max allowed relative regression ratio vs champion e.g. `0.25` = max +25% latency regression, `migration_interval`, `cascade_*`, `novelty_threshold`, `disable_novelty_gate`, `compliance_mode`, `adaptive_arch_enabled`, etc.), handles existing run_id collisions via `if_exists` (`fresh_slug`|`resume`|`reset`|`error`), and echoes `effective_config`.",
             "Initialize Evolution Run",
             false,
             false,
@@ -154,7 +154,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<NextTaskParams, NextTaskOutput>(
             "brachis_next_task",
-            "Return tracked ticket_id, metadata-only parent, <=2 inspirations, search_mode directive, Amdahl bottlenecks, dead-ends, specialist pairs, ReEvo contrast pair, MCTS node id, EvoX/AdaEvolve signals, Top-3 hotspots, and <=5 recent failures (incl. rejected regressions). Never dumps full source or modifies workspace files.",
+            "Return tracked ticket_id, metadata-only parent, <=2 inspirations, search_mode directive, Amdahl bottlenecks, dead-ends, specialist pairs, ReEvo contrast pair, MCTS node id, EvoX/AdaEvolve signals, Top-3 hotspots, and <=5 recent failures (incl. rejected regressions). Supports `detail` (`\"compact\"` default <=400 tokens vs `\"full\"` surfacing full telemetry, `top_cegis_counterexample`, `proxy_mirage_detected`, and `proxy_mirage_events`). Never dumps full source or modifies workspace files.",
             "Next Evolution Task",
             false,
             false,
@@ -187,7 +187,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<TpeSuggestParams, TpeSuggestOutput>(
             "brachis_tpe_suggest",
-            "Suggest next hyperparameter trial via TPE/Sobol/CMA-ES/NSGA-II/GP-EGO without mutating workspace files. Reads `EVOLVE-PARAM(...)` markers from `source_path` (workspace or branch worktree via `branch_index`), `candidate_id`, or explicit `params`. Pass returned `trial_id` as `tpe_trial_id` in `brachis_evaluate`.",
+            "Suggest next hyperparameter trial via TPE/Sobol/CMA-ES/NSGA-II/GP-EGO. Reads `EVOLVE-PARAM(name, low=..., high=..., type=int|float|cat, step=...)` markers (use `low=`/`high=`, NOT `min=`/`max=`) from `source_path` (workspace or branch worktree via `branch_index`), `candidate_id`, or explicit `params`. Supports `return_patched_source` (default `true` for single-file, returning per-file `patched_files` and `patched_source`) and `apply_to_branch` (default `false`; when `true` with `branch_index`, writes patched files into that branch worktree and returns `applied_branch_paths` without mutating the main workspace). Pass returned `trial_id` as `tpe_trial_id` in `brachis_evaluate`.",
             "Suggest TPE Parameters",
             false,
             false,
@@ -219,7 +219,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<PortfolioDispatchParams, PortfolioDispatchOutput>(
             "brachis_portfolio_dispatch",
-            "Run Hydra submodular specialist portfolio evaluation, residual CART bottleneck clustering, and exact depth<=3 cost-sensitive decision-tree dispatcher synthesis with stratified CV and zero-dependency Python/Rust code emission. Optionally writes dispatcher code to a branch worktree and persists portfolio state atomically.",
+            "Run Hydra submodular specialist portfolio evaluation, AutoFolio pairwise regret LOOCV (`n>=4`), residual CART bottleneck clustering, and exact depth<=3 cost-sensitive decision-tree dispatcher synthesis (with `min_leaf_support=2` for `4<=n<=9`) with stratified CV and zero-dependency single-file inlined Python/Rust code emission (`inlined_single_file_source`). Optionally writes dispatcher code to a branch worktree (`emit_to_branch`) and persists portfolio state atomically.",
             "Hydra Portfolio & Dispatcher Synthesis",
             false,
             false,
@@ -227,7 +227,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<AdversarialCegisParams, AdversarialCegisOutput>(
             "brachis_adversarial_cegis",
-            "Run dual-oracle differential verification and anytime timeout enforcement against a candidate/branch using caller inputs, files, or a generator script. Shrinks failing/crashing/timeout counterexamples via ddmin + numeric bisection and persists deduplicated entries into counterexample_archive.",
+            "Run dual-oracle differential verification, PEP 669 complexity fuzzing, and anytime timeout enforcement against a candidate/branch (`target_path`, alias `source_path`, or `branch_index`) using caller inputs, files, or a generator script. Shrinks failing/crashing/timeout counterexamples via ddmin + numeric bisection, latches them into `cegis_smoke_cases.jsonl`, and persists deduplicated entries into counterexample_archive.",
             "Adversarial CEGIS Verification",
             false,
             false,
@@ -243,7 +243,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<EqSatOptimizeParams, EqSatOptimizeOutput>(
             "brachis_eqsat_optimize",
-            "Run bounded pure-Rust equality saturation (`native_word64` or `cpython_bigint` cost model) with 4,096-valuation custom rule falsification, emitting `python_code`, optional walrus-CSE `python_cse_code` when compound subexpressions repeat, and `rust_code`. Accepts either canonical S-expressions (`and`, `or`, `xor`, `not`, `neg`, `shl`, `shr`, `popcnt`, `word_popcnt`, `tzcnt`, `bit_len`, `clear_lsb`, `isolate_lsb`, `lsb_index_plus1`, `add`, `sub`, `mul`, `div`, `rem`, `floor_div`, `floor_mod`, `min`, `max`, `abs_diff`, `select`, plus aliases `+ - * // % & | ^ ~ << >> bitand bitor bitxor bitnot bit_length bit_count`) OR Python/Rust infix expressions such as `(a & ~b)` or `(x & -x).bit_length()`. `(word_popcnt x)` models 64-bit two's-complement popcount whereas `(popcnt x)` models Python `abs(x).bit_count()`. `FloorDiv`/`FloorMod` model Python floored division/modulo (`//`, `%`), distinct from truncating `Div`/`Rem`. Custom rules with `require_positive: true` restrict falsification to strictly positive assignments for variables listed in `positive_vars` (or all free variables when omitted). Also accepts optional `source_path` + `function_name` (`run_id` is required when `source_path` + `function_name` is passed) to run Cranelift-style `aegraph` elaboration (counted loops are handled when `cond` omits `_acc`) and extract pure expressions.",
+            "Run bounded pure-Rust equality saturation (`native_word64` or `cpython_bigint` cost model; on CPython 3.13 `a & ~b` is faster than `(a | b) ^ b`, so `(a | b) ^ b` simplifies to `a & ~b`) with shared-subterm DAG cost extraction and 4,096-valuation custom rule falsification, emitting `python_code`, optional walrus-CSE `python_cse_code` when compound subexpressions repeat, and `rust_code`. Accepts either canonical S-expressions (`and`, `or`, `xor`, `not`, `neg`, `shl`, `shr`, `popcnt`, `word_popcnt`, `tzcnt`, `bit_len`, `clear_lsb`, `isolate_lsb`, `lsb_index_plus1`, `add`, `sub`, `mul`, `div`, `rem`, `floor_div`, `floor_mod`, `min`, `max`, `abs_diff`, `select`, plus aliases `+ - * // % & | ^ ~ << >> bitand bitor bitxor bitnot bit_length bit_count`) OR Python/Rust infix expressions such as `(a & ~b)` or `(x & -x).bit_length()`. `(word_popcnt x)` models 64-bit two's-complement popcount whereas `(popcnt x)` models Python `abs(x).bit_count()`. `FloorDiv`/`FloorMod` model Python floored division/modulo (`//`, `%`), distinct from truncating `Div`/`Rem`. Custom rules with `require_positive: true` restrict falsification to strictly positive assignments for variables listed in `positive_vars` (or all free variables when omitted). Also accepts optional `source_path` + `function_name` (`run_id` is required when `source_path` + `function_name` is passed; optional `language`: `python`|`rust`|`c`|`cpp`|`cuda`|`go`) to run multi-language Cranelift-style `aegraph` elaboration (counted loops are handled when `cond` omits `_acc`) and extract pure expressions. Supports empirical Python 3.13 verification (`verify_python`, default `true` for `cpython_bigint` when Python is available), returning `verified_equiv`, `measured_speedup_pct`, `empirical_verdict` (`verified_faster`|`equivalent_not_faster`|`empirical_slowdown` when measured speedup `< -2.0%`|`semantic_mismatch`|`skipped`), and `verification_warnings`.",
             "EqSat Kernel Optimizer",
             true,
             false,
@@ -259,7 +259,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<StatusParams, StatusOutput>(
             "brachis_status",
-            "Return compact snapshot of an evolution run/session: total programs, per-island stats, best metadata, and summary resource_link. Accepts run_id or session_id.",
+            "Return compact snapshot of an evolution run/session: total programs, per-island stats, best metadata, `speedup_vs_seed`, `gate_attribution_summary` (per-gate `hard_rejects`/`defers`/`warnings`), `operator_bandit_weights`, `pending_confirm_count`/`pending_confirm_ids`, `proxy_mirage_detected`/`proxy_mirage_events`, `latched_cegis_count`, and summary resource_link. Accepts run_id or session_id.",
             "Run Status",
             true,
             false,
@@ -275,7 +275,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<HandoffBriefParams, HandoffBriefOutput>(
             "brachis_handoff_brief",
-            "Generate a stateless <=2.5 KB Fork-and-Flush Markdown brief (incl. Next SearchMode, Amdahl bottlenecks, dead-ends, and specialist pair) for continuing in a fresh agent context.",
+            "Generate a stateless <=2.5 KB Fork-and-Flush Markdown brief (incl. Next SearchMode, `speedup_vs_seed`, `gate_attribution_summary`, `operator_bandit_weights`, `pending_confirm_ids`, `proxy_mirage_events`, `latched_cegis_count`, Amdahl bottlenecks, dead-ends, and specialist pair) for continuing in a fresh agent context.",
             "Fork-and-Flush Handoff Brief",
             true,
             false,
@@ -339,7 +339,7 @@ pub fn list_tools() -> Vec<Tool> {
         ),
         build_tool::<SupernetToolParams, SupernetToolOutput>(
             "brachis_supernet",
-            "Invoke unified supernet control actions (`inspect`, `gepa_merge`, `mcts_thought_align`, `evolve_strategy`, `reset_window_monitor`, `commit_paradigm`, `release_ticket`). `inspect` is read-only; mutating actions enforce run write guards. For `commit_paradigm`, `id` and `created_at` default automatically if omitted.",
+            "Invoke unified supernet control actions (`inspect`, `gepa_merge`, `mcts_thought_align`, `evolve_strategy`, `reset_window_monitor`, `commit_paradigm`, `release_ticket`, `vary_candidate`). Defaults to `lightweight_bandit` mode (vs `full_telemetry`, shown in `inspect`). `vary_candidate` runs deterministic zero-LLM variation (`payload.mode`: `gepa_merge`|`perturb_params`|`aegraph_simplify`, optional `payload.write_to_branch`) returning lineage, `changed_files`, and `conflicts`. `inspect` is read-only; mutating actions enforce run write guards. For `commit_paradigm`, `id` and `created_at` default automatically if omitted.",
             "Supernet Control Plane",
             false,
             false,

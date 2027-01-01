@@ -280,6 +280,18 @@ impl AdaEvolveController {
 
     /// Records a local evaluation on `island_id`, returning the locally normalized delta.
     pub fn record_evaluation(&mut self, island_id: IslandId, fitness: f64) -> f64 {
+        self.record_evaluation_anchored(island_id, fitness, None, true)
+    }
+
+    /// Records a local evaluation using uncapped `fitness` for per-island gradient `G_t` while
+    /// anchoring global UCB normalization and `global_best_score` to verified champions only.
+    pub fn record_evaluation_anchored(
+        &mut self,
+        island_id: IslandId,
+        fitness: f64,
+        champion_anchor: Option<f64>,
+        allow_global_best_advance: bool,
+    ) -> f64 {
         if !fitness.is_finite() {
             return 0.0;
         }
@@ -291,17 +303,26 @@ impl AdaEvolveController {
         self.raw_visits[idx] += 1;
         self.decayed_visits[idx] = self.decay * self.decayed_visits[idx] + 1.0;
         let local_improved = fitness > local_best_before;
-        let global_improved = fitness > global_best_before;
+        let norm_anchor = champion_anchor
+            .filter(|v| v.is_finite())
+            .unwrap_or(self.global_best_score);
+        let global_improved = allow_global_best_advance && fitness > global_best_before;
         let global_delta = if local_improved {
-            let gd = if self.global_best_score.is_infinite() || local_best_before.is_infinite() {
+            let gd = if norm_anchor.is_infinite() || local_best_before.is_infinite() {
                 1.0
             } else {
-                ((fitness - local_best_before) / (self.global_best_score.abs() + self.epsilon))
-                    .min(1.0)
+                ((fitness - local_best_before) / (norm_anchor.abs() + self.epsilon)).clamp(0.0, 1.0)
             };
-            self.global_best_score = self.global_best_score.max(fitness);
+            if allow_global_best_advance {
+                self.global_best_score = self.global_best_score.max(fitness);
+            } else if let Some(anchor) = champion_anchor.filter(|v| v.is_finite()) {
+                self.global_best_score = self.global_best_score.max(anchor);
+            }
             gd
         } else {
+            if let Some(anchor) = champion_anchor.filter(|v| v.is_finite()) {
+                self.global_best_score = self.global_best_score.max(anchor);
+            }
             0.0
         };
         self.decayed_rewards[idx] = self.decay * self.decayed_rewards[idx] + global_delta;

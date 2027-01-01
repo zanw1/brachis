@@ -143,6 +143,7 @@ pub fn build_egglog_program_for_target(target: CostTarget) -> String {
 (relation IsNonNeg (Expr))
 (relation IsNonZero (Expr))
 (relation IsZero (Expr))
+(relation IsPow2 (Expr))
 (relation FreeVar (Expr String))
 (relation LoopCarried (Expr String))
 (relation InLoopBody (Expr Expr))
@@ -159,6 +160,8 @@ pub fn build_egglog_program_for_target(target: CostTarget) -> String {
 (rule ((= e (Const a)) (< a 0)) ((IsNonZero e)) :ruleset facts)
 (rule ((= e (Const 0))) ((IsZero e)) :ruleset facts)
 (rule ((IsPos e)) ((IsNonNeg e) (IsNonZero e)) :ruleset facts)
+(rule ((IsPow2 e)) ((IsPos e) (IsNonNeg e) (IsNonZero e)) :ruleset facts)
+(rule ((= e (Shl (Const 1) k)) (= k (Const kv)) (>= kv 0) (<= kv 62)) ((IsPow2 e)) :ruleset facts)
 
 (rule ((= e (Var name))) ((FreeVar e name)) :ruleset facts)
 (rule ((= e (Let bname val body)) (FreeVar val v)) ((FreeVar e v)) :ruleset facts)
@@ -496,7 +499,6 @@ pub fn builtin_rules_for_target(target: CostTarget) -> Vec<BuiltinRuleSpec> {
         rw("xor-self", "(Xor a a)", "(Const 0)"),
         rw("xor-all-ones", "(Xor a (Const -1))", "(Not a)"),
         rw("not-not", "(Not (Not a))", "a"),
-        rw("not-to-sub", "(Not a)", "(Sub (Const -1) a)"),
         rw("and-not-self", "(And a (Not a))", "(Const 0)"),
         rw("or-not-self", "(Or a (Not a))", "(Const -1)"),
         rw("absorb-and-or", "(And a (Or a b))", "a"),
@@ -683,11 +685,91 @@ pub fn builtin_rules_for_target(target: CostTarget) -> Vec<BuiltinRuleSpec> {
             "(IsNonNeg a)",
         ),
         rwg(
+            "div-4-to-shr2",
+            "(Div a (Const 4))",
+            "(Shr a (Const 2))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "div-8-to-shr3",
+            "(Div a (Const 8))",
+            "(Shr a (Const 3))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
             "rem-2-to-and1",
             "(Rem a (Const 2))",
             "(And a (Const 1))",
             "(IsNonNeg a)",
         ),
+        rwg(
+            "rem-4-to-and3",
+            "(Rem a (Const 4))",
+            "(And a (Const 3))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "rem-8-to-and7",
+            "(Rem a (Const 8))",
+            "(And a (Const 7))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floordiv-2-to-shr1",
+            "(FloorDiv a (Const 2))",
+            "(Shr a (Const 1))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floordiv-4-to-shr2",
+            "(FloorDiv a (Const 4))",
+            "(Shr a (Const 2))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floordiv-8-to-shr3",
+            "(FloorDiv a (Const 8))",
+            "(Shr a (Const 3))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floormod-2-to-and1",
+            "(FloorMod a (Const 2))",
+            "(And a (Const 1))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floormod-4-to-and3",
+            "(FloorMod a (Const 4))",
+            "(And a (Const 3))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floormod-8-to-and7",
+            "(FloorMod a (Const 8))",
+            "(And a (Const 7))",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "rem-pow2-to-and",
+            "(Rem a p)",
+            "(And a (Sub p (Const 1)))",
+            "(IsNonNeg a) (IsPow2 p)",
+        ),
+        rwg(
+            "floormod-pow2-to-and",
+            "(FloorMod a p)",
+            "(And a (Sub p (Const 1)))",
+            "(IsNonNeg a) (IsPow2 p)",
+        ),
+        rwg("popcnt-is-pow2", "(Popcnt p)", "(Const 1)", "(IsPow2 p)"),
+        rwg(
+            "clear-lsb-is-pow2",
+            "(ClearLsb p)",
+            "(Const 0)",
+            "(IsPow2 p)",
+        ),
+        rwg("isolate-lsb-is-pow2", "(IsolateLsb p)", "p", "(IsPow2 p)"),
         rwg(
             "rem-self-nonzero",
             "(Rem a a)",
@@ -743,6 +825,48 @@ pub fn builtin_rules_for_target(target: CostTarget) -> Vec<BuiltinRuleSpec> {
             "(= j (Const jv)) (= k (Const kv)) (>= jv 0) (>= kv 0) (= jvk (+ jv kv)) (<= jvk 62)",
         ),
         rwg(
+            "shr-shl-cancel-nonneg",
+            "(Shr (Shl a k) k)",
+            "a",
+            "(IsNonNeg a) (= k (Const kv)) (>= kv 0) (<= kv 62)",
+        ),
+        rwg(
+            "div-shl-8-cancel-nonneg",
+            "(Div (Shl a (Const 3)) (Const 8))",
+            "a",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floordiv-shl-8-cancel-nonneg",
+            "(FloorDiv (Shl a (Const 3)) (Const 8))",
+            "a",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "div-shl-4-cancel-nonneg",
+            "(Div (Shl a (Const 2)) (Const 4))",
+            "a",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floordiv-shl-4-cancel-nonneg",
+            "(FloorDiv (Shl a (Const 2)) (Const 4))",
+            "a",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "div-shl-2-cancel-nonneg",
+            "(Div (Shl a (Const 1)) (Const 2))",
+            "a",
+            "(IsNonNeg a)",
+        ),
+        rwg(
+            "floordiv-shl-2-cancel-nonneg",
+            "(FloorDiv (Shl a (Const 1)) (Const 2))",
+            "a",
+            "(IsNonNeg a)",
+        ),
+        rwg(
             "select-cond-nonzero",
             "(Select c t f)",
             "t",
@@ -751,6 +875,9 @@ pub fn builtin_rules_for_target(target: CostTarget) -> Vec<BuiltinRuleSpec> {
         rwg("select-cond-zero", "(Select c t f)", "f", "(IsZero c)"),
     ];
     if target == CostTarget::NativeWord64 {
+        // Two's-complement `~a == -1 - a` is useful on native 64-bit algebraic passes,
+        // but harmful on CPython where unary `~a` (`UNARY_INVERT`) is faster than `-1 - a`.
+        rules.push(rw("not-to-sub", "(Not a)", "(Sub (Const -1) a)"));
         rules.push(rwg(
             "word-popcnt-to-popcnt-nonneg",
             "(WordPopcnt a)",
@@ -774,6 +901,24 @@ pub fn builtin_rules_for_target(target: CostTarget) -> Vec<BuiltinRuleSpec> {
             "(Tzcnt a)",
             "(WordTzcnt a)",
             "(IsPos a)",
+        ));
+    } else {
+        // In Python arbitrary-precision two's-complement arithmetic, `(x << k) // (1 << k) == x`
+        // holds unconditionally for both negative and non-negative integers.
+        rules.push(rw(
+            "floordiv-shl-2-cancel-bigint",
+            "(FloorDiv (Shl a (Const 1)) (Const 2))",
+            "a",
+        ));
+        rules.push(rw(
+            "floordiv-shl-4-cancel-bigint",
+            "(FloorDiv (Shl a (Const 2)) (Const 4))",
+            "a",
+        ));
+        rules.push(rw(
+            "floordiv-shl-8-cancel-bigint",
+            "(FloorDiv (Shl a (Const 3)) (Const 8))",
+            "a",
         ));
     }
     rules

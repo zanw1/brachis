@@ -133,7 +133,12 @@ pub fn parse_evolve_params(code: &str) -> Result<ParamSchema> {
 
         if let Some((cs, args)) = extract_annotation_args(line) {
             let code_part = &line[..cs];
-            let (spec, conds) = parse_param_spec(args)?;
+            let inferred_name = if !code_part.trim().is_empty() {
+                infer_lhs_identifier(code_part)
+            } else {
+                peek_next_assignment_line(&code[line_end..]).and_then(infer_lhs_identifier)
+            };
+            let (spec, conds) = parse_param_spec_with_inferred_name(args, inferred_name)?;
             if code_part.trim().is_empty() {
                 pending = Some((args, conds));
                 let mut cur = line_end;
@@ -271,6 +276,68 @@ fn split_top_level(input: &str) -> Vec<&str> {
         parts.push(tail);
     }
     parts
+}
+
+fn infer_lhs_identifier(code_part: &str) -> Option<&str> {
+    let lhs = code_part.split('=').next()?.split(':').next()?.trim();
+    let ident = lhs.split_whitespace().last()?;
+    is_valid_param_identifier(ident).then_some(ident)
+}
+
+fn peek_next_assignment_line(rest: &str) -> Option<&str> {
+    for line in rest.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("//")
+            || t.starts_with("--")
+            || t.starts_with("/*")
+        {
+            continue;
+        }
+        return Some(line);
+    }
+    None
+}
+
+fn parse_param_spec_with_inferred_name(
+    args: &str,
+    inferred_name: Option<&str>,
+) -> Result<(TpeParamSpec, Vec<ParamCondition>)> {
+    let parts = split_top_level(args);
+    let raw_first = parts
+        .first()
+        .ok_or_else(|| BrachisError::Validation("empty EVOLVE-PARAM()".to_owned()))?
+        .trim();
+    let first_kind = raw_first.trim_matches(['"', '\'']);
+    // Support positional shorthand `# EVOLVE-PARAM(int, 6, 13[, step])` or `(float, 0.1, 1.0)`
+    // by inferring the parameter name from the LHS identifier of the annotated assignment.
+    if parts.len() >= 3
+        && !parts[1].contains('=')
+        && !parts[2].contains('=')
+        && matches!(
+            first_kind.to_ascii_lowercase().as_str(),
+            "int" | "integer" | "float" | "real"
+        )
+        && let Some(lhs_name) = inferred_name
+    {
+        let mut rewritten = format!(
+            "{lhs_name}, type={first_kind}, low={}, high={}",
+            parts[1], parts[2]
+        );
+        if let Some(step_tok) = parts.get(3) {
+            if step_tok.contains('=') {
+                rewritten.push_str(&format!(", {step_tok}"));
+            } else {
+                rewritten.push_str(&format!(", step={step_tok}"));
+            }
+        }
+        for extra in parts.iter().skip(4) {
+            rewritten.push_str(&format!(", {extra}"));
+        }
+        return parse_param_spec(&rewritten);
+    }
+    parse_param_spec(args)
 }
 
 fn parse_param_spec(args: &str) -> Result<(TpeParamSpec, Vec<ParamCondition>)> {

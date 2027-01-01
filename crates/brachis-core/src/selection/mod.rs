@@ -5,6 +5,7 @@ pub mod adaevolve;
 pub mod bandit;
 pub mod boltzmann;
 pub mod evox;
+pub mod operator_bandit;
 pub mod paradigm;
 pub mod parent;
 
@@ -17,6 +18,10 @@ pub use boltzmann::BoltzmannSelectorState;
 pub use evox::{
     PolicyEvalResult, RhaiPolicySandbox, StrategyPolicyIr, WindowMonitor,
     frontier_weighted_fitness, policy_script_hash, validate_policy_ir,
+};
+pub use operator_bandit::{
+    BREAKTHROUGH_OPERATORS, OPERATOR_BANDIT_STATE_KEY, OperatorArmStats, OperatorBandit,
+    RECOVERY_PROBE_FLOOR,
 };
 pub use paradigm::{
     BottleneckItem, ParadigmScheduler, SearchModeDirective, SpecialistPair,

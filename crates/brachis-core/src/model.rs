@@ -1049,6 +1049,10 @@ pub struct GlobalProgress {
     pub rejected_count: u64,
     pub best_score: Option<f64>,
     pub best_candidate_id: Option<CandidateId>,
+    #[serde(default)]
+    pub best_observed_score: Option<f64>,
+    #[serde(default)]
+    pub best_observed_candidate_id: Option<CandidateId>,
     pub baseline_score: Option<f64>,
     pub stagnation_steps: u64,
     pub total_cost_usd: f64,

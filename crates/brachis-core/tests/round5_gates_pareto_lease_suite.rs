@@ -289,11 +289,13 @@ fn pareto_archive_excludes_diagnostic_keys_and_enforces_rel_margin() {
 #[tokio::test]
 async fn pregate_rejects_sibling_minhash_clone_relative_to_other_parent() {
     let dir = temp_dir("r5-sibling-minhash");
-    let cfg = EvolutionConfig {
+    let mut cfg = EvolutionConfig {
         state_dir: dir.clone(),
         workspace_dir: dir.clone(),
         ..EvolutionConfig::default()
     };
+    cfg.database.soft_novelty_gate = false;
+    cfg.database.similarity_threshold = Some(0.90);
     let mut gov = Governor::init_run(cfg).await.expect("init run");
 
     let parent_code = r#"def solve(items):

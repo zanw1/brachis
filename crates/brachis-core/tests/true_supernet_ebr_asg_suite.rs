@@ -29,7 +29,8 @@ use brachis_core::model::{
 };
 use brachis_core::portfolio::{AutoFolioConfig, PortfolioMember, evaluate_autofolio_loocv};
 use brachis_core::supernet::{
-    AsgAutomaton, ENERGY_DIM, EbrEnergyState, MINIMAL_PROMPT_MAX_LEN, project_rms_sphere,
+    AsgAutomaton, ENERGY_DIM, EbrEnergyState, MINIMAL_PROMPT_MAX_LEN, TrueSupernetMode,
+    project_rms_sphere,
 };
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -293,6 +294,11 @@ async fn governor_drift_detector_recalibrates_on_shift_and_persists_supernet_sta
 
     let mut gov = Governor::init_run(cfg).await.expect("init run");
     let run_id = gov.run_id().clone();
+    // Default mode is LightweightBandit (skips per-commit EBR sphere gradient calibration).
+    assert_eq!(
+        gov.true_supernet().mode,
+        TrueSupernetMode::LightweightBandit
+    );
 
     let seed = make_proposal("def solve(x):\n    return x\n", VariationOpKind::Seed, None);
     let seed_rep = make_report_with_baseline(seed.id, 1.0, vec![100.0, 100.5]);
@@ -300,8 +306,42 @@ async fn governor_drift_detector_recalibrates_on_shift_and_persists_supernet_sta
         .evaluate_and_commit(seed, Some(seed_rep))
         .await
         .expect("seed commit");
-    let initial_ebr_updates = gov.true_supernet().ebr.updates_applied;
-    assert!(initial_ebr_updates >= 1);
+    assert_eq!(
+        gov.true_supernet().ebr.updates_applied,
+        0,
+        "LightweightBandit default must skip per-commit EBR sphere calibration"
+    );
+    assert_eq!(
+        gov.true_supernet().dag_policy.unmatched_commits,
+        0,
+        "ticketless seed commit must not increment unmatched_commits"
+    );
+    assert!(gov.true_supernet().automaton.states.len() >= 2);
+
+    // Clean ticketed commit via `next_task()` after seed must ALSO keep unmatched_commits == 0.
+    let ticket = gov.next_task().expect("next_task");
+    let mut ticketed = make_proposal(
+        "def solve(x):\n    return x + 100\n",
+        VariationOpKind::Diff,
+        gov.progress().best_candidate_id,
+    );
+    ticketed.ticket_id = Some(ticket.ticket_id);
+    let ticketed_rep = make_report_with_baseline(ticketed.id, 1.02, vec![100.0, 100.2]);
+    let _ct = gov
+        .evaluate_and_commit(ticketed, Some(ticketed_rep))
+        .await
+        .expect("ticketed commit");
+    assert_eq!(
+        gov.true_supernet().dag_policy.unmatched_commits,
+        0,
+        "clean ticketed run after seed must keep unmatched_commits == 0"
+    );
+    assert!(
+        gov.true_supernet().dag_policy.updates_applied >= 1,
+        "clean ticketed run must credit dag_policy via matched ticket"
+    );
+    // Explicitly opt into FullTelemetry to verify EBR calibration + persistence round-trip.
+    gov.set_supernet_mode(TrueSupernetMode::FullTelemetry);
 
     let mut saw_drift = false;
     let mut parent = gov.progress().best_candidate_id;
@@ -334,10 +374,18 @@ async fn governor_drift_detector_recalibrates_on_shift_and_persists_supernet_sta
         "Shiryaev-Roberts / CUSUM e-detector must trigger recalibration on sustained 1.4x shift"
     );
     let saved_updates = gov.true_supernet().ebr.updates_applied;
+    assert!(
+        saved_updates >= 1,
+        "FullTelemetry mode must apply EBR sphere updates across commits"
+    );
     let saved_states = gov.true_supernet().automaton.states.len();
     drop(gov);
 
     let reopened = Governor::open_run(&dir, run_id).await.expect("reopen run");
+    assert_eq!(
+        reopened.true_supernet().mode,
+        TrueSupernetMode::FullTelemetry
+    );
     assert_eq!(reopened.true_supernet().ebr.updates_applied, saved_updates);
     assert_eq!(
         reopened.true_supernet().automaton.states.len(),

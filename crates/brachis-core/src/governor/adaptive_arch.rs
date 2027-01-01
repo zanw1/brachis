@@ -103,7 +103,9 @@ impl ProblemRegime {
 }
 
 /// Functional specialization assigned to each island so islands diversify instead of cloning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum IslandRole {
     /// Exploits the current champion and top elites via compact surgical refinements.
@@ -368,6 +370,7 @@ impl AdaptiveArchController {
 pub struct SaturationUpdateInput {
     pub valid_measurement: bool,
     pub champion_promoted: bool,
+    pub stepping_stone_progress: bool,
     pub pregate_rejected: bool,
     pub rel_champion_gain: f64,
     pub total_evaluations: u64,
@@ -473,6 +476,11 @@ impl AdaptiveArchController {
         if input.champion_promoted {
             self.saturation.valid_evals_since_champion = 0;
             self.saturation.recent_best_rel_gain = input.rel_champion_gain;
+        } else if input.stepping_stone_progress {
+            self.saturation.valid_evals_since_champion = 0;
+            if input.rel_champion_gain > self.saturation.recent_best_rel_gain {
+                self.saturation.recent_best_rel_gain = input.rel_champion_gain;
+            }
         } else if input.valid_measurement {
             self.saturation.valid_evals_since_champion += 1;
         }

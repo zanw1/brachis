@@ -1,28 +1,22 @@
 //! Public [`EngineHandle`] APIs for `Brachis` task profiling, zero-budget precheck,
 //! two-stage `PlanSearch` observation submission, and compact status telemetry.
 
+#[path = "supernet_actions.rs"]
+mod supernet_actions;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::eqsat::{
-    AegraphLang, AegraphReport, ElaborationConfig, EqSatConfig, EqSatOptimizer, EqSatReport,
-    elaborate_aegraph, lift_function_from_source,
-};
 use crate::error::{BrachisError, Result};
-use crate::eval::{
-    DecomposedTiming, FinalRegimeSpec, FinalSimulationReport, simulate_final_regime,
-};
-use crate::model::{ParadigmAttempt, PreGateVerdict, Proposal, StrategyPolicy};
-use crate::portfolio::{
-    AutoFolioConfig, AutoFolioCvReport, PortfolioMember, evaluate_autofolio_loocv,
-};
+use crate::eval::{DecomposedTiming, FinalRegimeSpec, FinalSimulationReport};
+use crate::model::{PreGateVerdict, Proposal};
 use crate::reformulate::GlobalPrimitiveStore;
 use crate::supernet::{
-    ENERGY_DIM, OperatorNode, StrategyDescriptor, StrategyOutcome, SupernetActionKind,
-    SupernetActionReceipt, SupernetActionRequest, SupernetContext, SupernetInspectionDto,
-    SupernetTicketExt, classify_activity, validate_strategy_policy_ir,
+    DecisionLatentInput, ENERGY_DIM, OperatorNode, StrategyDescriptor, StrategyOutcome,
+    SupernetContext, SupernetInspectionDto, SupernetTicketExt, TrueSupernetMode,
+    build_decision_latent_vector, classify_activity,
 };
 use crate::traits::ArchiveIndex;
 
@@ -33,13 +27,10 @@ use super::bytecode_audit::{
 };
 use super::handle::EngineHandle;
 use super::supernet::{
-    FirstOrderObservation, PlanSearchTree, TaskProfile, TaskProfileInput, build_task_profile,
-    compute_gap_ratio_eta, route_supernet_tier,
+    FirstOrderObservation, PlanSearchTree, TaskProfile, TaskProfileInput, compute_gap_ratio_eta,
+    route_supernet_tier,
 };
-use super::types::{
-    ADA_PARADIGM_POOL_KEY, FINAL_SIM_KEY, MCTS_TREE_KEY, PLAN_SEARCH_KEY, TASK_PROFILE_KEY,
-    TRUE_SUPERNET_KEY,
-};
+use super::types::{FINAL_SIM_KEY, PLAN_SEARCH_KEY, TASK_PROFILE_KEY};
 
 /// Request payload for [`EngineHandle::profile_task`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -47,6 +38,7 @@ pub struct ProfileTaskRequest {
     pub problem_keywords: Vec<String>,
     pub incumbent_steady_ms: Option<f64>,
     pub target_steady_ms: Option<f64>,
+    pub rival_final_cloud_ms: Option<f64>,
     pub compile_load_ms_per_proc: Option<f64>,
     pub solve_ms_per_instance: Option<f64>,
     pub max_integer_bits: Option<usize>,
@@ -71,6 +63,8 @@ pub struct PrecheckOutput {
     pub ok: bool,
     pub hard_rejections: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub diagnostics: Vec<super::gate_diagnostics::GateDiagnosticEntry>,
     pub bytecode_audit: Option<BytecodeAuditReport>,
 }
 
@@ -163,19 +157,57 @@ impl EngineHandle {
             let spec_opt = req
                 .final_regime
                 .clone()
-                .or_else(|| gov.config.metrology.final_regime.clone());
-            let final_sim = spec_opt.and_then(|spec| {
-                let compile = req.compile_load_ms_per_proc.or(gov.active_compile_tax_ms)?;
-                let solve = req.solve_ms_per_instance?;
-                Some(simulate_final_regime(
-                    &spec,
-                    DecomposedTiming {
-                        compile_load_ms_per_proc: compile,
-                        solve_ms_per_instance: solve,
+                .or_else(|| gov.config.metrology.final_regime.clone())
+                .or_else(|| {
+                    req.incumbent_steady_ms
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|_| FinalRegimeSpec {
+                            dev_invocations: 1,
+                            dev_instances_per_file: 1,
+                            final_invocations: 1,
+                            final_instances_per_file: 1,
+                            gvisor_multiplier: 1.0,
+                            ..FinalRegimeSpec::default()
+                        })
+                });
+            let final_sim = spec_opt.and_then(|mut spec| {
+                let estimate = if let (Some(compile), Some(solve)) = (
+                    req.compile_load_ms_per_proc.or(gov.active_compile_tax_ms),
+                    req.solve_ms_per_instance,
+                ) {
+                    crate::eval::DecomposedTimingEstimate {
+                        timing: DecomposedTiming {
+                            compile_load_ms_per_proc: compile,
+                            solve_ms_per_instance: solve,
+                            source_bytes,
+                        },
+                        compile_ms_estimated: false,
+                    }
+                } else {
+                    let total_ms = req.incumbent_steady_ms?;
+                    let n_inst = spec.dev_instances_per_file.max(1);
+                    DecomposedTiming::from_runtime_with_compile_provenance(
+                        total_ms,
+                        req.compile_load_ms_per_proc.or(gov.active_compile_tax_ms),
+                        n_inst,
                         source_bytes,
-                    },
-                    req.target_steady_ms
-                        .or(gov.config.metrology.rival_steady_ms),
+                    )?
+                };
+                if spec.session_drift_ms <= 0.0 && gov.drift_sr.statistic() > 1.0 {
+                    let ref_ms = gov
+                        .anchor_ref_ms
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(100.0);
+                    spec.session_drift_ms = ref_ms * gov.drift_sr.config().sigma_rel;
+                }
+                let rival_ms = req
+                    .rival_final_cloud_ms
+                    .or(req.target_steady_ms)
+                    .or(gov.config.metrology.rival_steady_ms);
+                Some(crate::eval::simulate_final_regime_with_estimate(
+                    &spec,
+                    estimate,
+                    rival_ms,
                     req.rival_submitted_earlier
                         .unwrap_or(gov.config.metrology.rival_submitted_earlier),
                 ))
@@ -183,7 +215,13 @@ impl EngineHandle {
 
             let inc_ms = req
                 .incumbent_steady_ms
-                .or_else(|| final_sim.as_ref().map(|s| s.est_cloud_dev_ms));
+                .or_else(|| final_sim.as_ref().map(|s| s.est_cloud_dev_ms))
+                .or_else(|| {
+                    gov.best_program()
+                        .and_then(|p| p.eval_report.as_ref())
+                        .map(super::commit::extract_domain_steady_ms)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                });
             let tgt_ms = req
                 .target_steady_ms
                 .or(gov.config.metrology.rival_steady_ms);
@@ -207,17 +245,20 @@ impl EngineHandle {
                 }
             };
 
-            let profile = build_task_profile(TaskProfileInput {
-                problem_keywords: &req.problem_keywords,
-                compile_tax_pct,
-                instance_count: eval_summary.instance_count,
-                instance_cost_cv: live_cost_cv,
-                max_integer_bits: req.max_integer_bits.unwrap_or(0),
-                incumbent_steady_ms: inc_ms,
-                target_steady_ms: tgt_ms,
-                stagnation_steps: gov.progress.stagnation_steps,
-                matched_card_ids: &matched_cards,
-            });
+            let profile = super::supernet::build_task_profile_with_aspiration(
+                TaskProfileInput {
+                    problem_keywords: &req.problem_keywords,
+                    compile_tax_pct,
+                    instance_count: eval_summary.instance_count,
+                    instance_cost_cv: live_cost_cv,
+                    max_integer_bits: req.max_integer_bits.unwrap_or(0),
+                    incumbent_steady_ms: inc_ms,
+                    target_steady_ms: tgt_ms,
+                    stagnation_steps: gov.progress.stagnation_steps,
+                    matched_card_ids: &matched_cards,
+                },
+                gov.config.metrology.aspiration_target_ms,
+            );
             gov.task_profile = Some(profile.clone());
             if let Some(ref s) = final_sim {
                 gov.last_final_sim = Some(s.clone());
@@ -260,8 +301,19 @@ impl EngineHandle {
     /// Runs zero-budget static, compliance, novelty, and CPython 3.13 bytecode checks without
     /// consuming any `iteration`, `ticket_id`, or `total_evaluations`.
     pub async fn precheck_proposal(&self, mut proposal: Proposal) -> Result<PrecheckOutput> {
-        let (py_bin, max_compile_tax_bytes) = {
+        let (py_bin, ticket_conflict) = {
             let gov = self.inner.lock().await;
+            let conflict = proposal
+                .ticket_id
+                .as_deref()
+                .and_then(|tid| gov.active_tickets.get(tid))
+                .and_then(|ticket| match (ticket.parent_id, proposal.parent_id) {
+                    (Some(tpid), Some(ppid)) if tpid != ppid => Some(format!(
+                        "parent_conflict: ticket '{}' is bound to parent_id '{}', got '{}'",
+                        ticket.ticket_id, tpid, ppid
+                    )),
+                    _ => None,
+                });
             gov.apply_ticket_fields(&mut proposal);
             if proposal.parent_id.is_none()
                 && (proposal.effective_require_structural_change()
@@ -276,7 +328,7 @@ impl EngineHandle {
                     .as_deref()
                     .unwrap_or("python3")
                     .to_owned(),
-                gov.config.metrology.max_compile_tax_bytes,
+                conflict,
             )
         };
         let mut py_files = BTreeMap::new();
@@ -299,42 +351,50 @@ impl EngineHandle {
                 proposal.proposed_code.clone(),
             );
         }
-        // Run the Python bytecode audit once outside the Governor lock, then pass it into pre-gate.
-        let (bc_report, bc_warnings) = if !py_files.is_empty() {
-            let audit = audit_python_sources(&py_files, &py_bin, Duration::from_secs(5));
-            let pol = evaluate_bytecode_policy(
-                &audit,
-                &BytecodePolicy {
-                    enforce_hard: false,
-                    max_hot_locals: 16,
-                    forbid_load_fast_check_in_hot: true,
-                    max_compile_tax_bytes,
-                    forbid_raw_split: true,
-                    hot_function_names: Vec::new(),
-                },
-            );
-            (Some(audit), pol.warnings)
+        // Run the Python bytecode audit once outside the Governor lock, then pass it into pre-gate
+        // so only policy-configured parent-relative warnings are emitted (no duplicate `hard_max=16`).
+        let bc_report = if !py_files.is_empty() {
+            Some(audit_python_sources(
+                &py_files,
+                &py_bin,
+                Duration::from_secs(5),
+            ))
         } else {
-            (None, Vec::new())
+            None
         };
-        let verdict = {
+        let mut report = {
             let gov = self.inner.lock().await;
             let parent = proposal
                 .parent_id
                 .and_then(|pid| gov.archive.get(pid))
                 .or_else(|| gov.best_program());
-            gov.pre_gate_check_with_audit(&proposal, parent, bc_report.as_ref())
+            gov.pre_gate_report_with_audit(&proposal, parent, bc_report.as_ref())
         };
-        let (hard_rejections, mut warnings) = match verdict {
+        let (mut hard_rejections, warnings) = match report.verdict {
             PreGateVerdict::Pass => (Vec::new(), Vec::new()),
             PreGateVerdict::Warn { warnings } => (Vec::new(), warnings),
-            PreGateVerdict::Reject { reasons } => (reasons, Vec::new()),
+            PreGateVerdict::Reject { reasons } => (reasons, report.warnings),
         };
-        warnings.extend(bc_warnings);
+        if let Some(msg) = ticket_conflict {
+            report.diagnostics.push(super::gate_diagnostics::GateDiagnosticEntry {
+                gate: "ticket".to_owned(),
+                severity: super::gate_diagnostics::GateSeverity::HardReject,
+                metric: "parent_id".to_owned(),
+                observed: proposal
+                    .parent_id
+                    .map_or_else(|| "none".to_owned(), |id| id.to_string()),
+                threshold: "matches ticket parent_id".to_owned(),
+                parent_baseline: None,
+                remediation_hint: "pass the ticket's parent_id or omit ticket_id when branching from another parent".to_owned(),
+                config_key: "ticket_id".to_owned(),
+            });
+            hard_rejections.push(msg);
+        }
         Ok(PrecheckOutput {
             ok: hard_rejections.is_empty(),
             hard_rejections,
             warnings,
+            diagnostics: report.diagnostics,
             bytecode_audit: bc_report,
         })
     }
@@ -376,329 +436,6 @@ impl EngineHandle {
     /// Returns a read-only inspection snapshot of the unified true supernet.
     pub async fn supernet_inspection(&self) -> SupernetInspectionDto {
         self.inner.lock().await.true_supernet.inspect()
-    }
-
-    /// Executes a unified supernet control action across MCP, CLI, and LLM callers.
-    pub async fn execute_supernet_action(
-        &self,
-        req: SupernetActionRequest,
-    ) -> Result<SupernetActionReceipt> {
-        let action = req.action;
-        match action {
-            SupernetActionKind::Inspect => {
-                let dto = self.supernet_inspection().await;
-                let paradigm_attempts = self.list_paradigm_attempts(50).await.unwrap_or_default();
-                let mut detail = serde_json::to_value(dto.clone())?;
-                if let Some(obj) = detail.as_object_mut() {
-                    obj.insert(
-                        "paradigm_attempts".to_owned(),
-                        serde_json::to_value(paradigm_attempts)?,
-                    );
-                }
-                Ok(SupernetActionReceipt {
-                    action,
-                    ok: true,
-                    summary: format!(
-                        "supernet inspect: ebr_updates={}, asg_states={}, dag_updates={}",
-                        dto.ebr_updates, dto.asg_state_count, dto.dag_policy_updates
-                    ),
-                    detail,
-                })
-            }
-            SupernetActionKind::GepaMerge => {
-                let prop = self.try_gepa_merge().await;
-                let found = prop.is_some();
-                Ok(SupernetActionReceipt {
-                    action,
-                    ok: true,
-                    summary: if found {
-                        "gepa Pareto merge proposal generated".to_owned()
-                    } else {
-                        "no complementary GEPA merge pair available".to_owned()
-                    },
-                    detail: serde_json::json!({ "proposal": prop }),
-                })
-            }
-            SupernetActionKind::MctsThoughtAlign => {
-                let cid_raw = req
-                    .payload
-                    .get("candidate_id")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        BrachisError::Validation(
-                            "mcts_thought_align requires payload.candidate_id".to_owned(),
-                        )
-                    })?;
-                let cid: crate::model::CandidateId = cid_raw.parse().map_err(|e| {
-                    BrachisError::Validation(format!("invalid candidate_id '{cid_raw}': {e}"))
-                })?;
-                let thought = req
-                    .payload
-                    .get("thought")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                let updated = self.update_mcts_thought(cid, &thought).await;
-                let (mcts_json, supernet_json) = {
-                    let mut gov = self.inner.lock().await;
-                    let _v = gov
-                        .true_supernet
-                        .automaton
-                        .observe_and_monitor("diagnose:ok", updated);
-                    let mcts = if updated {
-                        gov.selector.mcts().map(serde_json::to_value).transpose()?
-                    } else {
-                        None
-                    };
-                    let sup = serde_json::to_value(&gov.true_supernet)?;
-                    (mcts, sup)
-                };
-                if let Some(mcts_val) = mcts_json {
-                    self.persistence
-                        .upsert_bandit_state(
-                            self.run_id.clone(),
-                            MCTS_TREE_KEY.to_owned(),
-                            mcts_val,
-                        )
-                        .await?;
-                }
-                self.persistence
-                    .upsert_bandit_state(
-                        self.run_id.clone(),
-                        TRUE_SUPERNET_KEY.to_owned(),
-                        supernet_json,
-                    )
-                    .await?;
-                self.refresh_loaded_db_stamp().await;
-                Ok(SupernetActionReceipt {
-                    action,
-                    ok: updated,
-                    summary: if updated {
-                        format!("aligned MCTS thought for {cid}")
-                    } else {
-                        format!("candidate {cid} not found in active MCTS tree")
-                    },
-                    detail: serde_json::json!({ "candidate_id": cid, "updated": updated }),
-                })
-            }
-            SupernetActionKind::EvolveStrategy => {
-                let policy_val = req
-                    .payload
-                    .get("policy")
-                    .cloned()
-                    .unwrap_or_else(|| req.payload.clone());
-                let policy: StrategyPolicy = serde_json::from_value(policy_val).map_err(|e| {
-                    BrachisError::Validation(format!("invalid strategy policy payload: {e}"))
-                })?;
-                let (signal, window) = {
-                    let gov = self.inner.lock().await;
-                    (gov.current_signal(None), gov.current_window_metrics())
-                };
-                validate_strategy_policy_ir(&policy, &signal, &window)
-                    .map_err(BrachisError::Validation)?;
-                let use_dream = req
-                    .payload
-                    .get("use_dream_replay")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let force = req
-                    .payload
-                    .get("force")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                if use_dream {
-                    let include_shared = req
-                        .payload
-                        .get("include_shared_pool")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    let (promoted, cmp) = self
-                        .promote_policy_via_dream(policy, include_shared, force)
-                        .await?;
-                    Ok(SupernetActionReceipt {
-                        action,
-                        ok: promoted,
-                        summary: if promoted {
-                            format!(
-                                "strategy promoted via dream replay (delta={:+.4})",
-                                cmp.reward_delta
-                            )
-                        } else {
-                            format!(
-                                "strategy deferred by dream replay (delta={:+.4})",
-                                cmp.reward_delta
-                            )
-                        },
-                        detail: serde_json::to_value(cmp)?,
-                    })
-                } else {
-                    self.record_strategy(policy, Some(window)).await?;
-                    Ok(SupernetActionReceipt {
-                        action,
-                        ok: true,
-                        summary: "strategy policy validated, applied, and window monitor reset"
-                            .to_owned(),
-                        detail: serde_json::json!({ "applied": true }),
-                    })
-                }
-            }
-            SupernetActionKind::ResetWindowMonitor => {
-                self.reset_window_monitor().await?;
-                Ok(SupernetActionReceipt {
-                    action,
-                    ok: true,
-                    summary: "window monitor reset".to_owned(),
-                    detail: serde_json::json!({ "reset": true }),
-                })
-            }
-            SupernetActionKind::CommitParadigm => {
-                let mut payload = req.payload.clone();
-                if let Some(obj) = payload.as_object_mut()
-                    && !obj.contains_key("run_id")
-                {
-                    obj.insert(
-                        "run_id".to_owned(),
-                        serde_json::Value::String(self.run_id.to_string()),
-                    );
-                }
-                let attempt: ParadigmAttempt = serde_json::from_value(payload).map_err(|e| {
-                    BrachisError::Validation(format!("invalid paradigm_attempt payload: {e}"))
-                })?;
-                let paradigm_name = attempt.paradigm.clone();
-                let cur_iter = self.inner.lock().await.progress.iteration;
-                self.record_paradigm_attempt(attempt).await?;
-                let (pool_json, supernet_json) = {
-                    let mut gov = self.inner.lock().await;
-                    gov.ada_paradigm_pool.enqueue(&paradigm_name, cur_iter, 3);
-                    let pool = serde_json::to_value(&gov.ada_paradigm_pool)?;
-                    let sup = serde_json::to_value(&gov.true_supernet)?;
-                    (pool, sup)
-                };
-                self.persistence
-                    .upsert_bandit_state(
-                        self.run_id.clone(),
-                        ADA_PARADIGM_POOL_KEY.to_owned(),
-                        pool_json,
-                    )
-                    .await?;
-                self.persistence
-                    .upsert_bandit_state(
-                        self.run_id.clone(),
-                        TRUE_SUPERNET_KEY.to_owned(),
-                        supernet_json,
-                    )
-                    .await?;
-                self.refresh_loaded_db_stamp().await;
-                Ok(SupernetActionReceipt {
-                    action,
-                    ok: true,
-                    summary: format!("recorded paradigm attempt '{paradigm_name}'"),
-                    detail: serde_json::json!({ "paradigm": paradigm_name }),
-                })
-            }
-            SupernetActionKind::ReleaseTicket => {
-                let tid = req
-                    .payload
-                    .get("ticket_id")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| {
-                        BrachisError::Validation(
-                            "release_ticket requires payload.ticket_id".to_owned(),
-                        )
-                    })?;
-                let record_failure = req
-                    .payload
-                    .get("record_failure")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let released = self.release_ticket(tid, record_failure).await;
-                Ok(SupernetActionReceipt {
-                    action,
-                    ok: released,
-                    summary: if released {
-                        format!("released ticket {tid}")
-                    } else {
-                        format!("ticket {tid} not active")
-                    },
-                    detail: serde_json::json!({ "ticket_id": tid, "released": released }),
-                })
-            }
-        }
-    }
-
-    /// Lifts a function into Cranelift-style `aegraph`, elaborates GVN/LICM/16-slot remat/page-fault
-    /// passes, and runs bounded `egglog` optimization on up to 4 extracted pure expressions.
-    pub async fn optimize_function_aegraph(
-        &self,
-        source: &str,
-        function_name: &str,
-        lang: AegraphLang,
-        eqsat_cfg: Option<EqSatConfig>,
-    ) -> Result<(AegraphReport, Vec<EqSatReport>)> {
-        let func = lift_function_from_source(source, function_name, lang)
-            .map_err(BrachisError::Validation)?;
-        let report = elaborate_aegraph(&func, &ElaborationConfig::default());
-        let cfg = eqsat_cfg.unwrap_or_default();
-        let optimizer = EqSatOptimizer::new(cfg);
-        let mut expr_reports = Vec::new();
-        for expr in report.extracted_exprs.iter().take(4) {
-            match optimizer.optimize_with_rules(expr, &[]) {
-                Ok(rep) => expr_reports.push(rep),
-                Err(err) => {
-                    tracing::debug!(expr = %expr, error = %err, "aegraph expr eqsat skipped")
-                }
-            }
-        }
-        Ok((report, expr_reports))
-    }
-
-    /// Gathers portfolio and accepted archive members with aligned instance timings/features and
-    /// runs Leave-One-Out CV `AutoFolio` pairwise regret dispatcher synthesis (`n >= 4`).
-    pub async fn synthesize_autofolio_dispatch(
-        &self,
-        feature_costs_ms: BTreeMap<String, f64>,
-    ) -> Result<AutoFolioCvReport> {
-        let (members, features, compile_tax_ms) = {
-            let gov = self.inner.lock().await;
-            let mut by_id: BTreeMap<String, PortfolioMember> = gov
-                .portfolio
-                .members()
-                .iter()
-                .map(|m| (m.candidate_id.clone(), m.clone()))
-                .collect();
-            let mut feats = BTreeMap::new();
-            for prog in gov.archive.all_programs() {
-                if !prog.is_accepted() {
-                    continue;
-                }
-                let Some(ref rep) = prog.eval_report else {
-                    continue;
-                };
-                for (inst, fmap) in super::synthesis::extract_instance_features(rep) {
-                    feats.entry(inst).or_insert(fmap);
-                }
-                if let Some(costs) = super::synthesis::collect_instance_costs(rep) {
-                    let cid = prog.id.to_string();
-                    let label = prog
-                        .paradigm
-                        .clone()
-                        .unwrap_or_else(|| format!("cand_{}", prog.iteration_found));
-                    by_id
-                        .entry(cid.clone())
-                        .or_insert_with(|| PortfolioMember::new(cid, label, costs));
-                }
-            }
-            let list: Vec<PortfolioMember> = by_id.into_values().collect();
-            let tax = gov.active_compile_tax_ms.unwrap_or(0.0).max(0.0);
-            (list, feats, tax)
-        };
-        let cfg = AutoFolioConfig {
-            feature_costs_ms,
-            compile_tax_ms_per_specialist: compile_tax_ms,
-            ..AutoFolioConfig::default()
-        };
-        Ok(evaluate_autofolio_loocv(&members, &features, &cfg))
     }
 }
 
@@ -751,6 +488,11 @@ pub(super) struct SupernetCommitUpdate<'a> {
 }
 
 impl Governor {
+    /// Sets the active [`TrueSupernetMode`] (`LightweightBandit` default vs `FullTelemetry`).
+    pub fn set_supernet_mode(&mut self, mode: TrueSupernetMode) {
+        self.true_supernet.mode = mode;
+    }
+
     /// Builds a latent [`SupernetContext`], samples the unified MaAS/AgentConductor operator DAG,
     /// and packs a compact [`SupernetTicketExt`] for the issued ticket.
     pub(super) fn sample_supernet_for_ticket(
@@ -779,14 +521,23 @@ impl Governor {
             .iter()
             .flat_map(|s| operators_for_asg_symbol(s))
             .collect::<Vec<_>>();
-        let slot_state = self.true_supernet.ebr.trajectories.get(&slot);
+        let slot_state = (self.true_supernet.mode == TrueSupernetMode::FullTelemetry)
+            .then(|| self.true_supernet.ebr.trajectories.get(&slot))
+            .flatten();
         let diversity = if self.dns_archive.is_empty() {
             0.5
         } else {
             self.dns_archive.normalized_diversity()
         };
-        let state_features =
-            self.build_latent_features(compile_tax_pct, 0.0, 0.0, diversity, false);
+        let ast_size_ratio = self.compute_live_ast_size_ratio();
+        let stepping_stone_hit_rate = self.compute_stepping_stone_hit_rate(16);
+        let state_features = self.build_latent_features(
+            compile_tax_pct,
+            ast_size_ratio,
+            stepping_stone_hit_rate,
+            diversity,
+            false,
+        );
         let fsm_pos_priors = self.compute_fsm_prefix_priors(&verdict.current_state);
         let ebr_reference_energy = slot_state
             .and_then(|t| {
@@ -807,6 +558,8 @@ impl Governor {
             has_specialists: !self.portfolio.is_empty(),
             has_mcts_active: self.selector.mcts().is_some(),
             compile_tax_pct,
+            ast_size_ratio,
+            stepping_stone_hit_rate,
             tabu_operators,
             fsm_pos_priors,
             ebr_energy: slot_state.map(|t| t.energy),
@@ -819,12 +572,103 @@ impl Governor {
             .wrapping_add(self.progress.iteration.wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .wrapping_add(slot as u64);
         let sampled = self.true_supernet.dag_policy.sample_dag(&ctx, seed);
+        self.true_supernet
+            .dag_policy
+            .record_sampled(sampled.active_operator);
         self.true_supernet.last_context = Some(ctx.clone());
         self.true_supernet.last_sampled = Some(sampled.clone());
         let ext = self
             .true_supernet
             .build_ticket_ext(&sampled, &verdict, slot, strategy_cluster);
         (ext, ctx)
+    }
+
+    /// Samples the supernet DAG and binds `ticket_id -> (active_operator, ctx)` directly into
+    /// [`crate::supernet::TrueSupernetState::active_ticket_bindings`].
+    pub fn sample_and_bind_supernet_ticket(
+        &mut self,
+        ticket_id: &str,
+        slot: usize,
+        compile_tax_pct: f64,
+        exploration_intensity: f64,
+        strategy_cluster: Option<String>,
+    ) -> (SupernetTicketExt, SupernetContext) {
+        let (ext, ctx) = self.sample_supernet_for_ticket(
+            slot,
+            compile_tax_pct,
+            exploration_intensity,
+            strategy_cluster,
+        );
+        // `sample_supernet_for_ticket` already counted the sample; bind without double-counting.
+        if !ticket_id.is_empty() {
+            self.true_supernet
+                .active_ticket_bindings
+                .insert(ticket_id.to_owned(), (ext.active_operator, ctx.clone()));
+            while self.true_supernet.active_ticket_bindings.len() > 64 {
+                if let Some(oldest) = self
+                    .true_supernet
+                    .active_ticket_bindings
+                    .keys()
+                    .next()
+                    .cloned()
+                {
+                    self.true_supernet.active_ticket_bindings.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        (ext, ctx)
+    }
+
+    /// Explicitly binds `ticket_id` to `(operator, ctx)` in `true_supernet.active_ticket_bindings`.
+    pub fn bind_supernet_ticket(
+        &mut self,
+        ticket_id: impl Into<String>,
+        operator: OperatorNode,
+        ctx: SupernetContext,
+    ) {
+        self.true_supernet.bind_ticket(ticket_id, operator, ctx);
+    }
+
+    /// Computes live AST/code size ratio of the current best program relative to the seed program.
+    #[must_use]
+    pub fn compute_live_ast_size_ratio(&self) -> f64 {
+        let seed = self
+            .archive
+            .all_programs()
+            .filter(|p| p.parent_id.is_none())
+            .min_by_key(|p| (p.iteration_found, p.created_at))
+            .or_else(|| {
+                self.archive
+                    .all_programs()
+                    .min_by_key(|p| (p.iteration_found, p.created_at))
+            });
+        let best = self.best_program();
+        let (Some(seed_prog), Some(best_prog)) = (seed, best) else {
+            return 1.0;
+        };
+        let seed_units = program_ast_units(seed_prog).max(1) as f64;
+        let best_units = program_ast_units(best_prog).max(1) as f64;
+        (best_units / seed_units).clamp(0.1, 10.0)
+    }
+
+    /// Computes rolling-window stepping-stone hit rate across up to `window` recent evaluations.
+    #[must_use]
+    pub fn compute_stepping_stone_hit_rate(&self, window: usize) -> f64 {
+        let cap = window.max(1);
+        let recent_len = self.trace_history.len();
+        if recent_len > 0 {
+            let start = recent_len.saturating_sub(cap);
+            let slice = &self.trace_history[start..];
+            let hits = slice.iter().filter(|p| p.is_accepted()).count();
+            return (hits as f64 / slice.len() as f64).clamp(0.0, 1.0);
+        }
+        if self.progress.total_evaluations > 0 {
+            return (self.progress.accepted_count as f64 / self.progress.total_evaluations as f64)
+                .clamp(0.0, 1.0);
+        }
+        0.5
     }
 
     /// Checks baseline-anchor drift using Shiryaev-Roberts and CUSUM changepoint e-detectors.
@@ -904,73 +748,95 @@ impl Governor {
         triggered
     }
 
-    /// Updates EBR, ASG automaton, MaAS DAG policy, strategy space, `TaskProfile` tier routing,
-    /// and optional cross-run SQLite priors after a candidate evaluation commits.
+    /// Updates ASG automaton (`tabu_operators` + `fsm_prefix_priors`), ticket-bound MaAS DAG
+    /// policy, strategy space, `TaskProfile` tier routing, and optional cross-run SQLite priors.
+    /// In [`TrueSupernetMode::LightweightBandit`] (default), skips decorative `assign_reverse_sxm`
+    /// and per-commit EBR sphere gradient calibration.
     pub(super) fn update_true_supernet_on_commit(&mut self, upd: SupernetCommitUpdate<'_>) {
-        let diversity = if self.dns_archive.is_empty() {
-            0.5
-        } else {
-            self.dns_archive.normalized_diversity()
-        };
-        let z_child = self.build_latent_features(
-            upd.compile_tax_pct,
-            upd.bitwise_density,
-            upd.runtime_ms,
-            diversity,
-            upd.pregate_rejected,
-        );
-        let z_prev = self
-            .true_supernet
-            .ebr
-            .trajectories
-            .get(&upd.slot)
-            .and_then(|s| s.history.last().copied());
+        let _bitwise_density = upd.bitwise_density;
         let verified_gain = upd.valid_measurement && (upd.champion_promoted || upd.improved_parent);
-        let slot_state = self.true_supernet.ebr.record_step(
-            upd.slot,
-            z_child,
-            Some(upd.paradigm_label.to_owned()),
-            upd.valid_measurement.then_some(verified_gain),
-        );
-        let (z_better, z_worse) = match (z_prev, verified_gain) {
-            (Some(p), true) => (Some(z_child), Some(p)),
-            (Some(p), false) => (Some(p), Some(z_child)),
-            (None, _) => (None, None),
-        };
-        self.true_supernet.ebr.online_update_with_calibration(
-            z_better,
-            z_worse,
-            slot_state.last_residual,
-            verified_gain,
-            false,
-        );
-        if upd.novel_niche {
-            let mut all_niches: Vec<String> = self
-                .true_supernet
-                .strategy_space
-                .cluster_counts
-                .keys()
-                .cloned()
-                .collect();
-            if !all_niches.iter().any(|n| n == upd.paradigm_label) {
-                all_niches.push(upd.paradigm_label.to_owned());
-            }
-            let _assigned = self.true_supernet.ebr.assign_reverse_sxm(
-                upd.slot,
-                &[upd.paradigm_label.to_owned()],
-                &all_niches,
+        if self.true_supernet.mode == TrueSupernetMode::FullTelemetry {
+            let diversity = if self.dns_archive.is_empty() {
+                0.5
+            } else {
+                self.dns_archive.normalized_diversity()
+            };
+            let live_ast_ratio = self.compute_live_ast_size_ratio();
+            let live_hit_rate = self.compute_stepping_stone_hit_rate(16);
+            let z_child = self.build_latent_features(
+                upd.compile_tax_pct,
+                live_ast_ratio,
+                live_hit_rate,
+                diversity,
+                upd.pregate_rejected,
             );
+            let z_prev = self
+                .true_supernet
+                .ebr
+                .trajectories
+                .get(&upd.slot)
+                .and_then(|s| s.history.last().copied());
+            let slot_state = self.true_supernet.ebr.record_step(
+                upd.slot,
+                z_child,
+                Some(upd.paradigm_label.to_owned()),
+                upd.valid_measurement.then_some(verified_gain),
+            );
+            let (z_better, z_worse) = match (z_prev, verified_gain) {
+                (Some(p), true) => (Some(z_child), Some(p)),
+                (Some(p), false) => (Some(p), Some(z_child)),
+                (None, _) => (None, None),
+            };
+            self.true_supernet.ebr.online_update_with_calibration(
+                z_better,
+                z_worse,
+                slot_state.last_residual,
+                verified_gain,
+                false,
+            );
+            if upd.novel_niche {
+                let mut all_niches: Vec<String> = self
+                    .true_supernet
+                    .strategy_space
+                    .cluster_counts
+                    .keys()
+                    .cloned()
+                    .collect();
+                if !all_niches.iter().any(|n| n == upd.paradigm_label) {
+                    all_niches.push(upd.paradigm_label.to_owned());
+                }
+                let _assigned = self.true_supernet.ebr.assign_reverse_sxm(
+                    upd.slot,
+                    &[upd.paradigm_label.to_owned()],
+                    &all_niches,
+                );
+            }
         }
 
-        let op_node = upd
-            .op_used
+        // Resolve ticket-scoped `(operator, context)` binding: first from persisted
+        // `active_ticket_bindings` (via candidate metadata `ticket_id`), then from the ticket-bound
+        // fields passed by `commit.rs`. NEVER fall back to global `last_sampled` or `last_context`!
+        let bound_ticket_id = self
+            .archive
+            .get(upd.child_id)
             .or_else(|| {
-                self.true_supernet
-                    .last_sampled
-                    .as_ref()
-                    .map(|s| s.active_operator)
+                self.trace_history
+                    .iter()
+                    .rev()
+                    .find(|p| p.id == upd.child_id)
             })
-            .unwrap_or(OperatorNode::MicroSlotRefine);
+            .and_then(|p| p.metadata.get("ticket_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let ticket_binding = bound_ticket_id
+            .as_deref()
+            .and_then(|tid| self.true_supernet.take_ticket_binding(tid));
+        let (ticket_op, ticket_ctx) = match ticket_binding {
+            Some((op, ctx)) => (Some(upd.op_used.unwrap_or(op)), Some(ctx)),
+            None => (upd.op_used, upd.supernet_context.clone()),
+        };
+
+        let op_node = ticket_op.unwrap_or(OperatorNode::MicroSlotRefine);
         let outcome_str = if upd.pregate_rejected {
             "block"
         } else if !upd.valid_measurement {
@@ -1001,19 +867,37 @@ impl Governor {
         } else {
             -0.1
         };
-        if let Some(ctx) = upd
-            .supernet_context
-            .clone()
-            .or_else(|| self.true_supernet.last_context.clone())
-        {
+        if let (Some(bound_op), Some(ctx)) = (ticket_op, ticket_ctx) {
             self.true_supernet.dag_policy.reinforce_update(
                 &ctx,
-                op_node,
+                bound_op,
                 reward,
                 upd.cost_usd,
                 0.05,
                 0.02,
             );
+            let stepping_stone = upd.accepted && !upd.champion_promoted;
+            self.true_supernet.dag_policy.record_credit(
+                bound_op,
+                verified_gain,
+                stepping_stone,
+                reward,
+            );
+        } else {
+            // Seed commits are intentionally ticketless; skip penalizing `unmatched_commits`.
+            let is_seed_commit = self
+                .archive
+                .get(upd.child_id)
+                .or_else(|| {
+                    self.trace_history
+                        .iter()
+                        .rev()
+                        .find(|p| p.id == upd.child_id)
+                })
+                .is_some_and(|p| p.variation_op == Some(crate::model::VariationOpKind::Seed));
+            if !is_seed_commit {
+                self.true_supernet.dag_policy.record_unmatched_commit();
+            }
         }
         let diagnose_axis = self
             .task_profile
@@ -1085,6 +969,24 @@ impl Governor {
                     tp.notes.push(updated_note);
                 }
             }
+            if let Some(asp_ms) = self.config.metrology.aspiration_target_ms {
+                let dual =
+                    super::supernet::compute_dual_eta(new_inc, rival_steady_ms, Some(asp_ms));
+                if let Some(asp_note) = dual.aspiration_note {
+                    if let Some(note) = tp
+                        .notes
+                        .iter_mut()
+                        .find(|n| n.starts_with("advisory eta_aspiration="))
+                    {
+                        *note = asp_note;
+                    } else {
+                        tp.notes.push(asp_note);
+                    }
+                } else {
+                    tp.notes
+                        .retain(|n| !n.starts_with("advisory eta_aspiration="));
+                }
+            }
             self.adaptive_arch.refresh_saturation_gap(
                 &super::adaptive_arch::SaturationAdviceInput {
                     patience,
@@ -1151,65 +1053,61 @@ impl Governor {
     fn build_latent_features(
         &self,
         compile_tax_pct: f64,
-        bitwise_density: f64,
-        runtime_ms: f64,
+        ast_size_ratio: f64,
+        stepping_stone_hit_rate: f64,
         diversity: f64,
         pregate_rejected: bool,
     ) -> [f64; ENERGY_DIM] {
         let total = self.progress.total_evaluations.max(1) as f64;
         let acc_rate = (self.progress.accepted_count as f64 / total).clamp(0.0, 1.0);
-        let stag = (self.progress.stagnation_steps as f64 / 20.0).clamp(0.0, 1.0);
-        let norm_tax = (compile_tax_pct / 100.0).clamp(0.0, 1.0);
-        let norm_rt = (runtime_ms.max(0.0) / 1_000.0).min(1.0);
-        let gap = self
-            .task_profile
-            .as_ref()
-            .and_then(|t| t.gap_ratio_eta)
-            .map_or(0.5, |e| ((e - 1.0) / 2.0).clamp(0.0, 1.0));
-        let pregate_f = if pregate_rejected { 1.0 } else { 0.0 };
-        [
-            gap,
-            norm_rt,
-            norm_tax,
-            1.0 - bitwise_density.clamp(0.0, 1.0),
-            stag,
-            1.0 - diversity.clamp(0.0, 1.0),
-            1.0 - acc_rate.clamp(0.0, 1.0),
-            pregate_f,
-        ]
+        let gap_ratio_eta = self.task_profile.as_ref().and_then(|t| t.gap_ratio_eta);
+        build_decision_latent_vector(&DecisionLatentInput {
+            gap_ratio_eta,
+            ast_size_ratio,
+            compile_tax_pct,
+            stepping_stone_hit_rate,
+            stagnation_steps: self.progress.stagnation_steps,
+            diversity,
+            accepted_rate: acc_rate,
+            pregate_rejected,
+        })
     }
 }
 
-fn operators_for_asg_symbol(sym: &str) -> Vec<OperatorNode> {
-    if sym.starts_with("profile:") {
-        vec![OperatorNode::ProfileAndDecompose]
-    } else if sym.starts_with("diagnose:") {
-        vec![OperatorNode::DiagnoseStrategy]
-    } else if sym.starts_with("pivot:") {
-        vec![OperatorNode::MacroParadigmPivot]
-    } else if sym.starts_with("crossover:") {
-        vec![OperatorNode::ContrastiveCrossover]
-    } else if sym.starts_with("gepa:") {
-        vec![OperatorNode::GepaParetoMerge]
-    } else if sym.starts_with("mcts_expand:") {
-        vec![OperatorNode::MctsProgressiveExpand]
-    } else if sym.starts_with("mcts_align:") {
-        vec![OperatorNode::MctsThoughtAlign]
-    } else if sym.starts_with("refine:") {
-        vec![OperatorNode::MicroSlotRefine]
-    } else if sym.starts_with("eqsat:") {
-        vec![OperatorNode::AegraphEqSatSynthesize]
-    } else if sym.starts_with("cegis:") {
-        vec![OperatorNode::AdversarialCegisFuzz]
-    } else if sym.starts_with("portfolio:") {
-        vec![OperatorNode::AutoFolioDispatch]
-    } else if sym.starts_with("tpe:") {
-        vec![OperatorNode::ParametricTpeSweep]
-    } else if sym.starts_with("strategy:") {
-        vec![OperatorNode::EvolveSearchStrategy]
-    } else if sym.starts_with("early_exit:") {
-        vec![OperatorNode::EarlyExitConverged]
+fn program_ast_units(program: &crate::model::Program) -> usize {
+    let text = if !program.candidate_files.is_empty() {
+        program
+            .candidate_files
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
-        Vec::new()
-    }
+        program.code.clone()
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
+        .count()
+}
+
+fn operators_for_asg_symbol(sym: &str) -> Vec<OperatorNode> {
+    let op = match sym.split_once(':').map(|(p, _)| p) {
+        Some("profile") => OperatorNode::ProfileAndDecompose,
+        Some("diagnose") => OperatorNode::DiagnoseStrategy,
+        Some("pivot") => OperatorNode::MacroParadigmPivot,
+        Some("crossover") => OperatorNode::ContrastiveCrossover,
+        Some("gepa") => OperatorNode::GepaParetoMerge,
+        Some("mcts_expand") => OperatorNode::MctsProgressiveExpand,
+        Some("mcts_align") => OperatorNode::MctsThoughtAlign,
+        Some("refine") => OperatorNode::MicroSlotRefine,
+        Some("eqsat") => OperatorNode::AegraphEqSatSynthesize,
+        Some("cegis") => OperatorNode::AdversarialCegisFuzz,
+        Some("portfolio") => OperatorNode::AutoFolioDispatch,
+        Some("tpe") => OperatorNode::ParametricTpeSweep,
+        Some("strategy") => OperatorNode::EvolveSearchStrategy,
+        Some("early_exit") => OperatorNode::EarlyExitConverged,
+        _ => return Vec::new(),
+    };
+    vec![op]
 }

@@ -179,6 +179,16 @@ impl OperatorNode {
     }
 }
 
+/// Default neutral AST size ratio relative to seed (`1.0` = identical size).
+const fn default_ast_size_ratio() -> f64 {
+    1.0
+}
+
+/// Default neutral rolling stepping-stone hit rate (`0.5`).
+const fn default_stepping_stone_hit_rate() -> f64 {
+    0.5
+}
+
 /// Runtime context supplied to [`MaasDagPolicy::sample_dag`] and [`MaasDagPolicy::reinforce_update`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SupernetContext {
@@ -198,6 +208,12 @@ pub struct SupernetContext {
     pub has_mcts_active: bool,
     /// Percentage of runtime spent compiling or marshaling.
     pub compile_tax_pct: f64,
+    /// Live AST/code size ratio of current champion relative to seed (`1.0` = parity).
+    #[serde(default = "default_ast_size_ratio")]
+    pub ast_size_ratio: f64,
+    /// Rolling-window stepping-stone hit rate in `[0.0, 1.0]`.
+    #[serde(default = "default_stepping_stone_hit_rate")]
+    pub stepping_stone_hit_rate: f64,
     /// Operators temporarily barred by anomaly detection or tabu policy.
     #[serde(default)]
     pub tabu_operators: Vec<OperatorNode>,
@@ -226,6 +242,8 @@ impl Default for SupernetContext {
             has_specialists: false,
             has_mcts_active: false,
             compile_tax_pct: 0.0,
+            ast_size_ratio: default_ast_size_ratio(),
+            stepping_stone_hit_rate: default_stepping_stone_hit_rate(),
             tabu_operators: Vec::new(),
             fsm_pos_priors: BTreeMap::new(),
             ebr_energy: None,
@@ -233,6 +251,62 @@ impl Default for SupernetContext {
             ebr_converged: false,
         }
     }
+}
+
+/// Per-operator ticket-scoped credit assignment statistics.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OperatorCreditStats {
+    /// Number of tickets that sampled this operator.
+    pub sampled_count: u64,
+    /// Number of commits that matched and credited this operator via its bound ticket.
+    pub credited_count: u64,
+    /// Number of credited commits that improved parent or promoted a champion.
+    pub win_count: u64,
+    /// Number of credited commits admitted as stepping stones without promoting champion.
+    pub stepping_stone_count: u64,
+    /// Cumulative REINFORCE reward attributed to this operator.
+    pub reward_sum: f64,
+}
+
+impl OperatorCreditStats {
+    /// Returns observed win rate `win_count / credited_count` in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn win_rate(&self) -> f64 {
+        if self.credited_count == 0 {
+            0.0
+        } else {
+            (self.win_count as f64) / (self.credited_count as f64)
+        }
+    }
+
+    /// Returns realized ticket execution rate `credited_count / sampled_count` clamped to `[0.0, 1.0]`.
+    #[must_use]
+    pub fn execution_rate(&self) -> f64 {
+        if self.sampled_count == 0 {
+            0.0
+        } else {
+            ((self.credited_count as f64) / (self.sampled_count as f64)).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Aggregated ticket-scoped supernet execution and per-operator win-rate telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SupernetCreditStats {
+    /// Total tickets sampled by the MaAS operator-DAG policy.
+    pub total_sampled: u64,
+    /// Total ticket-scoped commits credited back to their exact sampled operator/context.
+    pub total_credited: u64,
+    /// Total commits lacking a ticket-scoped binding (intentionally skipped from REINFORCE).
+    pub unmatched_commits: u64,
+    /// Fraction of sampled tickets that completed and credited (`total_credited / total_sampled`).
+    pub real_execution_rate: f64,
+    /// Per-operator win rates (`operator_name -> win_rate`).
+    #[serde(default)]
+    pub per_operator_win_rate: BTreeMap<String, f64>,
+    /// Detailed per-operator credit counters (`operator_name -> stats`).
+    #[serde(default)]
+    pub per_operator: BTreeMap<String, OperatorCreditStats>,
 }
 
 /// Sampled supernet execution plan bounded by AgentConductor density caps.
@@ -267,6 +341,18 @@ pub struct MaasDagPolicy {
     pub baseline_ema: f64,
     /// Count of REINFORCE updates applied.
     pub updates_applied: u64,
+    /// Per-operator ticket-scoped sampling and credit attribution counters.
+    #[serde(default)]
+    pub operator_stats: BTreeMap<OperatorNode, OperatorCreditStats>,
+    /// Total tickets sampled by this policy.
+    #[serde(default)]
+    pub total_sampled: u64,
+    /// Total commits matched and credited to their exact sampled operator.
+    #[serde(default)]
+    pub total_credited: u64,
+    /// Total commits lacking a ticket-scoped binding (skipped from REINFORCE).
+    #[serde(default)]
+    pub unmatched_commits: u64,
 }
 
 impl Default for MaasDagPolicy {
@@ -283,6 +369,10 @@ impl Default for MaasDagPolicy {
             running_baseline: 0.0,
             baseline_ema: 0.9,
             updates_applied: 0,
+            operator_stats: BTreeMap::new(),
+            total_sampled: 0,
+            total_credited: 0,
+            unmatched_commits: 0,
         }
     }
 }
@@ -440,6 +530,65 @@ impl MaasDagPolicy {
         }
         self.updates_applied = self.updates_applied.saturating_add(1);
     }
+
+    /// Records that a ticket sampled `operator` at scheduling time.
+    pub fn record_sampled(&mut self, operator: OperatorNode) {
+        self.total_sampled = self.total_sampled.saturating_add(1);
+        let entry = self.operator_stats.entry(operator).or_default();
+        entry.sampled_count = entry.sampled_count.saturating_add(1);
+    }
+
+    /// Records a ticket-scoped credit assignment outcome for `operator`.
+    pub fn record_credit(
+        &mut self,
+        operator: OperatorNode,
+        won: bool,
+        stepping_stone: bool,
+        reward: f64,
+    ) {
+        self.total_credited = self.total_credited.saturating_add(1);
+        let entry = self.operator_stats.entry(operator).or_default();
+        entry.credited_count = entry.credited_count.saturating_add(1);
+        if won {
+            entry.win_count = entry.win_count.saturating_add(1);
+        }
+        if stepping_stone {
+            entry.stepping_stone_count = entry.stepping_stone_count.saturating_add(1);
+        }
+        if reward.is_finite() {
+            entry.reward_sum += reward;
+        }
+    }
+
+    /// Records a commit that lacked an active ticket binding and was excluded from REINFORCE.
+    pub fn record_unmatched_commit(&mut self) {
+        self.unmatched_commits = self.unmatched_commits.saturating_add(1);
+    }
+
+    /// Summarizes real execution rate and per-operator win rates across all credited tickets.
+    #[must_use]
+    pub fn credit_stats(&self) -> SupernetCreditStats {
+        let real_execution_rate = if self.total_sampled == 0 {
+            0.0
+        } else {
+            ((self.total_credited as f64) / (self.total_sampled as f64)).clamp(0.0, 1.0)
+        };
+        let mut per_operator = BTreeMap::new();
+        let mut per_operator_win_rate = BTreeMap::new();
+        for (&op, stats) in &self.operator_stats {
+            let key = op.as_str().to_owned();
+            per_operator_win_rate.insert(key.clone(), stats.win_rate());
+            per_operator.insert(key, stats.clone());
+        }
+        SupernetCreditStats {
+            total_sampled: self.total_sampled,
+            total_credited: self.total_credited,
+            unmatched_commits: self.unmatched_commits,
+            real_execution_rate,
+            per_operator_win_rate,
+            per_operator,
+        }
+    }
 }
 
 fn is_early_exit_eligible(ctx: &SupernetContext) -> bool {
@@ -470,6 +619,9 @@ fn estimate_difficulty(ctx: &SupernetContext) -> f64 {
         && energy.is_finite()
     {
         score += (energy / 6.0).clamp(0.0, 0.25);
+    }
+    if ctx.stepping_stone_hit_rate.is_finite() && ctx.stepping_stone_hit_rate < 0.25 {
+        score += 0.1 * (1.0 - (ctx.stepping_stone_hit_rate.clamp(0.0, 0.25) / 0.25));
     }
     score.clamp(0.0, 1.0)
 }
@@ -513,7 +665,11 @@ fn context_prior_logit(op: OperatorNode, ctx: &SupernetContext, early_exit: bool
         OperatorNode::MctsProgressiveExpand | OperatorNode::MctsThoughtAlign => {
             if ctx.has_mcts_active { 0.6 } else { -1.0 }
         }
-        OperatorNode::AegraphEqSatSynthesize if ctx.compile_tax_pct > 25.0 => 0.3,
+        OperatorNode::AegraphEqSatSynthesize
+            if ctx.compile_tax_pct > 25.0 || ctx.ast_size_ratio > 1.5 =>
+        {
+            0.3
+        }
         _ => 0.0,
     };
     fsm_bonus + mode_bonus

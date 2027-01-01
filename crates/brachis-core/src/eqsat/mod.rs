@@ -6,6 +6,7 @@ mod analysis;
 mod codegen;
 pub mod cost;
 pub mod ir;
+pub mod multilang_lift;
 pub mod parser;
 pub mod rules;
 
@@ -23,14 +24,25 @@ pub use aegraph::{
     elaborate_aegraph, lift_function_from_source,
 };
 pub use cost::{
-    CPYTHON_FAST_LOCAL_SLOTS, CostTarget, KernelCostModel, LivenessSchedule, dag_cost,
-    estimate_peak_locals, extract_best_dag, render_python, render_python_cse,
-    render_python_cse_with_quota, render_rust, render_sexpr, tree_cost,
+    CPYTHON_ABS_DIFF_MILLICOST, CPYTHON_ADD_SUB_MILLICOST, CPYTHON_AND_NOT_PATTERN_MILLICOST,
+    CPYTHON_BIT_LEN_MILLICOST, CPYTHON_BITWISE_MILLICOST, CPYTHON_CLEAR_LSB_MILLICOST,
+    CPYTHON_DIV_REM_MILLICOST, CPYTHON_FAST_LOCAL_SLOTS, CPYTHON_FLOORDIV_MOD_MILLICOST,
+    CPYTHON_ISOLATE_LSB_MILLICOST, CPYTHON_LET_MILLICOST, CPYTHON_LSB_XOR_BITLEN_MILLICOST,
+    CPYTHON_MIN_MAX_MILLICOST, CPYTHON_MUL_MILLICOST, CPYTHON_NOT_MILLICOST,
+    CPYTHON_PACK_TRIPLE_MILLICOST, CPYTHON_POPCNT_MILLICOST, CPYTHON_SELECT_MILLICOST,
+    CPYTHON_SHIFT_MILLICOST, CPYTHON_XOR_AND_PATTERN_MILLICOST, CPYTHON_XOR_OR_PATTERN_MILLICOST,
+    CostTarget, KernelCostModel, LivenessSchedule, dag_cost, estimate_peak_locals,
+    extract_best_dag, render_python, render_python_cse, render_python_cse_with_quota, render_rust,
+    render_sexpr, tree_cost,
 };
 use ir::alpha_rename_lets;
 pub use ir::{
     AnalysisContext, CVEC_LEN, Cvec, IntervalBound, KernelData, KernelExpr, KernelLang,
     bit_length_i128, eval_expr, eval_op_i128,
+};
+pub use multilang_lift::{
+    InferredDomainFacts, RankedExtractedExpr, detect_multilang_function_names,
+    extract_hotness_ranked_exprs, infer_domain_facts,
 };
 pub use parser::normalize_kernel_expr_input;
 pub use rules::{
@@ -87,6 +99,12 @@ pub struct EqSatReport {
     pub input_cost: f64,
     pub optimized_cost: f64,
     pub cost_delta: f64,
+    /// Portion of `cost_delta` strictly attributable to DAG/CSE sharing of identical subexpressions.
+    #[serde(default)]
+    pub cse_cost_delta: f64,
+    /// Portion of `cost_delta` strictly attributable to algebraic/LICM equality-saturation rewrites.
+    #[serde(default)]
+    pub rewrite_cost_delta: f64,
     pub iterations: usize,
     pub egraph_nodes: usize,
     pub egraph_classes: usize,
@@ -118,6 +136,7 @@ const fn normalize_zero(v: f64) -> f64 {
 pub struct EqSatOptimizer {
     config: EqSatConfig,
     custom_rules: Vec<CandidateRewriteRule>,
+    power_of_two_vars: BTreeSet<String>,
 }
 
 impl Default for EqSatOptimizer {
@@ -137,7 +156,28 @@ impl EqSatOptimizer {
         Self {
             config,
             custom_rules: Vec::new(),
+            power_of_two_vars: BTreeSet::new(),
         }
+    }
+
+    /// Attaches auto-inferred domain facts (`non_negative`, `positive`, `power_of_two`,
+    /// `bitmask_width`) onto this optimizer to unlock guarded rewrite rules automatically.
+    #[must_use]
+    pub fn with_domain_facts(mut self, facts: &InferredDomainFacts) -> Self {
+        facts.apply_to_eqsat_config(&mut self.config);
+        self.power_of_two_vars
+            .extend(facts.power_of_two_vars.iter().cloned());
+        self
+    }
+
+    /// Attaches explicit power-of-two variable proofs (`IsPow2`) to this optimizer.
+    #[must_use]
+    pub fn with_power_of_two_vars(mut self, vars: BTreeSet<String>) -> Self {
+        for v in &vars {
+            self.config.positive_vars.insert(v.clone());
+        }
+        self.power_of_two_vars.extend(vars);
+        self
     }
 
     /// Returns the active clamped configuration.
@@ -211,6 +251,8 @@ impl EqSatOptimizer {
                 input_cost: normalize_zero(input_cost),
                 optimized_cost: normalize_zero(input_dag_cost),
                 cost_delta: normalize_zero(input_cost - input_dag_cost),
+                cse_cost_delta: normalize_zero((input_cost - input_dag_cost).max(0.0)),
+                rewrite_cost_delta: 0.0,
                 iterations: 0,
                 egraph_nodes: alpha_expr.len(),
                 egraph_classes: alpha_expr.len(),
@@ -248,7 +290,8 @@ impl EqSatOptimizer {
             ..AnalysisContext::default()
         };
         let bounds = ir::compute_expr_bounds(&alpha_expr, &context);
-        let node_vals = insert_expr_with_facts(&mut eg, &alpha_expr, &bounds, true)?;
+        let node_vals =
+            insert_expr_with_facts(&mut eg, &alpha_expr, &bounds, &self.power_of_two_vars, true)?;
         let root_idx = node_vals
             .len()
             .checked_sub(1)
@@ -264,8 +307,9 @@ impl EqSatOptimizer {
         let mut stop_reason = "saturated".to_owned();
 
         // Step Datalog facts, constant folding, and rewrite rulesets under hard budgets.
+        let min_iters = iter_limit.min(2);
         for _ in 0..iter_limit {
-            if start.elapsed() >= time_limit {
+            if iterations >= min_iters && start.elapsed() >= time_limit {
                 stop_reason = format!(
                     "time_limit({:.1}ms)",
                     start.elapsed().as_secs_f64() * 1000.0
@@ -280,13 +324,16 @@ impl EqSatOptimizer {
             let r_facts = eg
                 .step_rules("facts")
                 .map_err(|e| BrachisError::Validation(format!("egglog facts step failed: {e}")))?;
-            let r_fold = eg.step_rules("const_fold").map_err(|e| {
+            let r_fold_pre = eg.step_rules("const_fold").map_err(|e| {
                 BrachisError::Validation(format!("egglog const_fold step failed: {e}"))
             })?;
             let r_opt = eg
                 .step_rules("opt")
                 .map_err(|e| BrachisError::Validation(format!("egglog opt step failed: {e}")))?;
-            if !(r_facts.updated || r_fold.updated || r_opt.updated) {
+            let r_fold_post = eg.step_rules("const_fold").map_err(|e| {
+                BrachisError::Validation(format!("egglog post-opt const_fold step failed: {e}"))
+            })?;
+            if !(r_facts.updated || r_fold_pre.updated || r_opt.updated || r_fold_post.updated) {
                 stop_reason = "saturated".to_owned();
                 break;
             }
@@ -319,6 +366,8 @@ impl EqSatOptimizer {
         let sched = render_python_cse_with_quota(&chosen_expr, CPYTHON_FAST_LOCAL_SLOTS);
         let egraph_classes = count_distinct_eclasses(&eg);
 
+        let cse_cost_delta = normalize_zero((input_cost - input_dag_cost).max(0.0));
+        let rewrite_cost_delta = normalize_zero(input_dag_cost - optimized_cost);
         Ok(EqSatReport {
             input_sexpr: render_sexpr(&expr),
             optimized_sexpr: render_sexpr(&chosen_expr),
@@ -328,6 +377,8 @@ impl EqSatOptimizer {
             input_cost: normalize_zero(input_cost),
             optimized_cost: normalize_zero(optimized_cost),
             cost_delta: normalize_zero(input_cost - optimized_cost),
+            cse_cost_delta,
+            rewrite_cost_delta,
             iterations,
             egraph_nodes: eg.num_tuples(),
             egraph_classes,
@@ -347,6 +398,7 @@ fn insert_expr_with_facts(
     eg: &mut EGraph,
     expr: &KernelExpr,
     bounds: &[IntervalBound],
+    power_of_two_vars: &BTreeSet<String>,
     record_refs: bool,
 ) -> Result<Vec<Value>> {
     let nodes = expr.nodes();
@@ -379,6 +431,14 @@ fn insert_expr_with_facts(
             }
             if b.is_zero() {
                 fs.add("IsZero", v)?;
+            }
+            let is_pow2 = match node {
+                KernelLang::Const(c) => *c > 0 && (*c & (*c - 1)) == 0,
+                KernelLang::Var(name) => power_of_two_vars.contains(name),
+                _ => false,
+            };
+            if is_pow2 {
+                fs.add("IsPow2", v)?;
             }
             vals.push(v);
         }
@@ -531,7 +591,9 @@ fn apply_datalog_licm(
 
     if changed_root {
         let new_bounds = vec![IntervalBound::top_signed(); updated_ast.len()];
-        let hoisted_vals = insert_expr_with_facts(eg, &updated_ast, &new_bounds, false)?;
+        let empty_pow2 = BTreeSet::new();
+        let hoisted_vals =
+            insert_expr_with_facts(eg, &updated_ast, &new_bounds, &empty_pow2, false)?;
         let hoisted_root = hoisted_vals
             .last()
             .copied()
@@ -777,36 +839,84 @@ fn count_distinct_eclasses(eg: &EGraph) -> usize {
     classes.len()
 }
 
-/// Runs conservative signed `eqsat` optimization on up to 4 extracted pure expressions containing
-/// variables (skipping floor/trunc-sensitive `/`, `//`, `%` and pure constant expressions).
-pub(crate) fn compute_safe_eqsat_rewrites(
+/// Returns `true` when lowering `expr` evaluates any non-atom compound subexpression
+/// more than once (e.g., `ClearLsb`, `IsolateLsb`, `(a | b) ^ b`, or `(a ^ (a - 1)).bit_length()`
+/// applied to a compound expression).
+#[must_use]
+pub(crate) fn expr_duplicates_compound_operand(expr: &KernelExpr) -> bool {
+    let nodes = expr.nodes();
+    if nodes.is_empty() {
+        return false;
+    }
+    let keys = codegen::build_canonical_keys(nodes);
+    let mut uncond = BTreeMap::new();
+    let mut total = BTreeMap::new();
+    codegen::count_python_eval_uses(nodes, &keys, nodes.len() - 1, true, &mut uncond, &mut total);
+    total.values().any(|&cnt| cnt >= 2)
+}
+
+/// Runs `eqsat` optimization across hotness-ranked extracted pure expressions using
+/// auto-inferred domain facts (while preserving signed soundness for unproven `/`, `//`, `%`)
+/// and guarding against rewrites that duplicate non-atom compound operands.
+pub(crate) fn compute_safe_eqsat_rewrites_with_facts(
     extracted_exprs: &[String],
     lang: AegraphLang,
+    facts: &InferredDomainFacts,
     has_vars: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
-    let target = match lang {
-        AegraphLang::Python => CostTarget::CPythonBigInt,
-        AegraphLang::Rust => CostTarget::NativeWord64,
-    };
-    let opt = EqSatOptimizer::new(EqSatConfig {
+    let target = lang.default_cost_target();
+    let cfg = EqSatConfig {
         target,
         non_negative_inputs: false,
         ..EqSatConfig::default()
-    });
+    };
+    let opt = EqSatOptimizer::new(cfg).with_domain_facts(facts);
     let mut out = Vec::new();
-    for expr in extracted_exprs.iter().take(4) {
-        if expr.contains('/') || expr.contains('%') || !has_vars(expr) {
+    for expr in extracted_exprs.iter().take(16) {
+        if !has_vars(expr) {
+            continue;
+        }
+        let has_div_mod = expr.contains('/') || expr.contains('%');
+        if has_div_mod && facts.non_negative_vars.is_empty() && facts.power_of_two_vars.is_empty() {
             continue;
         }
         let Ok(rep) = opt.optimize(expr) else {
             continue;
         };
-        if rep.optimized_cost + 1e-9 >= rep.input_cost {
+        if rep.rewrite_cost_delta <= 1e-9 && rep.optimized_cost + 1e-9 >= rep.input_cost {
             continue;
         }
+        let duplicates_compound = rep
+            .optimized_sexpr
+            .parse::<KernelExpr>()
+            .ok()
+            .is_some_and(|e| expr_duplicates_compound_operand(&e));
         let replacement = match lang {
-            AegraphLang::Python => rep.python_code,
-            AegraphLang::Rust => rep.rust_code,
+            AegraphLang::Python => {
+                if duplicates_compound {
+                    // Use walrus-CSE lowering so compound operands are never re-evaluated;
+                    // skip splice entirely if CSE was unavailable or multi-line.
+                    let Some(cse) = rep.python_cse_code else {
+                        continue;
+                    };
+                    if cse.contains('\n') || rep.optimized_cost + 1e-9 >= rep.input_cost {
+                        continue;
+                    }
+                    cse
+                } else {
+                    rep.python_code
+                }
+            }
+            AegraphLang::Rust
+            | AegraphLang::C
+            | AegraphLang::Cpp
+            | AegraphLang::Cuda
+            | AegraphLang::Go => {
+                if duplicates_compound {
+                    continue;
+                }
+                rep.rust_code
+            }
         };
         if !replacement.is_empty() && replacement != *expr && !replacement.contains('\n') {
             out.push((expr.clone(), replacement));

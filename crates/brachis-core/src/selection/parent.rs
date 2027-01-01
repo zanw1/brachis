@@ -779,7 +779,9 @@ impl ParentSelector for UnifiedParentSelector {
                 }
             }
         };
-        if !matches!(self.strategy, ParentStrategyKind::NormUctLinearDecay { .. }) {
+        if !self.operator_weights.is_empty()
+            || !matches!(self.strategy, ParentStrategyKind::NormUctLinearDecay { .. })
+        {
             chosen_op = self.sample_variation_op(chosen_op, heterogeneous_genesis);
         }
         let inspirations = if island_progs.len() <= 1 && self.num_inspirations > 0 {

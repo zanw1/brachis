@@ -143,7 +143,8 @@ impl Governor {
             None
         };
 
-        // Apply island role temperature & operator specialization when no explicit strategy weights override.
+        // Apply island role temperature & online OperatorBandit weights when no explicit strategy overrides.
+        let role_spec = self.config.adaptive_arch.role_specialized_islands && num_islands >= 2;
         if self.config.adaptive_arch.enabled {
             let role_temp_mult = match island_role {
                 IslandRole::ChampionRefinement => 0.75,
@@ -152,14 +153,29 @@ impl Governor {
             };
             island_signal.exploration_temperature =
                 (island_signal.exploration_temperature * role_temp_mult).clamp(0.05, 5.0);
-            if effective_weights.is_empty() {
-                effective_weights =
-                    if self.config.adaptive_arch.role_specialized_islands && num_islands >= 2 {
-                        island_role.role_operator_weights(self.adaptive_arch.active_regime)
-                    } else {
-                        self.adaptive_arch.active_regime.default_operator_weights()
-                    };
-            }
+        }
+        if effective_weights.is_empty() {
+            let is_breakthrough = self.config.preset == crate::config::Preset::Breakthrough;
+            let prior = (!is_breakthrough && self.config.adaptive_arch.enabled).then(|| {
+                if role_spec {
+                    island_role.role_operator_weights(self.adaptive_arch.active_regime)
+                } else {
+                    self.adaptive_arch.active_regime.default_operator_weights()
+                }
+            });
+            let candidate_ops = if is_breakthrough {
+                self.profile.operator_pool.clone()
+            } else {
+                crate::selection::OperatorBandit::candidate_ops_for_preset(
+                    self.config.preset,
+                    island_role,
+                    self.adaptive_arch.active_regime,
+                    role_spec,
+                )
+            };
+            effective_weights =
+                self.operator_bandit
+                    .sampling_weights(island_role, &candidate_ops, prior.as_ref());
         }
 
         // Apply live operator weights BEFORE calling selector.select(), preserving Boltzmann's
@@ -348,13 +364,18 @@ impl Governor {
             &all_by_id,
         ));
         let bytecode_quotas_active = self.config.metrology.enforce_bytecode_quotas
-            && (self.config.preset == crate::config::Preset::MicroKernel
+            && (self
+                .profile
+                .bytecode_defaults
+                .enforce_parent_relative_quotas
                 || self.task_profile.as_ref().is_some_and(|tp| {
                     tp.supernet_tier == super::supernet::SupernetTier::MicroArchPush
                 }));
 
         let supernet_slot = selection.branch_index.unwrap_or(island_id.index());
-        let (supernet_ext_val, supernet_ctx) = self.sample_supernet_for_ticket(
+        let ticket_id = uuid::Uuid::now_v7().to_string();
+        let (supernet_ext_val, supernet_ctx) = self.sample_and_bind_supernet_ticket(
+            &ticket_id,
             supernet_slot,
             compile_tax_pct.unwrap_or(0.0),
             ada_exploration_intensity,
@@ -365,7 +386,6 @@ impl Governor {
         let supernet_operator = Some(supernet_ext_val.active_operator);
         let supernet_ext = Some(supernet_ext_val);
 
-        let ticket_id = uuid::Uuid::now_v7().to_string();
         let issued = IssuedTicket {
             ticket_id: ticket_id.clone(),
             island_id,
@@ -579,7 +599,10 @@ impl Governor {
             &all_by_id,
         ));
         let bytecode_quotas_active = self.config.metrology.enforce_bytecode_quotas
-            && (self.config.preset == crate::config::Preset::MicroKernel
+            && (self
+                .profile
+                .bytecode_defaults
+                .enforce_parent_relative_quotas
                 || self.task_profile.as_ref().is_some_and(|tp| {
                     tp.supernet_tier == super::supernet::SupernetTier::MicroArchPush
                 }));

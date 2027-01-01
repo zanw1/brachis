@@ -132,15 +132,33 @@ impl EngineMcpBackend {
                 .collect::<Result<_, _>>()?;
             read_workspace_files(&run.workspace_dir, &safe)?
         };
-        let final_regime = if params.gvisor_multiplier.is_some()
+        let has_cloud_scale = params.gvisor_multiplier.is_some()
             || params.dev_invocations.is_some()
             || params.dev_instances_per_file.is_some()
             || params.final_invocations.is_some()
             || params.final_instances_per_file.is_some()
             || params.compile_load_ms_per_proc.is_some()
-            || params.solve_ms_per_instance.is_some()
-        {
-            let mut spec = FinalRegimeSpec::default();
+            || params.solve_ms_per_instance.is_some();
+        let has_calibration = params.relative_cv.is_some()
+            || params.session_drift_ms.is_some()
+            || params.machine_interaction_cv.is_some()
+            || params.gvisor_tick_ms.is_some()
+            || params.final_rounds.is_some();
+        let final_regime = if has_cloud_scale || has_calibration {
+            let mut spec = if has_cloud_scale {
+                FinalRegimeSpec::default()
+            } else {
+                // Calibration-only calls paired with incumbent_steady_ms / target_steady_ms
+                // stay apples-to-apples (1x / 1.0) rather than silently switching to cloud scale.
+                FinalRegimeSpec {
+                    dev_invocations: 1,
+                    dev_instances_per_file: 1,
+                    final_invocations: 1,
+                    final_instances_per_file: 1,
+                    gvisor_multiplier: 1.0,
+                    ..FinalRegimeSpec::default()
+                }
+            };
             if let Some(m) = params.gvisor_multiplier {
                 spec.gvisor_multiplier = m.max(0.1);
             }
@@ -156,6 +174,27 @@ impl EngineMcpBackend {
             if let Some(fi) = params.final_instances_per_file {
                 spec.final_instances_per_file = fi.max(1);
             }
+            if let Some(cv) = params.relative_cv.filter(|v| v.is_finite() && *v >= 0.0) {
+                spec.relative_cv = cv;
+            }
+            if let Some(dr) = params
+                .session_drift_ms
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                spec.session_drift_ms = dr;
+            }
+            if let Some(icv) = params
+                .machine_interaction_cv
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                spec.machine_interaction_cv = icv;
+            }
+            if let Some(t) = params.gvisor_tick_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+                spec.gvisor_tick_ms = t;
+            }
+            if let Some(r) = params.final_rounds {
+                spec.final_rounds = r.max(3);
+            }
             Some(spec)
         } else {
             None
@@ -166,6 +205,7 @@ impl EngineMcpBackend {
                 problem_keywords: params.problem_keywords,
                 incumbent_steady_ms: params.incumbent_steady_ms,
                 target_steady_ms: params.target_steady_ms,
+                rival_final_cloud_ms: params.rival_final_cloud_ms,
                 compile_load_ms_per_proc: params.compile_load_ms_per_proc,
                 solve_ms_per_instance: params.solve_ms_per_instance,
                 max_integer_bits: params.max_integer_bits,
@@ -305,6 +345,11 @@ impl EngineMcpBackend {
             budget_burned: false,
             hard_rejections: out.hard_rejections,
             warnings: out.warnings,
+            gate_diagnostics: out
+                .diagnostics
+                .iter()
+                .map(GateDiagnosticDto::from)
+                .collect(),
             bytecode_audit: out
                 .bytecode_audit
                 .as_ref()

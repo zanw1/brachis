@@ -477,11 +477,42 @@ macro_rules! dto {
     };
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 dto! {
+    /// Aggregated per-gate diagnostic counters exposed by `brachis_status`.
+    #[derive(Default, PartialEq, Eq)]
+    pub struct GateCountSummaryDto {
+        #[serde(default, skip_serializing_if = "is_zero_u64")] pub hard_rejects: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u64")] pub defers: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u64")] pub warnings: u64,
+    }
+    /// Measured champion runtime speedup relative to the seed baseline.
+    pub struct SpeedupVsSeedDto {
+        pub speedup: f64,
+        pub seed_ms: f64,
+        pub best_ms: f64,
+    }
+    /// Compact stepping-stone parent summary surfaced for recombination and branching.
+    pub struct SteppingStoneSummary {
+        pub id: String,
+        #[serde(skip_serializing_if = "Option::is_none")] pub score: Option<f64>,
+        pub generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub paradigm: Option<String>,
+        pub source_uri: String,
+    }
     /// Compact metadata summary for one archived candidate program with `brachis://` source URI.
     pub struct ProgramMeta {
         pub id: String, pub parent_id: Option<String>, pub island_id: usize, pub generation: u64,
         pub score: Option<f64>, pub status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub acceptance_state: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub is_migrant: bool,
         #[serde(skip_serializing_if = "Option::is_none")] pub variation_op: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub metrics: BTreeMap<String, f64>,
         pub source_uri: String,
@@ -636,6 +667,7 @@ dto! {
         #[serde(default)] pub expected_revision: Option<u64>,
         #[serde(default)] pub abandon_ticket_id: Option<String>,
         #[serde(default)] pub abandon_reason: Option<String>,
+        #[serde(default)] pub detail: Option<String>,
     }
     /// Compact Reference-over-Value task ticket returned by `brachis_next_task`.
     pub struct NextTaskOutput {
@@ -683,7 +715,13 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub recommended_compute_tier: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub bytecode_quotas_active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub progressive_disclosure_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub primitive_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pending_confirm_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub recommended_recombination: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub ada_needs_meta_guidance: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub top_cegis_counterexample: Option<CegisCounterexampleDto>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub proxy_mirage_detected: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub proxy_mirage_events: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
         pub workspace_modified: bool,
     }
@@ -713,6 +751,7 @@ dto! {
         #[serde(default)] pub entrypoint_path: Option<String>,
         #[serde(default)] pub external_runtime_dir: Option<String>,
         #[serde(default)] pub require_verified_manifest: bool,
+        #[serde(default)] pub is_artifact_retest: bool,
         #[serde(default)] pub change_manifest: Option<ChangeManifestInput>,
         #[serde(default)] pub semantic_delta: Option<SemanticDeltaInput>,
         #[serde(default)] pub executed_operator: Option<String>,
@@ -763,8 +802,19 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub final_sim: Option<FinalSimMcpDto>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub roi_ms_per_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub sequential_e_value: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub runtime_ms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub abba_pairs: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub timing_evals: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub futility_stop: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub gap_ratio_eta: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub pregate_retries_remaining: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub top_stepping_stones: Vec<SteppingStoneSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub recommended_recombination: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pregate_warnings: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gate_diagnostics: Vec<GateDiagnosticDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pending_confirm_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub proxy_mirage_detected: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub proxy_mirage_events: Option<u64>,
         pub diff_uri: String, pub profile_uri: String, pub log_uri: String, pub artifacts_uri: String,
     }
     /// Immediate receipt returned when `brachis_evaluate` is invoked with `async_mode = true`.
@@ -902,6 +952,8 @@ dto! {
         #[serde(default)] pub baseline_id: Option<String>,
         #[serde(default)] pub dataset_version: Option<String>,
         #[serde(default)] pub n_startup_trials: Option<usize>,
+        #[serde(default)] pub return_patched_source: Option<bool>,
+        #[serde(default)] pub apply_to_branch: bool,
     }
     /// Inline hyperparameter dimension specification passed to `brachis_tpe_suggest`.
     pub struct TpeParamInput {
@@ -924,6 +976,9 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub rng_state_digest: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub committed_revision: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub idempotent_replay: bool,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub patched_files: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub patched_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub applied_branch_paths: Vec<String>,
     }
     /// Input parameters for `brachis_status` and `brachis_handoff_brief`.
     pub struct StatusParams { #[serde(alias = "session_id")] pub run_id: String }
@@ -950,6 +1005,14 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub halt_reason: Option<String>,
         #[serde(default)] pub status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub lifecycle_state: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub gate_attribution_summary: BTreeMap<String, GateCountSummaryDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub speedup_vs_seed: Option<SpeedupVsSeedDto>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub operator_bandit_weights: BTreeMap<String, BTreeMap<String, f64>>,
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub pending_confirm_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pending_confirm_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub proxy_mirage_detected: bool,
+        #[serde(default, skip_serializing_if = "is_zero_u64")] pub proxy_mirage_events: u64,
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub latched_cegis_count: usize,
         pub summary_uri: String,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub binary_stale_warning: Option<String>,
     }
@@ -1021,6 +1084,15 @@ dto! {
         #[serde(default)] pub lease_epoch: Option<u64>,
         #[serde(default)] pub request_id: Option<String>,
     }
+    /// One point on the offline 5-point `beta` sweep curve returned by `brachis_dream_replay`.
+    pub struct DreamBetaPointDto {
+        pub beta: f64,
+        pub mean_budget: f64,
+        pub mean_attainment: f64,
+        pub mean_sequential_rounds: f64,
+        pub n_reached: usize,
+        pub n_traces: usize,
+    }
     /// Offline 5-point beta-sweep comparison output returned by `brachis_dream_replay`.
     pub struct DreamReplayOutput {
         pub run_id: String,
@@ -1034,6 +1106,7 @@ dto! {
         pub n_traces_scored: usize,
         pub should_promote: bool,
         pub reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub beta_curve: Vec<DreamBetaPointDto>,
     }
     /// Input parameters for `brachis_promote_policy`.
     pub struct PromotePolicyParams {
@@ -1059,3 +1132,13 @@ dto! {
 }
 
 pub type HandoffBriefParams = StatusParams;
+
+impl From<&brachis_core::governor::GateCountSummary> for GateCountSummaryDto {
+    fn from(c: &brachis_core::governor::GateCountSummary) -> Self {
+        Self {
+            hard_rejects: c.hard_rejects,
+            defers: c.defers,
+            warnings: c.warnings,
+        }
+    }
+}

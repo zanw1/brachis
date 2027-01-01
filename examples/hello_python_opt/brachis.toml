@@ -1,0 +1,15 @@
+run_name = "hello-python-opt"
+preset = "adaptive"
+max_iterations = 30
+language = "python"
+initial_program = "solution.py"
+evaluator_file = "evaluator.py"
+
+[database]
+num_islands = 2
+feature_dimensions = ["combined_score", "runtime_ms"]
+
+[evaluator]
+timeout_secs = 15
+sandbox_mode = "local"
+paired_interleaved_eval = true
