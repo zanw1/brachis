@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::error::{BrachisError, Result};
+use crate::eval::isolation::IsolationConfig;
 use crate::eval::protocol::{parse_json_tail, timed_failure_report};
 use crate::eval::sandbox::SandboxProfile;
 use crate::eval::timing::{BoundedTimingRunner, ProcessSpec};
@@ -55,6 +56,8 @@ pub struct PythonBridgeEvaluator {
     pub abba_seed: Option<u64>,
     pub cegis_cases_file: Option<PathBuf>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Attach Linux `perf_event_open` child counters when running on Linux.
+    pub enable_linux_perf: bool,
     runner: BoundedTimingRunner,
 }
 
@@ -106,6 +109,7 @@ impl PythonBridgeEvaluator {
             abba_seed: None,
             cegis_cases_file: None,
             cancel_flag: None,
+            enable_linux_perf: false,
             runner: BoundedTimingRunner::new(2),
         }
     }
@@ -279,6 +283,20 @@ impl PythonBridgeEvaluator {
         self
     }
 
+    /// Enables or disables Linux `perf_event_open` child counters on bridge subprocesses.
+    #[must_use]
+    pub fn with_enable_linux_perf(mut self, enabled: bool) -> Self {
+        self.enable_linux_perf = enabled;
+        self
+    }
+
+    /// Applies host [`IsolationConfig`] metrology flags (such as `enable_linux_perf`) onto this evaluator.
+    #[must_use]
+    pub fn with_isolation_config(mut self, cfg: &IsolationConfig) -> Self {
+        self.enable_linux_perf = cfg.enable_linux_perf;
+        self
+    }
+
     fn python_args(&self) -> Vec<String> {
         let use_isolated = match self.python_isolated_flags {
             Some(flag) => flag,
@@ -397,6 +415,23 @@ impl PythonBridgeEvaluator {
             "false"
         };
 
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "brachis-eval-scratch-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&scratch_dir)
+            .map_err(|e| BrachisError::io_path(&scratch_dir, e))?;
+        struct EvalScratchDirGuard(PathBuf);
+        impl Drop for EvalScratchDirGuard {
+            fn drop(&mut self) {
+                if let Err(err) = std::fs::remove_dir_all(&self.0) {
+                    tracing::debug!(path = %self.0.display(), error = %err, "failed removing eval scratch dir");
+                }
+            }
+        }
+        let _scratch_guard = EvalScratchDirGuard(scratch_dir.clone());
+        let scratch_str = scratch_dir.to_string_lossy().into_owned();
+
         for attempt in 0..=self.max_retries {
             let mut spec = ProcessSpec::new(self.python_bin.clone(), py_args.clone());
             spec.cwd = worktree_path
@@ -404,6 +439,9 @@ impl PythonBridgeEvaluator {
                 .or_else(|| eval_abs.parent().map(Path::to_path_buf));
             spec.env
                 .push(("ENABLE_ARTIFACTS".into(), enable_art_env.into()));
+            spec.env.push(("TMPDIR".into(), scratch_str.clone()));
+            spec.env.push(("TEMP".into(), scratch_str.clone()));
+            spec.env.push(("TMP".into(), scratch_str.clone()));
             if let Some(ref cegis_path) = self.cegis_cases_file
                 && cegis_path.is_file()
             {
@@ -417,12 +455,33 @@ impl PythonBridgeEvaluator {
             spec.max_memory_bytes = self.memory_limit_mb.map(|m| m.saturating_mul(1024 * 1024));
             spec.rlimits.nproc = self.max_processes.map(u64::from);
             spec.cancel_flag = self.cancel_flag.clone();
+            spec.enable_linux_perf = self.enable_linux_perf;
             spec.sandbox = self.sandbox.as_ref().map(|p| {
-                let mut dirs = vec![std::env::temp_dir()];
+                let mut writable = vec![scratch_dir.clone()];
                 if let Some(wt) = worktree_path {
-                    dirs.push(wt.to_path_buf());
+                    writable.push(wt.to_path_buf());
                 }
-                p.with_writable_dirs(&dirs)
+                if let Some(ref sg) = salvage_guard {
+                    #[cfg(target_os = "linux")]
+                    if !sg.path().exists()
+                        && let Err(err) = std::fs::File::create(sg.path())
+                    {
+                        tracing::debug!(path = %sg.path().display(), error = %err, "pre-touch salvage file failed");
+                    }
+                    writable.push(sg.path().to_path_buf());
+                }
+                let mut read_only = Vec::new();
+                if let Some(eval_dir) = eval_abs.parent() {
+                    read_only.push(eval_dir.to_path_buf());
+                }
+                if let Some(ref base_dir) = self.paired_baseline_dir {
+                    read_only.push(base_dir.clone());
+                }
+                if let Some(cegis_dir) = self.cegis_cases_file.as_deref().and_then(Path::parent) {
+                    read_only.push(cegis_dir.to_path_buf());
+                }
+                p.with_writable_dirs(&writable)
+                    .with_read_only_dirs(read_only)
             });
             let timed = self.runner.run(spec).await?;
             let (raw_stdout, raw_stderr) = (
@@ -784,5 +843,64 @@ def evaluate(path):
             PYTHON_BRIDGE_SCRIPT.contains("if blk + 1 >= min_blocks and m_plus >= promote_thresh:"),
             "calibrated promotion early-stop guard must remain active"
         );
+    }
+
+    #[tokio::test]
+    async fn python_bridge_propagates_rusage_page_faults_and_uses_dedicated_scratch_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "evolve-pybridge-metrology-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let eval_py = dir.join("eval.py");
+        fs::write(
+            &eval_py,
+            r#"import os
+def evaluate(path):
+    buf = bytearray(1024 * 1024)
+    tmp = os.environ.get("TMPDIR", "")
+    return {
+        "combined_score": float(len(buf) > 0),
+        "artifacts": {"tmpdir": tmp},
+    }
+"#,
+        )
+        .expect("write eval.py");
+        let iso = IsolationConfig {
+            enable_linux_perf: true,
+            ..IsolationConfig::default()
+        };
+        let bridge = PythonBridgeEvaluator::new(&eval_py, Duration::from_secs(10))
+            .with_cascade(false, Vec::new())
+            .with_isolation_config(&iso);
+        assert!(bridge.enable_linux_perf);
+        let rep = bridge
+            .evaluate_code(CandidateId::new(), "x = 1\n", Some(&dir), EvalTier::Full)
+            .await
+            .expect("eval ok");
+        assert_eq!(rep.status, EvalStatus::Passed);
+        let minflt = rep
+            .measurements
+            .scalar_scores
+            .get("minor_page_faults")
+            .copied()
+            .expect("minor_page_faults propagated");
+        assert!(minflt > 0.0, "expected >0 minor_page_faults, got {minflt}");
+        assert!(
+            rep.measurements
+                .scalar_scores
+                .contains_key("major_page_faults")
+        );
+        let tmpdir = rep
+            .evidence
+            .artifacts
+            .get("tmpdir")
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(
+            tmpdir.contains("brachis-eval-scratch-"),
+            "expected dedicated scratch TMPDIR, got {tmpdir:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

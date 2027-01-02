@@ -214,9 +214,59 @@ impl EngineBackend {
                 final_regime,
             })
             .await?;
+        let is_compiled_ext = |p: &str| {
+            let ext = std::path::Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_else(|| p.trim_start_matches('.'))
+                .to_ascii_lowercase();
+            matches!(
+                ext.as_str(),
+                "c" | "cc"
+                    | "cpp"
+                    | "c++"
+                    | "cxx"
+                    | "h"
+                    | "hpp"
+                    | "cu"
+                    | "cuh"
+                    | "cuda"
+                    | "rs"
+                    | "rust"
+                    | "go"
+            )
+        };
+        let target_is_compiled = params.candidate_paths.iter().any(|p| is_compiled_ext(p))
+            || run
+                .base_config
+                .language
+                .as_deref()
+                .is_some_and(is_compiled_ext)
+            || run
+                .base_config
+                .file_suffix
+                .as_deref()
+                .is_some_and(is_compiled_ext)
+            || run
+                .base_config
+                .initial_program
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .is_some_and(is_compiled_ext);
+        let mut task_profile = TaskProfileDto::from(&out.task_profile);
+        if target_is_compiled {
+            for note in &mut task_profile.notes {
+                if note.contains("enforce lean <=12KB source and 64KiB chunked I/O") {
+                    *note = format!(
+                        "compile_tax_pct={:.1}% exceeds 25%: minimize build/link compile overhead (incremental/cached builds, precompiled headers, or fast T1 flags)",
+                        task_profile.compile_tax_pct
+                    );
+                }
+            }
+        }
         Ok(ProfileTaskOutput {
             run_id: params.run_id,
-            task_profile: TaskProfileDto::from(&out.task_profile),
+            task_profile,
             bytecode_audit: out
                 .bytecode_audit
                 .as_ref()

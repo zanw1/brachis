@@ -35,8 +35,8 @@ pub use cost::{
     CPYTHON_PACK_TRIPLE_MILLICOST, CPYTHON_POPCNT_MILLICOST, CPYTHON_SELECT_MILLICOST,
     CPYTHON_SHIFT_MILLICOST, CPYTHON_XOR_AND_PATTERN_MILLICOST, CPYTHON_XOR_OR_PATTERN_MILLICOST,
     CostTarget, KernelCostModel, LivenessSchedule, dag_cost, estimate_peak_locals,
-    extract_best_dag, render_python, render_python_cse, render_python_cse_with_quota, render_rust,
-    render_sexpr, tree_cost,
+    extract_best_dag, is_llvm_o3_canonical_rewrite, native_llvm_o3_dag_cost, render_python,
+    render_python_cse, render_python_cse_with_quota, render_rust, render_sexpr, tree_cost,
 };
 pub use cst::{
     CstExprSpan, CstFunctionSpan, CudaLang, cst_detect_function_names, cst_extract_expr_nodes,
@@ -128,6 +128,10 @@ pub struct EqSatReport {
     pub estimated_peak_locals: usize,
     #[serde(default)]
     pub rematerialized_for_slot_budget: bool,
+    /// `true` on `NativeWord64` when any algebraic rewrite is already canonicalized by LLVM `-O3`
+    /// (yielding 0 net compiled runtime savings). Always `false` for `CPythonBigInt`.
+    #[serde(default)]
+    pub llvm_o3_equivalent: bool,
     #[serde(default = "default_engine_name")]
     pub engine: String,
 }
@@ -280,6 +284,8 @@ impl EqSatOptimizer {
                 licm_hoisted_count: 0,
                 estimated_peak_locals: sched.estimated_peak_locals,
                 rematerialized_for_slot_budget: sched.rematerialized,
+                llvm_o3_equivalent: self.config.target == CostTarget::NativeWord64
+                    && (input_cost - input_dag_cost) <= 1e-9,
                 engine: default_engine_name(),
             });
         }
@@ -384,7 +390,16 @@ impl EqSatOptimizer {
         let egraph_classes = count_distinct_eclasses(&eg);
 
         let cse_cost_delta = normalize_zero((input_cost - input_dag_cost).max(0.0));
-        let rewrite_cost_delta = normalize_zero(input_dag_cost - optimized_cost);
+        let cal = calibrate_eqsat_cost_honesty(&CostCalibrationInput {
+            target: self.config.target,
+            input_expr: &alpha_expr,
+            chosen_expr: &chosen_expr,
+            input_cost,
+            input_dag_cost,
+            optimized_cost,
+            cse_cost_delta,
+            licm_hoisted_count,
+        });
         Ok(EqSatReport {
             input_sexpr: render_sexpr(&expr),
             optimized_sexpr: render_sexpr(&chosen_expr),
@@ -392,10 +407,10 @@ impl EqSatOptimizer {
             python_cse_code: sched.code,
             rust_code: render_rust(&chosen_expr),
             input_cost: normalize_zero(input_cost),
-            optimized_cost: normalize_zero(optimized_cost),
-            cost_delta: normalize_zero(input_cost - optimized_cost),
+            optimized_cost: cal.optimized_cost,
+            cost_delta: cal.cost_delta,
             cse_cost_delta,
-            rewrite_cost_delta,
+            rewrite_cost_delta: cal.rewrite_cost_delta,
             iterations,
             egraph_nodes: eg.num_tuples(),
             egraph_classes,
@@ -406,6 +421,7 @@ impl EqSatOptimizer {
             licm_hoisted_count,
             estimated_peak_locals: sched.estimated_peak_locals,
             rematerialized_for_slot_budget: sched.rematerialized,
+            llvm_o3_equivalent: cal.llvm_o3_equivalent,
             engine: default_engine_name(),
         })
     }
@@ -532,6 +548,17 @@ impl EqSatOptimizer {
 
         let sched = render_python_cse_with_quota(&chosen_expr, CPYTHON_FAST_LOCAL_SLOTS);
         let egraph_classes = count_distinct_eclasses(&eg);
+        let cse_cost_delta = normalize_zero((input_cost - input_dag_cost).max(0.0));
+        let cal = calibrate_eqsat_cost_honesty(&CostCalibrationInput {
+            target: self.config.target,
+            input_expr: &alpha_expr,
+            chosen_expr: &chosen_expr,
+            input_cost,
+            input_dag_cost,
+            optimized_cost,
+            cse_cost_delta,
+            licm_hoisted_count: 0,
+        });
         let report = EqSatReport {
             input_sexpr: render_sexpr(&expr),
             optimized_sexpr: render_sexpr(&chosen_expr),
@@ -539,10 +566,10 @@ impl EqSatOptimizer {
             python_cse_code: sched.code,
             rust_code: render_rust(&chosen_expr),
             input_cost: normalize_zero(input_cost),
-            optimized_cost: normalize_zero(optimized_cost),
-            cost_delta: normalize_zero(input_cost - optimized_cost),
-            cse_cost_delta: normalize_zero((input_cost - input_dag_cost).max(0.0)),
-            rewrite_cost_delta: normalize_zero(input_dag_cost - optimized_cost),
+            optimized_cost: cal.optimized_cost,
+            cost_delta: cal.cost_delta,
+            cse_cost_delta,
+            rewrite_cost_delta: cal.rewrite_cost_delta,
             iterations,
             egraph_nodes: eg.num_tuples(),
             egraph_classes,
@@ -553,9 +580,70 @@ impl EqSatOptimizer {
             licm_hoisted_count: 0,
             estimated_peak_locals: sched.estimated_peak_locals,
             rematerialized_for_slot_budget: sched.rematerialized,
+            llvm_o3_equivalent: cal.llvm_o3_equivalent,
             engine: default_engine_name(),
         };
         Ok((report, markers))
+    }
+}
+
+struct CostCalibrationInput<'a> {
+    target: CostTarget,
+    input_expr: &'a KernelExpr,
+    chosen_expr: &'a KernelExpr,
+    input_cost: f64,
+    input_dag_cost: f64,
+    optimized_cost: f64,
+    cse_cost_delta: f64,
+    licm_hoisted_count: usize,
+}
+
+struct CostCalibrationOutput {
+    optimized_cost: f64,
+    cost_delta: f64,
+    rewrite_cost_delta: f64,
+    llvm_o3_equivalent: bool,
+}
+
+/// Adjusts `EqSatReport` cost deltas for compiled (`NativeWord64`) vs interpreted (`CPythonBigInt`)
+/// targets so LLVM `-O3`-canonical scalar algebra reports 0 net runtime savings on compiled targets.
+fn calibrate_eqsat_cost_honesty(inp: &CostCalibrationInput<'_>) -> CostCalibrationOutput {
+    if inp.target != CostTarget::NativeWord64 {
+        return CostCalibrationOutput {
+            optimized_cost: normalize_zero(inp.optimized_cost),
+            cost_delta: normalize_zero(inp.input_cost - inp.optimized_cost),
+            rewrite_cost_delta: normalize_zero(inp.input_dag_cost - inp.optimized_cost),
+            llvm_o3_equivalent: false,
+        };
+    }
+    let llvm_o3_equivalent = is_llvm_o3_canonical_rewrite(
+        inp.input_expr,
+        inp.chosen_expr,
+        inp.licm_hoisted_count,
+        inp.cse_cost_delta,
+    );
+    if llvm_o3_equivalent {
+        return CostCalibrationOutput {
+            optimized_cost: normalize_zero((inp.input_cost - inp.cse_cost_delta).max(0.0)),
+            cost_delta: normalize_zero(inp.cse_cost_delta),
+            rewrite_cost_delta: 0.0,
+            llvm_o3_equivalent: true,
+        };
+    }
+    let rewrite_cost_delta = if inp.licm_hoisted_count > 0 {
+        normalize_zero((inp.input_dag_cost - inp.optimized_cost).max(0.0))
+    } else {
+        normalize_zero(
+            (native_llvm_o3_dag_cost(inp.input_expr) - native_llvm_o3_dag_cost(inp.chosen_expr))
+                .max(0.0),
+        )
+    };
+    let cost_delta = normalize_zero(inp.cse_cost_delta + rewrite_cost_delta);
+    CostCalibrationOutput {
+        optimized_cost: normalize_zero((inp.input_cost - cost_delta).max(0.0)),
+        cost_delta,
+        rewrite_cost_delta,
+        llvm_o3_equivalent: false,
     }
 }
 
@@ -1023,12 +1111,14 @@ pub(crate) fn expr_duplicates_compound_operand(expr: &KernelExpr) -> bool {
 /// Runs `eqsat` optimization across hotness-ranked extracted pure expressions using
 /// auto-inferred domain facts (while preserving signed soundness for unproven `/`, `//`, `%`)
 /// and guarding against rewrites that duplicate non-atom compound operands.
+/// Returns `(rewrites, genuine_non_o3_savings)` so compiled targets can distinguish canonical
+/// LLVM `-O3` rewrites (0 net runtime savings) from genuine structural/CSE wins.
 pub(crate) fn compute_safe_eqsat_rewrites_with_facts(
     extracted_exprs: &[String],
     lang: AegraphLang,
     facts: &InferredDomainFacts,
     has_vars: impl Fn(&str) -> bool,
-) -> Vec<(String, String)> {
+) -> (Vec<(String, String)>, f64) {
     let target = lang.default_cost_target();
     let cfg = EqSatConfig {
         target,
@@ -1037,6 +1127,7 @@ pub(crate) fn compute_safe_eqsat_rewrites_with_facts(
     };
     let opt = EqSatOptimizer::new(cfg).with_domain_facts(facts);
     let mut out = Vec::new();
+    let mut genuine_savings = 0.0_f64;
     for expr in extracted_exprs.iter().take(16) {
         if !has_vars(expr) {
             continue;
@@ -1048,7 +1139,21 @@ pub(crate) fn compute_safe_eqsat_rewrites_with_facts(
         let Ok(rep) = opt.optimize_for_lang(expr, lang) else {
             continue;
         };
-        if rep.rewrite_cost_delta <= 1e-9 && rep.optimized_cost + 1e-9 >= rep.input_cost {
+        let raw_compiled_canonical_drop = lang != AegraphLang::Python
+            && rep.llvm_o3_equivalent
+            && rep.optimized_sexpr != rep.input_sexpr
+            && rep
+                .input_sexpr
+                .parse::<KernelExpr>()
+                .ok()
+                .zip(rep.optimized_sexpr.parse::<KernelExpr>().ok())
+                .is_some_and(|(in_e, out_e)| {
+                    dag_cost(&in_e, target) > dag_cost(&out_e, target) + 1e-9
+                });
+        if rep.rewrite_cost_delta <= 1e-9
+            && rep.optimized_cost + 1e-9 >= rep.input_cost
+            && !raw_compiled_canonical_drop
+        {
             continue;
         }
         let duplicates_compound = rep
@@ -1084,8 +1189,11 @@ pub(crate) fn compute_safe_eqsat_rewrites_with_facts(
             }
         };
         if !replacement.is_empty() && replacement != *expr && !replacement.contains('\n') {
+            if !rep.llvm_o3_equivalent && rep.cost_delta > 1e-9 {
+                genuine_savings += rep.cost_delta;
+            }
             out.push((expr.clone(), replacement));
         }
     }
-    out
+    (out, genuine_savings)
 }

@@ -46,6 +46,7 @@ pub(super) struct CommitMetaHooksInput<'a> {
     pub(super) stepping_stone_progress: bool,
     pub(super) cost: f64,
     pub(super) next_iter: u64,
+    pub(super) bound_ticket_id: Option<String>,
     pub(super) bound_supernet_op: Option<crate::supernet::OperatorNode>,
     pub(super) bound_supernet_slot: Option<usize>,
     pub(super) bound_supernet_context: Option<crate::supernet::SupernetContext>,
@@ -101,6 +102,7 @@ impl Governor {
             stepping_stone_progress,
             cost,
             next_iter,
+            bound_ticket_id,
             bound_supernet_op,
             bound_supernet_slot,
             bound_supernet_context,
@@ -121,14 +123,7 @@ impl Governor {
                     metadata: BTreeMap::new(),
                 },
             );
-            self.record_operator_and_island_credit(
-                program,
-                report,
-                island_role,
-                meta.variation_op,
-                parent_score,
-                acceptance.valid_measurement,
-            );
+            self.record_island_eval_count(program);
         }
         if !program.migrant
             && self.profile.enable_adaevolve
@@ -605,6 +600,34 @@ impl Governor {
             runtime_ms: domain_runtime_ms,
             pregate_rejected: is_pregate_rejected,
         });
+        if !program.migrant && !is_pregate_rejected && !is_artifact_retest {
+            let spine_decision = bound_ticket_id
+                .as_deref()
+                .and_then(|tid| self.search_spine.take_ticket_decision(tid));
+            let spine_action = spine_decision.map(|d| d.action).or_else(|| {
+                supernet_op_used
+                    .and_then(super::search_spine::SearchSpineAction::from_operator_node)
+            });
+            if let Some(spine_action) = spine_action {
+                let spine_reward = if champion_promoted {
+                    1.0 + rel_champion_gain.clamp(0.0, 2.0)
+                } else if improved_parent {
+                    0.5
+                } else if accepted {
+                    0.15
+                } else {
+                    -0.1
+                };
+                let spine_improved =
+                    acceptance.valid_measurement && (champion_promoted || improved_parent);
+                self.search_spine.record_outcome(
+                    spine_action,
+                    spine_reward,
+                    spine_improved,
+                    next_iter,
+                );
+            }
+        }
 
         let (migrations, migrated_programs) = self.plan_and_apply_commit_migrations(next_iter)?;
         Ok(CommitMetaHooksOutput {

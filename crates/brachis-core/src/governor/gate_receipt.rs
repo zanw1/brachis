@@ -250,14 +250,70 @@ impl EngineHandle {
             .unwrap_or("main.py")
             .to_owned();
         let parent_src = parent.as_ref().map_or("", |p| p.code.as_str()).to_owned();
+        let parent_id = parent.as_ref().map(|p| p.id);
         let lang = cand.language.clone();
-        Ok(compute_counterfactual_tci(
-            cand.id,
-            parent.map(|p| p.id),
-            &file_path,
-            &parent_src,
-            &cand.code,
-            |src| estimate_source_violation(&parent_src, src, &lang, max_len, max_bloat),
-        ))
+        let entry_hunks =
+            super::tci_attribution::extract_diff_hunks(&file_path, &parent_src, &cand.code);
+        if !entry_hunks.is_empty() || cand.candidate_files.is_empty() {
+            return Ok(compute_counterfactual_tci(
+                cand.id,
+                parent_id,
+                &file_path,
+                &parent_src,
+                &cand.code,
+                |src| estimate_source_violation(&parent_src, src, &lang, max_len, max_bloat),
+            ));
+        }
+
+        // Multi-file fallback: entrypoint diff had 0 hunks, so inspect modified `candidate_files`.
+        let mut all_hunks = Vec::new();
+        let mut total_phi = 0.0;
+        let mut next_hunk_idx = 0usize;
+        for (path, cand_file_src) in &cand.candidate_files {
+            let parent_file_src = parent
+                .as_ref()
+                .and_then(|p| p.candidate_files.get(path))
+                .map(String::as_str)
+                .unwrap_or("");
+            if parent_file_src == cand_file_src {
+                continue;
+            }
+            let file_report = compute_counterfactual_tci(
+                cand.id,
+                parent_id,
+                path,
+                parent_file_src,
+                cand_file_src,
+                |src| estimate_source_violation(parent_file_src, src, &lang, max_len, max_bloat),
+            );
+            total_phi += file_report.total_violation_phi;
+            for mut h in file_report.hunks {
+                h.hunk_index = next_hunk_idx;
+                next_hunk_idx += 1;
+                all_hunks.push(h);
+            }
+        }
+        all_hunks.sort_by(|a, b| {
+            b.tci_score
+                .total_cmp(&a.tci_score)
+                .then_with(|| a.hunk_index.cmp(&b.hunk_index))
+        });
+        let dominant_hunk = all_hunks
+            .first()
+            .filter(|h| h.tci_score > 1e-9)
+            .map(|h| h.hunk_index);
+        let attribution_note = (total_phi <= 1e-12).then(|| {
+            "no static soft-constraint violation (phi=0.0) across modified candidate_files; regression appears runtime-only".to_owned()
+        });
+        Ok(TciAttributionReport {
+            candidate_id: cand.id,
+            parent_id,
+            total_violation_phi: total_phi,
+            dominant_hunk,
+            attribution_note,
+            hunks: all_hunks,
+            salvageable_hunks: Vec::new(),
+            empirical_mode: false,
+        })
     }
 }

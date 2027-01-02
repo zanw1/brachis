@@ -919,3 +919,187 @@ pub(crate) fn node_canonical_key(node: &KernelLang, keys: &[String]) -> String {
         }
     }
 }
+
+#[inline]
+const fn is_pow2_const(v: i128) -> bool {
+    v > 0 && (v & (v - 1)) == 0
+}
+
+/// Computes the LLVM `-O3`-calibrated shared-subexpression DAG cost of `expr` for compiled
+/// 64-bit native targets (`CostTarget::NativeWord64`).
+///
+/// Treats scalar algebra automatically canonicalized by LLVM `-O3` (`x * 2^k` vs `x << k`,
+/// `x / 2^k` vs `x >> k`, unsigned `x % 2^k` vs `x & (2^k - 1)`, nested constant shifts,
+/// constant bit-mask folding, and trivial zero/one identities) as equivalent in cost.
+#[must_use]
+pub fn native_llvm_o3_dag_cost(expr: &KernelExpr) -> f64 {
+    let nodes = expr.nodes();
+    let mut is_const = vec![false; nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        is_const[idx] = match node {
+            KernelLang::Const(_) => true,
+            KernelLang::Var(_) | KernelLang::Loop(_) | KernelLang::Let(_, _) => false,
+            other => other.children().iter().all(|&c| is_const[c]),
+        };
+    }
+
+    let mut memo: BTreeMap<String, u64> = BTreeMap::new();
+    let mut keys: Vec<String> = Vec::with_capacity(nodes.len());
+    let mut total = 0_u64;
+    for (idx, node) in nodes.iter().enumerate() {
+        let key = node_canonical_key(node, &keys);
+        if memo.contains_key(&key) {
+            keys.push(key);
+            continue;
+        }
+        let step = if is_const[idx] {
+            0
+        } else {
+            llvm_o3_node_millicost(node, nodes, &is_const)
+        };
+        memo.insert(key.clone(), step);
+        total = total.saturating_add(step);
+        keys.push(key);
+    }
+    let loop_extra = loop_body_extra_millicost(nodes, &keys, &memo);
+    (total.saturating_add(loop_extra) as f64) / MILLICOST_SCALE
+}
+
+fn llvm_o3_node_millicost(node: &KernelLang, nodes: &[KernelLang], is_const: &[bool]) -> u64 {
+    let const_val = |i: usize| match nodes[i] {
+        KernelLang::Const(v) => Some(v),
+        _ => None,
+    };
+    match node {
+        KernelLang::Mul([a, b]) => {
+            if let Some(c) = const_val(*a).or_else(|| const_val(*b)) {
+                if c == 0 || c == 1 {
+                    return 0;
+                }
+                if is_pow2_const(c) {
+                    return ctor_base_millicost("Shl", CostTarget::NativeWord64);
+                }
+            }
+            ctor_base_millicost("Mul", CostTarget::NativeWord64)
+        }
+        KernelLang::Div([_, b]) | KernelLang::FloorDiv([_, b]) => {
+            if let Some(c) = const_val(*b) {
+                if c == 1 {
+                    return 0;
+                }
+                if is_pow2_const(c) {
+                    return ctor_base_millicost("Shr", CostTarget::NativeWord64);
+                }
+            }
+            ctor_base_millicost(node.egglog_ctor(), CostTarget::NativeWord64)
+        }
+        KernelLang::Rem([_, b]) | KernelLang::FloorMod([_, b]) => {
+            if let Some(c) = const_val(*b) {
+                if c == 1 {
+                    return 0;
+                }
+                if is_pow2_const(c) {
+                    return ctor_base_millicost("And", CostTarget::NativeWord64);
+                }
+            }
+            ctor_base_millicost(node.egglog_ctor(), CostTarget::NativeWord64)
+        }
+        KernelLang::Shl([a, b]) => {
+            if const_val(*b) == Some(0) {
+                return 0;
+            }
+            if is_const[*b]
+                && let KernelLang::Shl([_, inner_k]) = nodes[*a]
+                && is_const[inner_k]
+            {
+                return 0;
+            }
+            ctor_base_millicost("Shl", CostTarget::NativeWord64)
+        }
+        KernelLang::Shr([a, b]) => {
+            if const_val(*b) == Some(0) {
+                return 0;
+            }
+            if is_const[*b]
+                && let KernelLang::Shr([_, inner_k]) = nodes[*a]
+                && is_const[inner_k]
+            {
+                return 0;
+            }
+            ctor_base_millicost("Shr", CostTarget::NativeWord64)
+        }
+        KernelLang::And([a, b]) => {
+            if const_val(*a) == Some(0) || const_val(*b) == Some(0) {
+                return 0;
+            }
+            if (is_const[*b] && matches!(nodes[*a], KernelLang::And([_, k]) if is_const[k]))
+                || (is_const[*a] && matches!(nodes[*b], KernelLang::And([_, k]) if is_const[k]))
+            {
+                return 0;
+            }
+            ctor_base_millicost("And", CostTarget::NativeWord64)
+        }
+        KernelLang::Add([a, b]) | KernelLang::Or([a, b]) | KernelLang::Xor([a, b]) => {
+            if const_val(*a) == Some(0) || const_val(*b) == Some(0) {
+                return 0;
+            }
+            ctor_base_millicost(node.egglog_ctor(), CostTarget::NativeWord64)
+        }
+        KernelLang::Sub([_, b]) => {
+            if const_val(*b) == Some(0) {
+                return 0;
+            }
+            ctor_base_millicost("Sub", CostTarget::NativeWord64)
+        }
+        _ => ctor_base_millicost(node.egglog_ctor(), CostTarget::NativeWord64),
+    }
+}
+
+fn is_pure_llvm_o3_scalar_expr(expr: &KernelExpr) -> bool {
+    let nodes = expr.nodes();
+    nodes.iter().all(|node| match node {
+        KernelLang::Const(_)
+        | KernelLang::Var(_)
+        | KernelLang::Add(_)
+        | KernelLang::Sub(_)
+        | KernelLang::Neg(_)
+        | KernelLang::And(_)
+        | KernelLang::Or(_)
+        | KernelLang::Xor(_)
+        | KernelLang::Not(_)
+        | KernelLang::Shl(_)
+        | KernelLang::Shr(_) => true,
+        KernelLang::Mul([a, b]) => {
+            matches!(nodes[*a], KernelLang::Const(c) if c == 0 || c == 1 || is_pow2_const(c))
+                || matches!(nodes[*b], KernelLang::Const(c) if c == 0 || c == 1 || is_pow2_const(c))
+        }
+        KernelLang::Div([_, b])
+        | KernelLang::Rem([_, b])
+        | KernelLang::FloorDiv([_, b])
+        | KernelLang::FloorMod([_, b]) => {
+            matches!(nodes[*b], KernelLang::Const(c) if c == 1 || is_pow2_const(c))
+        }
+        _ => false,
+    })
+}
+
+/// Returns `true` when a `NativeWord64` rewrite (`input -> optimized`) produces zero net runtime
+/// savings beyond LLVM `-O3` (no LICM hoisting, no multi-use CSE, and no non-canonical intrinsic
+/// or non-scalar structural instruction reduction).
+#[must_use]
+pub fn is_llvm_o3_canonical_rewrite(
+    input: &KernelExpr,
+    optimized: &KernelExpr,
+    licm_hoisted: usize,
+    cse_cost_delta: f64,
+) -> bool {
+    if licm_hoisted > 0 || cse_cost_delta > 1e-9 {
+        return false;
+    }
+    if is_pure_llvm_o3_scalar_expr(input) && is_pure_llvm_o3_scalar_expr(optimized) {
+        return true;
+    }
+    let o3_in = native_llvm_o3_dag_cost(input);
+    let o3_out = native_llvm_o3_dag_cost(optimized);
+    (o3_in - o3_out) <= 1e-9
+}

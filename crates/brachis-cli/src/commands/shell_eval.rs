@@ -181,7 +181,7 @@ impl EvalPipeline for ShellEvaluator {
         let status = parse_eval_status(raw_json.as_ref(), &timed);
         let trusted_json = timed.succeeded().then_some(raw_json.as_ref()).flatten();
         let primary_score = trusted_json.and_then(extract_json_score);
-        let scalar_scores = trusted_json
+        let mut scalar_scores: BTreeMap<String, f64> = trusted_json
             .and_then(Value::as_object)
             .map(|m| {
                 m.iter()
@@ -191,6 +191,26 @@ impl EvalPipeline for ShellEvaluator {
                     .collect()
             })
             .unwrap_or_default();
+        if trusted_json.is_some() {
+            scalar_scores
+                .entry("minor_page_faults".to_owned())
+                .or_insert(timed.minor_page_faults as f64);
+            scalar_scores
+                .entry("major_page_faults".to_owned())
+                .or_insert(timed.major_page_faults as f64);
+            if let Some(ref perf) = timed.hardware_perf {
+                if let Some(inst) = perf.instructions {
+                    scalar_scores
+                        .entry("hw_instructions".to_owned())
+                        .or_insert(inst as f64);
+                }
+                if let Some(cyc) = perf.cycles {
+                    scalar_scores
+                        .entry("hw_cycles".to_owned())
+                        .or_insert(cyc as f64);
+                }
+            }
+        }
         let per_task_scores = extract_f64_map(trusted_json, "per_task_scores");
         let phase_breakdown_ms = extract_f64_map(trusted_json, "phase_breakdown_ms");
         let compile_tax_ms = trusted_json.and_then(|v| {
@@ -558,6 +578,9 @@ mod tests {
             sys_cpu_us: 100,
             total_cpu_us: 200,
             max_rss_bytes: 1024,
+            minor_page_faults: 0,
+            major_page_faults: 0,
+            hardware_perf: None,
             stdout: Vec::new(),
             stderr: Vec::new(),
             stdout_truncated: false,

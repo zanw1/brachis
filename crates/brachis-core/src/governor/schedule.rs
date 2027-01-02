@@ -32,6 +32,7 @@ impl Governor {
         let Some(ticket) = self.active_tickets.remove(ticket_id) else {
             return false;
         };
+        let _released_spine = self.search_spine.release_ticket(ticket_id);
         if let Some(node_id) = ticket.mcts_node_id
             && let Some(tree) = self.selector.mcts_mut()
             && node_id < tree.nodes().len()
@@ -65,6 +66,10 @@ impl Governor {
     pub fn next_task_for_island(&mut self, island: Option<IslandId>) -> Result<TaskTicket> {
         self.precheck_hard_stops()?;
         let num_islands = self.archive.num_islands().max(1);
+        // Stage A (`SearchSpine`): focus active islands on low budgets (< 50 iters) instead of
+        // starving all configured islands, while preserving explicit archive island indices.
+        let active_islands =
+            super::search_spine::effective_active_islands(self.config.max_iterations, num_islands);
         let island_id = match island {
             Some(req) if req.index() < num_islands => req,
             Some(req) => {
@@ -74,13 +79,19 @@ impl Governor {
                 )));
             }
             None => {
+                let available: Vec<IslandId> = (0..active_islands).map(IslandId::new).collect();
                 if self.profile.enable_adaevolve
                     && self.profile.bandit_kind == super::presets::BanditKind::DecayedMagnitudeUcb
                     && self.adaevolve.island_count() == num_islands
                 {
-                    self.adaevolve.select_island(self.progress.iteration + 1)
+                    let picked = self.adaevolve.select_island(self.progress.iteration + 1);
+                    if picked.index() < active_islands {
+                        picked
+                    } else {
+                        let signal = self.current_signal(None);
+                        self.scheduler.select_arm(&available, &signal)?
+                    }
                 } else {
-                    let available: Vec<IslandId> = (0..num_islands).map(IslandId::new).collect();
                     let signal = self.current_signal(None);
                     self.scheduler.select_arm(&available, &signal)?
                 }
@@ -246,13 +257,14 @@ impl Governor {
             );
         let (bottleneck_attribution, compile_tax_pct) =
             compute_amdahl_attribution(phase_src, compile_src);
-        let search_mode_directive = self.paradigm_scheduler.select_mode(
+        let mut search_mode_directive = self.paradigm_scheduler.select_mode(
             self.progress.best_score,
             !phase_src.is_empty(),
             phase_src,
             specialist_pair.clone(),
             None,
         );
+        let spine_phase_breakdown = phase_src.clone();
         // Reformulate blueprint ranking stays off the hot path unless explicitly consolidated;
         // reuse cached dream recommendations cleanly.
         let sibling_tabu = self.compute_sibling_tabu(selection.parent_id);
@@ -317,15 +329,123 @@ impl Governor {
 
         let supernet_slot = selection.branch_index.unwrap_or(island_id.index());
         let ticket_id = uuid::Uuid::now_v7().to_string();
-        let (supernet_ext_val, supernet_ctx) = self.sample_and_bind_supernet_ticket(
+        let (mut supernet_ext_val, supernet_ctx) = self.sample_and_bind_supernet_ticket(
             &ticket_id,
             supernet_slot,
             compile_tax_pct.unwrap_or(0.0),
             ada_exploration_intensity,
             None,
         );
-        // Eliminate dual-head operator sampling conflict: StrategySupernet (Operator DAG + EBR)
-        // is the single authoritative operator router on every TaskTicket.
+
+        // Stages B & C (`SearchSpine`): extract live hotspot target and route Tier-0 zero-LLM
+        // preconditions before Tier-1 6-arm discounted Asymmetric-UCB, keeping `supernet_ext`,
+        // `search_mode_directive`, and `supernet_op` / `supernet/dag` 100% consistent.
+        let parent_hot_slots = parent.as_ref().and_then(|p| {
+            p.eval_report.as_ref().and_then(|r| {
+                r.measurements
+                    .scalar_scores
+                    .get("max_hot_locals")
+                    .or_else(|| r.measurements.scalar_scores.get("inner_loop_hot_locals"))
+                    .copied()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v.round() as usize)
+            })
+        });
+        let parent_has_tunable_params = parent.as_ref().is_some_and(|p| {
+            p.code.contains("EVOLVE-PARAM")
+                || p.candidate_files
+                    .values()
+                    .any(|src| src.contains("EVOLVE-PARAM"))
+        });
+        let parent_has_eqsat_candidates = parent.as_ref().is_some_and(|p| {
+            let lang = p.language.to_ascii_lowercase();
+            (lang.contains("py") || lang.contains("rust") || lang.contains("c"))
+                && super::adaptive_arch::estimate_bitwise_density(&p.code) >= 0.05
+        });
+        let spine_seed = self
+            .config
+            .random_seed
+            .wrapping_add(self.progress.iteration.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add(island_id.index() as u64);
+        let mut spine_decision = self
+            .search_spine
+            .route(&super::search_spine::SearchSpineInput {
+                max_iterations: self.config.max_iterations,
+                num_islands,
+                iteration: self.progress.iteration + 1,
+                stagnation_steps: self.progress.stagnation_steps,
+                phase_breakdown_ms: Some(&spine_phase_breakdown),
+                compile_tax_ms: compile_src,
+                max_hot_local_slots: parent_hot_slots,
+                hot_local_slot_limit: self.config.metrology.bytecode_warn_hot_locals,
+                unverified_counterexamples: self.counterexamples.len(),
+                has_disjoint_specialists: specialist_pair.is_some() || self.portfolio.len() >= 2,
+                has_tunable_params: parent_has_tunable_params,
+                has_eqsat_candidates: parent_has_eqsat_candidates,
+                seed: spine_seed,
+            });
+        // Never bind SearchSpine arm A while executing TrueSupernet arm B:
+        // - In LightweightBandit (when not early-exiting), SearchSpine is authoritative and drives
+        //   both `supernet_ext.active_operator` and `search_mode_directive.mode` (Tier-0 & Tier-1).
+        // - In FullTelemetry (or EarlyExitConverged), bind ONLY the actual operator that executes
+        //   if it maps to a real SearchSpineAction (skipping diagnostic/meta ops).
+        let spine_is_authoritative = self.true_supernet.mode
+            == crate::supernet::TrueSupernetMode::LightweightBandit
+            && !supernet_ext_val.early_exit_eligible;
+        if spine_is_authoritative {
+            let resolved_op = spine_decision.action.resolve_operator_node(
+                supernet_ext_val.active_operator,
+                self.progress.iteration + 1,
+                self.selector.mcts().is_some(),
+            );
+            spine_decision.operator_node = resolved_op;
+            spine_decision.variation_op = resolved_op.to_variation_op();
+            self.search_spine
+                .bind_ticket(ticket_id.clone(), spine_decision.clone());
+            supernet_ext_val.active_operator = resolved_op;
+            if supernet_ext_val.sampled_dag_nodes.first().copied() != Some(resolved_op) {
+                supernet_ext_val
+                    .sampled_dag_nodes
+                    .retain(|&n| n != resolved_op);
+                supernet_ext_val.sampled_dag_nodes.insert(0, resolved_op);
+            }
+            if let Some(ref mut last) = self.true_supernet.last_sampled {
+                last.active_operator = resolved_op;
+            }
+            self.true_supernet
+                .active_ticket_bindings
+                .insert(ticket_id.clone(), (resolved_op, supernet_ctx.clone()));
+            if !matches!(
+                search_mode_directive.mode,
+                crate::model::SearchMode::Diagnose | crate::model::SearchMode::ArchitecturalPivot
+            ) {
+                search_mode_directive.mode = spine_decision.search_mode;
+                search_mode_directive.reason = format!(
+                    "{}; search_spine: {}",
+                    search_mode_directive.reason, spine_decision.reason
+                );
+            }
+        } else if let Some(actual_action) =
+            super::search_spine::SearchSpineAction::from_operator_node(
+                supernet_ext_val.active_operator,
+            )
+        {
+            spine_decision.action = actual_action;
+            spine_decision.operator_node = supernet_ext_val.active_operator;
+            spine_decision.variation_op = supernet_ext_val.active_operator.to_variation_op();
+            spine_decision.search_mode = actual_action.to_search_mode();
+            self.search_spine
+                .bind_ticket(ticket_id.clone(), spine_decision.clone());
+        }
+        if search_mode_directive.target_bottleneck.is_none()
+            && search_mode_directive.mode != crate::model::SearchMode::Diagnose
+        {
+            search_mode_directive.target_bottleneck =
+                Some(spine_decision.hotspot.as_str().to_owned());
+        }
+
+        // Eliminate dual-head operator sampling conflict: unified SearchSpine + StrategySupernet
+        // acts as the single authoritative operator router on every TaskTicket.
         let supernet_operator = Some(supernet_ext_val.active_operator);
         selection.variation_op = supernet_ext_val.active_operator.to_variation_op();
         let supernet_ext = Some(supernet_ext_val);

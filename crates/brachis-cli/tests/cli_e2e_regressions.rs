@@ -462,3 +462,143 @@ fn review_high3_relative_makefun_init_and_medium3_resume_exhausted_budget_zero_h
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_six_domain_subcommands_accept_params_json_without_clap_panic() {
+    let brachis_bin = env!("CARGO_BIN_EXE_brachis");
+    let root = std::env::temp_dir().join(format!("brachis-cli-params-{}", Uuid::now_v7().simple()));
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state_str = state_dir.to_string_lossy().into_owned();
+
+    let cases: &[(&str, Vec<&str>)] = &[
+        (
+            "workspace (explicit --params '{}')",
+            vec![
+                "workspace",
+                "--state-dir",
+                &state_str,
+                "--action",
+                "list-runs",
+                "--params",
+                "{}",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        (
+            "workspace (default --params omitted)",
+            vec![
+                "workspace",
+                "--state-dir",
+                &state_str,
+                "--action",
+                "list-runs",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        (
+            "evolve",
+            vec![
+                "evolve",
+                "--state-dir",
+                &state_str,
+                "--action",
+                "handoff-brief",
+                "--run-id",
+                "demo-run",
+                "--params",
+                "{}",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        (
+            "evaluate",
+            vec![
+                "evaluate",
+                "--state-dir",
+                &state_str,
+                "--action",
+                "precheck",
+                "--run-id",
+                "demo-run",
+                "--params",
+                r#"{"candidate_paths":["solution.py"]}"#,
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        (
+            "synthesize",
+            vec![
+                "synthesize",
+                "--state-dir",
+                &state_str,
+                "--action",
+                "extract-primitives",
+                "--run-id",
+                "demo-run",
+                "--params",
+                "{}",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        (
+            "diagnose",
+            vec![
+                "diagnose",
+                "--state-dir",
+                &state_str,
+                "--action",
+                "replay",
+                "--run-id",
+                "demo-run",
+                "--params",
+                "{}",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        (
+            "exec (explicit --vars '{}')",
+            vec![
+                "exec",
+                "--state-dir",
+                &state_str,
+                "--language",
+                "rhai",
+                "--script",
+                r#"log("ok"); 42"#,
+                "--vars",
+                "{}",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let out = Command::new(brachis_bin)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed spawning brachis for {label}: {e}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "CLI domain subcommand {label} failed (exit={:?}): stdout={stdout}\nstderr={stderr}",
+            out.status.code()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{label} emitted non-JSON stdout ({e}): {stdout}"));
+        assert!(
+            parsed.is_object(),
+            "{label} expected JSON object output, got: {parsed}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -775,3 +775,212 @@ proptest! {
         });
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn prop_search_spine_low_budget_no_island_starvation_and_zero_llm_priority(
+        low_budget in 1u64..49,
+        num_islands in 3usize..=8,
+        cegis_count in 1usize..=6,
+        seed in any::<u64>(),
+        high_compile_ms in 40.0f64..200.0,
+    ) {
+        use brachis_core::governor::{
+            HotspotTarget, SearchSpine, SearchSpineAction, SearchSpineInput,
+            effective_active_islands,
+        };
+
+        // Stage A: low budget focuses active islands rather than starving all islands, while
+        // keeping 1 <= active <= num_islands and remaining monotone in max_iterations.
+        let active = effective_active_islands(low_budget, num_islands);
+        prop_assert!(active >= 1 && active <= num_islands);
+        if low_budget < 25 && num_islands >= 4 {
+            prop_assert!(
+                active < num_islands,
+                "low budget {low_budget} starved all {num_islands} islands (active={active})"
+            );
+        }
+        let high_active = effective_active_islands(low_budget.saturating_add(200), num_islands);
+        prop_assert!(high_active >= active && high_active <= num_islands);
+
+        // Stage B + C: Tier-0 zero-LLM counterexample verification preempts LLM calls.
+        let mut spine_cegis = SearchSpine::new();
+        let dec_cegis = spine_cegis.route(&SearchSpineInput {
+            max_iterations: low_budget,
+            num_islands,
+            iteration: 1,
+            unverified_counterexamples: cegis_count,
+            has_disjoint_specialists: true,
+            has_tunable_params: true,
+            has_eqsat_candidates: true,
+            seed,
+            ..SearchSpineInput::default()
+        });
+        prop_assert_eq!(dec_cegis.tier, 0);
+        prop_assert_eq!(dec_cegis.effective_active_islands, active);
+        prop_assert_eq!(dec_cegis.hotspot, HotspotTarget::CounterexampleRepair);
+        prop_assert_eq!(dec_cegis.action, SearchSpineAction::ZeroLlmCegisVerify);
+        prop_assert!(dec_cegis.action.is_zero_llm());
+
+        // Tier-0 specialist portfolio merge takes priority when disjoint specialists exist.
+        let mut spine_port = SearchSpine::new();
+        let dec_port = spine_port.route(&SearchSpineInput {
+            max_iterations: low_budget,
+            num_islands,
+            iteration: 1,
+            has_disjoint_specialists: true,
+            seed,
+            ..SearchSpineInput::default()
+        });
+        prop_assert_eq!(dec_port.tier, 0);
+        prop_assert!(dec_port.action.is_zero_llm());
+        prop_assert_eq!(dec_port.action, SearchSpineAction::ZeroLlmPortfolioMerge);
+
+        // Tier-0 eqsat splice or param sweep preempts LLM calls when eligible.
+        let mut spine_eqsat = SearchSpine::new();
+        let dec_eqsat = spine_eqsat.route(&SearchSpineInput {
+            max_iterations: low_budget,
+            num_islands,
+            iteration: 1,
+            has_eqsat_candidates: true,
+            seed,
+            ..SearchSpineInput::default()
+        });
+        prop_assert_eq!(dec_eqsat.tier, 0);
+        prop_assert!(dec_eqsat.action.is_zero_llm());
+
+        let mut spine_param = SearchSpine::new();
+        let dec_param = spine_param.route(&SearchSpineInput {
+            max_iterations: low_budget,
+            num_islands,
+            iteration: 1,
+            has_tunable_params: true,
+            seed,
+            ..SearchSpineInput::default()
+        });
+        prop_assert_eq!(dec_param.tier, 0);
+        prop_assert!(dec_param.action.is_zero_llm());
+
+        // Without Tier-0 preconditions, falls through cleanly to Tier-1 hotspot-guided bandit.
+        let phases = BTreeMap::from([
+            ("compile_load_ms".to_owned(), high_compile_ms),
+            ("solve_ms".to_owned(), 10.0),
+        ]);
+        let mut spine_t1 = SearchSpine::new();
+        let dec_t1 = spine_t1.route(&SearchSpineInput {
+            max_iterations: low_budget,
+            num_islands,
+            iteration: 1,
+            phase_breakdown_ms: Some(&phases),
+            compile_tax_ms: Some(high_compile_ms),
+            seed,
+            ..SearchSpineInput::default()
+        });
+        prop_assert_eq!(dec_t1.tier, 1);
+        prop_assert_eq!(dec_t1.hotspot, HotspotTarget::CompileOrImportTax);
+        prop_assert!(!dec_t1.action.is_zero_llm());
+        prop_assert_eq!(dec_t1.effective_active_islands, active);
+    }
+
+    #[test]
+    fn prop_linux_bwrap_sandbox_profile_invariants(
+        allow_network in any::<bool>(),
+        ro_segs in prop::collection::vec("[a-z]{2,8}", 0..4),
+        rw_segs in prop::collection::vec("[a-z]{2,8}", 0..4),
+        prog in "[a-z]{2,10}",
+        extra_args in prop::collection::vec("[a-z0-9_=-]{1,8}", 0..4),
+    ) {
+        use brachis_core::eval::sandbox::{SandboxProfile, render_bwrap_args};
+
+        let mut ro_dirs: Vec<PathBuf> = ro_segs
+            .iter()
+            .map(|s| PathBuf::from(format!("/work/ro/{s}")))
+            .collect();
+        let mut rw_dirs: Vec<PathBuf> = rw_segs
+            .iter()
+            .map(|s| PathBuf::from(format!("/work/rw/{s}")))
+            .collect();
+        // Inject root `/`, raw `/tmp`, and `/private/tmp` into both lists plus an overlapping path
+        // and a dedicated `/tmp/evolve-decomp-probe` subdir to verify bwrap mount safety.
+        ro_dirs.push(PathBuf::from("/"));
+        rw_dirs.push(PathBuf::from("/"));
+        ro_dirs.push(PathBuf::from("/tmp"));
+        rw_dirs.push(PathBuf::from("/tmp"));
+        rw_dirs.push(PathBuf::from("/private/tmp"));
+        rw_dirs.push(PathBuf::from("/tmp/evolve-decomp-probe"));
+        ro_dirs.push(PathBuf::from("/work/shared"));
+        rw_dirs.push(PathBuf::from("/work/shared"));
+
+        let mut profile = SandboxProfile::restricted(rw_dirs.clone())
+            .with_read_only_dirs(ro_dirs.clone());
+        profile.allow_network = allow_network;
+
+        let out = render_bwrap_args(&prog, &extra_args, &profile);
+
+        // Mandatory namespace isolation flags.
+        for req in ["--unshare-ipc", "--unshare-uts", "--unshare-pid", "--die-with-parent"] {
+            prop_assert!(out.iter().any(|a| a == req), "missing {req} in {out:?}");
+        }
+        // Network isolation matches `!allow_network` strictly.
+        prop_assert_eq!(
+            out.iter().any(|a| a == "--unshare-net"),
+            !allow_network,
+            "--unshare-net mismatch for allow_network={}: {:?}",
+            allow_network,
+            out
+        );
+
+        // Mandatory system mounts.
+        prop_assert!(out.windows(3).any(|w| w == ["--ro-bind", "/usr", "/usr"]));
+        prop_assert!(out.windows(2).any(|w| w == ["--proc", "/proc"]));
+        prop_assert!(out.windows(2).any(|w| w == ["--dev", "/dev"]));
+        prop_assert!(out.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+
+        // Root `/` and bare `/tmp` / `/private/tmp` must NEVER be bind-mounted over `--tmpfs /tmp`.
+        prop_assert!(!out.windows(3).any(|w| w == ["--bind", "/", "/"]));
+        prop_assert!(!out.windows(3).any(|w| w == ["--ro-bind", "/", "/"]));
+        prop_assert!(
+            !out.windows(3).any(|w| w == ["--bind", "/tmp", "/tmp"]),
+            "render_bwrap_args must never bind-mount host /tmp over --tmpfs /tmp: {out:?}"
+        );
+        prop_assert!(
+            !out.windows(3).any(|w| w == ["--ro-bind", "/tmp", "/tmp"]),
+            "render_bwrap_args must never ro-bind host /tmp over --tmpfs /tmp: {out:?}"
+        );
+        prop_assert!(
+            !out.windows(3).any(|w| w == ["--bind", "/private/tmp", "/private/tmp"]),
+            "render_bwrap_args must never bind-mount /private/tmp over --tmpfs /tmp: {out:?}"
+        );
+        // Specific scratch subdirectories under /tmp ARE allowed.
+        let has_tmp_subdir = out
+            .windows(3)
+            .any(|w| w == ["--bind", "/tmp/evolve-decomp-probe", "/tmp/evolve-decomp-probe"]);
+        prop_assert!(
+            has_tmp_subdir,
+            "missing /tmp/evolve-decomp-probe bind in {out:?}"
+        );
+
+        // Overlapping `/work/shared` is mounted writable once and NEVER duplicated as --ro-bind.
+        prop_assert!(out.windows(3).any(|w| w == ["--bind", "/work/shared", "/work/shared"]));
+        prop_assert!(!out.windows(3).any(|w| w == ["--ro-bind", "/work/shared", "/work/shared"]));
+
+        // Every non-root writable dir is bound RW; every strictly read-only dir is bound RO only.
+        for s in &rw_segs {
+            let p = format!("/work/rw/{s}");
+            prop_assert!(out.windows(3).any(|w| w == ["--bind", p.as_str(), p.as_str()]));
+            prop_assert!(!out.windows(3).any(|w| w == ["--ro-bind", p.as_str(), p.as_str()]));
+        }
+        for s in &ro_segs {
+            let p = format!("/work/ro/{s}");
+            prop_assert!(out.windows(3).any(|w| w == ["--ro-bind", p.as_str(), p.as_str()]));
+            prop_assert!(!out.windows(3).any(|w| w == ["--bind", p.as_str(), p.as_str()]));
+        }
+
+        // Command separator `--` isolates guest argv verbatim.
+        let sep = out.iter().position(|a| a == "--").expect("missing `--` separator");
+        prop_assert_eq!(&out[sep + 1], &prog);
+        prop_assert_eq!(&out[sep + 2..], extra_args.as_slice());
+    }
+}

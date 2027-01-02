@@ -275,6 +275,7 @@ pub(super) fn build_evaluate_output_from_commit(
         pending_confirm_ids: Vec::new(),
         proxy_mirage_detected: false,
         proxy_mirage_events: None,
+        robust_audit: None,
     };
     (output, actual_execution_hash, is_artifact_retest)
 }
@@ -328,12 +329,83 @@ pub(super) fn enforce_evaluate_token_budget(output: &mut EvaluateOutput) {
     }
     if !output.top_stepping_stones.is_empty() {
         output.top_stepping_stones.clear();
+        if within_budget(output) {
+            return;
+        }
+    }
+    // Shed non-priority inline metrics if still above budget (full metrics remain at `profile_uri`).
+    let priority = [
+        "combined_score",
+        "sequential_e_value",
+        "online_fdr_e_value",
+        "online_fdr_threshold",
+        "e_value",
+    ];
+    let drop_keys: Vec<String> = output
+        .metrics
+        .keys()
+        .filter(|k| !priority.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    for k in drop_keys {
+        output.metrics.remove(&k);
+        if within_budget(output) {
+            return;
+        }
+    }
+    while output.top_bottlenecks.len() > 1 {
+        output.top_bottlenecks.pop();
+        if within_budget(output) {
+            return;
+        }
+    }
+    if let Some(ref mut reason) = output.stepping_stone_reason
+        && reason.chars().count() > 48
+    {
+        *reason = compact_excerpt(reason, 48);
+        if within_budget(output) {
+            return;
+        }
+    }
+    if let Some(ref mut reason) = output.promotion_reason
+        && reason.chars().count() > 48
+    {
+        *reason = compact_excerpt(reason, 48);
+        if within_budget(output) {
+            return;
+        }
+    }
+    if let Some(ref mut reason) = output.gate_reason
+        && reason.chars().count() > 48
+    {
+        *reason = compact_excerpt(reason, 48);
+        if within_budget(output) {
+            return;
+        }
+    }
+    // Redundant full-tier echo (when no cascade downgrade or stop_reason occurred) may be shed last.
+    if output.requested_tier.as_deref() == Some("full")
+        && output.effective_tier.as_deref() == Some("full")
+        && output.stop_reason.is_none()
+    {
+        output.requested_tier = None;
+        output.effective_tier = None;
+        output.stage_reached = None;
     }
 }
 
 /// Selects up to [`MAX_EVAL_SCALARS`] finite non-size metrics for inline `EvaluateOutput`.
 pub(super) fn top_eval_scalars(scores: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
-    let skip = ["code_bytes", "code_kb", "main_kb", "file_count"];
+    let skip = [
+        "code_bytes",
+        "code_kb",
+        "main_kb",
+        "file_count",
+        "minor_page_faults",
+        "major_page_faults",
+        "hw_instructions",
+        "hw_cycles",
+    ];
     let priority = [
         "combined_score",
         "sequential_e_value",

@@ -45,8 +45,9 @@ pub use gates::{
 };
 pub use isolation::{
     DockerResourceFlags, GlobalBenchmarkLease, HardwarePerfSnapshot, HostLoadSnapshot,
-    IsolationConfig, LockScope, detect_cgroup_partition, docker_resource_args,
-    probe_docker_cpuset_support, resolve_lock_path, sample_hardware_perf, sample_host_load,
+    IsolationConfig, LINUX_CHILD_PERF_ATTR_FLAGS, LinuxChildPerfCounters, LockScope,
+    detect_cgroup_partition, docker_resource_args, probe_docker_cpuset_support,
+    probe_linux_perf_available, resolve_lock_path, sample_hardware_perf, sample_host_load,
     unsupported_perf_snapshot, wait_for_host_load,
 };
 pub use llm_judge::{
@@ -76,8 +77,8 @@ pub use profiler::{
 pub use protocol::{JsonProtocolEvaluator, ProtocolRequest, ProtocolResponse};
 pub use python_bridge::{PYTHON_BRIDGE_SCRIPT, PythonBridgeEvaluator};
 pub use sandbox::{
-    SandboxProfile, query_process_memory_bytes, render_sbpl_profile, seatbelt_available,
-    wrap_command,
+    SandboxProfile, query_process_memory_bytes, render_bwrap_args, render_sbpl_profile,
+    seatbelt_available, wrap_command,
 };
 pub use sequential_cs::{
     HedgedEbConfig, HedgedEbDecision, HedgedEbSequence, HedgedEbSnapshot, YuenPairedResult,
@@ -106,5 +107,6 @@ pub use timing::{
     BoundedTimingRunner, DecomposeOptions, DecomposeReport, NullCalibrator, ProcessSpec,
     RlimitConfig, TimedOutput, decompose_python_script, decompose_python_script_with_options,
     measure_null_entry_us, normalize_max_rss_bytes, run_timed_process_blocking, rusage_cpu_us,
+    rusage_page_faults,
 };
 pub use yardstick::{YardstickEntry, YardstickRegistry, kendall_tau_b, spearman_rho};

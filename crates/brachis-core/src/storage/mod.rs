@@ -15,8 +15,9 @@ pub use actor::{
 pub use blobs::{BlobStore, EXTERNALIZE_THRESHOLD_BYTES, sanitize_segment};
 pub use ledger::{JsonlLedger, ReplayState};
 pub use sqlite::{
-    BanditStateRow, CandidateAcceptanceFilter, CandidateQuery, InsightHistoryRow, IslandStateRow,
-    MapEliteCellRow, MeasurementDetailRow, ParetoRow, RunRecord, SqliteStore, StrategyHistoryRow,
+    BanditStateRow, CandidateAcceptanceFilter, CandidateQuery, FullRunSnapshot, InsightHistoryRow,
+    IslandStateRow, MapEliteCellRow, MeasurementDetailRow, MeasurementSnapshotRow, ParetoRow,
+    RunRecord, SqliteStore, StrategyHistoryRow, TpeTrialSnapshotRow,
 };
 pub use sqlite_external::{
     ExportReceiptRow, RunExternalBinding, TpeTrialMetadataRow, VerifiedWriteAccess,
@@ -34,8 +35,9 @@ pub use sqlite_ledger::{
     TicketLifecycleState, UsageEventRow, UsageLedgerSummary, append_run_event,
     check_and_advance_revision, claim_write_lease, ensure_run_control, get_run_control,
     has_prior_verified_execution_artifact, insert_measurement_review, insert_outbox_item,
-    insert_request_receipt, insert_run_snapshot, latest_run_snapshot, list_evaluation_attempts,
-    list_measurement_reviews, list_pending_outbox, list_run_events_since, lookup_or_verify_receipt,
-    set_run_lifecycle_state, upsert_evaluation_attempt,
+    insert_request_receipt, insert_run_snapshot, latest_run_snapshot, list_all_outbox,
+    list_evaluation_attempts, list_measurement_reviews, list_pending_outbox, list_request_receipts,
+    list_run_events_since, list_usage_events, lookup_or_verify_receipt, set_run_lifecycle_state,
+    upsert_evaluation_attempt,
 };
 pub use sqlite_synthesis::SynthesisItemRow;

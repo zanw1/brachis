@@ -1,6 +1,6 @@
 {
   "name": "brachis",
-  "description": "Brachis: 7-crate hexagonal evolutionary optimization engine with a thin 6-tool zero-pollution stdio/HTTP MCP adapter (1 static + 16 templated brachis:// resources, 3 prompts), Monty/Rhai Code Mode, headless CLI parity, unified True Supernet scheduling, CEL/Wasmtime/Docker sandboxes, and the brachis-mcp skill.",
+  "description": "Brachis: 7-crate hexagonal evolutionary optimization engine with a thin 6-tool zero-pollution stdio/HTTP MCP adapter (1 static + 16 templated brachis:// resources, 3 prompts), Monty/Rhai Code Mode, headless CLI parity, unified SearchSpine & True Supernet scheduling, CEL/Monty/Seatbelt/bwrap/Docker sandboxes, and the brachis-mcp skill.",
   "version": "0.1.0",
   "license": "Apache-2.0",
   "skills": "./skills/",

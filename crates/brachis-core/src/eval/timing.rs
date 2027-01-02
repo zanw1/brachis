@@ -1,5 +1,6 @@
 //! Process-group isolated execution with exact `libc::wait4` CPU timing and null-entry calibration.
 use crate::error::{BrachisError, Result};
+use crate::eval::isolation::{HardwarePerfSnapshot, IsolationConfig, LinuxChildPerfCounters};
 use crate::eval::sandbox::{self, SandboxProfile};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 
 /// Execution specification passed to [`run_timed_process_blocking`].
 #[derive(Debug, Clone)]
@@ -29,6 +30,8 @@ pub struct ProcessSpec {
     pub sandbox: Option<SandboxProfile>,
     pub rlimits: RlimitConfig,
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Attach Linux `perf_event_open` child counters when running on Linux.
+    pub enable_linux_perf: bool,
 }
 impl ProcessSpec {
     /// Builds a default [`ProcessSpec`] for the given executable and arguments.
@@ -47,7 +50,15 @@ impl ProcessSpec {
             sandbox: None,
             rlimits: RlimitConfig::default(),
             cancel_flag: None,
+            enable_linux_perf: false,
         }
+    }
+
+    /// Propagates host isolation settings (such as `enable_linux_perf`) onto this [`ProcessSpec`].
+    #[must_use]
+    pub fn with_isolation_config(mut self, cfg: &IsolationConfig) -> Self {
+        self.enable_linux_perf = cfg.enable_linux_perf;
+        self
     }
 }
 
@@ -60,8 +71,8 @@ pub struct RlimitConfig {
     pub address_space_bytes: Option<u64>,
 }
 
-/// Exact kernel-reported CPU and memory metrics captured via `libc::wait4`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Exact kernel-reported CPU, memory, and page-fault metrics captured via `libc::wait4`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimedOutput {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
@@ -74,6 +85,9 @@ pub struct TimedOutput {
     pub sys_cpu_us: u64,
     pub total_cpu_us: u64,
     pub max_rss_bytes: u64,
+    pub minor_page_faults: u64,
+    pub major_page_faults: u64,
+    pub hardware_perf: Option<HardwarePerfSnapshot>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub stdout_truncated: bool,
@@ -135,6 +149,16 @@ pub fn rusage_cpu_us(rusage: &libc::rusage) -> (u64, u64, u64) {
     (u, s, u.saturating_add(s))
 }
 
+/// Extracts `(minor_page_faults, major_page_faults)` from a `libc::rusage` struct on macOS & Linux.
+#[inline]
+#[must_use]
+pub fn rusage_page_faults(rusage: &libc::rusage) -> (u64, u64) {
+    (
+        u64::try_from(rusage.ru_minflt).unwrap_or(0),
+        u64::try_from(rusage.ru_majflt).unwrap_or(0),
+    )
+}
+
 struct ProcessGroupGuard {
     pid: libc::pid_t,
     reaped: bool,
@@ -185,8 +209,8 @@ impl ProcessGroupGuard {
             return;
         }
         // Keep leader un-reaped until after SIGKILL so its PGID cannot be recycled.
-        unsafe {
-            let _ = libc::killpg(self.pid, libc::SIGTERM);
+        if unsafe { libc::killpg(self.pid, libc::SIGTERM) } != 0 {
+            tracing::debug!(pid = self.pid, error = %std::io::Error::last_os_error(), "killpg(SIGTERM) failed");
         }
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
@@ -194,8 +218,8 @@ impl ProcessGroupGuard {
                 Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
             );
         }
-        unsafe {
-            let _ = libc::killpg(self.pid, libc::SIGKILL);
+        if unsafe { libc::killpg(self.pid, libc::SIGKILL) } != 0 {
+            tracing::debug!(pid = self.pid, error = %std::io::Error::last_os_error(), "killpg(SIGKILL) failed");
         }
         self.reap_blocking();
     }
@@ -213,8 +237,8 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         if !self.reaped {
-            unsafe {
-                let _ = libc::killpg(self.pid, libc::SIGKILL);
+            if unsafe { libc::killpg(self.pid, libc::SIGKILL) } != 0 {
+                tracing::debug!(pid = self.pid, error = %std::io::Error::last_os_error(), "drop killpg(SIGKILL) failed");
             }
             self.reap_blocking();
         }
@@ -229,22 +253,8 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
         .is_some_and(|f| f.load(Ordering::Relaxed))
     {
         return Ok(TimedOutput {
-            exit_code: None,
-            signal: None,
-            timed_out: false,
-            memory_exceeded: false,
-            process_limit_exceeded: false,
             cancelled: true,
-            wall_time_us: 0,
-            user_cpu_us: 0,
-            sys_cpu_us: 0,
-            total_cpu_us: 0,
-            max_rss_bytes: 0,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            sandbox_warning: None,
+            ..TimedOutput::default()
         });
     }
     let (program, args, sandbox_warning) = match &spec.sandbox {
@@ -280,7 +290,17 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
         (spec.rlimits.cpu_secs, spec.rlimits.nofile, kernel_nproc_lim);
     #[cfg(target_os = "linux")]
     let as_lim = spec.rlimits.address_space_bytes;
-    // SAFETY: Async-signal-safe `pre_exec` copies only pure scalar integers.
+    // On Linux with `enable_linux_perf`, synchronize child exec via a 1-byte start-barrier pipe
+    // so the parent attaches `LinuxChildPerfCounters::open_for_child_before_exec(pid)` (with
+    // `enable_on_exec=1`) strictly BEFORE the child calls `execve` (0 missed instructions).
+    #[cfg(target_os = "linux")]
+    let (perf_barrier_read_file, mut perf_barrier_write_file, barrier_fds) =
+        if spec.enable_linux_perf && crate::eval::isolation::probe_linux_perf_available() {
+            open_linux_perf_start_barrier()
+        } else {
+            (None, None, None)
+        };
+    // SAFETY: Async-signal-safe `pre_exec` copies only pure scalar integers and fds.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
@@ -313,6 +333,21 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
             set_lim!(libc::RLIMIT_NPROC, nproc_lim);
             #[cfg(target_os = "linux")]
             set_lim!(libc::RLIMIT_AS, as_lim);
+            #[cfg(target_os = "linux")]
+            if let Some((read_fd, write_fd)) = barrier_fds {
+                // Close parent write end in child so EOF wakes us immediately if parent dies.
+                let _close_w = libc::close(write_fd);
+                let mut token = 0_u8;
+                loop {
+                    let n = libc::read(read_fd, (&raw mut token).cast(), 1);
+                    if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                let _close_r = libc::close(read_fd);
+            }
             Ok(())
         });
     }
@@ -321,9 +356,31 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
         .spawn()
         .map_err(|e| BrachisError::Evaluation(format!("failed to spawn {program}: {e}")))?;
     let pid = child.id() as libc::pid_t;
-    unsafe {
-        let _ = libc::setpgid(pid, pid);
+    if unsafe { libc::setpgid(pid, pid) } != 0 {
+        tracing::debug!(pid, error = %std::io::Error::last_os_error(), "parent setpgid race ignored");
     }
+    #[cfg(target_os = "linux")]
+    let child_perf = {
+        drop(perf_barrier_read_file);
+        if let Some(mut barrier_w) = perf_barrier_write_file.take() {
+            let counters = LinuxChildPerfCounters::open_for_child_before_exec(pid);
+            if let Err(err) = barrier_w.write_all(&[1_u8]) {
+                tracing::debug!(pid, error = %err, "linux perf start barrier write failed");
+            }
+            drop(barrier_w);
+            counters
+        } else if spec.enable_linux_perf {
+            LinuxChildPerfCounters::open_for_child(pid)
+        } else {
+            None
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let child_perf = if spec.enable_linux_perf {
+        LinuxChildPerfCounters::open_for_child(pid)
+    } else {
+        None
+    };
     let mut guard = ProcessGroupGuard::new(pid);
     let stdin_h = match (child.stdin.take(), spec.stdin_bytes.clone()) {
         (Some(mut s), Some(d)) => Some(thread::spawn(move || {
@@ -386,6 +443,8 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
     }
     let wall_time_us = start.elapsed().as_micros() as u64;
     let (user_cpu_us, sys_cpu_us, total_cpu_us) = rusage_cpu_us(&guard.rusage);
+    let (minor_page_faults, major_page_faults) = rusage_page_faults(&guard.rusage);
+    let hardware_perf = child_perf.map(LinuxChildPerfCounters::read_after_wait);
     let exit_code = libc::WIFEXITED(guard.status).then(|| libc::WEXITSTATUS(guard.status));
     let signal = libc::WIFSIGNALED(guard.status).then(|| libc::WTERMSIG(guard.status));
     if let Some(h) = stdin_h
@@ -407,6 +466,9 @@ pub fn run_timed_process_blocking(spec: &ProcessSpec) -> Result<TimedOutput> {
         sys_cpu_us,
         total_cpu_us,
         max_rss_bytes: normalize_max_rss_bytes(guard.rusage.ru_maxrss),
+        minor_page_faults,
+        major_page_faults,
+        hardware_perf,
         stdout,
         stderr,
         stdout_truncated,
@@ -433,18 +495,38 @@ fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
     (out, truncated)
 }
 
+/// Opens an `O_CLOEXEC` 1-byte start-barrier pipe used on Linux to pause the child in `pre_exec`
+/// until the parent attaches `enable_on_exec` perf counters.
+#[cfg(target_os = "linux")]
+fn open_linux_perf_start_barrier() -> (Option<fs::File>, Option<fs::File>, Option<(i32, i32)>) {
+    use std::os::fd::FromRawFd;
+
+    let mut fds = [-1_i32; 2];
+    // SAFETY: `fds` is a valid 2-element mutable array for `pipe2(2)`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "pipe2 failed for linux perf start barrier; falling back to post-spawn attach"
+        );
+        return (None, None, None);
+    }
+    // SAFETY: `pipe2` succeeded and returned two freshly opened valid descriptors.
+    let read_file = unsafe { fs::File::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is owned solely by `write_file`.
+    let write_file = unsafe { fs::File::from_raw_fd(fds[1]) };
+    (Some(read_file), Some(write_file), Some((fds[0], fds[1])))
+}
+
 /// Async bounded wrapper executing [`run_timed_process_blocking`] under a `tokio::sync::Semaphore`.
 #[derive(Clone)]
 pub struct BoundedTimingRunner {
     permits: Arc<Semaphore>,
-    calibrator: Arc<Mutex<NullCalibrator>>,
 }
 impl BoundedTimingRunner {
     /// Creates a runner capping concurrent child evaluations to `max_parallel`.
     pub fn new(max_parallel: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_parallel.max(1))),
-            calibrator: Arc::new(Mutex::new(NullCalibrator::default())),
         }
     }
     /// Runs a process inside `spawn_blocking` guarded by the concurrency semaphore.
@@ -460,25 +542,6 @@ impl BoundedTimingRunner {
             .acquire_owned()
             .await
             .map_err(|_| BrachisError::Cancelled("timing runner semaphore closed".into()))
-    }
-    /// Returns the cached or refreshed null-entry CPU baseline (microseconds) for `probe_spec`.
-    pub async fn null_entry_baseline_us(&self, probe_spec: ProcessSpec) -> Result<u64> {
-        let mut cal = self.calibrator.lock().await;
-        if let Some(cached) = cal.cached_if_fresh() {
-            return Ok(cached);
-        }
-        let repeats = cal.repeats;
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| BrachisError::Cancelled("timing runner semaphore closed".into()))?;
-        let measured =
-            tokio::task::spawn_blocking(move || measure_null_entry_us(&probe_spec, repeats))
-                .await
-                .map_err(|e| BrachisError::Internal(format!("calibration join error: {e}")))??;
-        cal.record(measured);
-        Ok(measured)
     }
 }
 
@@ -576,11 +639,11 @@ impl DecomposeReport {
     }
 }
 
-struct TempScriptGuard(PathBuf);
-impl Drop for TempScriptGuard {
+struct TempDirCleanupGuard(PathBuf);
+impl Drop for TempDirCleanupGuard {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_file(&self.0) {
-            tracing::debug!(path = %self.0.display(), error = %err, "failed to remove temporary decompose script");
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            tracing::debug!(path = %self.0.display(), error = %err, "failed to remove temporary decompose directory");
         }
     }
 }
@@ -694,6 +757,31 @@ pub fn decompose_python_script_with_options(
         env,
     } = *opts;
     let src = fs::read_to_string(script_path).map_err(|e| BrachisError::io_path(script_path, e))?;
+    let tag = uuid::Uuid::now_v7().simple();
+    let probe_dir = std::env::temp_dir().join(format!("evolve-decomp-{tag}"));
+    fs::create_dir_all(&probe_dir).map_err(|e| BrachisError::io_path(&probe_dir, e))?;
+    let _probe_dir_guard = TempDirCleanupGuard(probe_dir.clone());
+    let imports_path = probe_dir.join("imports.py");
+    let compile_path = probe_dir.join("compile.py");
+    let script_dir = script_path
+        .canonicalize()
+        .ok()
+        .or_else(|| cwd.and_then(|c| c.join(script_path).canonicalize().ok()))
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| {
+            script_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| cwd.map(Path::to_path_buf));
+    let effective_sandbox = sandbox.map(|p| {
+        let mut ro = vec![probe_dir.clone()];
+        if let Some(ref sd) = script_dir {
+            ro.push(sd.clone());
+        }
+        p.clone().with_read_only_dirs(ro)
+    });
     let base_flags = |tail: Vec<String>| -> Vec<String> {
         let mut args = if isolated_flags {
             vec!["-P".into(), "-s".into()]
@@ -707,7 +795,7 @@ pub fn decompose_python_script_with_options(
         let mut s = ProcessSpec::new(python_bin, base_flags(args));
         s.cwd = cwd.map(Path::to_path_buf);
         s.timeout = timeout;
-        s.sandbox = sandbox.cloned();
+        s.sandbox = effective_sandbox.clone();
         s.env = env.to_vec();
         s
     };
@@ -738,22 +826,6 @@ pub fn decompose_python_script_with_options(
             }
         };
 
-    let tag = uuid::Uuid::now_v7().simple();
-    let tmp_dir = std::env::temp_dir();
-    let imports_path = tmp_dir.join(format!("evolve-decomp-imports-{tag}.py"));
-    let compile_path = tmp_dir.join(format!("evolve-decomp-compile-{tag}.py"));
-    let script_dir = script_path
-        .canonicalize()
-        .ok()
-        .or_else(|| cwd.and_then(|c| c.join(script_path).canonicalize().ok()))
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .or_else(|| {
-            script_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-        })
-        .or_else(|| cwd.map(Path::to_path_buf));
     let sys_path_setup = match script_dir {
         Some(ref dir) => {
             let dir_lit = serde_json::to_string(&dir.to_string_lossy())?;
@@ -781,9 +853,7 @@ pub fn decompose_python_script_with_options(
         "import ast\n{sys_path_setup}with open({target_lit}, 'rb') as _f:\n    _src = _f.read()\n_tree = ast.parse(_src, {target_lit})\n_code = compile(_tree, {target_lit}, 'exec')\nexec(_code, {{'__name__': '_evolve_probe', '__file__': {target_lit}}})\n"
     );
     fs::write(&imports_path, &imports_code).map_err(|e| BrachisError::io_path(&imports_path, e))?;
-    let _imports_guard = TempScriptGuard(imports_path.clone());
     fs::write(&compile_path, &compile_code).map_err(|e| BrachisError::io_path(&compile_path, e))?;
-    let _compile_guard = TempScriptGuard(compile_path.clone());
 
     let (null_us, null_ok) = probe_min(vec!["-c".into(), "pass".into()], "null_entry", &mut notes)?;
     let (imports_raw_us, imports_ok) = probe_min(
@@ -951,5 +1021,26 @@ mod tests {
         assert!(rep.compile_load_ms >= 0.0 && rep.compile_load_ms.is_finite());
         assert!(rep.full_solve_ms >= 0.0 && rep.full_solve_ms.is_finite());
         assert!((0.0..=100.0).contains(&rep.compile_tax_pct));
+    }
+
+    #[test]
+    fn timed_process_captures_rusage_page_faults() {
+        let spec = ProcessSpec::new(
+            "python3",
+            vec![
+                "-c".into(),
+                "buf = bytearray(2 * 1024 * 1024); print(len(buf))".into(),
+            ],
+        );
+        let out = run_timed_process_blocking(&spec).expect("timed python allocation");
+        assert!(out.succeeded());
+        assert!(
+            out.minor_page_faults > 0,
+            "expected >0 minor_page_faults from 2 MiB allocation, got {}",
+            out.minor_page_faults
+        );
+        assert!(out.max_rss_bytes > 0);
+        #[cfg(not(target_os = "linux"))]
+        assert!(out.hardware_perf.is_none());
     }
 }

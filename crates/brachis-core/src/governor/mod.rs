@@ -32,6 +32,7 @@ mod presets;
 mod recovery;
 pub mod recovery_machine;
 mod schedule;
+pub mod search_spine;
 pub mod supernet;
 mod supernet_ops;
 mod synthesis;
@@ -59,8 +60,7 @@ use crate::model::{
 use crate::portfolio::HydraPortfolio;
 use crate::reformulate::{EvaluatorContractDigest, VerifiedPrimitiveBank};
 use crate::selection::{
-    AdaEvolveController, OperatorBandit, ParadigmScheduler, RhaiPolicySandbox,
-    UnifiedParentSelector, WindowMonitor,
+    AdaEvolveController, ParadigmScheduler, RhaiPolicySandbox, UnifiedParentSelector, WindowMonitor,
 };
 use crate::storage::actor::PersistenceHandle;
 use crate::storage::blobs::sanitize_segment;
@@ -119,6 +119,11 @@ pub use self::recovery_machine::{
     RecoveryJudgmentGroup, RecoveryNextStepGroup, RecoveryResourceGroup, RecoveryStateQuery,
     RecoveryStateSnapshot, RecoveryUnprocessedGroup, SetLifecycleReceipt, SetLifecycleRequest,
 };
+pub use self::search_spine::{
+    ALL_SPINE_ACTIONS, BREAKTHROUGH_OPERATORS, HotspotTarget, SEARCH_SPINE_STATE_KEY, SearchSpine,
+    SearchSpineAction, SearchSpineDecision, SearchSpineInput, SearchSpineSummaryDto, SpineArmStats,
+    effective_active_islands, extract_hotspot_target,
+};
 pub use self::supernet::{
     ALGORITHMIC_GAP_THRESHOLD, CompositeSketch, DualEtaMetrics, FirstOrderObservation,
     LOCK_DEFENSE_THRESHOLD, MIN_FIRST_ORDER_OBSERVATIONS, PlanSearchTree,
@@ -134,7 +139,8 @@ pub use self::synthesis::{
 };
 pub use self::tci_attribution::{
     DiffHunk, HunkTciAttribution, TciAttributionReport, compute_counterfactual_tci,
-    estimate_source_violation, extract_diff_hunks, revert_hunk,
+    compute_empirical_counterfactual_tci, estimate_source_violation, extract_diff_hunks,
+    revert_hunk,
 };
 pub use self::two_stage_promote::{
     CONFIRM_QUEUE_STATE_KEY, ConfirmCandidateEntry, ConfirmPromotionQueue,
@@ -166,7 +172,6 @@ pub struct Governor {
     archive: CompositeArchiveIndex,
     selector: UnifiedParentSelector,
     scheduler: Box<dyn ArmScheduler<IslandId>>,
-    operator_bandit: OperatorBandit,
     confirm_queue: ConfirmPromotionQueue,
     adaevolve: AdaEvolveController,
     window_monitor: WindowMonitor,
@@ -186,6 +191,7 @@ pub struct Governor {
     task_profile: Option<supernet::TaskProfile>,
     last_final_sim: Option<crate::eval::final_sim::FinalSimulationReport>,
     true_supernet: crate::supernet::TrueSupernetState,
+    search_spine: search_spine::SearchSpine,
     online_fdr: crate::eval::ELondController,
     soft_gate_schedule: crate::eval::EpsilonSchedule,
     last_gate_margins: Vec<crate::eval::SignedMargin>,
@@ -257,12 +263,6 @@ impl Governor {
         self.scheduler.as_ref()
     }
 
-    /// Returns the online per-island-role variation operator bandit.
-    #[must_use]
-    pub fn operator_bandit(&self) -> &OperatorBandit {
-        &self.operator_bandit
-    }
-
     /// Returns effective statistical racing defaults derived from the active preset profile.
     #[must_use]
     pub const fn effective_racing_defaults(&self) -> PresetRacingDefaults {
@@ -307,6 +307,12 @@ impl Governor {
     #[must_use]
     pub fn true_supernet(&self) -> &crate::supernet::TrueSupernetState {
         &self.true_supernet
+    }
+
+    /// Returns the unified 2-tier low-budget [`SearchSpine`] causal router.
+    #[must_use]
+    pub fn search_spine(&self) -> &search_spine::SearchSpine {
+        &self.search_spine
     }
 
     /// Returns the online FDR (`e-LOND`) controller state.

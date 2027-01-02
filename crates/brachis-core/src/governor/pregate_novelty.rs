@@ -115,6 +115,7 @@ impl Governor {
                                     "candidate auto-exempted from exact duplicate rejection for Full/Confirm verification"
                                         .to_owned(),
                                 config_key: "database.disable_novelty_gate".to_owned(),
+                                required_delta_to_pass: None,
                             },
                         );
                         return;
@@ -131,6 +132,7 @@ impl Governor {
                         parent_baseline: parent.map(|p| p.id.to_string()),
                         remediation_hint: "candidate is byte-identical to an archived/rejected submission; modify code or pass is_artifact_retest=true".to_owned(),
                         config_key: "database.disable_novelty_gate".to_owned(),
+                        required_delta_to_pass: None,
                     },
                 );
             }
@@ -244,6 +246,7 @@ impl Governor {
                         parent_baseline: Some(ref_prog.id.to_string()),
                         remediation_hint: "change logic/literals rather than renaming identifiers or comments; tune database.soft_novelty_gate or database.novelty_alpha_window".to_owned(),
                         config_key: "database.soft_novelty_gate".to_owned(),
+                        required_delta_to_pass: None,
                     },
                 );
                 alpha_triggered = true;
@@ -316,6 +319,7 @@ impl Governor {
                         parent_baseline: Some(nearest_prog.id.to_string()),
                         remediation_hint: "propose a distinct edit from the archived sibling or keep database.soft_novelty_gate = true".to_owned(),
                         config_key: "database.soft_novelty_gate".to_owned(),
+                        required_delta_to_pass: Some((sib_report.max_similarity - active_thr).max(0.0)),
                     },
                 );
                 return;
@@ -364,6 +368,7 @@ impl Governor {
                             parent_baseline: Some(ref_prog.id.to_string()),
                             remediation_hint: "change executable logic/constants vs champion or keep database.soft_novelty_gate = true".to_owned(),
                             config_key: "database.soft_novelty_gate".to_owned(),
+                            required_delta_to_pass: Some(1.0),
                         },
                     );
                     break;
@@ -407,6 +412,7 @@ impl Governor {
                         parent_baseline: Some(ref_prog.id.to_string()),
                         remediation_hint: "make a more distinct edit (>= 4% changed-hunk distance) or set database.soft_novelty_gate = true".to_owned(),
                         config_key: "database.soft_novelty_gate".to_owned(),
+                        required_delta_to_pass: Some((report.max_similarity - active_thr).max(0.0)),
                     },
                 );
                 break;

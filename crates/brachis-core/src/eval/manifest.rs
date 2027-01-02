@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{BrachisError, Result};
-use crate::model::CandidateId;
 
 /// Cross-system wire contract version (`contract_version = 1`), decoupled from crate semver.
 pub const CONTRACT_VERSION: u32 = 1;
@@ -180,27 +179,6 @@ impl ProtocolDescriptor {
             protocol_hash,
         }
     }
-}
-
-/// Complete frozen identity bound to an evaluation attempt prior to dispatch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrozenCandidateIdentity {
-    /// Wire contract version (`1`).
-    pub contract_version: u32,
-    /// Frozen source manifest.
-    pub source_manifest: ArtifactManifest,
-    /// Shortcut for `source_manifest.manifest_hash`.
-    pub source_hash: String,
-    /// Optional build recipe and external dependency manifest.
-    pub build: Option<BuildDescriptor>,
-    /// Expected runtime artifact manifest (including built tables/assets).
-    pub expected_execution_manifest: ArtifactManifest,
-    /// Shortcut for `expected_execution_manifest.manifest_hash`.
-    pub expected_execution_hash: String,
-    /// Evaluation protocol digest.
-    pub protocol_hash: String,
-    /// Fixed incumbent/comparison baseline candidate ID (empty only for initial seed).
-    pub baseline_id: Option<CandidateId>,
 }
 
 /// Outcome of verifying the executor's independently computed runtime manifest against the

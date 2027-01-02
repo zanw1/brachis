@@ -1,14 +1,11 @@
 //! Isolated execution runtimes and anti-reward-hacking verification for `Brachis`:
 //! - [`cel_gate`]: pure-Rust CEL predicate compilation with load-time variable allowlisting.
 //! - [`code_mode`]: Monty Python sandbox with memory/recursion/time/suspension enforcement.
-//! - [`wasm_sandbox`]: Cranelift Wasmtime sandbox with fuel, epoch interruption, NaN
-//!   canonicalization, `StoreLimits`, and strict fresh-`Store` isolation.
 //! - [`robust_audit`]: 5-check `robust-kbench`-style anti-reward-hacking auditor.
 
 pub mod cel_gate;
 pub mod code_mode;
 pub mod robust_audit;
-pub mod wasm_sandbox;
 
 pub use cel_gate::{CelGatePredicate, CelMetricValue, DEFAULT_SAFE_CEL_FUNCTIONS};
 pub use code_mode::{
@@ -16,10 +13,10 @@ pub use code_mode::{
     run_code_mode,
 };
 pub use robust_audit::{
-    AuditCheckKind, AuditCheckResult, DeterminismSample, HeldOutSplitInput, MetamorphicPair,
-    RobustAuditConfig, RobustAuditInput, RobustAuditReport, ShapeRunSample, run_robust_audit,
+    AuditCheckKind, AuditCheckResult, AuditCheckVerdict, DeterminismSample, HeldOutSplitInput,
+    MetamorphicPair, RobustAuditConfig, RobustAuditInput, RobustAuditReport, ShapeRunSample,
+    run_robust_audit, run_robust_audit_scoped,
 };
-pub use wasm_sandbox::{WasmRunOutcome, WasmSandbox, WasmSandboxConfig, WasmTrapReason};
 
 /// Errors produced by `brachis-sandbox` policy compilation or sandboxed execution.
 #[derive(Debug, thiserror::Error)]
@@ -48,16 +45,6 @@ pub enum SandboxError {
     /// Monty Code Mode raised an exception or attempted a forbidden OS operation.
     #[error("Code Mode runtime error: {0}")]
     CodeModeRuntime(String),
-    /// Failed to initialize or compile a Wasmtime module/engine.
-    #[error("Wasm sandbox error: {0}")]
-    WasmInit(String),
-    /// Wasm execution trapped (out of fuel, epoch deadline, OOB, or arithmetic trap).
-    #[error("Wasm trap ({reason:?}): {detail}")]
-    WasmTrap {
-        reason: WasmTrapReason,
-        detail: String,
-        fuel_consumed: u64,
-    },
     /// Invalid configuration or runtime argument.
     #[error("invalid sandbox input: {0}")]
     InvalidInput(String),

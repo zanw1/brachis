@@ -166,6 +166,9 @@ fn format_float_literal(value: f64) -> String {
 }
 
 /// Emits a truly runnable self-contained single-file dispatcher in `dispatcher.target_lang`.
+///
+/// If specialist sources are C/C++/CUDA (e.g. `#include <stdint.h>`), automatically routes to
+/// the C/C++ emitter instead of wrapping C code inside Python `def _init_spec_0():`.
 #[must_use]
 pub fn emit_inlined_single_file(
     dispatcher: &SynthesizedDispatcher,
@@ -173,7 +176,14 @@ pub fn emit_inlined_single_file(
 ) -> String {
     match dispatcher.target_lang {
         DispatchTargetLang::Python => {
-            emit_inlined_single_file_python(dispatcher, specialist_sources)
+            if specialist_sources
+                .values()
+                .any(|src| looks_like_c_family_source(src))
+            {
+                emit_inlined_single_file_c(dispatcher, specialist_sources)
+            } else {
+                emit_inlined_single_file_python(dispatcher, specialist_sources)
+            }
         }
         DispatchTargetLang::Rust => emit_inlined_single_file_rust(dispatcher, specialist_sources),
     }
@@ -190,12 +200,174 @@ pub fn emit_inlined_autofolio_single_file(
     let entries = collect_autofolio_specialists(members, specialist_sources);
     match target_lang {
         DispatchTargetLang::Python => {
-            let dispatch_fn = extract_python_dispatch_fn(&report.emitted_python);
-            emit_inlined_python_from_entries(&entries, &dispatch_fn)
+            if entries
+                .iter()
+                .any(|(_, src)| looks_like_c_family_source(src))
+            {
+                emit_inlined_c_from_entries(None, &entries)
+            } else {
+                let dispatch_fn = extract_python_dispatch_fn(&report.emitted_python);
+                emit_inlined_python_from_entries(&entries, &dispatch_fn)
+            }
         }
         DispatchTargetLang::Rust => {
             let dispatch_fn = extract_rust_dispatch_fn(&report.emitted_rust);
             emit_inlined_rust_from_entries(&entries, &dispatch_fn)
+        }
+    }
+}
+
+/// Returns `true` when `src` is C/C++/CUDA source rather than Python.
+#[must_use]
+fn looks_like_c_family_source(src: &str) -> bool {
+    if src.trim().is_empty() {
+        return false;
+    }
+    let has_py_def = src.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("from __future__ ")
+    });
+    if has_py_def {
+        return false;
+    }
+    src.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("#include <")
+            || t.starts_with("#include \"")
+            || t.starts_with("__global__ ")
+            || t.starts_with("__device__ ")
+            || t.starts_with("extern \"C\"")
+            || t.starts_with("static inline ")
+            || t.starts_with("int main(")
+            || t.starts_with("typedef ")
+    })
+}
+
+/// Emits a zero-dependency C/C++ single-file specialist dispatcher skeleton with hoisted
+/// `#include` directives and a tree-based `dispatch_specialist(...)` selector (never wrapping
+/// C/C++/CUDA code inside Python `def _init_spec_0():`).
+#[must_use]
+pub(super) fn emit_inlined_single_file_c(
+    dispatcher: &SynthesizedDispatcher,
+    specialist_sources: &BTreeMap<String, String>,
+) -> String {
+    let entries = collect_ordered_specialists(&dispatcher.tree, specialist_sources);
+    emit_inlined_c_from_entries(Some(&dispatcher.tree), &entries)
+}
+
+fn emit_inlined_c_from_entries(
+    tree: Option<&DispatchTreeNode>,
+    entries: &[(String, String)],
+) -> String {
+    let mut includes: Vec<String> = Vec::new();
+    let mut seen_includes: BTreeSet<String> = BTreeSet::new();
+    let mut slug_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut bodies: Vec<(usize, String, Vec<String>)> = Vec::with_capacity(entries.len());
+
+    for (idx, (slug, src)) in entries.iter().enumerate() {
+        slug_to_idx.insert(slug.clone(), idx);
+        let mut body_lines = Vec::new();
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#include <") || trimmed.starts_with("#include \"") {
+                if seen_includes.insert(trimmed.to_owned()) {
+                    includes.push(trimmed.to_owned());
+                }
+            } else {
+                body_lines.push(line.to_owned());
+            }
+        }
+        bodies.push((idx, slug.clone(), body_lines));
+    }
+
+    let mut out = String::new();
+    out.push_str("/* Self-contained single-file C/C++ Hydra specialist dispatcher. */\n");
+    if !seen_includes.contains("#include <string.h>") {
+        out.push_str("#include <string.h>\n");
+    }
+    for inc in &includes {
+        out.push_str(inc);
+        out.push('\n');
+    }
+    out.push('\n');
+
+    out.push_str(
+        "static double dispatch_feature_value(const char *const *names, const double *values, int count, const char *target) {\n",
+    );
+    out.push_str("    for (int i = 0; i < count; ++i) {\n");
+    out.push_str("        if (names[i] && strcmp(names[i], target) == 0) {\n");
+    out.push_str("            return values[i];\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    return 0.0;\n");
+    out.push_str("}\n\n");
+
+    out.push_str(
+        "/* Returns the selected specialist index in [0, N-1] based on numeric instance features. */\n",
+    );
+    out.push_str(
+        "static int dispatch_specialist(const char *const *names, const double *values, int count) {\n",
+    );
+    out.push_str("    (void)names; (void)values; (void)count;\n");
+    if let Some(root) = tree {
+        emit_c_node(root, 1, &slug_to_idx, &mut out);
+    } else {
+        out.push_str("    return 0;\n");
+    }
+    out.push_str("}\n\n");
+
+    out.push_str("static const char *dispatch_specialist_slug(int idx) {\n");
+    out.push_str("    switch (idx) {\n");
+    for (idx, slug, _) in &bodies {
+        let esc = escape_double_quoted(slug);
+        out.push_str(&format!("        case {idx}: return \"{esc}\";\n"));
+    }
+    out.push_str("        default: return \"default\";\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    for (idx, slug, body_lines) in &bodies {
+        out.push_str(&format!("/* --- specialist {idx}: {slug} --- */\n"));
+        out.push_str(&format!("#ifdef BRACHIS_SPECIALIST_BODY_{idx}\n"));
+        for line in body_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("#endif\n\n");
+    }
+
+    out
+}
+
+fn emit_c_node(
+    node: &DispatchTreeNode,
+    indent_level: usize,
+    slug_to_idx: &BTreeMap<String, usize>,
+    out: &mut String,
+) {
+    let pad = "    ".repeat(indent_level);
+    match node {
+        DispatchTreeNode::Leaf {
+            specialist_slug, ..
+        } => {
+            let idx = slug_to_idx.get(specialist_slug).copied().unwrap_or(0);
+            out.push_str(&format!("{pad}return {idx}; /* {specialist_slug} */\n"));
+        }
+        DispatchTreeNode::Split {
+            feature,
+            threshold,
+            left,
+            right,
+        } => {
+            let key = escape_double_quoted(feature);
+            let lit = format_float_literal(*threshold);
+            out.push_str(&format!(
+                "{pad}if (dispatch_feature_value(names, values, count, \"{key}\") <= {lit}) {{\n"
+            ));
+            emit_c_node(left, indent_level + 1, slug_to_idx, out);
+            out.push_str(&format!("{pad}}} else {{\n"));
+            emit_c_node(right, indent_level + 1, slug_to_idx, out);
+            out.push_str(&format!("{pad}}}\n"));
         }
     }
 }
@@ -1038,7 +1210,7 @@ fn prepare_python_specialist_body(src: &str) -> PreparedPythonSpecialist {
         if is_top_level && item.text.trim_start().starts_with("global ") {
             // Bare top-level `global X` inside `_init_spec_<i>` would bind to module globals
             // instead of closure locals; record and drop safely.
-            let _ = rewrite_global_stmt(&item.text, &imported_names, &mut needed_nonlocals);
+            let _dropped = rewrite_global_stmt(&item.text, &imported_names, &mut needed_nonlocals);
             continue;
         }
         if let Some(rewritten) =
@@ -1075,5 +1247,67 @@ fn prepare_python_specialist_body(src: &str) -> PreparedPythonSpecialist {
         prebind_nonlocals,
         body_lines,
         entry_fn,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c_family_sources_emit_valid_c_dispatcher_never_python_wrapper() {
+        let tree = DispatchTreeNode::Split {
+            feature: "n_nodes".to_owned(),
+            threshold: 64.0,
+            left: Box::new(DispatchTreeNode::Leaf {
+                member_id: "c0".to_owned(),
+                specialist_slug: "small_exact".to_owned(),
+                support: 4,
+            }),
+            right: Box::new(DispatchTreeNode::Leaf {
+                member_id: "c1".to_owned(),
+                specialist_slug: "large_simd".to_owned(),
+                support: 4,
+            }),
+        };
+        let disp = SynthesizedDispatcher {
+            tree,
+            used_features: vec!["n_nodes".to_owned()],
+            training_objective_ms: 10.0,
+            training_dispatched_cost_ms: 10.0,
+            vbs_cost_ms: 10.0,
+            best_single_solver_cost_ms: 20.0,
+            vbs_gap_ratio: 0.5,
+            cv_folds: 4,
+            cv_dispatched_cost_ms: 12.0,
+            passes_anti_overfit_cv: true,
+            target_lang: DispatchTargetLang::Python,
+            emitted_code: String::new(),
+            needs_tail_micro_specialist: false,
+            inlined_single_file_source: None,
+            dispatch_notice: None,
+            small_sample_cv_warning: None,
+        };
+        let sources = BTreeMap::from([
+            (
+                "small_exact".to_owned(),
+                "#include <stdint.h>\nstatic int solve_case(int n) { return n * 2; }\n".to_owned(),
+            ),
+            (
+                "large_simd".to_owned(),
+                "#include <stdint.h>\n#include <stdlib.h>\nstatic int solve_case(int n) { return n * 3; }\n"
+                    .to_owned(),
+            ),
+        ]);
+        let emitted = emit_inlined_single_file(&disp, &sources);
+        assert!(
+            !emitted.contains("def _init_spec_"),
+            "C sources must never be wrapped in Python _init_spec_: {emitted}"
+        );
+        assert!(emitted.contains("#include <stdint.h>"));
+        assert!(emitted.contains("static int dispatch_specialist("));
+        assert!(
+            emitted.contains("dispatch_feature_value(names, values, count, \"n_nodes\") <= 64.0")
+        );
     }
 }

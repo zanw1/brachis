@@ -86,10 +86,10 @@ pub const DOMAIN_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Parses a JSON object string for `clap` `--params` / `--vars` flags.
-pub fn parse_json_object_arg(raw: &str) -> Result<Map<String, Value>, String> {
+pub fn parse_json_object_arg(raw: &str) -> Result<BTreeMap<String, Value>, String> {
     let value: Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     match value {
-        Value::Object(map) => Ok(map),
+        Value::Object(map) => Ok(map.into_iter().collect()),
         _ => Err("expected a JSON object".to_owned()),
     }
 }
@@ -158,7 +158,7 @@ pub struct WorkspaceCommand {
     #[serde(default)]
     pub dry_run: bool,
     /// Action-specific JSON fields (for example `preset`, `limit`, `export_mode`, `query`).
-    #[arg(long, value_parser = parse_json_object_arg)]
+    #[arg(long, default_value = "{}", value_parser = parse_json_object_arg)]
     #[serde(default, flatten)]
     pub params: BTreeMap<String, Value>,
 }
@@ -229,7 +229,7 @@ pub struct EvolveCommand {
     #[serde(default)]
     pub dry_run: bool,
     /// Action-specific JSON fields (for example `candidate_paths`, `branch_index`, `policy`, `payload`).
-    #[arg(long, value_parser = parse_json_object_arg)]
+    #[arg(long, default_value = "{}", value_parser = parse_json_object_arg)]
     #[serde(default, flatten)]
     pub params: BTreeMap<String, Value>,
 }
@@ -294,7 +294,7 @@ pub struct EvaluateCommand {
     #[serde(default)]
     pub dry_run: bool,
     /// Action-specific JSON fields (for example `candidate_paths`, `ticket_id`, `change_manifest`, `cancel`).
-    #[arg(long, value_parser = parse_json_object_arg)]
+    #[arg(long, default_value = "{}", value_parser = parse_json_object_arg)]
     #[serde(default, flatten)]
     pub params: BTreeMap<String, Value>,
 }
@@ -344,7 +344,7 @@ pub struct SynthesizeCommand {
     #[serde(default)]
     pub dry_run: bool,
     /// Action-specific JSON fields (for example `expr`, `source_path`, `function_name`, `observations`).
-    #[arg(long, value_parser = parse_json_object_arg)]
+    #[arg(long, default_value = "{}", value_parser = parse_json_object_arg)]
     #[serde(default, flatten)]
     pub params: BTreeMap<String, Value>,
 }
@@ -399,7 +399,7 @@ pub struct DiagnoseCommand {
     #[serde(default)]
     pub dry_run: bool,
     /// Action-specific JSON fields (for example `from_id`, `to_id`, `request_id`, `after_event_seq`).
-    #[arg(long, value_parser = parse_json_object_arg)]
+    #[arg(long, default_value = "{}", value_parser = parse_json_object_arg)]
     #[serde(default, flatten)]
     pub params: BTreeMap<String, Value>,
 }
@@ -419,7 +419,7 @@ pub struct ExecCommand {
     #[arg(long)]
     pub script: String,
     /// JSON object bound to `vars` inside the script.
-    #[arg(long, value_parser = parse_json_object_arg)]
+    #[arg(long, default_value = "{}", value_parser = parse_json_object_arg)]
     #[serde(default)]
     pub vars: BTreeMap<String, Value>,
     /// Optional override for maximum VM operations.
@@ -655,8 +655,8 @@ impl CommandSpecRegistry {
             ),
             ("brachis_workspace", "rollback") => (
                 &["run_id", "snapshot_id"],
-                &[],
-                "Restore persisted bandit/supernet state from snapshot.",
+                &["include_payload"],
+                "Atomically restore full SQLite + governor state from snapshot. Returns compact summary (<2 KB) by default; pass include_payload=true for raw blob.",
             ),
             ("brachis_workspace", "export_champion") => (
                 &["run_id"],
@@ -743,8 +743,12 @@ impl CommandSpecRegistry {
             ),
             ("brachis_evolve", "dream_replay") => (
                 &["run_id", "policy"],
-                &["include_shared_pool", "archive_current_trace"],
-                "Offline 5-point beta policy replay.",
+                &[
+                    "include_shared_pool",
+                    "archive_current_trace",
+                    "policy.{id?, name?, exploration_coeff?, operator_weights?, parameters?, rhai_script?}",
+                ],
+                "Offline 5-point beta policy replay; policy.id auto-defaults from policy.name or UUID when omitted.",
             ),
             ("brachis_evolve", "consolidate_dream") => (
                 &["run_id"],
@@ -931,17 +935,17 @@ impl CommandSpecRegistry {
                     "return_patched_source",
                     "apply_to_branch",
                 ],
-                "Hyperparameter suggestion & per-file patching.",
+                "Hyperparameter suggestion & per-file patching. params item shape: {name, kind|type: \"int\"|\"float\"|\"categorical\", low?, high?, log_scale?, default?, choices?}.",
             ),
             ("brachis_diagnose", "counterfactual_tci") => (
                 &["run_id", "candidate_id"],
-                &[],
-                "Per-hunk counterfactual TCI attribution & repair hints.",
+                &["empirical"],
+                "Per-hunk counterfactual TCI attribution & repair hints (auto-runs Tier-1 empirical hunk ablations when phi==0 and <=8 hunks unless empirical=false).",
             ),
             ("brachis_diagnose", "gate_margins") => (
                 &["run_id"],
-                &["cel_predicate"],
-                "Soft margins, epsilon_t, receipts, drift, online FDR, optional CEL predicate.",
+                &["cel_predicate", "limit"],
+                "Soft margins, epsilon_t, recent receipts (default limit=3), drift, online FDR, optional CEL predicate.",
             ),
             ("brachis_diagnose", "lineage_diff") => (
                 &["run_id", "from_id", "to_id"],
@@ -980,7 +984,7 @@ impl CommandSpecRegistry {
                     "max_host_calls",
                     "dry_run",
                 ],
-                "Host helpers: workspace/evolve/evaluate/synthesize/diagnose/call/read_resource(auto-JSON in monty)/log.",
+                "1-arg dict calling convention: workspace({\"action\":\"status\",\"run_id\":...}) in Monty / workspace(#{action:\"status\",run_id:...}) in Rhai. Helpers: workspace/evolve/evaluate/synthesize/diagnose/call/read_resource/log.",
             ),
             _ => return None,
         };

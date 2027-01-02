@@ -1477,6 +1477,181 @@ pub(crate) fn summarize_usage_events(
     Ok(out)
 }
 
+/// Lists all [`RequestReceiptRow`] entries for `run_id` in chronological order.
+pub fn list_request_receipts(conn: &Connection, run_id: &RunId) -> Result<Vec<RequestReceiptRow>> {
+    if !table_present(conn, "request_receipts") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT run_id, request_id, caller_id, request_hash, response_json, committed_revision, created_at
+         FROM request_receipts WHERE run_id = ?1 ORDER BY created_at ASC, request_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id.as_str()], |r| {
+            let resp_str: String = r.get(4)?;
+            let c_str: String = r.get(6)?;
+            Ok(RequestReceiptRow {
+                run_id: RunId(r.get(0)?),
+                request_id: r.get(1)?,
+                caller_id: r.get(2)?,
+                request_hash: r.get(3)?,
+                response: serde_json::from_str(&resp_str).unwrap_or(serde_json::Value::Null),
+                committed_revision: r.get::<_, i64>(5)?.max(0) as u64,
+                created_at: DateTime::parse_from_rfc3339(&c_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Lists all [`OutboxRow`] entries (regardless of status) for `run_id` in FIFO order.
+pub fn list_all_outbox(conn: &Connection, run_id: &RunId) -> Result<Vec<OutboxRow>> {
+    if !table_present(conn, "outbox") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT outbox_id, run_id, request_id, kind, payload_json, status, created_at, updated_at
+         FROM outbox WHERE run_id = ?1 ORDER BY created_at ASC, outbox_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id.as_str()], |r| {
+            let p_str: String = r.get(4)?;
+            let c_str: String = r.get(6)?;
+            let u_str: String = r.get(7)?;
+            Ok(OutboxRow {
+                outbox_id: r.get(0)?,
+                run_id: RunId(r.get(1)?),
+                request_id: r.get(2)?,
+                kind: r.get(3)?,
+                payload: serde_json::from_str(&p_str).unwrap_or(serde_json::Value::Null),
+                status: r.get(5)?,
+                created_at: DateTime::parse_from_rfc3339(&c_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&u_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Lists all [`UsageEventRow`] entries for `run_id` in chronological order.
+pub fn list_usage_events(conn: &Connection, run_id: &RunId) -> Result<Vec<UsageEventRow>> {
+    if !table_present(conn, "usage_events") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT run_id, usage_id, source, candidate_id, attempt_id, model,
+                input_tokens, output_tokens, total_tokens, actual_cost_usd, list_cost_usd,
+                cost_basis, missing_reason, execution_ms, credibility, created_at
+         FROM usage_events WHERE run_id = ?1 ORDER BY created_at ASC, usage_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id.as_str()], |r| {
+            let cid_opt: Option<String> = r.get(3)?;
+            let basis_str: String = r.get(11)?;
+            let c_str: String = r.get(15)?;
+            Ok(UsageEventRow {
+                run_id: RunId(r.get(0)?),
+                usage_id: r.get(1)?,
+                source: r.get(2)?,
+                candidate_id: cid_opt.and_then(|s| s.parse().ok()),
+                attempt_id: r.get(4)?,
+                model: r.get(5)?,
+                input_tokens: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+                output_tokens: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                total_tokens: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                actual_cost_usd: r.get(9)?,
+                list_cost_usd: r.get(10)?,
+                cost_basis: CostBasis::from_db(&basis_str),
+                missing_reason: r.get(12)?,
+                execution_ms: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+                credibility: r.get(14)?,
+                created_at: DateTime::parse_from_rfc3339(&c_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Inserts a [`MeasurementReviewRow`] verbatim without mutating `evaluation_attempts` (used by atomic snapshot restore).
+pub(crate) fn insert_measurement_review_raw(
+    conn: &Connection,
+    row: &MeasurementReviewRow,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO measurement_reviews (
+            review_id, run_id, measurement_id, candidate_id, old_state, new_state,
+            reason, evidence_json, replacement_measurement_id, reviewer, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?
+    .execute(params![
+        row.review_id,
+        row.run_id.as_str(),
+        row.measurement_id,
+        row.candidate_id.to_string(),
+        row.old_state.as_str(),
+        row.new_state.as_str(),
+        row.reason,
+        serde_json::to_string(&row.evidence)?,
+        row.replacement_measurement_id,
+        row.reviewer,
+        row.created_at.to_rfc3339(),
+    ])?;
+    Ok(())
+}
+
+/// Restores all 7 protocol/external per-run tables inside the caller's atomic SQLite write transaction.
+pub(crate) fn restore_protocol_tables_for_snapshot(
+    conn: &Connection,
+    run_id: &RunId,
+    snapshot: &crate::storage::sqlite::FullRunSnapshot,
+) -> Result<()> {
+    let rid = run_id.as_str();
+    for table in [
+        "tpe_trial_metadata",
+        "export_receipts",
+        "request_receipts",
+        "evaluation_attempts",
+        "measurement_reviews",
+        "outbox",
+        "usage_events",
+    ] {
+        if table_present(conn, table) {
+            let sql = format!("DELETE FROM {table} WHERE run_id = ?1");
+            conn.prepare_cached(&sql)?.execute(params![rid])?;
+        }
+    }
+    for row in &snapshot.tpe_trial_metadata {
+        crate::storage::sqlite_external::upsert_tpe_trial_metadata(conn, row)?;
+    }
+    for row in &snapshot.export_receipts {
+        crate::storage::sqlite_external::insert_export_receipt(conn, row)?;
+    }
+    for row in &snapshot.request_receipts {
+        insert_request_receipt(conn, row)?;
+    }
+    for row in &snapshot.evaluation_attempts {
+        upsert_evaluation_attempt(conn, row)?;
+    }
+    for row in &snapshot.measurement_reviews {
+        insert_measurement_review_raw(conn, row)?;
+    }
+    for row in &snapshot.outbox {
+        insert_outbox_item(conn, row)?;
+    }
+    for row in &snapshot.usage_events {
+        let _inserted = record_usage_event_idempotent(conn, row)?;
+    }
+    Ok(())
+}
+
 const fn tier_to_db(t: EvalTier) -> &'static str {
     match t {
         EvalTier::Smoke => "smoke",

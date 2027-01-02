@@ -155,6 +155,7 @@ impl ProxyMirageState {
             parent_baseline: self.last_mirage_candidate_id.clone(),
             remediation_hint: "proxy/fast tier is misranking candidates relative to confirm/full paired ABBA; tighten proxy fidelity or run direct full-tier ABBA verification".to_owned(),
             config_key: "evaluator.cascade_evaluation".to_owned(),
+            required_delta_to_pass: None,
         })
     }
 }
@@ -184,7 +185,7 @@ impl GateSeverity {
 }
 
 /// Machine-readable diagnostic emitted for every PreGate rejection, deferral, or soft warning.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateDiagnosticEntry {
     /// Gate subsystem identifier (e.g., `"bytecode"`, `"novelty"`, `"concept_discovery"`, `"compliance"`).
     pub gate: String,
@@ -203,6 +204,9 @@ pub struct GateDiagnosticEntry {
     pub remediation_hint: String,
     /// Exact TOML/MCP configuration key controlling this gate (e.g. `"metrology.enforce_bytecode_quotas"`).
     pub config_key: String,
+    /// Quantitative margin shortfall needed to satisfy this gate, when measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_delta_to_pass: Option<f64>,
 }
 
 impl GateDiagnosticEntry {
@@ -214,14 +218,19 @@ impl GateDiagnosticEntry {
             .parent_baseline
             .as_deref()
             .map_or_else(String::new, |p| format!(", parent={p}"));
+        let delta_part = self
+            .required_delta_to_pass
+            .filter(|d| d.is_finite())
+            .map_or_else(String::new, |d| format!(", need_delta={d:.4}"));
         format!(
-            "[{}|{}] {}={} (threshold={}{}): {} [config: {}]",
+            "[{}|{}] {}={} (threshold={}{}{}): {} [config: {}]",
             self.gate,
             self.severity.as_str(),
             self.metric,
             self.observed,
             self.threshold,
             parent_part,
+            delta_part,
             self.remediation_hint,
             self.config_key
         )

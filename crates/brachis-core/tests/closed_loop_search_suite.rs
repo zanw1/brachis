@@ -2,8 +2,8 @@
 //! 1. `best_observed` vs `best_score` decoupling, stagnation resets, AdaEvolve local gradient
 //!    anchoring, and migrant counter exclusion.
 //! 2. Bounded two-stage `Fast/Screen -> Confirm` promotion queue with SQLite persistence.
-//! 3. Per-`IslandRole` online `OperatorBandit` (decayed UCB + Shinka reliability + `>= 0.05`
-//!    recovery probe floor) and 6-operator `Breakthrough` rotation.
+//! 3. Unified 6-arm [`SearchSpine`] causal bandit (discounted Asymmetric-UCB + `>= 0.05`
+//!    recovery floor) and `Breakthrough` multi-operator rotation with SQLite persistence.
 //! 4. Deterministic zero-LLM `local_variation` (`gepa_three_way_merge`, `perturb_parameters`,
 //!    `apply_aegraph_simplify`).
 //! 5. Cohesive 4-axis `PresetProfile` defaults and `recommended_islands` budget matching.
@@ -18,15 +18,13 @@ use brachis_core::code::{
 use brachis_core::config::{EvolutionConfig, Preset};
 use brachis_core::dream::BranchOrigin;
 use brachis_core::governor::{
-    BranchCheckoutRequest, CONFIRM_QUEUE_STATE_KEY, DEFAULT_CONFIRM_QUEUE_CAPACITY, EngineHandle,
-    Governor, IslandRole, preset_profile, recommended_islands,
+    BREAKTHROUGH_OPERATORS, BranchCheckoutRequest, CONFIRM_QUEUE_STATE_KEY,
+    DEFAULT_CONFIRM_QUEUE_CAPACITY, EngineHandle, Governor, SEARCH_SPINE_STATE_KEY, SearchSpine,
+    SearchSpineAction, preset_profile, recommended_islands,
 };
 use brachis_core::model::{
     CandidateId, EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks, IslandId,
     MeasurementTensor, Proposal, RunId, VariationOpKind,
-};
-use brachis_core::selection::{
-    BREAKTHROUGH_OPERATORS, OPERATOR_BANDIT_STATE_KEY, OperatorBandit, RECOVERY_PROBE_FLOOR,
 };
 use brachis_core::supernet::{SupernetActionKind, SupernetActionRequest, TrueSupernetMode};
 use chrono::Utc;
@@ -437,34 +435,33 @@ async fn two_stage_confirm_queue_bounds_top_k_persists_and_clears_on_promote() {
 }
 
 #[tokio::test]
-async fn operator_bandit_persists_enforces_floor_and_rotates_breakthrough_ops() {
-    // 1. Unit check: OperatorBandit floor >= 0.05 even after 30 straight failures.
-    let mut ob = OperatorBandit::new();
-    for _ in 0..30 {
-        ob.record_failed_outcome(IslandRole::ChampionRefinement, VariationOpKind::M3Simplify);
-        ob.record_valid_outcome(
-            IslandRole::ChampionRefinement,
-            VariationOpKind::E1Explore,
-            2.5,
-            Some(1.0),
+async fn search_spine_persists_enforces_floor_and_rotates_breakthrough_ops() {
+    // 1. Unit check: SearchSpine normalized arm weights enforce >= 0.05 floor even after 30 failures.
+    let mut spine = SearchSpine::new();
+    for iter in 1..=30u64 {
+        spine.record_outcome(SearchSpineAction::FocusedMicroDiff, -0.5, false, iter);
+        spine.record_outcome(
+            SearchSpineAction::StructuralPivotOrCrossover,
+            2.0,
+            true,
+            iter,
         );
     }
-    let weights = ob.sampling_weights(
-        IslandRole::ChampionRefinement,
-        &BREAKTHROUGH_OPERATORS,
-        None,
-    );
-    for op in BREAKTHROUGH_OPERATORS {
+    let weights = spine.normalized_arm_weights();
+    assert_eq!(weights.len(), 6);
+    for (name, &w) in &weights {
         assert!(
-            weights[&op] >= RECOVERY_PROBE_FLOOR - 1e-12,
-            "operator {op:?} dropped below recovery probe floor 0.05: {}",
-            weights[&op]
+            w >= 0.05 - 1e-12,
+            "spine arm {name} dropped below recovery probe floor 0.05: {w}"
         );
     }
-    assert!(weights[&VariationOpKind::E1Explore] > weights[&VariationOpKind::M3Simplify]);
+    assert!(
+        weights[SearchSpineAction::StructuralPivotOrCrossover.as_str()]
+            > weights[SearchSpineAction::FocusedMicroDiff.as_str()]
+    );
 
-    // 2. End-to-end Breakthrough Governor: rotates across the 6 operators (NEVER locks on MctsExpand),
-    //    updates OperatorBandit on commit, and restores from SQLite `operator_bandit`.
+    // 2. End-to-end Breakthrough Governor: rotates across real code-edit operators,
+    //    updates SearchSpine on commit, and restores from SQLite `search_spine_state`.
     let (dir, _guard) = temp_dir("breakthrough-bandit");
     let mut cfg = EvolutionConfig {
         state_dir: dir.clone(),
@@ -538,11 +535,14 @@ async fn operator_bandit_persists_enforces_floor_and_rotates_breakthrough_ops() 
         .expect("reopen");
     let rows = reopened.list_bandit_states().await.expect("bandit states");
     assert!(
-        rows.iter().any(|r| r.name == OPERATOR_BANDIT_STATE_KEY),
-        "OperatorBandit must persist under key 'operator_bandit'"
+        rows.iter().any(|r| r.name == SEARCH_SPINE_STATE_KEY),
+        "SearchSpine must persist under key '{SEARCH_SPINE_STATE_KEY}'"
     );
-    let snap = reopened.operator_bandit_snapshot().await;
-    assert!(snap.total_updates() >= 18);
+    let snap = reopened.search_spine_summary().await;
+    assert!(snap.total_decisions >= 18);
+    let total_pulls: u64 = snap.arm_pulls.values().copied().sum();
+    assert!(total_pulls >= 18);
+    assert!(!reopened.operator_bandit_weights().await.is_empty());
 }
 
 #[test]

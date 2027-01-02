@@ -180,6 +180,10 @@ pub struct HunkAttributionDto {
     pub repair_hint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal_repair_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empirical_score_delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_deltas_ms: BTreeMap<String, f64>,
 }
 
 /// Response returned by `WorkspaceCommand::Snapshot`.
@@ -257,6 +261,10 @@ pub struct CounterfactualTciDto {
     pub dominant_hunk_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_receipt: Option<brachis_core::governor::GateReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub salvageable_hunks: Vec<usize>,
+    #[serde(default)]
+    pub empirical_mode: bool,
 }
 
 /// Response returned by `DiagnoseCommand::Replay`.
@@ -269,10 +277,16 @@ pub struct LedgerReplayDto {
     pub detail: String,
 }
 
-/// Lightweight 5-check anti-reward-hacking audit attached when `robust_audit=true`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 5-check anti-reward-hacking audit attached when `robust_audit=true`.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RobustAuditReportDto {
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
     pub checks_run: usize,
+    #[serde(default)]
+    pub checks_skipped: Vec<String>,
+    #[serde(default)]
+    pub check_details: Vec<String>,
     pub findings: Vec<String>,
 }

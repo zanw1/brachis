@@ -1,5 +1,7 @@
-//! Cross-platform process sandbox: macOS Seatbelt (`sandbox-exec`) + `proc_pid_rusage`, Linux `VmRSS`.
+//! Cross-platform process sandbox: macOS Seatbelt (`sandbox-exec`) + `proc_pid_rusage`,
+//! Linux `bwrap` (`bubblewrap`) + `VmRSS`.
 use crate::error::{BrachisError, Result};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Filesystem and network isolation policy for evaluated candidate subprocesses.
@@ -7,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub struct SandboxProfile {
     pub enabled: bool,
     pub writable_dirs: Vec<PathBuf>,
+    pub read_only_dirs: Vec<PathBuf>,
     pub allow_network: bool,
     pub strict: bool,
     pub allow_unix_sockets: Vec<PathBuf>,
@@ -16,6 +19,7 @@ impl Default for SandboxProfile {
         Self {
             enabled: true,
             writable_dirs: Vec::new(),
+            read_only_dirs: Vec::new(),
             allow_network: false,
             strict: false,
             allow_unix_sockets: Vec::new(),
@@ -30,6 +34,12 @@ impl SandboxProfile {
             writable_dirs,
             ..Self::default()
         }
+    }
+    /// Appends read-only workspace/input roots mounted via `--ro-bind` under Linux `bwrap`.
+    #[must_use]
+    pub fn with_read_only_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.read_only_dirs.extend(dirs);
+        self
     }
     /// Appends allowlisted Unix domain socket paths while keeping TCP/UDP network access denied.
     #[must_use]
@@ -46,6 +56,7 @@ impl SandboxProfile {
 }
 
 /// Returns `true` if macOS `sandbox-exec` exists on this machine.
+#[must_use]
 pub fn seatbelt_available() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -55,6 +66,182 @@ pub fn seatbelt_available() -> bool {
     {
         false
     }
+}
+
+/// Resolves the `bwrap` (`bubblewrap`) executable on Linux (`/usr/bin/bwrap` or `PATH`).
+#[cfg(target_os = "linux")]
+fn resolve_bwrap_bin() -> Option<String> {
+    if Path::new("/usr/bin/bwrap").is_file() {
+        return Some("/usr/bin/bwrap".to_owned());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("bwrap");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Returns `true` if Linux `bwrap` (`bubblewrap`) is available at `/usr/bin/bwrap` or in `PATH`.
+#[cfg(target_os = "linux")]
+fn bwrap_available() -> bool {
+    resolve_bwrap_bin().is_some()
+}
+
+/// Returns `true` when `raw` refers to `/` or a global `/tmp` root that must never be
+/// bind-mounted into `bwrap` over `--tmpfs /tmp`. Specific subdirectories such as
+/// `/tmp/evolve-decomp-<uuid>` or `/tmp/brachis-eval-scratch-<uuid>` return `false`.
+fn is_forbidden_bwrap_bind_root(raw: &str) -> bool {
+    let norm = raw.trim_end_matches('/');
+    if norm.is_empty() || norm == "/" || norm == "/tmp" || norm == "/private/tmp" {
+        return true;
+    }
+    let host_tmp = std::env::temp_dir();
+    let host_tmp_str = host_tmp.to_string_lossy();
+    let host_tmp_norm = host_tmp_str.trim_end_matches('/');
+    !host_tmp_norm.is_empty() && norm == host_tmp_norm
+}
+
+/// Computes an optional read-only toolchain prefix to mount via `--ro-bind-try` when `program`
+/// is an absolute path located outside the base OS prefixes (`/usr`, `/bin`, `/lib`, `/lib64`,
+/// `/etc`, `/proc`, `/dev`, `/tmp`).
+fn toolchain_prefix_for_program(program: &str) -> Option<String> {
+    let path = Path::new(program);
+    if !path.is_absolute() {
+        return None;
+    }
+    for sys_prefix in [
+        "/usr/",
+        "/bin/",
+        "/lib/",
+        "/lib64/",
+        "/etc/",
+        "/proc/",
+        "/dev/",
+        "/tmp/",
+        "/private/tmp/",
+    ] {
+        if program.starts_with(sys_prefix) {
+            return None;
+        }
+    }
+    if program.starts_with("/nix/store/") {
+        return Some("/nix/store".to_owned());
+    }
+    let parent = path.parent()?;
+    let preferred = match parent.file_name().and_then(|n| n.to_str()) {
+        Some("bin" | "sbin") => match parent.parent() {
+            Some(gp)
+                if !matches!(
+                    gp.to_string_lossy().trim_end_matches('/'),
+                    "" | "/" | "/home" | "/Users" | "/var"
+                ) =>
+            {
+                gp
+            }
+            _ => parent,
+        },
+        _ => parent,
+    };
+    let s = preferred.to_string_lossy().trim_end_matches('/').to_owned();
+    (!is_forbidden_bwrap_bind_root(&s)).then_some(s)
+}
+
+/// Renders deterministic Linux `bwrap` (`bubblewrap`) CLI arguments isolating `(program, args)`
+/// according to `profile`. Available unconditionally across platforms for testing and inspection.
+#[must_use]
+pub fn render_bwrap_args(program: &str, args: &[String], profile: &SandboxProfile) -> Vec<String> {
+    let mut out = Vec::with_capacity(32 + args.len());
+    if profile.allow_unix_sockets.is_empty() {
+        out.push("--unshare-ipc".to_owned());
+    }
+    out.extend(
+        ["--unshare-uts", "--unshare-pid", "--die-with-parent"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+    if !profile.allow_network {
+        out.push("--unshare-net".to_owned());
+    }
+    out.extend(
+        [
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind-try",
+            "/etc",
+            "/etc",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let writable_set: BTreeSet<String> = profile
+        .writable_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().trim_end_matches('/').to_owned())
+        .filter(|s| !is_forbidden_bwrap_bind_root(s))
+        .collect();
+    let mut seen_ro = BTreeSet::new();
+    if let Some(prefix) = toolchain_prefix_for_program(program)
+        && !writable_set.contains(&prefix)
+        && seen_ro.insert(prefix.clone())
+    {
+        out.push("--ro-bind-try".to_owned());
+        out.push(prefix.clone());
+        out.push(prefix);
+    }
+    for dir in &profile.read_only_dirs {
+        let p = dir.to_string_lossy().trim_end_matches('/').to_owned();
+        if is_forbidden_bwrap_bind_root(&p)
+            || writable_set.contains(&p)
+            || !seen_ro.insert(p.clone())
+        {
+            continue;
+        }
+        out.push("--ro-bind".to_owned());
+        out.push(p.clone());
+        out.push(p);
+    }
+    let mut seen_rw = BTreeSet::new();
+    for dir in &profile.writable_dirs {
+        let p = dir.to_string_lossy().trim_end_matches('/').to_owned();
+        if is_forbidden_bwrap_bind_root(&p) || !seen_rw.insert(p.clone()) {
+            continue;
+        }
+        out.push("--bind".to_owned());
+        out.push(p.clone());
+        out.push(p);
+    }
+    for sock in &profile.allow_unix_sockets {
+        let p = sock.to_string_lossy().trim_end_matches('/').to_owned();
+        if is_forbidden_bwrap_bind_root(&p) || !seen_rw.insert(p.clone()) {
+            continue;
+        }
+        out.push("--bind".to_owned());
+        out.push(p.clone());
+        out.push(p);
+    }
+    out.push("--".to_owned());
+    out.push(program.to_owned());
+    out.extend(args.iter().cloned());
+    out
 }
 
 /// Verifies that `path` exists and resolves to a Unix domain socket rather than a regular file
@@ -84,7 +271,7 @@ pub fn validate_unix_socket_path(path: &Path) -> Result<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        let _ = meta;
+        drop(meta);
         Err(BrachisError::Sandbox(
             "unix domain sockets are not supported on this platform".to_owned(),
         ))
@@ -186,14 +373,43 @@ pub fn wrap_command(
         tracing::warn!("{msg}");
         Ok((program.to_owned(), args.to_vec(), Some(msg)))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = profile;
-        Ok((program.to_owned(), args.to_vec(), Some("no OS launcher wrapper configured on this platform; relying on rlimits/parent watchdog".to_owned())))
+        if bwrap_available()
+            && let Some(bwrap_bin) = resolve_bwrap_bin()
+        {
+            return Ok((bwrap_bin, render_bwrap_args(program, args, profile), None));
+        }
+        let msg = "Linux bwrap (bubblewrap) unavailable; running unsandboxed (relying on rlimits/parent watchdog)".to_owned();
+        if profile.strict {
+            return Err(BrachisError::Sandbox(msg));
+        }
+        tracing::warn!("{msg}");
+        Ok((program.to_owned(), args.to_vec(), Some(msg)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        if profile.strict {
+            return Err(BrachisError::Sandbox(
+                "no OS launcher wrapper configured on this platform".to_owned(),
+            ));
+        }
+        Ok((
+            program.to_owned(),
+            args.to_vec(),
+            Some(
+                "no OS launcher wrapper configured on this platform; relying on rlimits/parent watchdog"
+                    .to_owned(),
+            ),
+        ))
     }
 }
 
 /// Queries live physical memory footprint (bytes) of `pid` for the parent memory watchdog.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(unused_variables)
+)]
 pub fn query_process_memory_bytes(pid: libc::pid_t) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -236,7 +452,6 @@ pub fn query_process_memory_bytes(pid: libc::pid_t) -> Option<u64> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = pid;
         None
     }
 }
@@ -310,6 +525,10 @@ pub fn query_uid_process_count() -> Option<u64> {
 
 /// Queries the number of live processes belonging to process group `pgid`.
 #[must_use]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(unused_variables)
+)]
 pub fn query_pgrp_process_count(pgid: libc::pid_t) -> Option<u64> {
     if pgid <= 0 {
         return None;
@@ -343,7 +562,6 @@ pub fn query_pgrp_process_count(pgid: libc::pid_t) -> Option<u64> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = pgid;
         None
     }
 }
@@ -351,6 +569,130 @@ pub fn query_pgrp_process_count(pgid: libc::pid_t) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_bwrap_args_enforces_namespaces_mounts_and_writable_paths() {
+        let profile = SandboxProfile::restricted(vec![PathBuf::from("/work/out")])
+            .with_read_only_dirs([PathBuf::from("/work/input"), PathBuf::from("/work/out")]);
+        let args = render_bwrap_args(
+            "python3",
+            &["-c".to_owned(), "print(1)".to_owned()],
+            &profile,
+        );
+        assert!(args.contains(&"--unshare-ipc".to_owned()));
+        assert!(args.contains(&"--unshare-uts".to_owned()));
+        assert!(args.contains(&"--unshare-pid".to_owned()));
+        assert!(args.contains(&"--die-with-parent".to_owned()));
+        assert!(args.contains(&"--unshare-net".to_owned()));
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/usr", "/usr"]));
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/bin", "/bin"])
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/lib", "/lib"])
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/lib64", "/lib64"])
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/etc", "/etc"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--proc", "/proc"]));
+        assert!(args.windows(2).any(|w| w == ["--dev", "/dev"]));
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/work/input", "/work/input"])
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--bind", "/work/out", "/work/out"])
+        );
+        // Writable path must not also be duplicated as --ro-bind.
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/work/out", "/work/out"])
+        );
+        let sep = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("-- separator present");
+        assert_eq!(&args[sep + 1..], ["python3", "-c", "print(1)"]);
+
+        let mut net_ok = profile;
+        net_ok.allow_network = true;
+        let net_args = render_bwrap_args("python3", &[], &net_ok);
+        assert!(!net_args.contains(&"--unshare-net".to_owned()));
+    }
+
+    #[test]
+    fn render_bwrap_args_blocks_tmp_root_mounts_custom_toolchain_and_unix_sockets() {
+        let profile = SandboxProfile::restricted(vec![
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/"),
+            PathBuf::from("/private/tmp"),
+            std::env::temp_dir(),
+            PathBuf::from("/tmp/brachis-eval-scratch-abc"),
+        ])
+        .with_read_only_dirs([PathBuf::from("/tmp"), PathBuf::from("/tmp/evolve-decomp-1")])
+        .with_unix_sockets([PathBuf::from("/var/run/brachis.sock")]);
+        let args = render_bwrap_args(
+            "/home/alice/miniconda3/bin/python3",
+            &["-c".to_owned(), "pass".to_owned()],
+            &profile,
+        );
+        // Bare /tmp must NEVER be bind-mounted over --tmpfs /tmp.
+        assert!(!args.windows(3).any(|w| w == ["--bind", "/tmp", "/tmp"]));
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w == ["--bind", "/private/tmp", "/private/tmp"])
+        );
+        assert!(!args.windows(3).any(|w| w == ["--ro-bind", "/tmp", "/tmp"]));
+        // Specific subdirs under /tmp remain allowed.
+        assert!(args.windows(3).any(|w| {
+            w == [
+                "--bind",
+                "/tmp/brachis-eval-scratch-abc",
+                "/tmp/brachis-eval-scratch-abc",
+            ]
+        }));
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp/evolve-decomp-1", "/tmp/evolve-decomp-1"])
+        );
+        // Custom toolchain ancestor prefix is mounted read-only via --ro-bind-try.
+        assert!(args.windows(3).any(|w| {
+            w == [
+                "--ro-bind-try",
+                "/home/alice/miniconda3",
+                "/home/alice/miniconda3",
+            ]
+        }));
+        // Unix socket is bound and --unshare-ipc is skipped so host IPC sockets stay reachable.
+        assert!(!args.contains(&"--unshare-ipc".to_owned()));
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--bind", "/var/run/brachis.sock", "/var/run/brachis.sock"])
+        );
+
+        // Nix store toolchains mount /nix/store read-only.
+        let nix_args = render_bwrap_args(
+            "/nix/store/1234-python3/bin/python3",
+            &[],
+            &SandboxProfile::default(),
+        );
+        assert!(
+            nix_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind-try", "/nix/store", "/nix/store"])
+        );
+    }
 
     #[cfg(unix)]
     #[test]

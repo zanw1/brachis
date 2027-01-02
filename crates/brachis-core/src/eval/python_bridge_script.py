@@ -58,6 +58,16 @@ _TELEMETRY_KEYS = (
     "abba_futility_stop",
     "abba_polarities",
     "timed_out_mid_block",
+    "output_digest",
+    "answer_sha256",
+    "deterministic_outputs",
+    "shape_samples",
+    "metamorphic_pairs",
+    "held_out_split",
+    "determinism_samples",
+    "repeat_runs",
+    "expected_per_task_scores",
+    "reference_scores",
 )
 
 _MINIMIZE_ABBA_KEYS = (

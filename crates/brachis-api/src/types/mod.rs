@@ -795,6 +795,7 @@ dto! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pending_confirm_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub proxy_mirage_detected: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub proxy_mirage_events: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub robust_audit: Option<crate::projections::RobustAuditReportDto>,
         pub diff_uri: String, pub profile_uri: String, pub log_uri: String, pub artifacts_uri: String,
     }
     /// Immediate receipt returned when `brachis_evaluate` is invoked with `async_mode = true`.
@@ -937,7 +938,7 @@ dto! {
     }
     /// Inline hyperparameter dimension specification passed to `brachis_synthesize(action="tpe_suggest")`.
     pub struct TpeParamInput {
-        pub name: String, pub kind: String,
+        pub name: String, #[serde(alias = "type")] pub kind: String,
         #[serde(default)] pub low: Option<f64>,
         #[serde(default)] pub high: Option<f64>,
         #[serde(default)] pub log_scale: bool,
@@ -1047,7 +1048,7 @@ dto! {
     }
     /// Candidate strategy policy payload accepted by Dream-RSI replay and promotion tools.
     pub struct DreamPolicyInput {
-        pub id: String,
+        #[serde(default)] pub id: String,
         #[serde(default)] pub name: Option<String>,
         #[serde(default)] pub exploration_coeff: Option<f64>,
         #[serde(default)] pub rhai_script: Option<String>,

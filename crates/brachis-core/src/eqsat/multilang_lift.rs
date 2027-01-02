@@ -553,7 +553,12 @@ pub fn infer_domain_facts(func: &AegraphFunc) -> InferredDomainFacts {
 #[must_use]
 pub fn render_c_family_or_go_stmt(s: &SsaStmt, lang: AegraphLang) -> String {
     let pad = " ".repeat(s.indent);
-    let semi = if lang == AegraphLang::Go { "" } else { ";" };
+    let trimmed_text = s.text.trim_end();
+    let suppress_semi = lang == AegraphLang::Go
+        || trimmed_text.ends_with('{')
+        || trimmed_text.ends_with('}')
+        || trimmed_text.ends_with(';');
+    let semi = if suppress_semi { "" } else { ";" };
     match (&s.target, &s.assign_op) {
         (Some(t), Some(op)) => format!("{pad}{t} {op} {}{semi}", s.text),
         (Some(t), None) if lang == AegraphLang::Go && s.is_let_decl => {
@@ -781,6 +786,53 @@ struct StmtParseCtx {
     block_depth: usize,
 }
 
+/// Returns `true` when a C/C++/CUDA/Go statement line opens a block (`{`), is a label,
+/// preprocessor directive, or control-flow header (`for`/`if`/`while`/`else`/`switch`/`do`)
+/// that must be preserved verbatim rather than parsed as a single-statement assignment.
+fn is_c_or_go_control_or_block_open(code: &str) -> bool {
+    let trimmed = code.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.ends_with('{')
+        || trimmed.ends_with(':')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+    {
+        return true;
+    }
+    let starts_kw = |kw: &str| {
+        trimmed == kw
+            || trimmed.strip_prefix(kw).is_some_and(|rest| {
+                rest.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | '{' | ':'))
+            })
+    };
+    [
+        "for",
+        "if",
+        "else",
+        "while",
+        "switch",
+        "do",
+        "case",
+        "default",
+        "return",
+        "break",
+        "continue",
+        "goto",
+        "typedef",
+        "struct",
+        "union",
+        "enum",
+        "using",
+        "namespace",
+        "template",
+        "defer",
+        "select",
+    ]
+    .into_iter()
+    .any(starts_kw)
+}
+
 fn parse_c_or_go_stmt(tr: &str, ctx: &StmtParseCtx, arena: &mut AeArena) -> SsaStmt {
     let lang = ctx.lang;
     let mut st = SsaStmt {
@@ -803,7 +855,13 @@ fn parse_c_or_go_stmt(tr: &str, ctx: &StmtParseCtx, arena: &mut AeArena) -> SsaS
         return st;
     }
     let code = strip_c_comment(tr).trim();
+    if is_c_or_go_control_or_block_open(code) {
+        return st;
+    }
     let core = code.strip_suffix(';').unwrap_or(code).trim();
+    if core.contains(';') {
+        return st;
+    }
 
     if lang == AegraphLang::Go
         && let Some((lhs, rhs)) = core.split_once(":=")
@@ -823,7 +881,7 @@ fn parse_c_or_go_stmt(tr: &str, ctx: &StmtParseCtx, arena: &mut AeArena) -> SsaS
     if let Some((raw_l, raw_r)) = core.split_once('=')
         && !raw_r.starts_with('=')
         && !raw_l.ends_with(['=', '!', '<', '>'])
-        && !raw_l.contains(['{', '}', ';'])
+        && !raw_l.contains(['{', '}', ';', '(', ')', ','])
     {
         let op = ["<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^"]
             .into_iter()

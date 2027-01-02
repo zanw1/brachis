@@ -75,6 +75,12 @@ pub struct DreamReplayComparison {
     pub candidate: DreamReplayReport,
     pub incumbent: DreamReplayReport,
     pub reward_delta: f64,
+    /// Off-policy IPS-adjusted reward delta discounted by effective sample efficiency.
+    #[serde(default)]
+    pub ips_reward_delta: f64,
+    /// Kish effective sample size `ESS = (sum w_i)^2 / sum(w_i^2)` across clipped propensity weights.
+    #[serde(default)]
+    pub effective_sample_size: f64,
     pub should_promote: bool,
     pub reason: String,
 }
@@ -534,14 +540,116 @@ fn normalized_attainment(best: Option<f64>, run_best: f64, floor: f64) -> (f64, 
     }
 }
 
+/// Minimum historical evaluated nodes required for IPS off-policy promotion.
+const MIN_IPS_NODES: usize = 4;
+/// Floor applied to behavior propensity `pi_beh` before computing importance ratios.
+const IPS_BEHAVIOR_FLOOR: f64 = 0.05;
+/// Lower clip bound on non-zero propensity weights `w_i`.
+const IPS_WEIGHT_MIN: f64 = 0.1;
+/// Upper clip bound on propensity weights `w_i`.
+const IPS_WEIGHT_MAX: f64 = 10.0;
+
+struct SweepWithVisits {
+    report: DreamReplayReport,
+    node_visits: BTreeMap<String, usize>,
+    scorable_nodes: Vec<(String, f64)>,
+}
+
+/// Self-normalized Hájek IPS evaluation result (`sum(w_i * r_i) / sum(w_i)`) plus Kish ESS.
+struct HajekIpsEstimate {
+    value: f64,
+    ess: f64,
+}
+
+/// Computes clipped propensity weights `w_i = clamp(pi_cand / max(pi_beh, 0.05), 0.1, 10.0)`
+/// across visited historical trace nodes, returning the self-normalized Hájek IPS expected reward
+/// `sum(w_i * r_i) / sum(w_i)` and Kish effective sample size `ESS = (sum w_i)^2 / sum(w_i^2)`.
+#[must_use]
+fn compute_hajek_ips_and_ess(
+    scorable_nodes: &[(String, f64)],
+    policy_visits: &BTreeMap<String, usize>,
+) -> HajekIpsEstimate {
+    let n_nodes = scorable_nodes.len();
+    if n_nodes == 0 {
+        return HajekIpsEstimate {
+            value: 0.0,
+            ess: 0.0,
+        };
+    }
+    let total_visits: usize = scorable_nodes
+        .iter()
+        .map(|(k, _)| policy_visits.get(k).copied().unwrap_or(0))
+        .sum();
+    if total_visits == 0 {
+        return HajekIpsEstimate {
+            value: 0.0,
+            ess: 0.0,
+        };
+    }
+    let pi_beh = (1.0 / n_nodes as f64).max(IPS_BEHAVIOR_FLOOR);
+    let mut sum_w = 0.0;
+    let mut sum_w2 = 0.0;
+    let mut sum_wr = 0.0;
+    for (key, reward_i) in scorable_nodes {
+        let visits = policy_visits.get(key).copied().unwrap_or(0);
+        if visits == 0 {
+            continue;
+        }
+        let pi_eval = visits as f64 / total_visits as f64;
+        let w = (pi_eval / pi_beh).clamp(IPS_WEIGHT_MIN, IPS_WEIGHT_MAX);
+        sum_w += w;
+        sum_w2 += w * w;
+        if reward_i.is_finite() {
+            sum_wr += w * reward_i;
+        }
+    }
+    let value = if sum_w > 0.0 && sum_wr.is_finite() {
+        sum_wr / sum_w
+    } else {
+        0.0
+    };
+    let ess = if sum_w2 > 0.0 && sum_w.is_finite() && sum_w2.is_finite() {
+        (sum_w * sum_w) / sum_w2
+    } else {
+        0.0
+    };
+    HajekIpsEstimate { value, ess }
+}
+
 /// Evaluates `policy` over the 5-point `DREAM_BETA_GRID` across all traces in `traces`.
 pub fn evaluate_policy_beta_sweep(
     policy: &dyn DreamPolicy,
     traces: &[TraceWorld],
     cfg: DreamReplayConfig,
 ) -> Result<DreamReplayReport> {
+    Ok(evaluate_policy_beta_sweep_with_visits(policy, traces, cfg)?.report)
+}
+
+fn evaluate_policy_beta_sweep_with_visits(
+    policy: &dyn DreamPolicy,
+    traces: &[TraceWorld],
+    cfg: DreamReplayConfig,
+) -> Result<SweepWithVisits> {
     let mut per_trace_pts: BTreeMap<String, TraceSweepAccum> = BTreeMap::new();
+    let mut trace_node_rewards: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+    let mut node_visits: BTreeMap<String, usize> = BTreeMap::new();
     let mut beta_points = Vec::with_capacity(DREAM_BETA_GRID.len());
+
+    for (idx, trace) in traces.iter().enumerate() {
+        let trace_name = format!("{}:c{}#{}", trace.run_id, trace.cycle, idx);
+        let floor = trace_score_floor(trace);
+        let entries: Vec<(String, f64)> = trace
+            .nodes
+            .iter()
+            .filter(|n| n.evaluated)
+            .map(|n| {
+                let (attain, _) =
+                    normalized_attainment(n.valid.then_some(n.score), trace.best_score, floor);
+                (format!("{idx}:{}", n.id), attain)
+            })
+            .collect();
+        trace_node_rewards.insert(trace_name, entries);
+    }
 
     for &beta in &DREAM_BETA_GRID {
         let mut budget_sum = 0.0;
@@ -583,6 +691,10 @@ pub fn evaluate_policy_beta_sweep(
                 Some(resolved.effective),
             );
             let res = policy.solve(&mut env, beta)?;
+            for node_id in env.observed().keys() {
+                let key = format!("{idx}:{node_id}");
+                *node_visits.entry(key).or_insert(0) += 1;
+            }
             let (attain, scorable) = normalized_attainment(res.best, run_best, floor);
             if scorable && res.reached_target {
                 n_reached += 1;
@@ -621,6 +733,7 @@ pub fn evaluate_policy_beta_sweep(
     }
 
     let mut per_trace = Vec::new();
+    let mut scorable_nodes = Vec::new();
     for (
         name,
         TraceSweepAccum {
@@ -634,6 +747,9 @@ pub fn evaluate_policy_beta_sweep(
     {
         if !run_best.is_finite() || !scorable || n_eval < MIN_EVAL_FOR_AUC {
             continue;
+        }
+        if let Some(entries) = trace_node_rewards.get(&name) {
+            scorable_nodes.extend(entries.iter().cloned());
         }
         let (auc, frontier) = compute_trace_auc(&pts, n_eval as f64);
         let parallel_penalty = if pen_ratios.is_empty() {
@@ -652,15 +768,19 @@ pub fn evaluate_policy_beta_sweep(
     }
 
     if per_trace.is_empty() {
-        return Ok(DreamReplayReport {
-            policy_id: policy.id().to_owned(),
-            mean_auc: 0.0,
-            parallel_penalty: 1.0,
-            parallelism_weight: cfg.parallelism_penalty_weight,
-            reward: -cfg.parallelism_penalty_weight,
-            n_traces_scored: 0,
-            beta_points,
-            per_trace,
+        return Ok(SweepWithVisits {
+            report: DreamReplayReport {
+                policy_id: policy.id().to_owned(),
+                mean_auc: 0.0,
+                parallel_penalty: 1.0,
+                parallelism_weight: cfg.parallelism_penalty_weight,
+                reward: -cfg.parallelism_penalty_weight,
+                n_traces_scored: 0,
+                beta_points,
+                per_trace,
+            },
+            node_visits,
+            scorable_nodes,
         });
     }
 
@@ -669,21 +789,28 @@ pub fn evaluate_policy_beta_sweep(
     let parallel_penalty = per_trace.iter().map(|t| t.parallel_penalty).sum::<f64>() / n;
     let reward = mean_auc - cfg.parallelism_penalty_weight * parallel_penalty;
 
-    Ok(DreamReplayReport {
-        policy_id: policy.id().to_owned(),
-        mean_auc,
-        parallel_penalty,
-        parallelism_weight: cfg.parallelism_penalty_weight,
-        reward,
-        n_traces_scored: per_trace.len(),
-        beta_points,
-        per_trace,
+    Ok(SweepWithVisits {
+        report: DreamReplayReport {
+            policy_id: policy.id().to_owned(),
+            mean_auc,
+            parallel_penalty,
+            parallelism_weight: cfg.parallelism_penalty_weight,
+            reward,
+            n_traces_scored: per_trace.len(),
+            beta_points,
+            per_trace,
+        },
+        node_visits,
+        scorable_nodes,
     })
 }
 
-/// Evaluates `candidate` against `incumbent` on the identical `traces` pool and decides promotion.
+/// Evaluates `candidate` against `incumbent` on the identical `traces` pool using a
+/// self-normalized Hájek IPS estimator (`sum(w_i * r_i) / sum(w_i)`) and Kish effective
+/// sample size (`ESS`) guarding against off-policy survivor bias.
 ///
-/// Promotes ONLY when `n_traces_scored > 0` AND `candidate.reward > incumbent.reward + min_margin`.
+/// Promotes ONLY when `n_traces_scored > 0`, `n_nodes >= 4`, `reward_delta > margin`,
+/// `ips_reward_delta > margin`, and `effective_sample_size >= (0.25 * n_nodes).max(4.0)`.
 pub fn compare_policies_on_traces(
     candidate: &StrategyPolicy,
     incumbent: &StrategyPolicy,
@@ -692,22 +819,57 @@ pub fn compare_policies_on_traces(
 ) -> Result<DreamReplayComparison> {
     let cand_policy = StrategyDreamPolicy::new(candidate.clone());
     let inc_policy = StrategyDreamPolicy::new(incumbent.clone());
-    let cand_rep = evaluate_policy_beta_sweep(&cand_policy, traces, cfg)?;
-    let inc_rep = evaluate_policy_beta_sweep(&inc_policy, traces, cfg)?;
+    let cand_sweep = evaluate_policy_beta_sweep_with_visits(&cand_policy, traces, cfg)?;
+    let inc_sweep = evaluate_policy_beta_sweep_with_visits(&inc_policy, traces, cfg)?;
+    let cand_rep = cand_sweep.report;
+    let inc_rep = inc_sweep.report;
     let delta = cand_rep.reward - inc_rep.reward;
+
+    let n_nodes = cand_sweep.scorable_nodes.len();
+    let cand_ips = compute_hajek_ips_and_ess(&cand_sweep.scorable_nodes, &cand_sweep.node_visits);
+    let inc_ips = compute_hajek_ips_and_ess(&inc_sweep.scorable_nodes, &inc_sweep.node_visits);
+    let effective_sample_size = cand_ips.ess;
+    let cand_hajek_reward =
+        cand_ips.value - cfg.parallelism_penalty_weight * cand_rep.parallel_penalty;
+    let inc_hajek_reward =
+        inc_ips.value - cfg.parallelism_penalty_weight * inc_rep.parallel_penalty;
+    let ips_reward_delta = if cand_hajek_reward.is_finite() && inc_hajek_reward.is_finite() {
+        cand_hajek_reward - inc_hajek_reward
+    } else {
+        0.0
+    };
+    let min_ess = if n_nodes >= MIN_IPS_NODES {
+        (n_nodes as f64 * 0.25).max(4.0)
+    } else {
+        f64::INFINITY
+    };
+    let margin = cfg.min_promotion_margin.max(0.0);
     let should_promote = cand_rep.n_traces_scored > 0
         && inc_rep.n_traces_scored > 0
-        && delta > cfg.min_promotion_margin;
+        && n_nodes >= MIN_IPS_NODES
+        && delta > margin
+        && ips_reward_delta > 0.0
+        && ips_reward_delta > margin
+        && effective_sample_size >= min_ess;
+
     let reason = if cand_rep.n_traces_scored == 0 {
         "no scorable traces (need run_best > 0 and >= 2 evaluated nodes)".to_owned()
+    } else if n_nodes < MIN_IPS_NODES {
+        format!(
+            "off-policy IPS blocked promotion: only {n_nodes} evaluated node(s) (< {MIN_IPS_NODES} minimum)"
+        )
+    } else if effective_sample_size < min_ess {
+        format!(
+            "off-policy IPS blocked promotion: Kish ESS {effective_sample_size:.2} < min_ess {min_ess:.2} (survivor bias guard, raw_delta={delta:+.4}, hajek_ips_delta={ips_reward_delta:+.4})"
+        )
     } else if should_promote {
         format!(
-            "candidate replay reward {:.4} strictly beat incumbent {:.4} (+{delta:.4} across {} trace(s))",
+            "candidate replay reward {:.4} strictly beat incumbent {:.4} (raw={delta:+.4}, hajek_ips={ips_reward_delta:+.4}, ESS={effective_sample_size:.2}/{n_nodes} across {} trace(s))",
             cand_rep.reward, inc_rep.reward, cand_rep.n_traces_scored
         )
     } else {
         format!(
-            "candidate replay reward {:.4} did not beat incumbent {:.4} (delta={delta:.4})",
+            "candidate replay reward {:.4} did not beat incumbent {:.4} (raw={delta:+.4}, hajek_ips={ips_reward_delta:+.4}, ESS={effective_sample_size:.2})",
             cand_rep.reward, inc_rep.reward
         )
     };
@@ -715,6 +877,8 @@ pub fn compare_policies_on_traces(
         candidate: cand_rep,
         incumbent: inc_rep,
         reward_delta: delta,
+        ips_reward_delta,
+        effective_sample_size,
         should_promote,
         reason,
     })
@@ -818,5 +982,172 @@ mod tests {
         );
         assert!(cmp.should_promote, "expected promotion: {}", cmp.reason);
         assert!(cmp.reward_delta > 0.0);
+        assert!(cmp.ips_reward_delta > 0.0);
+        assert!(cmp.effective_sample_size >= 4.0);
+    }
+
+    #[test]
+    fn ips_blocks_low_ess_survivor_bias_and_small_traces() {
+        let trace = sample_trace_with_winning_branch();
+        let incumbent = StrategyPolicy {
+            id: "incumbent".into(),
+            name: "exhaustive".into(),
+            version: 1,
+            prompt_template: None,
+            operator_weights: BTreeMap::new(),
+            exploration_coeff: 1.0,
+            rhai_script: None,
+            parameters: BTreeMap::from([("prune_ratio".into(), 0.0)]),
+            score: None,
+        };
+        // Narrow cherry-picker that only probes 2 nodes (branch 0, depth 0..1) out of 16.
+        let cherry_picker = StrategyPolicy {
+            id: "cherry".into(),
+            name: "cherry_picker".into(),
+            version: 2,
+            prompt_template: None,
+            operator_weights: BTreeMap::new(),
+            exploration_coeff: 1.0,
+            rhai_script: None,
+            parameters: BTreeMap::from([
+                ("branch_count".into(), 1.0),
+                ("refine_count".into(), 1.0),
+            ]),
+            score: None,
+        };
+        let cmp = compare_policies_on_traces(
+            &cherry_picker,
+            &incumbent,
+            &[trace],
+            DreamReplayConfig::default(),
+        )
+        .expect("ips comparison");
+        assert!(
+            cmp.effective_sample_size < 4.0,
+            "expected low ESS for 2/16 cherry-picker, got {}",
+            cmp.effective_sample_size
+        );
+        assert!(
+            !cmp.should_promote,
+            "low-ESS cherry-picker must be blocked: {}",
+            cmp.reason
+        );
+
+        // Fewer than 4 evaluated nodes must also block promotion.
+        let tiny_trace = TraceWorld {
+            schema_version: 1,
+            run_id: "tiny".into(),
+            cycle: 1,
+            task_name: "tiny".into(),
+            baseline_score: 1.0,
+            best_score: 10.0,
+            nodes: vec![
+                TraceNode {
+                    id: "b0_a0".into(),
+                    branch: 0,
+                    seq: 0,
+                    attempt: 0,
+                    parent_id: None,
+                    score: 10.0,
+                    valid: true,
+                    evaluated: true,
+                    outcome_class: OutcomeClass::Success,
+                    direction_id: None,
+                    mechanism: "m0".into(),
+                    tags: Vec::new(),
+                    cost_usd: 0.01,
+                },
+                TraceNode {
+                    id: "b1_a0".into(),
+                    branch: 1,
+                    seq: 1,
+                    attempt: 0,
+                    parent_id: None,
+                    score: 1.0,
+                    valid: true,
+                    evaluated: true,
+                    outcome_class: OutcomeClass::Success,
+                    direction_id: None,
+                    mechanism: "m1".into(),
+                    tags: Vec::new(),
+                    cost_usd: 0.01,
+                },
+            ],
+            created_at: Utc::now(),
+        };
+        let tiny_cmp = compare_policies_on_traces(
+            &cherry_picker,
+            &incumbent,
+            &[tiny_trace],
+            DreamReplayConfig::default(),
+        )
+        .expect("tiny comparison");
+        assert!(!tiny_cmp.should_promote);
+
+        // Large-trace survivor bias: 4 cherry-picked nodes out of 1,000 must fail
+        // `min_ess = (1000 * 0.25).max(4.0) = 250.0` (ESS <= 4.0 < 250.0).
+        let mut large_nodes = Vec::with_capacity(1000);
+        let mut seq = 0usize;
+        for b in 0..250 {
+            for a in 0..4 {
+                large_nodes.push(TraceNode {
+                    id: format!("b{b}_a{a}"),
+                    branch: b,
+                    seq,
+                    attempt: a,
+                    parent_id: (a > 0).then(|| format!("b{b}_a{}", a - 1)),
+                    score: if b == 0 { 10.0 } else { 1.0 },
+                    valid: true,
+                    evaluated: true,
+                    outcome_class: OutcomeClass::Success,
+                    direction_id: None,
+                    mechanism: format!("m{b}"),
+                    tags: Vec::new(),
+                    cost_usd: 0.01,
+                });
+                seq += 1;
+            }
+        }
+        let large_trace = TraceWorld {
+            schema_version: 1,
+            run_id: "large-1000".into(),
+            cycle: 1,
+            task_name: "survivor_1000".into(),
+            baseline_score: 1.0,
+            best_score: 10.0,
+            nodes: large_nodes,
+            created_at: Utc::now(),
+        };
+        let four_of_thousand = StrategyPolicy {
+            id: "four-of-thousand".into(),
+            name: "four_of_thousand".into(),
+            version: 3,
+            prompt_template: None,
+            operator_weights: BTreeMap::new(),
+            exploration_coeff: 1.0,
+            rhai_script: None,
+            parameters: BTreeMap::from([
+                ("branch_count".into(), 1.0),
+                ("refine_count".into(), 3.0),
+            ]),
+            score: None,
+        };
+        let large_cmp = compare_policies_on_traces(
+            &four_of_thousand,
+            &incumbent,
+            &[large_trace],
+            DreamReplayConfig::default(),
+        )
+        .expect("large survivor comparison");
+        assert!(
+            large_cmp.effective_sample_size <= 4.01,
+            "expected ESS <= 4.0 for 4/1000 nodes, got {}",
+            large_cmp.effective_sample_size
+        );
+        assert!(
+            !large_cmp.should_promote,
+            "4-of-1000 cherry-picking must be rejected by proportional min_ess=250: {}",
+            large_cmp.reason
+        );
     }
 }

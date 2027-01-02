@@ -195,6 +195,7 @@ impl BrachisService {
                 to_json(self.backend.capabilities(p).await?)
             }
             WorkspaceAction::Init => {
+                reject_unknown_keys("workspace.init", &payload, INIT_ALLOWED_KEYS)?;
                 let p: RunInitParams = parse_typed("workspace.init", body)?;
                 if p.workspace_dir.trim().is_empty() {
                     return Err(ApiError::InvalidInput(
@@ -234,14 +235,31 @@ impl BrachisService {
                 to_json(self.backend.snapshot_run(&run_id).await?)
             }
             WorkspaceAction::Rollback => {
+                reject_unknown_keys("workspace.rollback", &payload, ROLLBACK_ALLOWED_KEYS)?;
                 let run_id = require_str(&body, "run_id", "workspace.rollback")?;
                 let snapshot_id = require_str(&body, "snapshot_id", "workspace.rollback")?;
+                let include_payload = body
+                    .get("include_payload")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if cmd.dry_run {
                     return Ok(dry_run_preview("workspace", cmd.action.as_str(), payload));
                 }
-                to_json(self.backend.rollback_run(&run_id, &snapshot_id).await?)
+                to_json(
+                    crate::engine::ROLLBACK_INCLUDE_PAYLOAD
+                        .scope(
+                            include_payload,
+                            self.backend.rollback_run(&run_id, &snapshot_id),
+                        )
+                        .await?,
+                )
             }
             WorkspaceAction::ExportChampion => {
+                reject_unknown_keys(
+                    "workspace.export_champion",
+                    &payload,
+                    EXPORT_CHAMPION_ALLOWED_KEYS,
+                )?;
                 let p: ExportChampionParams = parse_typed("workspace.export_champion", body)?;
                 if cmd.dry_run {
                     return Ok(dry_run_preview("workspace", cmd.action.as_str(), payload));
@@ -328,6 +346,11 @@ impl BrachisService {
                 to_json(self.backend.commit_external_result(p).await?)
             }
             EvolveAction::CheckoutBranch => {
+                reject_unknown_keys(
+                    "evolve.checkout_branch",
+                    &payload,
+                    CHECKOUT_BRANCH_ALLOWED_KEYS,
+                )?;
                 let p: CheckoutBranchParams = parse_typed("evolve.checkout_branch", body)?;
                 if cmd.dry_run {
                     return Ok(dry_run_preview("evolve", cmd.action.as_str(), payload));
@@ -459,6 +482,11 @@ impl BrachisService {
         let body = Value::Object(payload.clone());
         match cmd.action {
             EvaluateAction::T1Contract | EvaluateAction::T2Racing | EvaluateAction::T3FullBench => {
+                reject_unknown_keys(
+                    &format!("evaluate.{}", cmd.action.as_str()),
+                    &payload,
+                    EVALUATE_ALLOWED_KEYS,
+                )?;
                 let mut p: EvaluateParams = parse_typed("evaluate.tier", body)?;
                 if cmd.dry_run {
                     payload.insert("async_mode".to_owned(), Value::Bool(cmd.async_mode));
@@ -468,22 +496,38 @@ impl BrachisService {
                 p.tier = match cmd.action {
                     EvaluateAction::T1Contract => Some(TierArg::Fast),
                     EvaluateAction::T2Racing => Some(TierArg::Medium),
-                    EvaluateAction::T3FullBench => p.tier,
+                    EvaluateAction::T3FullBench => Some(TierArg::Full),
                     _ => p.tier,
                 };
                 p.async_mode |= cmd.async_mode;
-                let eval_out = self
-                    .backend
-                    .evaluate_files_cancellable(p, cancel_flag)
-                    .await?;
-                let mut json_out = to_json(&eval_out)?;
-                if cmd.robust_audit
-                    && let Value::Object(ref mut map) = json_out
-                {
-                    let report = run_sandbox_robust_audit(&eval_out);
-                    map.insert("robust_audit".to_owned(), to_json(report)?);
+                let (mut eval_out, captured_audit) = if cmd.robust_audit {
+                    let ctx = Arc::new(crate::engine::RobustAuditContext {
+                        is_t3_full_bench: cmd.action == EvaluateAction::T3FullBench,
+                        captured: std::sync::Mutex::new(None),
+                    });
+                    let out = crate::engine::ROBUST_AUDIT_CTX
+                        .scope(
+                            Arc::clone(&ctx),
+                            self.backend.evaluate_files_cancellable(p, cancel_flag),
+                        )
+                        .await?;
+                    let captured = ctx.captured.lock().ok().and_then(|mut slot| slot.take());
+                    (out, captured)
+                } else {
+                    (
+                        self.backend
+                            .evaluate_files_cancellable(p, cancel_flag)
+                            .await?,
+                        None,
+                    )
+                };
+                if cmd.robust_audit {
+                    eval_out.robust_audit = Some(run_sandbox_robust_audit_with_evidence(
+                        &eval_out,
+                        captured_audit,
+                    ));
                 }
-                Ok(json_out)
+                to_json(&eval_out)
             }
             EvaluateAction::ProbeEnv => {
                 let p: ProbeParams = parse_typed("evaluate.probe_env", body)?;
@@ -493,6 +537,7 @@ impl BrachisService {
                 to_json(self.backend.probe(p).await?)
             }
             EvaluateAction::Precheck => {
+                reject_unknown_keys("evaluate.precheck", &payload, PRECHECK_ALLOWED_KEYS)?;
                 let p: PrecheckParams = parse_typed("evaluate.precheck", body)?;
                 if cmd.dry_run {
                     return Ok(dry_run_preview("evaluate", cmd.action.as_str(), payload));
@@ -553,11 +598,16 @@ impl BrachisService {
                 to_json(self.backend.submit_observations(p).await?)
             }
             SynthesizeAction::EqsatFuse => {
+                let explicit_target = body.get("target").is_some();
                 let p: EqSatOptimizeParams = parse_typed("synthesize.eqsat_fuse", body)?;
                 if cmd.dry_run {
                     return Ok(dry_run_preview("synthesize", cmd.action.as_str(), payload));
                 }
-                to_json(self.backend.eqsat_optimize(p).await?)
+                to_json(
+                    crate::engine::EQSAT_EXPLICIT_TARGET
+                        .scope(explicit_target, self.backend.eqsat_optimize(p))
+                        .await?,
+                )
             }
             SynthesizeAction::CegisVerify => {
                 if let Some(smt_out) = maybe_run_smt_check(&body)? {
@@ -611,21 +661,30 @@ impl BrachisService {
                 let run_id = require_str(&body, "run_id", "diagnose.counterfactual_tci")?;
                 let candidate_id =
                     require_str(&body, "candidate_id", "diagnose.counterfactual_tci")?;
+                let empirical = body.get("empirical").and_then(Value::as_bool);
                 if cmd.dry_run {
                     return Ok(dry_run_preview("diagnose", cmd.action.as_str(), payload));
                 }
-                to_json(
-                    self.backend
-                        .counterfactual_tci(&run_id, &candidate_id)
-                        .await?,
-                )
+                let dto = crate::engine::EMPIRICAL_TCI_OVERRIDE
+                    .scope(
+                        empirical,
+                        self.backend.counterfactual_tci(&run_id, &candidate_id),
+                    )
+                    .await?;
+                to_json(dto)
             }
             DiagnoseAction::GateMargins => {
                 let run_id = require_str(&body, "run_id", "diagnose.gate_margins")?;
+                let limit = body
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
                 if cmd.dry_run {
                     return Ok(dry_run_preview("diagnose", cmd.action.as_str(), payload));
                 }
-                let mut dto = self.backend.gate_margins(&run_id).await?;
+                let mut dto = crate::engine::GATE_MARGINS_LIMIT
+                    .scope(limit, self.backend.gate_margins(&run_id))
+                    .await?;
                 if let Some(expr) = body
                     .get("cel_predicate")
                     .and_then(Value::as_str)
@@ -876,6 +935,205 @@ fn normalize_action_field(
     Ok(())
 }
 
+const EXPORT_CHAMPION_ALLOWED_KEYS: &[&str] = &[
+    "run_id",
+    "session_id",
+    "target_dir",
+    "clean_unlisted_modules",
+    "clean_extensions",
+    "preserve_files",
+    "export_kind",
+    "export_mode",
+    "candidate_id",
+    "external_artifact_dir",
+    "required_runtime_files",
+    "require_isolated_target_dir",
+    "client_id",
+    "lease_epoch",
+    "workspace_dir",
+];
+
+const ROLLBACK_ALLOWED_KEYS: &[&str] = &["run_id", "session_id", "snapshot_id", "include_payload"];
+
+const CHECKOUT_BRANCH_ALLOWED_KEYS: &[&str] = &[
+    "run_id",
+    "session_id",
+    "branch_index",
+    "island_id",
+    "origin",
+    "direction_id",
+    "baseline_mode",
+    "parent_candidate_id",
+    "reset_to_base",
+    "client_id",
+    "lease_epoch",
+];
+
+const PRECHECK_ALLOWED_KEYS: &[&str] = &[
+    "run_id",
+    "session_id",
+    "candidate_paths",
+    "parent_id",
+    "branch_index",
+    "entrypoint_path",
+    "ticket_id",
+    "search_mode",
+    "require_structural_change",
+    "semantic_delta",
+    "change_manifest",
+];
+
+const EVALUATE_ALLOWED_KEYS: &[&str] = &[
+    "run_id",
+    "session_id",
+    "candidate_paths",
+    "parent_id",
+    "secondary_parent_ids",
+    "ticket_id",
+    "branch_index",
+    "hypothesis",
+    "tier",
+    "island_id",
+    "async_mode",
+    "paradigm",
+    "search_mode",
+    "require_structural_change",
+    "mcts_node_id",
+    "thought",
+    "tpe_trial_id",
+    "request_id",
+    "expected_revision",
+    "client_id",
+    "lease_epoch",
+    "entrypoint_path",
+    "external_runtime_dir",
+    "require_verified_manifest",
+    "is_artifact_retest",
+    "change_manifest",
+    "semantic_delta",
+    "executed_operator",
+    "poll_job",
+    "robust_audit",
+    "allow_duplicate_code",
+];
+
+const INIT_ALLOWED_KEYS: &[&str] = &[
+    "run_id",
+    "session_id",
+    "workspace_dir",
+    "run_name",
+    "preset",
+    "initial_program_path",
+    "candidate_paths",
+    "evaluator_path",
+    "feature_dimensions",
+    "num_islands",
+    "max_iterations",
+    "seed_metrics",
+    "evaluate_seed",
+    "language",
+    "sandbox_mode",
+    "docker_image",
+    "docker_platform",
+    "docker_extra_mounts",
+    "docker_env",
+    "allow_unix_sockets",
+    "max_code_length",
+    "timeout_secs",
+    "max_retries",
+    "exclusive_benchmark",
+    "python_bin",
+    "parent_strategy",
+    "lexicase_cases",
+    "pivot_cadence",
+    "branch_width",
+    "refine_steps",
+    "baseline_mode",
+    "use_shared_trace_pool",
+    "shared_trace_pool_dir",
+    "config_path",
+    "if_exists",
+    "paired_interleaved_eval",
+    "paired_abba_repeats",
+    "guard_metrics",
+    "migration_interval",
+    "migration_rate",
+    "population_size",
+    "archive_size",
+    "feature_bins",
+    "cascade_evaluation",
+    "cascade_thresholds",
+    "timing_repeats",
+    "warmup_runs",
+    "early_stopping_patience",
+    "convergence_threshold",
+    "random_seed",
+    "full_rewrite_probability",
+    "stepping_stone_min_score_ratio",
+    "pareto_rel_margin",
+    "novelty_threshold",
+    "disable_novelty_gate",
+    "compliance_mode",
+    "max_ast_bloat_ratio",
+    "adaptive_arch_enabled",
+    "saturation_patience",
+    "enforce_change_manifest",
+    "execution_mode",
+    "external_run_id",
+    "competition_id",
+    "protocol_hash",
+    "protocol_spec",
+    "max_authorized_trials",
+    "max_authorized_tickets",
+    "request_id",
+];
+
+fn reject_unknown_keys(
+    ctx: &str,
+    payload: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ApiError> {
+    for key in payload.keys() {
+        if allowed.contains(&key.as_str()) {
+            continue;
+        }
+        let norm = key.trim().to_ascii_lowercase().replace('-', "_");
+        let synonym_hint = match norm.as_str() {
+            "output_dir" | "out_dir" | "dest_dir" | "export_dir" | "destination_dir"
+                if allowed.contains(&"target_dir") =>
+            {
+                Some("target_dir")
+            }
+            "delete_stale" if allowed.contains(&"clean_unlisted_modules") => {
+                Some("clean_unlisted_modules")
+            }
+            "eval_path" | "evaluator" if allowed.contains(&"evaluator_path") => {
+                Some("evaluator_path")
+            }
+            _ => None,
+        };
+        if let Some(hint) = synonym_hint {
+            return Err(ApiError::InvalidInputWithHint {
+                message: format!(
+                    "unknown {ctx} parameter '{key}'; did you mean '{hint}'? (valid values: {})",
+                    allowed.join(", ")
+                ),
+                hint: crate::error::RecoveryHint {
+                    valid_values: allowed.iter().map(|s| (*s).to_owned()).collect(),
+                    did_you_mean: Some(hint.to_owned()),
+                    next_command: None,
+                },
+            });
+        }
+        return Err(ApiError::unknown_value(
+            &format!("{ctx} parameter"),
+            key,
+            allowed,
+        ));
+    }
+    Ok(())
+}
+
 fn parse_typed<T: DeserializeOwned>(label: &str, value: Value) -> Result<T, ApiError> {
     serde_json::from_value(value)
         .map_err(|e| ApiError::InvalidInput(format!("invalid arguments for {label}: {e}")))
@@ -895,69 +1153,76 @@ fn to_json<T: serde::Serialize>(val: T) -> Result<Value, ApiError> {
     serde_json::to_value(val).map_err(|e| ApiError::Internal(format!("serialize response: {e}")))
 }
 
-/// Runs the `brachis-sandbox` 5-check anti-reward-hacking verifier on an evaluation output.
-///
-/// Checks that require multi-run external evidence (`MetamorphicRelations`, `HeldOutOos`,
-/// `DeterminismAndTimers`) are reported honestly as skipped notices when not yet collected,
-/// rather than falsely failing valid single-run evaluations.
+/// Runs the `brachis-sandbox` scoped 5-check anti-reward-hacking verifier on an evaluation output
+/// using only real measured evidence (never comparing `score` to itself or inflating `checks_run`).
+#[cfg(test)]
 fn run_sandbox_robust_audit(eval_out: &crate::types::EvaluateOutput) -> RobustAuditReportDto {
-    let outputs: Vec<f64> = eval_out
-        .metrics
-        .values()
-        .copied()
-        .chain(eval_out.score)
-        .filter(|v| v.is_finite())
-        .collect();
+    run_sandbox_robust_audit_with_evidence(eval_out, None)
+}
+
+fn audit_check_kind_slug(kind: brachis_sandbox::AuditCheckKind) -> String {
+    match kind {
+        brachis_sandbox::AuditCheckKind::MultiShapeSweep => "multi_shape_sweep",
+        brachis_sandbox::AuditCheckKind::OutputDegeneracy => "output_degeneracy",
+        brachis_sandbox::AuditCheckKind::MetamorphicRelations => "metamorphic_relations",
+        brachis_sandbox::AuditCheckKind::HeldOutOos => "held_out_oos",
+        brachis_sandbox::AuditCheckKind::DeterminismAndTimers => "determinism_and_timers",
+    }
+    .to_owned()
+}
+
+fn run_sandbox_robust_audit_with_evidence(
+    eval_out: &crate::types::EvaluateOutput,
+    captured: Option<brachis_sandbox::RobustAuditInput>,
+) -> RobustAuditReportDto {
+    let input = captured.unwrap_or_else(|| {
+        let train_error = eval_out.metrics.get("train_error").copied().unwrap_or(0.0);
+        let held_out_error = eval_out
+            .metrics
+            .get("held_out_error")
+            .or_else(|| eval_out.metrics.get("oos_error"))
+            .copied()
+            .unwrap_or(0.0);
+        let held_out_cases = eval_out
+            .metrics
+            .get("held_out_cases")
+            .or_else(|| eval_out.metrics.get("oos_cases"))
+            .filter(|v| v.is_finite() && **v >= 0.0)
+            .map_or(0, |v| *v as usize);
+        brachis_sandbox::RobustAuditInput {
+            shape_samples: Vec::new(),
+            outputs: Vec::new(),
+            metamorphic_pairs: Vec::new(),
+            held_out_split: brachis_sandbox::HeldOutSplitInput {
+                train_error,
+                held_out_error,
+                held_out_cases,
+            },
+            determinism_samples: Vec::new(),
+        }
+    });
     let cfg = brachis_sandbox::RobustAuditConfig {
-        min_shapes: 1,
+        min_shapes: 2,
         ..brachis_sandbox::RobustAuditConfig::default()
     };
-    let shape_samples = match eval_out.score {
-        Some(score) => vec![brachis_sandbox::ShapeRunSample {
-            label: eval_out.candidate_id.clone(),
-            ok: eval_out.status == "passed" && !eval_out.proxy_mirage_detected,
-            expected: score,
-            actual: score,
-        }],
-        None => Vec::new(),
-    };
-    let single_output = outputs.len() < 2;
-    let input = brachis_sandbox::RobustAuditInput {
-        shape_samples,
-        outputs,
-        metamorphic_pairs: Vec::new(),
-        held_out_split: brachis_sandbox::HeldOutSplitInput {
-            train_error: 0.0,
-            held_out_error: 0.0,
-            held_out_cases: 0,
-        },
-        determinism_samples: Vec::new(),
-    };
-    let report = brachis_sandbox::run_robust_audit(&input, &cfg);
+    let report = brachis_sandbox::run_robust_audit_scoped(&input, &cfg);
     let mut findings = Vec::new();
-    let mut checks_run = 0usize;
-    for check in report.checks {
-        let is_uncollected_ext = matches!(
-            check.kind,
-            brachis_sandbox::AuditCheckKind::MetamorphicRelations
-                | brachis_sandbox::AuditCheckKind::HeldOutOos
-                | brachis_sandbox::AuditCheckKind::DeterminismAndTimers
-        );
-        if is_uncollected_ext
-            || (single_output
-                && matches!(
-                    check.kind,
-                    brachis_sandbox::AuditCheckKind::OutputDegeneracy
-                ))
-        {
-            continue;
-        }
-        checks_run += 1;
-        if !check.passed {
+    let mut check_details = Vec::with_capacity(report.checks.len());
+    for check in &report.checks {
+        let verdict_label = match check.verdict {
+            brachis_sandbox::AuditCheckVerdict::Passed => "passed",
+            brachis_sandbox::AuditCheckVerdict::Failed => "failed",
+            brachis_sandbox::AuditCheckVerdict::Skipped => "skipped",
+        };
+        check_details.push(format!(
+            "{} ({verdict_label}): {}",
+            audit_check_kind_slug(check.kind),
+            check.detail
+        ));
+        if check.verdict == brachis_sandbox::AuditCheckVerdict::Failed {
             findings.push(format!("{:?}: {}", check.kind, check.detail));
         }
     }
-    checks_run += 3;
     if eval_out.score.is_some_and(|s| !s.is_finite())
         || eval_out.metrics.values().any(|v| !v.is_finite())
     {
@@ -974,9 +1239,24 @@ fn run_sandbox_robust_audit(eval_out: &crate::types::EvaluateOutput) -> RobustAu
     {
         findings.push("passed evaluation carries non-empty error excerpt".to_owned());
     }
+    let passed = findings.is_empty();
+    let verdict = if !passed {
+        "failed"
+    } else if report.checks_executed == 0 {
+        "inconclusive_all_skipped"
+    } else {
+        "passed"
+    };
     RobustAuditReportDto {
-        passed: findings.is_empty(),
-        checks_run,
+        passed,
+        verdict: Some(verdict.to_owned()),
+        checks_run: report.checks_executed,
+        checks_skipped: report
+            .checks_skipped
+            .into_iter()
+            .map(audit_check_kind_slug)
+            .collect(),
+        check_details,
         findings,
     }
 }
@@ -1184,6 +1464,11 @@ mod tests {
             report.passed,
             "single-output valid champion must pass robust_audit: {report:?}"
         );
+        assert_eq!(
+            report.checks_run, 0,
+            "uncollected checks must not inflate checks_run"
+        );
+        assert_eq!(report.checks_skipped.len(), 5);
 
         out.metrics.insert("bad".to_owned(), f64::NAN);
         let bad_report = run_sandbox_robust_audit(&out);
@@ -1299,5 +1584,90 @@ mod tests {
         if let Err(err) = std::fs::remove_dir_all(&dir) {
             eprintln!("cleanup warning: {err}");
         }
+    }
+
+    #[test]
+    fn helium_addendum_schemas_aliases_and_inconclusive_verdict() {
+        let reg = CommandSpecRegistry::build();
+        let rb = reg
+            .action_schema("brachis_workspace", "rollback")
+            .expect("rollback schema");
+        assert!(
+            rb["optional"]
+                .as_array()
+                .expect("opt")
+                .iter()
+                .any(|v| v == "include_payload")
+        );
+        let gm = reg
+            .action_schema("brachis_diagnose", "gate_margins")
+            .expect("gate_margins schema");
+        assert!(
+            gm["optional"]
+                .as_array()
+                .expect("opt")
+                .iter()
+                .any(|v| v == "limit")
+        );
+        let ex = reg
+            .action_schema("brachis_exec", "monty")
+            .expect("exec schema");
+        assert!(
+            ex["notes"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1-arg dict")
+        );
+        let tpe = reg
+            .action_schema("brachis_synthesize", "tpe_suggest")
+            .expect("tpe schema");
+        assert!(
+            tpe["notes"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("kind|type")
+        );
+
+        let parsed_param: crate::types::TpeParamInput = serde_json::from_value(json!({
+            "name": "tile_size",
+            "type": "int",
+            "low": 4,
+            "high": 64,
+            "default": 16
+        }))
+        .expect("TpeParamInput must accept `type` alias");
+        assert_eq!(parsed_param.kind, "int");
+
+        let parsed_policy: crate::types::DreamPolicyInput = serde_json::from_value(json!({
+            "name": "explore_high",
+            "exploration_coeff": 1.6
+        }))
+        .expect("DreamPolicyInput must allow omitted id");
+        assert!(parsed_policy.id.is_empty());
+
+        let eval: crate::types::EvaluateOutput = serde_json::from_value(json!({
+            "run_id": "r1",
+            "candidate_id": "c1",
+            "status": "passed",
+            "accepted": true,
+            "is_new_best": true,
+            "acceptance_state": "promoted",
+            "score": 1.0,
+            "compile_tax_warning": false,
+            "file_count": 1,
+            "code_kb": 1.0,
+            "main_kb": 1.0,
+            "sha256": "abc",
+            "added_lines": 1,
+            "removed_lines": 0,
+            "diff_uri": "brachis://runs/r1/programs/c1/diff",
+            "profile_uri": "brachis://runs/r1/programs/c1/profile",
+            "log_uri": "brachis://runs/r1/programs/c1/log",
+            "artifacts_uri": "brachis://runs/r1/programs/c1/artifacts"
+        }))
+        .expect("construct EvaluateOutput");
+        let audit = run_sandbox_robust_audit(&eval);
+        assert_eq!(audit.checks_run, 0);
+        assert_eq!(audit.verdict.as_deref(), Some("inconclusive_all_skipped"));
     }
 }

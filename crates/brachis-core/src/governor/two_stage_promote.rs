@@ -10,7 +10,6 @@ use crate::eval::is_champion_eligible_tier;
 use crate::model::{
     AcceptanceState, CandidateId, EvalReport, EvalStatus, EvalTier, IslandId, Program,
 };
-use crate::selection::{OperatorBandit, OperatorBanditPolicy};
 use crate::traits::ArchiveIndex;
 
 use super::Governor;
@@ -313,33 +312,14 @@ impl Governor {
         beats_observed || new_map_elites_cell || input.new_paradigm
     }
 
-    /// Updates [`OperatorBandit`] and island non-migrant eval counts after a settled evaluation.
-    pub(super) fn record_operator_and_island_credit(
-        &mut self,
-        program: &Program,
-        report: &EvalReport,
-        island_role: super::IslandRole,
-        variation_op: crate::model::VariationOpKind,
-        parent_score: Option<f64>,
-        valid_measurement: bool,
-    ) {
+    /// Updates island non-migrant eval counts after a settled evaluation.
+    pub(super) fn record_island_eval_count(&mut self, program: &Program) {
         if program.migrant {
             return;
         }
         self.archive
             .islands_mut()
             .record_evaluation(program.island_id, program.migrant);
-        if valid_measurement && let Some(score) = report.primary_score.filter(|s| s.is_finite()) {
-            let _rel = self.operator_bandit.policy_record_valid(
-                island_role,
-                variation_op,
-                score,
-                parent_score,
-            );
-        } else {
-            self.operator_bandit
-                .policy_record_failure_or_repeat(island_role, variation_op);
-        }
     }
 
     /// Updates [`ConfirmPromotionQueue`] after an evaluation settles.
@@ -482,10 +462,5 @@ impl EngineHandle {
         let gov = self.inner.lock().await;
         let stones = gov.top_stepping_stone_programs(3);
         gov.build_recombination_recommendation(&stones)
-    }
-
-    /// Returns a read-only snapshot of the online [`OperatorBandit`].
-    pub async fn operator_bandit_snapshot(&self) -> OperatorBandit {
-        self.inner.lock().await.operator_bandit().clone()
     }
 }

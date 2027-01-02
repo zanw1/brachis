@@ -516,7 +516,8 @@ fn build_python_bridge_from_config(
             ..crate::eval::tiered_racing::TieredRacingConfig::default()
         })
         .with_cegis_cases_file(opts.cegis_cases_file)
-        .with_required_e_threshold(opts.required_e_threshold);
+        .with_required_e_threshold(opts.required_e_threshold)
+        .with_isolation_config(&config.isolation);
     if !is_trusted {
         bridge = bridge.with_sandbox(local_sandbox);
     }

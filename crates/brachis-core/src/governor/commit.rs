@@ -762,6 +762,7 @@ impl Governor {
             stepping_stone_progress,
             cost,
             next_iter,
+            bound_ticket_id: ticket_id_for_receipt.clone(),
             bound_supernet_op,
             bound_supernet_slot,
             bound_supernet_context,

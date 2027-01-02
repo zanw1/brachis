@@ -340,6 +340,7 @@ impl EngineBackend {
                     pending_confirm_ids: Vec::new(),
                     proxy_mirage_detected: false,
                     proxy_mirage_events: None,
+                    robust_audit: None,
                 });
             }
             if let Some(exp_rev) = params.expected_revision
@@ -930,6 +931,11 @@ impl EngineBackend {
                 }
             });
 
+        let audit_ctx = super::ROBUST_AUDIT_CTX.try_with(Arc::clone).ok();
+        let probe_prop = audit_ctx.as_ref().map(|_| prop.clone());
+        let cancel_for_probe = cancel_flag.clone();
+        let primary_start = std::time::Instant::now();
+
         let (res, bundle_receipt) = run
             .handle
             .evaluate_and_commit_cancellable_with_settlement(
@@ -940,6 +946,69 @@ impl EngineBackend {
                 Some(settlement_builder),
             )
             .await?;
+        let primary_wall_ms = primary_start.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(ctx) = audit_ctx {
+            let mut audit_input =
+                build_robust_audit_input(&res.report, Some(primary_wall_ms), None, None);
+            // On `t3_full_bench` with `robust_audit=true`, trigger a real second verification
+            // probe execution when the primary pass produced fewer than 2 determinism samples,
+            // serialized under `run.exclusive_eval_lock` and honoring `cancel_flag`.
+            let cancelled = cancel_for_probe
+                .as_ref()
+                .is_some_and(|f| f.load(AtomicOrdering::SeqCst));
+            if !cancelled
+                && ctx.is_t3_full_bench
+                && res.report.status == EvalStatus::Passed
+                && audit_input.determinism_samples.len() < 2
+                && let Some(mut second_prop) = probe_prop
+                && let Some(evaluator) = self.resolve_run_evaluator(&run)
+            {
+                let _probe_lock = if _exclusive_guard.is_none() {
+                    Some(run.exclusive_eval_lock.lock().await)
+                } else {
+                    None
+                };
+                if !cancel_for_probe
+                    .as_ref()
+                    .is_some_and(|f| f.load(AtomicOrdering::SeqCst))
+                {
+                    second_prop.id = CandidateId::new();
+                    let sb_handle = SandboxHandle {
+                        id: format!("robust-probe-{}", second_prop.id),
+                        worktree_path: source_root.clone(),
+                        branch: None,
+                        base_oid: GitOid::new("HEAD"),
+                        created_at: Utc::now(),
+                    };
+                    let probe_start = std::time::Instant::now();
+                    let probe_tier = res.report.tier;
+                    match evaluator
+                        .evaluate(&second_prop, &sb_handle, probe_tier)
+                        .await
+                    {
+                        Ok(probe_rep) => {
+                            let probe_wall_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
+                            audit_input = build_robust_audit_input(
+                                &res.report,
+                                Some(primary_wall_ms),
+                                Some(&probe_rep),
+                                Some(probe_wall_ms),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "robust_audit secondary verification probe failed"
+                            );
+                        }
+                    }
+                }
+            }
+            if let Ok(mut slot) = ctx.captured.lock() {
+                *slot = Some(audit_input);
+            }
+        }
 
         if let Some(ref th) = params.thought {
             let _updated = run.handle.update_mcts_thought(res.candidate_id, th).await;
@@ -1013,4 +1082,405 @@ impl EngineBackend {
 
         Ok(output)
     }
+}
+
+/// Builds a [`brachis_sandbox::RobustAuditInput`] strictly from real measured evaluation evidence
+/// (never comparing a scalar score to itself or mixing heterogeneous metrics).
+pub(crate) fn build_robust_audit_input(
+    primary: &EvalReport,
+    primary_wall_ms: Option<f64>,
+    probe: Option<&EvalReport>,
+    probe_wall_ms: Option<f64>,
+) -> brachis_sandbox::RobustAuditInput {
+    let raw = primary.evidence.raw_json.as_ref();
+
+    // 1. Real determinism + dual-timer samples from explicit repeat telemetry or primary+probe runs.
+    let mut determinism_samples = extract_explicit_determinism_samples(raw);
+    if determinism_samples.len() < 2 {
+        determinism_samples.clear();
+        if let Some(s1) = extract_determinism_sample(primary, primary_wall_ms) {
+            determinism_samples.push(s1);
+        }
+        if let Some(p2) = probe
+            && let Some(s2) = extract_determinism_sample(p2, probe_wall_ms)
+        {
+            determinism_samples.push(s2);
+        }
+    }
+
+    // 2. Real multi-shape / multi-case sweep samples (never comparing `score` to itself).
+    let shape_samples = extract_shape_samples(primary, probe);
+
+    // 3. Strictly homogeneous per-case numeric outputs (never mixing code_bytes/median_ms/score).
+    let outputs = extract_homogeneous_outputs(primary);
+
+    // 4. Held-out OOS split metrics when reported.
+    let held_out_split = extract_held_out_split(primary);
+
+    // 5. Metamorphic relation pairs when reported.
+    let metamorphic_pairs = extract_metamorphic_pairs(raw);
+
+    brachis_sandbox::RobustAuditInput {
+        shape_samples,
+        outputs,
+        metamorphic_pairs,
+        held_out_split,
+        determinism_samples,
+    }
+}
+
+fn extract_explicit_determinism_samples(
+    raw: Option<&Value>,
+) -> Vec<brachis_sandbox::DeterminismSample> {
+    let Some(arr) = raw
+        .and_then(|v| {
+            v.get("determinism_samples")
+                .or_else(|| v.get("repeat_runs"))
+        })
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let wall_ms = item
+                .get("wall_ms")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)?;
+            let cpu_ms = item
+                .get("cpu_ms")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)?;
+            let output_bytes = if let Some(bytes) = item
+                .get("output_bytes")
+                .and_then(Value::as_array)
+                .and_then(|a| {
+                    a.iter()
+                        .map(|x| x.as_u64().and_then(|u| u8::try_from(u).ok()))
+                        .collect::<Option<Vec<u8>>>()
+                }) {
+                bytes
+            } else if let Some(s) = item
+                .get("output")
+                .or_else(|| item.get("stdout"))
+                .and_then(Value::as_str)
+            {
+                s.as_bytes().to_vec()
+            } else {
+                item.to_string().into_bytes()
+            };
+            Some(brachis_sandbox::DeterminismSample {
+                output_bytes,
+                wall_ms,
+                cpu_ms,
+            })
+        })
+        .collect()
+}
+
+fn extract_determinism_sample(
+    report: &EvalReport,
+    measured_wall_ms: Option<f64>,
+) -> Option<brachis_sandbox::DeterminismSample> {
+    let raw = report.evidence.raw_json.as_ref();
+    let wall_ms = raw
+        .and_then(|v| v.get("wall_ms").and_then(Value::as_f64))
+        .or_else(|| {
+            raw.and_then(|v| v.get("container_wall_time_us").and_then(Value::as_f64))
+                .map(|us| us / 1000.0)
+        })
+        .or_else(|| report.measurements.scalar_scores.get("wall_ms").copied())
+        .or_else(|| (report.duration_ms > 0).then_some(report.duration_ms as f64))
+        .or(measured_wall_ms)
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let cpu_ms = raw
+        .and_then(|v| v.get("cpu_ms").and_then(Value::as_f64))
+        .or_else(|| report.measurements.scalar_scores.get("cpu_ms").copied())
+        .or_else(|| {
+            raw.and_then(|v| v.get("total_cpu_us").and_then(Value::as_f64))
+                .map(|us| us / 1000.0)
+        })
+        .or_else(|| {
+            raw.and_then(|v| v.get("container_child_cpu_us").and_then(Value::as_f64))
+                .map(|us| us / 1000.0)
+        })
+        .or(report.measurements.runtime_ms)
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    Some(brachis_sandbox::DeterminismSample {
+        output_bytes: canonical_determinism_output_bytes(report),
+        wall_ms,
+        cpu_ms,
+    })
+}
+
+fn is_noisy_timing_key(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "combined_score"
+            | "primary_score"
+            | "score"
+            | "compile_tax_ms"
+            | "per_instance_cost_ms"
+            | "instance_costs"
+            | "phase_breakdown_ms"
+            | "paired_candidate_samples"
+            | "paired_baseline_samples"
+            | "minor_page_faults"
+            | "major_page_faults"
+            | "hw_instructions"
+            | "hw_cycles"
+            | "max_rss_bytes"
+            | "evaluated_at"
+            | "timestamp"
+            | "samples"
+            | "dev_passes"
+            | "abba_optional_stopping"
+            | "abba_pairs"
+            | "e_value"
+            | "futility_e_value"
+            | "sequential_e_value"
+            | "online_fdr_e_value"
+            | "online_fdr_threshold"
+            | "paired_rounds"
+            | "yuen_t"
+            | "welch_t"
+            | "wilcoxon_w"
+            | "hodges_lehmann"
+    ) || low.starts_with("abba_")
+        || low.starts_with("paired_")
+        || low.starts_with("timing_")
+        || low.starts_with("confidence_")
+        || low.ends_with("_ms")
+        || low.ends_with("_us")
+        || low.ends_with("_ns")
+        || low.ends_with("_sec")
+        || low.ends_with("_pct")
+}
+
+fn strip_noisy_timing_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                if !is_noisy_timing_key(k) {
+                    clean.insert(k.clone(), strip_noisy_timing_value(&map[k]));
+                }
+            }
+            Value::Object(clean)
+        }
+        other => other.clone(),
+    }
+}
+
+fn canonical_determinism_output_bytes(report: &EvalReport) -> Vec<u8> {
+    const EXPLICIT_DIGEST_KEYS: &[&str] =
+        &["output_digest", "answer_sha256", "deterministic_outputs"];
+    for key in EXPLICIT_DIGEST_KEYS {
+        if let Some(val) = report.evidence.raw_json.as_ref().and_then(|v| v.get(*key))
+            && !val.is_null()
+        {
+            if let Some(s) = val.as_str() {
+                if !s.is_empty() {
+                    return s.as_bytes().to_vec();
+                }
+            } else if let Ok(bytes) = serde_json::to_vec(val) {
+                return bytes;
+            }
+        }
+        if let Some(s) = report
+            .evidence
+            .artifacts
+            .get(*key)
+            .or_else(|| report.measurements.artifacts.get(*key))
+            .filter(|s| !s.is_empty())
+        {
+            return s.as_bytes().to_vec();
+        }
+    }
+    let trimmed = report.evidence.stdout.trim();
+    if !trimmed.is_empty() {
+        if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+            let cleaned = strip_noisy_timing_value(&parsed);
+            if let Ok(bytes) = serde_json::to_vec(&cleaned) {
+                return bytes;
+            }
+        }
+        return trimmed.as_bytes().to_vec();
+    }
+    let non_timing_scalars: BTreeMap<&str, f64> = report
+        .measurements
+        .scalar_scores
+        .iter()
+        .filter(|(k, v)| !is_noisy_timing_key(k) && v.is_finite())
+        .map(|(k, &v)| (k.as_str(), round_dp(v, 6)))
+        .collect();
+    let canonical = serde_json::json!({
+        "status": format!("{:?}", report.status),
+        "scalars": non_timing_scalars,
+    });
+    serde_json::to_vec(&canonical).unwrap_or_default()
+}
+
+fn extract_shape_samples(
+    primary: &EvalReport,
+    _probe: Option<&EvalReport>,
+) -> Vec<brachis_sandbox::ShapeRunSample> {
+    let raw = primary.evidence.raw_json.as_ref();
+    if let Some(arr) = raw
+        .and_then(|v| v.get("shape_samples"))
+        .and_then(Value::as_array)
+    {
+        let parsed: Vec<brachis_sandbox::ShapeRunSample> = arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        if parsed.len() >= 2 {
+            return parsed;
+        }
+    }
+    let primary_ok = primary.status == EvalStatus::Passed;
+    let extract_f64_map = |val: &Value| -> BTreeMap<String, f64> {
+        val.as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_f64().filter(|x| x.is_finite()).map(|x| (k.clone(), x))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if primary.measurements.per_task_scores.len() >= 2
+        && let Some(ref_map) = raw
+            .and_then(|v| {
+                v.get("expected_per_task_scores")
+                    .or_else(|| v.get("reference_scores"))
+            })
+            .map(extract_f64_map)
+    {
+        let paired: Vec<brachis_sandbox::ShapeRunSample> = primary
+            .measurements
+            .per_task_scores
+            .iter()
+            .filter(|(_, v)| v.is_finite())
+            .filter_map(|(label, &actual)| {
+                let &expected = ref_map.get(label)?;
+                Some(brachis_sandbox::ShapeRunSample {
+                    label: label.clone(),
+                    ok: primary_ok,
+                    expected,
+                    actual,
+                })
+            })
+            .collect();
+        if paired.len() >= 2 {
+            return paired;
+        }
+    }
+    Vec::new()
+}
+
+fn extract_homogeneous_outputs(primary: &EvalReport) -> Vec<f64> {
+    if let Some(arr) = primary
+        .evidence
+        .raw_json
+        .as_ref()
+        .and_then(|v| v.get("outputs"))
+        .and_then(Value::as_array)
+    {
+        let vals: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+        if vals.len() >= 2 {
+            return vals;
+        }
+    }
+    if primary.measurements.per_task_scores.len() >= 2 {
+        return primary
+            .measurements
+            .per_task_scores
+            .values()
+            .copied()
+            .collect();
+    }
+    if primary.measurements.per_instance_cost_ms.len() >= 2 {
+        return primary
+            .measurements
+            .per_instance_cost_ms
+            .values()
+            .copied()
+            .collect();
+    }
+    if let Some(obj) = primary
+        .evidence
+        .raw_json
+        .as_ref()
+        .and_then(|v| v.get("instance_costs"))
+        .and_then(Value::as_object)
+    {
+        let vals: Vec<f64> = obj.values().filter_map(Value::as_f64).collect();
+        if vals.len() >= 2 {
+            return vals;
+        }
+    }
+    Vec::new()
+}
+
+fn extract_held_out_split(primary: &EvalReport) -> brachis_sandbox::HeldOutSplitInput {
+    let raw = primary.evidence.raw_json.as_ref();
+    if let Some(split_val) = raw.and_then(|v| v.get("held_out_split"))
+        && let Ok(parsed) =
+            serde_json::from_value::<brachis_sandbox::HeldOutSplitInput>(split_val.clone())
+    {
+        return parsed;
+    }
+    let scalars = &primary.measurements.scalar_scores;
+    let train_error = raw
+        .and_then(|v| v.get("train_error").and_then(Value::as_f64))
+        .or_else(|| scalars.get("train_error").copied())
+        .unwrap_or(0.0);
+    let held_out_error = raw
+        .and_then(|v| {
+            v.get("held_out_error")
+                .or_else(|| v.get("oos_error"))
+                .and_then(Value::as_f64)
+        })
+        .or_else(|| {
+            scalars
+                .get("held_out_error")
+                .or_else(|| scalars.get("oos_error"))
+                .copied()
+        })
+        .unwrap_or(0.0);
+    let held_out_cases = raw
+        .and_then(|v| {
+            v.get("held_out_cases")
+                .or_else(|| v.get("oos_cases"))
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| {
+            scalars
+                .get("held_out_cases")
+                .or_else(|| scalars.get("oos_cases"))
+                .filter(|v| v.is_finite() && **v >= 0.0)
+                .map(|v| *v as u64)
+        })
+        .unwrap_or(0) as usize;
+    brachis_sandbox::HeldOutSplitInput {
+        train_error,
+        held_out_error,
+        held_out_cases,
+    }
+}
+
+fn extract_metamorphic_pairs(raw: Option<&Value>) -> Vec<brachis_sandbox::MetamorphicPair> {
+    raw.and_then(|v| v.get("metamorphic_pairs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }

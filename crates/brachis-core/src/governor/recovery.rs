@@ -25,8 +25,7 @@ use crate::eval::{
 use crate::model::Program;
 use crate::model::{CandidateId, EvalStatus, GlobalProgress, IslandScope, RunId, StrategyPolicy};
 use crate::selection::{
-    AdaEvolveController, OPERATOR_BANDIT_STATE_KEY, OperatorBandit, ParadigmScheduler,
-    RhaiPolicySandbox, UnifiedParentSelector, WindowMonitor,
+    AdaEvolveController, ParadigmScheduler, RhaiPolicySandbox, UnifiedParentSelector, WindowMonitor,
 };
 use crate::storage::actor::{PersistenceConfig, PersistenceHandle};
 use crate::storage::blobs::sanitize_segment;
@@ -467,6 +466,10 @@ impl Governor {
         {
             tracing::debug!(error = %err, "supernet global priors unavailable during restore");
         }
+        let search_spine: super::search_spine::SearchSpine = bandit_states
+            .get(super::search_spine::SEARCH_SPINE_STATE_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
         let online_fdr: crate::eval::ELondController = bandit_states
             .get(ONLINE_FDR_KEY)
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -547,13 +550,6 @@ impl Governor {
         let evaluator = default_evaluator_from_config(&config);
         let uses_default_evaluator = evaluator.is_some();
         let evaluator_digest = inspect_evaluator_file(config.evaluator_file.as_deref());
-        let mut operator_bandit: OperatorBandit = bandit_states
-            .get(OPERATOR_BANDIT_STATE_KEY)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        if bandit_states.contains_key(OPERATOR_BANDIT_STATE_KEY) {
-            operator_bandit.forgive_on_load();
-        }
         let best_score_hint = progress_override.as_ref().and_then(|p| p.best_score);
         let confirm_queue: ConfirmPromotionQueue = bandit_states
             .get(CONFIRM_QUEUE_STATE_KEY)
@@ -604,7 +600,6 @@ impl Governor {
             archive,
             selector,
             scheduler,
-            operator_bandit,
             confirm_queue,
             adaevolve,
             window_monitor,
@@ -624,6 +619,7 @@ impl Governor {
             task_profile,
             last_final_sim,
             true_supernet,
+            search_spine,
             online_fdr,
             soft_gate_schedule,
             last_gate_margins,
@@ -731,6 +727,15 @@ impl Governor {
         persistence: PersistenceHandle,
         run_id: RunId,
     ) -> Result<Self> {
+        Self::load_with_persistence_mode(state_dir, persistence, run_id, false).await
+    }
+
+    async fn load_with_persistence_mode(
+        state_dir: std::path::PathBuf,
+        persistence: PersistenceHandle,
+        run_id: RunId,
+        authoritative_db: bool,
+    ) -> Result<Self> {
         let pre_load_stamp = Self::query_db_stamp(&persistence, &run_id)
             .await
             .unwrap_or_default();
@@ -786,22 +791,39 @@ impl Governor {
         let sql_hs = bandit_states
             .get(HARD_STOP_STATE_KEY)
             .and_then(|v| serde_json::from_value::<HardStopState>(v.clone()).ok());
-        let disk_hs = HardStopState::try_load(&run_dir);
-        let hard_stops = match (sql_hs, disk_hs) {
-            (Some(sql), Some(disk)) => {
-                let mut merged = if disk.iterations > sql.iterations {
-                    disk.clone()
-                } else {
-                    sql.clone()
-                };
-                merged.total_tokens = sql.total_tokens.max(disk.total_tokens);
-                merged.total_usd = sql.total_usd.max(disk.total_usd);
-                merged.check_token_limit(record.config.max_total_tokens);
-                merged
+        let hard_stops = if authoritative_db {
+            match sql_hs {
+                Some(sql) => sql,
+                None => HardStopState {
+                    iterations: record.iteration,
+                    consecutive_failures: 0,
+                    plateau_best: record.best_score,
+                    stagnation_steps: record.stagnation_steps,
+                    total_usd: record.total_cost_usd,
+                    total_tokens: 0,
+                    halted: record.status == "halted",
+                    halt_reason: (record.status == "halted")
+                        .then(|| "restored halted state".to_owned()),
+                },
             }
-            (Some(sql), None) => sql,
-            (None, Some(disk)) => disk,
-            (None, None) => HardStopState::default(),
+        } else {
+            let disk_hs = HardStopState::try_load(&run_dir);
+            match (sql_hs, disk_hs) {
+                (Some(sql), Some(disk)) => {
+                    let mut merged = if disk.iterations > sql.iterations {
+                        disk.clone()
+                    } else {
+                        sql.clone()
+                    };
+                    merged.total_tokens = sql.total_tokens.max(disk.total_tokens);
+                    merged.total_usd = sql.total_usd.max(disk.total_usd);
+                    merged.check_token_limit(record.config.max_total_tokens);
+                    merged
+                }
+                (Some(sql), None) => sql,
+                (None, Some(disk)) => disk,
+                (None, None) => HardStopState::default(),
+            }
         };
         let progress = GlobalProgress {
             run_id: run_id.clone(),
@@ -855,6 +877,63 @@ impl Governor {
         .await?;
         reloaded.evaluator = saved_eval;
         reloaded.uses_default_evaluator = saved_uses_default;
+        *self = reloaded;
+        Ok(())
+    }
+
+    /// Authoritatively reloads the live [`Governor`] from SQLite (e.g., after restoring a full
+    /// run snapshot during rollback), synchronizing on-disk `.evolution_state.json` and the
+    /// Git `refs/evo/accepted` pointer with the restored SQLite state.
+    pub(super) async fn reload_from_committed_db_authoritative(&mut self) -> Result<()> {
+        let saved_eval = self.evaluator.clone();
+        let saved_uses_default = self.uses_default_evaluator;
+        let mut reloaded = Self::load_with_persistence_mode(
+            self.config.state_dir.clone(),
+            self.persistence.clone(),
+            self.run_id.clone(),
+            true,
+        )
+        .await?;
+        reloaded.evaluator = saved_eval;
+        reloaded.uses_default_evaluator = saved_uses_default;
+        if let Err(err) = reloaded.hard_stops.save(&reloaded.run_dir()) {
+            tracing::warn!(error = %err, "failed syncing HardStopState file after authoritative DB reload");
+        }
+        if let Some(ws) = reloaded.workspace.as_ref() {
+            if let Some(oid) = reloaded.git_accepted_oid.as_ref() {
+                if let Err(err) = ws.promote_accepted(oid, None) {
+                    tracing::warn!(
+                        error = %err,
+                        oid = %oid.as_str(),
+                        "failed restoring refs/evo/accepted during authoritative DB reload"
+                    );
+                }
+            } else if ws.accepted_oid().ok().flatten().is_some() {
+                match std::process::Command::new("git")
+                    .current_dir(ws.repo_dir())
+                    .args(["update-ref", "-d", crate::workspace::ACCEPTED_REF])
+                    .output()
+                {
+                    Ok(out) if !out.status.success() => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        tracing::warn!(
+                            stderr = %stderr.trim(),
+                            "failed clearing stale refs/evo/accepted during rollback reload"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed spawning git update-ref -d during rollback reload"
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        if let Ok(stamp) = Self::query_db_stamp(&reloaded.persistence, &reloaded.run_id).await {
+            reloaded.loaded_db_stamp = stamp;
+        }
         *self = reloaded;
         Ok(())
     }

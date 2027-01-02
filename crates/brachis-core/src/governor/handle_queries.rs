@@ -11,7 +11,6 @@ use crate::model::{
     CandidateId, EventSeq, GlobalProgress, IslandId, LedgerEvent, ParadigmAttempt, Program,
     StrategyPolicy, TpeTrial, VariationOpKind, WindowMetrics,
 };
-use crate::selection::OperatorBandit;
 use crate::storage::ledger::{ReplayState, event_kinds};
 use crate::storage::sqlite::{
     BanditStateRow, CandidateQuery, InsightHistoryRow, IslandStateRow, MapEliteCellRow,
@@ -19,7 +18,7 @@ use crate::storage::sqlite::{
 };
 use crate::traits::ForensicLedger;
 
-use super::adaptive_arch::{AdaptiveArchController, IslandRole, RegimeSignals};
+use super::adaptive_arch::{AdaptiveArchController, RegimeSignals};
 use super::commit_telemetry::extract_domain_steady_ms;
 use super::gate_diagnostics::{
     GATE_COUNTS_STATE_KEY, GateCountSummary, GateDiagnosticEntry, PROXY_MIRAGE_STATE_KEY,
@@ -70,43 +69,15 @@ impl Governor {
         })
     }
 
-    /// Computes normalized per-role operator bandit sampling weights from the live [`OperatorBandit`].
+    /// Computes live normalized 6-arm [`super::SearchSpine`] weights for status and handoff telemetry.
     #[must_use]
     pub fn operator_bandit_weights_map(&self) -> BTreeMap<String, BTreeMap<String, f64>> {
-        let mut out = BTreeMap::new();
-        let roles = [
-            IslandRole::ChampionRefinement,
-            IslandRole::OrthogonalExploration,
-            IslandRole::SynergisticFusion,
-        ];
-        for role in roles {
-            let candidates = OperatorBandit::candidate_ops_for_preset(
-                self.config.preset,
-                role,
-                self.adaptive_arch.active_regime,
-                self.config.adaptive_arch.role_specialized_islands,
-            );
-            let prior = if self.config.adaptive_arch.role_specialized_islands {
-                role.role_operator_weights(self.adaptive_arch.active_regime)
-            } else {
-                self.adaptive_arch.active_regime.default_operator_weights()
-            };
-            let weights = self
-                .operator_bandit
-                .sampling_weights(role, &candidates, Some(&prior));
-            let formatted: BTreeMap<String, f64> = weights
-                .into_iter()
-                .map(|(op, w)| {
-                    let key = format!("{op:?}").to_ascii_lowercase();
-                    let rounded = (w * 1000.0).round() / 1000.0;
-                    (key, rounded)
-                })
-                .collect();
-            if !formatted.is_empty() {
-                out.insert(role.as_str().to_owned(), formatted);
-            }
+        let weights = self.search_spine.normalized_arm_weights();
+        if weights.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([("search_spine".to_owned(), weights)])
         }
-        out
     }
 
     /// Counts distinct latched CEGIS counterexamples across SQLite archive and `cegis_smoke_cases.jsonl`.
@@ -180,6 +151,11 @@ impl EngineHandle {
     /// Returns a snapshot of the live adaptive problem-regime controller.
     pub async fn adaptive_arch_state(&self) -> AdaptiveArchController {
         self.inner.lock().await.adaptive_arch.clone()
+    }
+
+    /// Returns a compact read-only telemetry summary of the unified [`super::SearchSpine`].
+    pub async fn search_spine_summary(&self) -> super::search_spine::SearchSpineSummaryDto {
+        self.inner.lock().await.search_spine.summary()
     }
 
     /// Resolves a previously issued ticket by ID.
@@ -304,45 +280,43 @@ impl EngineHandle {
         self.inner.lock().await.speedup_vs_seed()
     }
 
-    /// Returns normalized per-role operator bandit sampling weights from `operator_bandit_snapshot()`.
+    /// Returns live normalized 6-arm [`super::SearchSpine`] sampling weights.
     pub async fn operator_bandit_weights(&self) -> BTreeMap<String, BTreeMap<String, f64>> {
-        let bandit = self.operator_bandit_snapshot().await;
-        let (preset, regime, role_specialized) = {
-            let gov = self.inner.lock().await;
-            (
-                gov.config.preset,
-                gov.adaptive_arch.active_regime,
-                gov.config.adaptive_arch.role_specialized_islands,
-            )
-        };
-        let mut out = BTreeMap::new();
-        for role in [
-            IslandRole::ChampionRefinement,
-            IslandRole::OrthogonalExploration,
-            IslandRole::SynergisticFusion,
-        ] {
-            let candidates =
-                OperatorBandit::candidate_ops_for_preset(preset, role, regime, role_specialized);
-            let prior = if role_specialized {
-                role.role_operator_weights(regime)
-            } else {
-                regime.default_operator_weights()
-            };
-            let weights = bandit.sampling_weights(role, &candidates, Some(&prior));
-            let formatted: BTreeMap<String, f64> = weights
-                .into_iter()
-                .map(|(op, w)| {
-                    (
-                        format!("{op:?}").to_ascii_lowercase(),
-                        (w * 1000.0).round() / 1000.0,
-                    )
-                })
-                .collect();
-            if !formatted.is_empty() {
-                out.insert(role.as_str().to_owned(), formatted);
-            }
+        self.inner.lock().await.operator_bandit_weights_map()
+    }
+
+    /// Returns `true` when any candidate in the full run archive, trace history, or SQLite
+    /// `candidates` table already matches exact canonical `code_hash` SHA-256 digest `sha`.
+    pub async fn has_code_hash(&self, sha: &str) -> bool {
+        let needle = sha.trim();
+        if needle.is_empty() {
+            return false;
         }
-        out
+        let in_mem = {
+            let gov = self.inner.lock().await;
+            gov.archive.all_programs().any(|p| p.code_hash == needle)
+                || gov.trace_history.iter().any(|p| p.code_hash == needle)
+        };
+        if in_mem {
+            return true;
+        }
+        let rid = self.run_id.clone();
+        let needle_owned = needle.to_owned();
+        self.persistence
+            .query_store(move |store, _| {
+                let exists: i64 = store
+                    .connection()
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM candidates WHERE run_id = ?1 AND code_hash = ?2)",
+                    )?
+                    .query_row(rusqlite::params![rid.as_str(), needle_owned], |r| r.get(0))?;
+                Ok(exists != 0)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "has_code_hash SQLite lookup failed");
+                false
+            })
     }
 
     /// Returns the count of distinct latched CEGIS counterexamples for this run.

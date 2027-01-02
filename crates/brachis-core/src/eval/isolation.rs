@@ -399,7 +399,142 @@ pub fn detect_cgroup_partition() -> Option<String> {
     }
 }
 
-/// Probes hardware performance counters and cgroup partition info according to `cfg`.
+/// `perf_event_attr.flags` bitmask for Linux child-process measurement:
+/// `disabled (0) | inherit (1) | exclude_kernel (5) | exclude_hv (6) | enable_on_exec (12)`.
+pub const LINUX_CHILD_PERF_ATTR_FLAGS: u64 = (1 << 0) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 12);
+
+/// Capability check returning `true` iff Linux `perf_event_open` can be opened for user-space
+/// counters in the current kernel/security context. Does not fabricate host counter readings.
+#[must_use]
+pub fn probe_linux_perf_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `libc::geteuid()` has no preconditions and always succeeds.
+        if unsafe { libc::geteuid() } != 0
+            && !fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .is_some_and(|lvl| lvl <= 2)
+        {
+            return false;
+        }
+        let strict_seccomp = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Seccomp:"))
+                .and_then(|v| v.trim().parse::<u8>().ok())
+        }) == Some(1);
+        if strict_seccomp {
+            return false;
+        }
+        // Capability probe only: open disabled, verify fd >= 0, close immediately without reading.
+        open_perf_event_fd(
+            0,
+            0,
+            1,
+            (1 << 0) | (1 << 5) | (1 << 6), // disabled | exclude_kernel | exclude_hv
+        )
+        .is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Active Linux `perf_event_open` counter descriptors attached to a child process execution window
+/// (`disabled=1, inherit=1, enable_on_exec=1, exclude_kernel=1, exclude_hv=1`), read after `wait4`.
+#[derive(Debug)]
+pub struct LinuxChildPerfCounters {
+    #[cfg(target_os = "linux")]
+    instructions_fd: Option<File>,
+    #[cfg(target_os = "linux")]
+    cycles_fd: Option<File>,
+    #[cfg(target_os = "linux")]
+    page_faults_fd: Option<File>,
+}
+
+impl LinuxChildPerfCounters {
+    /// Opens hardware/software perf counters targeting child process `pid` with
+    /// `disabled=1, inherit=1, enable_on_exec=1, exclude_kernel=1, exclude_hv=1` WITHOUT
+    /// enabling immediately. Use when the child is paused before `execve` (e.g., via a
+    /// pre-exec start-barrier pipe) so the kernel atomically enables counters on `exec`
+    /// with zero missed instructions.
+    #[must_use]
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn open_for_child_before_exec(pid: libc::pid_t) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            if pid <= 0 || !probe_linux_perf_available() {
+                return None;
+            }
+            // PERF_TYPE_HARDWARE=0 (INSTRUCTIONS=1, CPU_CYCLES=0), PERF_TYPE_SOFTWARE=1 (PAGE_FAULTS=2).
+            let instructions_fd = open_perf_event_fd(pid, 0, 1, LINUX_CHILD_PERF_ATTR_FLAGS);
+            let cycles_fd = open_perf_event_fd(pid, 0, 0, LINUX_CHILD_PERF_ATTR_FLAGS);
+            let page_faults_fd = open_perf_event_fd(pid, 1, 2, LINUX_CHILD_PERF_ATTR_FLAGS);
+            if instructions_fd.is_none() && cycles_fd.is_none() && page_faults_fd.is_none() {
+                return None;
+            }
+            Some(Self {
+                instructions_fd,
+                cycles_fd,
+                page_faults_fd,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Opens and immediately enables hardware/software perf counters targeting an already-running
+    /// child process `pid`. Returns `None` on non-Linux hosts, invalid PIDs, or when unavailable.
+    #[must_use]
+    pub fn open_for_child(pid: libc::pid_t) -> Option<Self> {
+        let counters = Self::open_for_child_before_exec(pid)?;
+        #[cfg(target_os = "linux")]
+        for fd in [
+            &counters.instructions_fd,
+            &counters.cycles_fd,
+            &counters.page_faults_fd,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            reset_and_enable_perf_fd(fd);
+        }
+        Some(counters)
+    }
+
+    /// Disables and reads 64-bit counter totals AFTER child `wait4` completes.
+    #[must_use]
+    pub fn read_after_wait(self) -> HardwarePerfSnapshot {
+        #[cfg(target_os = "linux")]
+        {
+            let instructions = self
+                .instructions_fd
+                .as_ref()
+                .and_then(disable_and_read_perf_fd);
+            let cycles = self.cycles_fd.as_ref().and_then(disable_and_read_perf_fd);
+            let page_faults = self
+                .page_faults_fd
+                .as_ref()
+                .and_then(disable_and_read_perf_fd);
+            HardwarePerfSnapshot {
+                instructions,
+                cycles,
+                page_faults,
+                cgroup_partition: detect_cgroup_partition(),
+                backend: "perf_event_open".to_owned(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            unsupported_perf_snapshot()
+        }
+    }
+}
+
+/// Probes hardware performance counter capability and cgroup partition info according to `cfg`.
 #[must_use]
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn sample_hardware_perf(cfg: &IsolationConfig) -> HardwarePerfSnapshot {
@@ -433,13 +568,11 @@ fn detect_cgroup_partition_in(proc_cgroup_path: &Path, cgroup_root: &Path) -> Op
 #[cfg(target_os = "linux")]
 fn sample_linux_hardware_perf(cfg: &IsolationConfig) -> HardwarePerfSnapshot {
     let cgroup_partition = detect_cgroup_partition();
-    if cfg.enable_linux_perf
-        && let Some((instructions, cycles, page_faults)) = probe_linux_perf_counters()
-    {
+    if cfg.enable_linux_perf && probe_linux_perf_available() {
         return HardwarePerfSnapshot {
-            instructions,
-            cycles,
-            page_faults,
+            instructions: None,
+            cycles: None,
+            page_faults: None,
             cgroup_partition,
             backend: "perf_event_open".to_owned(),
         };
@@ -450,32 +583,11 @@ fn sample_linux_hardware_perf(cfg: &IsolationConfig) -> HardwarePerfSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_linux_perf_counters() -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-    // SAFETY: `libc::geteuid()` has no preconditions and always succeeds.
-    if unsafe { libc::geteuid() } != 0
-        && !fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
-            .ok()?
-            .trim()
-            .parse::<i32>()
-            .is_ok_and(|lvl| lvl <= 2)
-    {
-        return None;
-    }
-    let strict_seccomp = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-        s.lines()
-            .find_map(|l| l.strip_prefix("Seccomp:"))
-            .and_then(|v| v.trim().parse::<u8>().ok())
-    }) == Some(1);
-    if strict_seccomp {
-        return None;
-    }
-    let (inst, cyc, faults) = (
-        read_single_perf_counter(0, 1),
-        read_single_perf_counter(0, 0),
-        read_single_perf_counter(1, 2),
-    );
-    (inst.is_some() || cyc.is_some() || faults.is_some()).then_some((inst, cyc, faults))
-}
+const PERF_EVENT_IOC_ENABLE: libc::c_ulong = 0x2400;
+#[cfg(target_os = "linux")]
+const PERF_EVENT_IOC_DISABLE: libc::c_ulong = 0x2401;
+#[cfg(target_os = "linux")]
+const PERF_EVENT_IOC_RESET: libc::c_ulong = 0x2403;
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -488,7 +600,7 @@ struct PerfEventAttr {
 }
 
 #[cfg(target_os = "linux")]
-fn read_single_perf_counter(kind: u32, config: u64) -> Option<u64> {
+fn open_perf_event_fd(pid: libc::pid_t, kind: u32, config: u64, flags: u64) -> Option<File> {
     use std::os::fd::FromRawFd;
 
     let mut attr = PerfEventAttr {
@@ -497,33 +609,55 @@ fn read_single_perf_counter(kind: u32, config: u64) -> Option<u64> {
         config,
         rest: [0_u64; 14],
     };
-    attr.rest[3] = (1 << 5) | (1 << 6); // exclude_kernel | exclude_hv
+    attr.rest[3] = flags;
     // SAFETY: `attr` matches kernel ABI size; `PERF_FLAG_FD_CLOEXEC = 8`.
-    let raw_fd = unsafe {
-        libc::syscall(
-            libc::SYS_perf_event_open,
-            &attr,
-            0_i32,
-            -1_i32,
-            -1_i32,
-            8_u64,
-        )
-    };
+    let raw_fd =
+        unsafe { libc::syscall(libc::SYS_perf_event_open, &attr, pid, -1_i32, -1_i32, 8_u64) };
     if raw_fd < 0 {
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::EACCES | libc::ENOSYS | libc::EPERM | libc::ENOENT | libc::EOPNOTSUPP)
+            Some(
+                libc::EACCES
+                    | libc::ENOSYS
+                    | libc::EPERM
+                    | libc::ENOENT
+                    | libc::EOPNOTSUPP
+                    | libc::ESRCH
+            )
         ) {
-            tracing::debug!(error = %err, "linux perf_event_open unavailable");
+            tracing::debug!(pid, error = %err, "linux perf_event_open unavailable");
         }
         return None;
     }
-    // SAFETY: `raw_fd` is a freshly opened valid descriptor owned solely by this function.
-    let file = unsafe { File::from_raw_fd(i32::try_from(raw_fd).ok()?) };
+    let fd = i32::try_from(raw_fd).ok()?;
+    // SAFETY: `fd` is a freshly opened valid descriptor owned solely by the returned `File`.
+    Some(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn reset_and_enable_perf_fd(file: &File) {
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid `perf_event_open` descriptor owned by `file`.
+    if unsafe { libc::ioctl(fd, PERF_EVENT_IOC_RESET, 0_i32) } != 0 {
+        tracing::debug!(error = %std::io::Error::last_os_error(), "perf_event reset ioctl failed");
+    }
+    // SAFETY: `fd` is a valid `perf_event_open` descriptor owned by `file`.
+    if unsafe { libc::ioctl(fd, PERF_EVENT_IOC_ENABLE, 0_i32) } != 0 {
+        tracing::debug!(error = %std::io::Error::last_os_error(), "perf_event enable ioctl failed");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn disable_and_read_perf_fd(file: &File) -> Option<u64> {
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid `perf_event_open` descriptor owned by `file`.
+    if unsafe { libc::ioctl(fd, PERF_EVENT_IOC_DISABLE, 0_i32) } != 0 {
+        tracing::debug!(error = %std::io::Error::last_os_error(), "perf_event disable ioctl failed");
+    }
     let mut count = 0_u64;
     // SAFETY: `count` is a valid 8-byte buffer for `read(2)`.
-    let nread = unsafe { libc::read(file.as_raw_fd(), (&raw mut count).cast(), 8) };
+    let nread = unsafe { libc::read(fd, (&raw mut count).cast(), 8) };
     (nread == 8).then_some(count)
 }
 
@@ -739,5 +873,13 @@ mod tests {
             detect_cgroup_partition_in(&proc_cgroup, &dir.0.join("cgroup_root")).as_deref(),
             Some("isolated")
         );
+        // Verify child perf attribute flags encode disabled, inherit, exclude_kernel, exclude_hv, enable_on_exec.
+        assert_eq!(
+            LINUX_CHILD_PERF_ATTR_FLAGS,
+            (1 << 0) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 12)
+        );
+        assert!(LinuxChildPerfCounters::open_for_child(0).is_none());
+        #[cfg(not(target_os = "linux"))]
+        assert!(!probe_linux_perf_available());
     }
 }

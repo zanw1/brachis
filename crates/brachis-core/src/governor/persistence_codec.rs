@@ -13,7 +13,7 @@ use crate::model::{
     CandidateId, EvalEvidence, EvalReport, IntegrityChecks, MeasurementTensor, Program, RunId,
     StrategyPolicy,
 };
-use crate::selection::{OPERATOR_BANDIT_STATE_KEY, UnifiedParentSelector};
+use crate::selection::UnifiedParentSelector;
 use crate::storage::actor::PersistenceHandle;
 use crate::storage::sqlite::{IslandStateRow, RunRecord};
 
@@ -103,10 +103,6 @@ impl Governor {
         match self.scheduler.export_state() {
             Ok(v) => states.push((SCHEDULER_STATE_KEY.to_owned(), v)),
             Err(err) => tracing::warn!(error = %err, "failed serializing scheduler state"),
-        }
-        match serde_json::to_value(&self.operator_bandit) {
-            Ok(v) => states.push((OPERATOR_BANDIT_STATE_KEY.to_owned(), v)),
-            Err(err) => tracing::warn!(error = %err, "failed serializing operator_bandit"),
         }
         match serde_json::to_value(&self.confirm_queue) {
             Ok(v) => states.push((CONFIRM_QUEUE_STATE_KEY.to_owned(), v)),
@@ -200,6 +196,13 @@ impl Governor {
         match serde_json::to_value(&self.true_supernet) {
             Ok(v) => states.push((TRUE_SUPERNET_KEY.to_owned(), v)),
             Err(err) => tracing::warn!(error = %err, "failed serializing TrueSupernetState"),
+        }
+        match serde_json::to_value(&self.search_spine) {
+            Ok(v) => states.push((
+                super::super::search_spine::SEARCH_SPINE_STATE_KEY.to_owned(),
+                v,
+            )),
+            Err(err) => tracing::warn!(error = %err, "failed serializing SearchSpine"),
         }
         match serde_json::to_value(&self.online_fdr) {
             Ok(v) => states.push((ONLINE_FDR_KEY.to_owned(), v)),

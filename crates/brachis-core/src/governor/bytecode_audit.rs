@@ -604,6 +604,7 @@ pub fn evaluate_bytecode_policy_with_parent(
             parent_baseline: None,
             remediation_hint: "fix the Python syntax error before evaluation".to_owned(),
             config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+            required_delta_to_pass: None,
         });
     }
 
@@ -656,6 +657,9 @@ pub fn evaluate_bytecode_policy_with_parent(
                 report.total_source_bytes
             ),
             config_key: "metrology.max_compile_tax_bytes".to_owned(),
+            required_delta_to_pass: Some(
+                report.total_source_bytes.saturating_sub(max_bytes) as f64,
+            ),
         });
     }
 
@@ -682,6 +686,7 @@ pub fn evaluate_bytecode_policy_with_parent(
                 remediation_hint:
                     "stream input in 64KiB chunks instead of whole-file .read().split()".to_owned(),
                 config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+                required_delta_to_pass: Some(report.raw_split_sites.len() as f64),
             });
         }
     }
@@ -730,16 +735,26 @@ pub fn evaluate_bytecode_policy_with_parent(
             } else {
                 "co_nlocals"
             };
+            let slot_desc = if func.has_nested_loop && cand_hot_locals != func.co_nlocals {
+                format!(
+                    "{cand_hot_locals} inner-loop local slots ({} total co_nlocals)",
+                    func.co_nlocals
+                )
+            } else {
+                format!(
+                    "{cand_hot_locals} local slots (co_nlocals={})",
+                    func.co_nlocals
+                )
+            };
             let parent_note =
                 parent_hot_locals.map_or_else(String::new, |p| format!(", parent_hot_locals={p}"));
 
             if cand_hot_locals > policy.hard_max_hot_locals {
                 let msg = format!(
-                    "{}:{}: hot function `{}` uses {} local slots (hard_max={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); split cold setup/IO into a helper so the hot loop stays <= {} locals",
+                    "{}:{}: hot function `{}` uses {slot_desc} (hard_max={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); split cold setup/IO into a helper so the hot loop stays <= {} locals",
                     func.file,
                     func.lineno,
                     func.name,
-                    cand_hot_locals,
                     policy.hard_max_hot_locals,
                     parent_note,
                     overflow,
@@ -765,15 +780,17 @@ pub fn evaluate_bytecode_policy_with_parent(
                         func.name
                     ),
                     config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+                    required_delta_to_pass: Some(
+                        cand_hot_locals.saturating_sub(policy.hard_max_hot_locals) as f64,
+                    ),
                 });
             } else if cand_hot_locals > policy.require_bench_hot_locals {
                 require_measured_gain = true;
                 let msg = format!(
-                    "{}:{}: hot function `{}` uses {} local slots (require_bench_band={}..={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); requires measured runtime gain or split into <= {} locals",
+                    "{}:{}: hot function `{}` uses {slot_desc} (require_bench_band={}..={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); requires measured runtime gain or split into <= {} locals",
                     func.file,
                     func.lineno,
                     func.name,
-                    cand_hot_locals,
                     policy.require_bench_hot_locals + 1,
                     policy.hard_max_hot_locals,
                     parent_note,
@@ -796,14 +813,16 @@ pub fn evaluate_bytecode_policy_with_parent(
                         func.name
                     ),
                     config_key: "metrology.bytecode_require_bench_hot_locals".to_owned(),
+                    required_delta_to_pass: Some(
+                        cand_hot_locals.saturating_sub(policy.require_bench_hot_locals) as f64,
+                    ),
                 });
             } else {
                 let msg = format!(
-                    "{}:{}: hot function `{}` uses {} local slots (warn={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); split cold setup/IO into a helper so the hot loop stays <= {} locals",
+                    "{}:{}: hot function `{}` uses {slot_desc} (warn={}{}, overflowing 16-slot LOAD_FAST_LOAD_FAST window with [{}]); split cold setup/IO into a helper so the hot loop stays <= {} locals",
                     func.file,
                     func.lineno,
                     func.name,
-                    cand_hot_locals,
                     policy.warn_hot_locals,
                     parent_note,
                     overflow,
@@ -822,6 +841,9 @@ pub fn evaluate_bytecode_policy_with_parent(
                         func.name
                     ),
                     config_key: "metrology.bytecode_warn_hot_locals".to_owned(),
+                    required_delta_to_pass: Some(
+                        cand_hot_locals.saturating_sub(effective_pass_cap) as f64,
+                    ),
                 });
             }
         }
@@ -860,6 +882,7 @@ pub fn evaluate_bytecode_policy_with_parent(
                     func.name
                 ),
                 config_key: "metrology.enforce_bytecode_quotas".to_owned(),
+                required_delta_to_pass: Some(func.load_fast_check_count as f64),
             });
         }
     }

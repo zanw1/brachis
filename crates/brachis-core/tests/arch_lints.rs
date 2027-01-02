@@ -83,6 +83,140 @@ fn strip_cfg_test(src: &str) -> &str {
     src.find("#[cfg(test)]").map_or(src, |idx| &src[..idx])
 }
 
+/// Strips individual `#[cfg(test)]`-annotated items (functions, modules, imports) while
+/// preserving production code that appears later in the same file.
+fn strip_cfg_test_items(src: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let n = lines.len();
+    while i < n {
+        if lines[i].trim() == "#[cfg(test)]" {
+            i += 1;
+            while i < n {
+                let t = lines[i].trim();
+                if t.starts_with("#[") || t.starts_with("//") || t.is_empty() {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i >= n {
+                break;
+            }
+            let mut brace_depth = 0isize;
+            let mut saw_brace = false;
+            while i < n {
+                let ln = lines[i];
+                let bytes = ln.as_bytes();
+                let mut in_str = false;
+                let mut escaped = false;
+                let mut terminated_semicolon = false;
+                let mut j = 0usize;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if !in_str && b == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
+                        break;
+                    }
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' => {
+                                brace_depth += 1;
+                                saw_brace = true;
+                            }
+                            b'}' => {
+                                brace_depth -= 1;
+                            }
+                            b';' if !saw_brace => {
+                                terminated_semicolon = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                }
+                i += 1;
+                if terminated_semicolon || (saw_brace && brace_depth <= 0) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
+fn is_test_only_src_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name == "tests.rs" || name.ends_with("_tests.rs")
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_ident(hb[abs - 1]);
+        let right = abs + nb.len();
+        let right_ok = right == hb.len() || !is_ident(hb[right]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Strips inline string literals and `//` line comments from a single Rust line so
+/// pattern checks (e.g. `let _ =`) do not trigger on emitted codegen strings or comments.
+fn strip_line_strings_and_comments(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_str && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+            out.push(' ');
+        } else {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
+}
+
 #[test]
 fn mcp_must_not_depend_on_llm() {
     let deps = transitive_workspace_deps(&load_metadata(), "brachis-mcp");
@@ -564,5 +698,197 @@ fn no_code_file_exceeds_2000_lines_in_workspace() {
             ))
             .collect::<Vec<_>>()
             .join("\n"),
+    );
+}
+
+#[test]
+fn no_silent_result_discard_in_production_crates() {
+    let root = repo_root();
+    let crates_dir = root.join("crates");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&crates_dir).expect("read crates").flatten() {
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut files);
+        }
+    }
+    assert!(!files.is_empty(), "expected production Rust source files");
+
+    // Narrow allowlist strictly for non-Result calls (POSIX c_int syscalls / Option side-effect helpers).
+    let allowed_non_result_calls: &[(&str, &str)] = &[
+        ("crates/brachis-core/src/eval/timing.rs", "libc::killpg("),
+        ("crates/brachis-core/src/eval/timing.rs", "libc::setpgid("),
+        (
+            "crates/brachis-core/src/portfolio/dispatcher_emit.rs",
+            "rewrite_global_stmt(",
+        ),
+    ];
+
+    let mut offenders = Vec::new();
+    for file in files {
+        if is_test_only_src_file(&file) {
+            continue;
+        }
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(&file).expect("read rs");
+        let prod = strip_cfg_test_items(&raw);
+        for (idx, line) in prod.lines().enumerate() {
+            let scrubbed = strip_line_strings_and_comments(line);
+            let Some(pos) = scrubbed.find("let _ =") else {
+                continue;
+            };
+            // Ensure word boundary before `let`.
+            if pos > 0 {
+                let prev = scrubbed.as_bytes()[pos - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' {
+                    continue;
+                }
+            }
+            let rhs = scrubbed[pos + "let _ =".len()..].trim();
+            // Bare variable silencer (`let _ = var;`) under #[cfg(...)] is not a fallible call.
+            if !rhs.contains('(') && !rhs.contains(".await") {
+                continue;
+            }
+            if allowed_non_result_calls
+                .iter()
+                .any(|(path, needle)| rel == *path && rhs.contains(needle))
+            {
+                continue;
+            }
+            offenders.push(format!("{}:{}: {}", rel, idx + 1, line.trim()));
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "forbidden silent `let _ =` discarding fallible call in production code:\n{}",
+        offenders.join("\n"),
+    );
+}
+
+#[test]
+fn all_config_fields_wired_in_production() {
+    let root = repo_root();
+    let cfg_path = root.join("crates/brachis-core/src/config.rs");
+    let raw_cfg = fs::read_to_string(&cfg_path).expect("read config.rs");
+    let prod_cfg = strip_cfg_test_items(&raw_cfg);
+
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut current_struct: Option<String> = None;
+    let mut brace_depth = 0isize;
+    for line in prod_cfg.lines() {
+        let trimmed = line.trim();
+        if current_struct.is_none() {
+            if let Some(rest) = trimmed.strip_prefix("pub struct ")
+                && let Some(brace_pos) = rest.find('{')
+            {
+                let name = rest[..brace_pos].trim().to_owned();
+                brace_depth =
+                    trimmed.matches('{').count() as isize - trimmed.matches('}').count() as isize;
+                if brace_depth > 0 {
+                    current_struct = Some(name);
+                }
+            }
+            continue;
+        }
+        brace_depth +=
+            trimmed.matches('{').count() as isize - trimmed.matches('}').count() as isize;
+        if let Some(rest) = trimmed.strip_prefix("pub ")
+            && !rest.starts_with("fn ")
+            && !rest.starts_with("const ")
+            && !rest.starts_with("type ")
+            && !rest.starts_with("struct ")
+            && !rest.starts_with("enum ")
+            && let Some(colon) = rest.find(':')
+        {
+            let fname = rest[..colon].trim();
+            if !fname.is_empty()
+                && fname
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && let Some(st) = &current_struct
+            {
+                fields.push((st.clone(), fname.to_owned()));
+            }
+        }
+        if brace_depth <= 0 {
+            current_struct = None;
+        }
+    }
+    assert!(
+        fields.len() >= 100,
+        "expected >= 100 public config struct fields in config.rs, parsed {}",
+        fields.len()
+    );
+
+    let crates_dir = root.join("crates");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&crates_dir).expect("read crates").flatten() {
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut files);
+        }
+    }
+    let mut corpus = String::new();
+    for file in files {
+        if file == cfg_path || is_test_only_src_file(&file) {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).expect("read rs");
+        corpus.push_str(&strip_cfg_test_items(&raw));
+        corpus.push('\n');
+    }
+
+    let unwired: Vec<String> = fields
+        .into_iter()
+        .filter(|(_, fname)| !contains_word(&corpus, fname))
+        .map(|(st, fname)| format!("{st}.{fname}"))
+        .collect();
+    assert!(
+        unwired.is_empty(),
+        "unwired config.rs fields with zero production references outside config.rs:\n  - {}",
+        unwired.join("\n  - "),
+    );
+}
+
+#[test]
+fn no_zombie_wasmtime_dependency() {
+    let root = repo_root();
+    for rel in ["Cargo.toml", "crates/brachis-sandbox/Cargo.toml"] {
+        let text = fs::read_to_string(root.join(rel)).expect("read Cargo.toml");
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            assert!(
+                !contains_word(trimmed, "wasmtime"),
+                "zombie `wasmtime` dependency found in {}:{}: {}",
+                rel,
+                idx + 1,
+                trimmed,
+            );
+            let has_wat_dep = trimmed.starts_with("wat ")
+                || trimmed.starts_with("wat=")
+                || trimmed.starts_with("wat.")
+                || trimmed.contains("\"wat\"");
+            assert!(
+                !has_wat_dep,
+                "zombie `wat` dependency found in {}:{}: {}",
+                rel,
+                idx + 1,
+                trimmed,
+            );
+        }
+    }
+    assert!(
+        !root
+            .join("crates/brachis-sandbox/src/wasm_sandbox.rs")
+            .exists(),
+        "zombie wasm_sandbox.rs file must remain deleted"
     );
 }

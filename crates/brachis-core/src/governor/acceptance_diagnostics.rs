@@ -74,6 +74,7 @@ pub(super) fn diag_integrity_gate(reason: &str, hard_stop: bool) -> GateDiagnost
             "fix integrity violation reported by the composite integrity gate".to_owned()
         },
         config_key: "preset".to_owned(),
+        required_delta_to_pass: None,
     }
 }
 
@@ -193,6 +194,7 @@ pub(super) fn diag_measurement_validity(
         parent_baseline: None,
         remediation_hint: hint,
         config_key: config_key.to_owned(),
+        required_delta_to_pass: None,
     }
 }
 
@@ -217,6 +219,7 @@ pub(super) fn diag_require_measured_gain(
             "hot inner-loop locals >= {min_flagged} (hard_max={hard_max_hot_locals}) above parent without positive measured gain; trim inner-loop locals <= {require_bench_hot_locals} or beat parent score"
         ),
         config_key: "metrology.bytecode_require_bench_hot_locals".to_owned(),
+        required_delta_to_pass: Some((baseline - score).max(0.0)),
     }
 }
 
@@ -233,6 +236,7 @@ pub(super) fn diag_required_metrics(err: &str, required: &[String]) -> GateDiagn
         remediation_hint: "emit all configured evaluator.required_metrics as finite numbers in the evaluator output"
             .to_owned(),
         config_key: "evaluator.required_metrics".to_owned(),
+        required_delta_to_pass: None,
     }
 }
 
@@ -249,6 +253,7 @@ pub(super) fn diag_require_external_pairing(prev_best: Option<f64>) -> GateDiagn
         remediation_hint: "re-evaluate with paired interleaved baseline samples (or disable evaluator.require_external_pairing)"
             .to_owned(),
         config_key: "evaluator.require_external_pairing".to_owned(),
+        required_delta_to_pass: Some(2.0),
     }
 }
 
@@ -275,6 +280,7 @@ pub(super) fn diag_guard_metrics(
         parent_baseline: None,
         remediation_hint: hint,
         config_key: "evaluator.guard_metrics".to_owned(),
+        required_delta_to_pass: None,
     }
 }
 
@@ -331,6 +337,7 @@ pub(super) fn diag_racing_deadline(
             "ABBA racing hit deadline before reaching 1/alpha; raise evaluator.timeout_secs >= {recommended_timeout} (ceil(6 * observed_eval_secs)) or reduce eval cost"
         ),
         config_key: "evaluator.timeout_secs".to_owned(),
+        required_delta_to_pass: Some((alpha_threshold - seq_e).max(0.0)),
     }
 }
 
@@ -351,6 +358,7 @@ pub(super) fn diag_abba_optional_stopping(
         remediation_hint: "collect additional paired ABBA blocks (raise metrology.max_abba_pairs) or deliver a larger true speedup to cross 1/alpha"
             .to_owned(),
         config_key: "metrology.hedged_eb_alpha".to_owned(),
+        required_delta_to_pass: Some((alpha_threshold - seq_e).max(0.0)),
     }
 }
 
@@ -372,6 +380,7 @@ pub(super) fn diag_info_clock_eprocess(
         remediation_hint: "re-verify candidate with additional paired full-tier samples so e-process wealth crosses the Ville threshold"
             .to_owned(),
         config_key: "metrology.hedged_eb_alpha".to_owned(),
+        required_delta_to_pass: Some((threshold - e_value).max(0.0)),
     }
 }
 
@@ -394,6 +403,7 @@ pub(super) fn diag_online_fdr(
         remediation_hint: "increase paired ABBA blocks or effect size to exceed online FDR e-threshold (or disable metrology.enable_online_fdr for exploratory sweeps)"
             .to_owned(),
         config_key: "metrology.enable_online_fdr".to_owned(),
+        required_delta_to_pass: Some((threshold - e_value).max(0.0)),
     }
 }
 
@@ -430,6 +440,7 @@ pub(super) fn diag_statistical_promote_failure(
             remediation_hint: "reduce per-eval runtime or raise evaluator.timeout_secs so all ABBA blocks complete without right-censoring"
                 .to_owned(),
             config_key: "evaluator.timeout_secs".to_owned(),
+            required_delta_to_pass: None,
         });
     }
     if reason.starts_with("invalid_pairing:") || reason.starts_with("insufficient_evidence:") {
@@ -445,10 +456,12 @@ pub(super) fn diag_statistical_promote_failure(
             remediation_hint: "ensure paired baseline and candidate arrays have equal length, aligned round_ids, and real multi-invocation variance"
                 .to_owned(),
             config_key: "evaluator.min_paired_samples".to_owned(),
+            required_delta_to_pass: Some(min_paired_samples as f64),
         });
     }
     if reason.contains("paired stat reject") {
-        let hl_negative_or_zero = extract_tagged_float(reason, "hl=").is_some_and(|v| v <= 0.0);
+        let extracted_hl = extract_tagged_float(reason, "hl=");
+        let hl_negative_or_zero = extracted_hl.is_some_and(|v| v <= 0.0);
         let metric = if hl_negative_or_zero {
             "hl_shift"
         } else if reason.contains("(paired_yuen,") {
@@ -461,6 +474,13 @@ pub(super) fn diag_statistical_promote_failure(
             "paired_stat_gate"
         };
         let is_seq_e = metric == "sequential_e_value";
+        let required_delta = if let Some(hl) = extracted_hl.filter(|&v| v <= 0.0) {
+            Some((-hl).max(1e-6))
+        } else if is_seq_e {
+            extract_tagged_float(reason, "e=").map(|e| ((1.0 / alpha.max(1e-6)) - e).max(0.0))
+        } else {
+            extract_tagged_float(reason, "p=").map(|p| (p - alpha).max(0.0))
+        };
         let threshold = if hl_negative_or_zero {
             "hl_shift > 0.0 and p < alpha".to_owned()
         } else if is_seq_e {
@@ -487,9 +507,11 @@ pub(super) fn diag_statistical_promote_failure(
             parent_baseline: fmt_opt_score(prev_best),
             remediation_hint: hint,
             config_key: "metrology.hedged_eb_alpha".to_owned(),
+            required_delta_to_pass: required_delta,
         });
     }
     if reason.contains("unpaired_fallback") {
+        let required_delta = extract_tagged_float(reason, "p=").map(|p| (p - alpha).max(0.0));
         return Some(GateDiagnosticEntry {
             gate: "statistical_promote".to_owned(),
             severity: GateSeverity::Defer,
@@ -500,6 +522,7 @@ pub(super) fn diag_statistical_promote_failure(
             remediation_hint: "unpaired Welch/Mann-Whitney test was not significant; enable evaluator.paired_interleaved_eval for lower variance"
                 .to_owned(),
             config_key: "evaluator.paired_interleaved_eval".to_owned(),
+            required_delta_to_pass: required_delta,
         });
     }
     Some(GateDiagnosticEntry {
@@ -514,6 +537,7 @@ pub(super) fn diag_statistical_promote_failure(
         remediation_hint: "candidate did not beat the incumbent champion score; keep iterating or combine stepping stones"
             .to_owned(),
         config_key: "metrology.hedged_eb_alpha".to_owned(),
+        required_delta_to_pass: prev_best.filter(|b| b.is_finite()).map(|b| (b - score).max(0.0)),
     })
 }
 
@@ -537,6 +561,7 @@ pub(super) fn diag_non_full_tier_skip(
         remediation_hint: "champion promotion requires Full/Holdout/Final evaluation; re-evaluate candidate at tier=full to confirm"
             .to_owned(),
         config_key: "evaluator.cascade_evaluation".to_owned(),
+        required_delta_to_pass: None,
     }
 }
 
@@ -553,6 +578,7 @@ pub(super) fn diag_suspect_quarantine(suspect_count: usize) -> GateDiagnosticEnt
         remediation_hint: "resolve suspect measurements via brachis_evaluate(action=\"review_measurement\") before promoting new champions"
             .to_owned(),
         config_key: "recovery.review_measurement".to_owned(),
+        required_delta_to_pass: Some(suspect_count as f64),
     }
 }
 
@@ -582,6 +608,7 @@ pub(super) fn diag_paired_confirmed_regression(
         remediation_hint: "paired ABBA confirmed a regression over incumbent; discard this direction or pivot on a fresh orthogonal branch"
             .to_owned(),
         config_key: "metrology.futility_alpha".to_owned(),
+        required_delta_to_pass: prev_best.filter(|b| b.is_finite()).map(|b| (b - score).max(0.0)),
     }
 }
 
@@ -610,6 +637,7 @@ pub(super) fn diag_ast_bloat(
         remediation_hint: "simplify bloated code, deliver >= 0.5% score gain, or raise evaluator.max_ast_bloat_ratio"
             .to_owned(),
         config_key: "evaluator.max_ast_bloat_ratio".to_owned(),
+        required_delta_to_pass: Some((ast_growth - max_ratio).max(0.0)),
     }
 }
 
@@ -627,6 +655,10 @@ pub(super) fn diag_stepping_stone_miss(
     } else {
         "-inf".to_owned()
     };
+    let target = parent_score
+        .filter(|p| p.is_finite())
+        .map_or(quality_floor, |p| p.max(quality_floor));
+    let required_delta = target.is_finite().then(|| (target - score).max(0.0));
     GateDiagnosticEntry {
         gate: "stepping_stone".to_owned(),
         severity: GateSeverity::HardReject,
@@ -642,6 +674,7 @@ pub(super) fn diag_stepping_stone_miss(
         remediation_hint: "improve over parent, enter a new MAP-Elites/Pareto niche, or adjust dream.stepping_stone_min_score_ratio"
             .to_owned(),
         config_key: "dream.stepping_stone_min_score_ratio".to_owned(),
+        required_delta_to_pass: required_delta,
     }
 }
 
@@ -662,6 +695,7 @@ pub(super) fn diag_execution_manifest_mismatch(
         remediation_hint: "re-stage candidate files cleanly so runtime execution matches the frozen source manifest"
             .to_owned(),
         config_key: "evaluator.require_verified_manifest".to_owned(),
+        required_delta_to_pass: None,
     }
 }
 
@@ -699,6 +733,7 @@ pub(super) fn diag_attribution_veto(
         parent_baseline: None,
         remediation_hint: hint,
         config_key: "metrology.enforce_change_manifest".to_owned(),
+        required_delta_to_pass: None,
     }
 }
 
@@ -715,6 +750,7 @@ pub(super) fn diag_artifact_retest(exec_hash: &str) -> GateDiagnosticEntry {
         remediation_hint: "identical runtime artifact was recorded for noise estimation only; modify candidate code for structural credit"
             .to_owned(),
         config_key: "evaluator.require_verified_manifest".to_owned(),
+        required_delta_to_pass: None,
     }
 }
 

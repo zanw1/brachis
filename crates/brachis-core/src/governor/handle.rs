@@ -139,6 +139,14 @@ impl EngineHandle {
         Self::sync_if_stale_locked(&mut gov).await
     }
 
+    /// Atomically reloads the live in-memory [`Governor`] (progress, archive, MAP-Elites,
+    /// Pareto frontier, islands, bandits, synthesis tables, supernet, `search_spine`, hard stops,
+    /// and Git `refs/evo/accepted` OID) directly from SQLite after restoring a full snapshot.
+    pub async fn reload_from_db(&self) -> Result<()> {
+        let mut gov = self.inner.lock().await;
+        gov.reload_from_committed_db_authoritative().await
+    }
+
     /// Persists cumulative non-evaluation LLM spend (ideation, reflection, paradigm, strategy)
     /// into circuit-breaker state, SQLite `bandit_states`, and `runs.total_cost_usd` atomically
     /// under the `Governor` lock to avoid cross-process TOCTOU drift.
@@ -320,8 +328,29 @@ impl EngineHandle {
             let _released = self.inner.lock().await.release_ticket(abandon_id, false);
         }
 
-        let (ticket, tickets_json, supernet_json, plan_json, mcts_json, prev_plan, minted_new) = {
+        let (
+            ticket,
+            tickets_json,
+            supernet_json,
+            spine_json,
+            plan_json,
+            mcts_json,
+            prev_plan,
+            minted_new,
+        ) = {
             let mut gov = self.inner.lock().await;
+            if gov.plan_search.has_sketches() {
+                let stale_ideation: Vec<String> = gov
+                    .active_tickets
+                    .iter()
+                    .filter(|(_, t)| t.phase == super::supernet::TicketPhase::Ideation)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for tid in stale_ideation {
+                    let _rel = gov.release_ticket(&tid, false);
+                    let _rel_sup = gov.true_supernet.release_ticket_binding(&tid);
+                }
+            }
             if access.binding.execution_mode.is_external()
                 && let Some(existing) = gov
                     .active_tickets
@@ -330,18 +359,20 @@ impl EngineHandle {
                     .cloned()
             {
                 let rehydrated = gov.rehydrate_existing_ticket(&existing)?;
-                (rehydrated, None, None, None, None, None, false)
+                (rehydrated, None, None, None, None, None, None, false)
             } else {
                 let prev_plan = gov.plan_search.clone();
                 let ticket = gov.next_task_for_island(opts.island_id)?;
                 let json = serde_json::to_value(&gov.active_tickets)?;
                 let sup_json = serde_json::to_value(&gov.true_supernet)?;
+                let sp_json = serde_json::to_value(&gov.search_spine)?;
                 let plan_json = serde_json::to_value(&gov.plan_search)?;
                 let mcts_json = gov.selector.mcts().map(serde_json::to_value).transpose()?;
                 (
                     ticket,
                     Some(json),
                     Some(sup_json),
+                    Some(sp_json),
                     Some(plan_json),
                     mcts_json,
                     Some(prev_plan),
@@ -373,6 +404,13 @@ impl EngineHandle {
                     }
                     if let Some(ref v) = supernet_json {
                         store.upsert_bandit_state(&rid, TRUE_SUPERNET_KEY, v)?;
+                    }
+                    if let Some(ref v) = spine_json {
+                        store.upsert_bandit_state(
+                            &rid,
+                            super::search_spine::SEARCH_SPINE_STATE_KEY,
+                            v,
+                        )?;
                     }
                     if let Some(ref v) = plan_json {
                         store.upsert_bandit_state(&rid, PLAN_SEARCH_KEY, v)?;

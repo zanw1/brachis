@@ -531,28 +531,33 @@ pub(crate) fn build_bridge_report(
         "runtime_entries": resp.runtime_entries,
         "total_cpu_us": effective_cpu_us,
         "max_rss_bytes": effective_rss_bytes,
+        "minor_page_faults": timed.minor_page_faults,
+        "major_page_faults": timed.major_page_faults,
+        "hardware_perf": timed.hardware_perf,
         "sandbox_warning": timed.sandbox_warning,
         "sandbox_mode": sandbox_mode_label,
     });
-    if let Some(rids) = extra.get("paired_round_ids")
-        && let serde_json::Value::Object(ref mut map) = raw_json
-    {
-        map.insert("paired_round_ids".to_owned(), rids.clone());
-    }
-    if let Some(brids) = extra.get("paired_baseline_round_ids")
-        && let serde_json::Value::Object(ref mut map) = raw_json
-    {
-        map.insert("paired_baseline_round_ids".to_owned(), brids.clone());
-    }
-    if let Some(aeh) = extra.get("actual_execution_hash")
-        && let serde_json::Value::Object(ref mut map) = raw_json
-    {
-        map.insert("actual_execution_hash".to_owned(), aeh.clone());
-    }
-    if let Some(aee) = extra.get("actual_execution_entries")
-        && let serde_json::Value::Object(ref mut map) = raw_json
-    {
-        map.insert("actual_execution_entries".to_owned(), aee.clone());
+    for key in [
+        "paired_round_ids",
+        "paired_baseline_round_ids",
+        "actual_execution_hash",
+        "actual_execution_entries",
+        "output_digest",
+        "answer_sha256",
+        "deterministic_outputs",
+        "shape_samples",
+        "metamorphic_pairs",
+        "held_out_split",
+        "determinism_samples",
+        "repeat_runs",
+        "expected_per_task_scores",
+        "reference_scores",
+    ] {
+        if let Some(val) = extra.get(key)
+            && let serde_json::Value::Object(ref mut map) = raw_json
+        {
+            map.insert(key.to_owned(), val.clone());
+        }
     }
     crate::eval::tiered_racing::copy_racing_telemetry_to_raw_json(extra, &mut raw_json);
     if let Some(hotspots) = synthesize_hotspots(&phase_breakdown_ms, extra, &artifacts)
@@ -598,13 +603,35 @@ pub(crate) fn build_bridge_report(
     let inst_telemetry =
         crate::eval::bridge_telemetry::extract_instance_telemetry(extra, &artifacts);
 
+    let mut scalar_scores = resp.metrics;
+    if timed.succeeded() {
+        scalar_scores
+            .entry("minor_page_faults".to_owned())
+            .or_insert(timed.minor_page_faults as f64);
+        scalar_scores
+            .entry("major_page_faults".to_owned())
+            .or_insert(timed.major_page_faults as f64);
+        if let Some(ref perf) = timed.hardware_perf {
+            if let Some(inst) = perf.instructions {
+                scalar_scores
+                    .entry("hw_instructions".to_owned())
+                    .or_insert(inst as f64);
+            }
+            if let Some(cyc) = perf.cycles {
+                scalar_scores
+                    .entry("hw_cycles".to_owned())
+                    .or_insert(cyc as f64);
+            }
+        }
+    }
+
     EvalReport {
         candidate_id,
         status,
         tier: effective_tier,
         primary_score: resp.primary_score,
         measurements: MeasurementTensor {
-            scalar_scores: resp.metrics,
+            scalar_scores,
             per_task_scores,
             sample_stats,
             runtime_ms,

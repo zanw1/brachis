@@ -160,7 +160,7 @@ impl EngineHandle {
     /// pinning anomalies, in-flight objects, next_action, and forbidden_actions in the non-truncated
     /// first screen (`Section 5.1`, `E09`).
     pub async fn handoff_brief(&self) -> Result<String> {
-        let rec = self
+        let mut rec = self
             .recovery_state(super::RecoveryStateQuery {
                 page_limit: 4,
                 ..Default::default()
@@ -171,6 +171,26 @@ impl EngineHandle {
         let pending_confirm = self.pending_confirm_candidates().await;
         let op_weights = self.operator_bandit_weights().await;
         let gov = self.inner.lock().await;
+        if rec.next_step.next_action == super::NextRecoveryAction::CompleteActiveTicket
+            && gov.plan_search.has_sketches()
+            && let Some(ref tid) = rec.next_step.target_object_id
+            && gov
+                .active_tickets
+                .get(tid)
+                .is_some_and(|t| t.phase == super::supernet::TicketPhase::Ideation)
+        {
+            rec.next_step.next_action = super::NextRecoveryAction::RequestTicket;
+            rec.next_step.target_object_id = None;
+            rec.next_step.preconditions.clear();
+            rec.next_step.reason = "observations submitted and implementation sketches unlocked; request a fresh implementation ticket".to_owned();
+            rec.next_step.allowed_actions = vec![
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
+                "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
+            ];
+            rec.next_step
+                .forbidden_actions
+                .retain(|a| a != "brachis_evolve(action=\"ask_ticket\")");
+        }
         let p = &gov.progress;
         let speedup = gov.speedup_vs_seed();
         let latched_cegis = gov.latched_cegis_count();

@@ -70,6 +70,7 @@ impl Governor {
                         "reduce candidate size below {max_len} bytes or raise prompt.max_code_length"
                     ),
                     config_key: "prompt.max_code_length".to_owned(),
+                    required_delta_to_pass: Some(total_bytes.saturating_sub(max_len) as f64),
                 },
             );
         }
@@ -93,6 +94,7 @@ impl Governor {
                         parent_baseline: Some(p.id.to_string()),
                         remediation_hint: "change the algorithm, data structure, or control flow rather than tweaking constants".to_owned(),
                         config_key: "dream.min_structural_change_ratio".to_owned(),
+                        required_delta_to_pass: Some(self.config.dream.min_structural_change_ratio),
                     },
                 );
             } else {
@@ -133,6 +135,7 @@ impl Governor {
                                 "make a larger structural rewrite (>= {min_ratio:.3}) or lower dream.min_structural_change_ratio"
                             ),
                             config_key: "dream.min_structural_change_ratio".to_owned(),
+                            required_delta_to_pass: Some((min_ratio - ratio).max(0.0)),
                         },
                     );
                 }
@@ -177,6 +180,7 @@ impl Governor {
                         parent_baseline: diff_base.map(|p| p.id.to_string()),
                         remediation_hint: "rename newly introduced versioned symbols to descriptive semantic names (built-in non-configurable naming invariant)".to_owned(),
                         config_key: "invariant.anti_version_identifiers".to_owned(),
+                        required_delta_to_pass: Some(bad_syms.len() as f64),
                     },
                 );
             }
@@ -206,6 +210,7 @@ impl Governor {
                             "keep edits within {max_lines} changed lines or raise scope.max_changed_lines"
                         ),
                         config_key: "scope.max_changed_lines".to_owned(),
+                        required_delta_to_pass: Some(changed_lines.saturating_sub(max_lines) as f64),
                     },
                 );
             }
@@ -229,6 +234,7 @@ impl Governor {
                                 "narrow diff below {max_ratio:.3} or raise scope.max_diff_ratio"
                             ),
                             config_key: "scope.max_diff_ratio".to_owned(),
+                            required_delta_to_pass: Some((ratio - max_ratio).max(0.0)),
                         },
                     );
                 }
@@ -264,6 +270,7 @@ impl Governor {
                                 "edit only inside EVOLVE-BLOCK-START..EVOLVE-BLOCK-END markers"
                                     .to_owned(),
                             config_key: "scope.enforce_evolve_blocks".to_owned(),
+                            required_delta_to_pass: None,
                         },
                     );
                 }
@@ -294,6 +301,7 @@ impl Governor {
                                 "preserve frozen code outside EVOLVE-BLOCK markers in {path}"
                             ),
                             config_key: "scope.enforce_evolve_blocks".to_owned(),
+                            required_delta_to_pass: None,
                         },
                     );
                 }
@@ -329,6 +337,7 @@ impl Governor {
                         remediation_hint: "restrict edits to configured scope.allowed_paths"
                             .to_owned(),
                         config_key: "scope.allowed_paths".to_owned(),
+                        required_delta_to_pass: Some(violations.len() as f64),
                     },
                 );
             }
@@ -362,6 +371,7 @@ impl Governor {
                                         parent_baseline: None,
                                         remediation_hint: "supply target_phase_or_cluster, predicted_metric, and causal_mechanism".to_owned(),
                                         config_key: "metrology.enforce_change_manifest".to_owned(),
+                                        required_delta_to_pass: None,
                                     },
                                 );
                             }
@@ -379,6 +389,7 @@ impl Governor {
                                     remediation_hint:
                                         "fix JSON schema for metadata.change_manifest".to_owned(),
                                     config_key: "metrology.enforce_change_manifest".to_owned(),
+                                    required_delta_to_pass: None,
                                 },
                             );
                         }
@@ -396,6 +407,7 @@ impl Governor {
                             parent_baseline: None,
                             remediation_hint: "attach metadata.change_manifest or set metrology.enforce_change_manifest = false".to_owned(),
                             config_key: "metrology.enforce_change_manifest".to_owned(),
+                            required_delta_to_pass: None,
                         },
                     );
                 }
@@ -484,6 +496,7 @@ impl Governor {
                         parent_baseline: inc_ms.map(|m| format!("{m:.3}ms")),
                         remediation_hint: "aspiration_target_ms is advisory only and never blocks candidates; set metrology.rival_steady_ms to gate ConceptDiscovery".to_owned(),
                         config_key: "metrology.aspiration_target_ms".to_owned(),
+                        required_delta_to_pass: None,
                     },
                 );
             }
@@ -515,6 +528,11 @@ impl Governor {
                     parent_baseline: Some(format!("eta_rival={eta_rival_str}")),
                     remediation_hint: "call brachis_evolve(action=\"submit_observations\") with >= 3 distinct observations before coding in ConceptDiscovery".to_owned(),
                     config_key: "metrology.rival_steady_ms".to_owned(),
+                    required_delta_to_pass: Some(
+                        super::supernet::MIN_FIRST_ORDER_OBSERVATIONS
+                            .saturating_sub(self.plan_search.observations.len())
+                            as f64,
+                    ),
                 },
             );
         }
@@ -542,6 +560,7 @@ impl Governor {
                             quota.saturating_sub(used + 1)
                         ),
                         config_key: "metrology.concept_literal_quota".to_owned(),
+                        required_delta_to_pass: None,
                     },
                 );
             } else {
@@ -558,6 +577,7 @@ impl Governor {
                         parent_baseline: Some(p.id.to_string()),
                         remediation_hint: "propose a structural/algorithmic pivot or raise metrology.concept_literal_quota".to_owned(),
                         config_key: "metrology.concept_literal_quota".to_owned(),
+                        required_delta_to_pass: Some((used.saturating_sub(quota) + 1) as f64),
                     },
                 );
             }
@@ -587,6 +607,7 @@ impl Governor {
                                 parent_baseline: Some(format!("eta_rival={eta_rival_str}")),
                                 remediation_hint: "provide distinct from_mechanism and to_mechanism or keep metrology.require_semantic_delta = false".to_owned(),
                                 config_key: "metrology.require_semantic_delta".to_owned(),
+                                required_delta_to_pass: None,
                             };
                             if require_delta {
                                 acc.push_reject(msg, entry);
@@ -610,6 +631,7 @@ impl Governor {
                             parent_baseline: Some(format!("eta_rival={eta_rival_str}")),
                             remediation_hint: "fix metadata.semantic_delta fields or keep metrology.require_semantic_delta = false".to_owned(),
                             config_key: "metrology.require_semantic_delta".to_owned(),
+                            required_delta_to_pass: None,
                         };
                         if require_delta {
                             acc.push_reject(msg, entry);
@@ -642,6 +664,7 @@ impl Governor {
                     parent_baseline: Some(format!("eta_rival={eta_rival_str}")),
                     remediation_hint: "attach metadata.semantic_delta with from_mechanism -> to_mechanism, or configure metrology.require_semantic_delta".to_owned(),
                     config_key: "metrology.require_semantic_delta".to_owned(),
+                    required_delta_to_pass: None,
                 };
                 if require_delta {
                     acc.push_reject(msg, entry);
@@ -773,6 +796,7 @@ impl Governor {
                         "replace marshal/compressed/exec loaders with readable human-authored code ({findings_str})"
                     ),
                     config_key: "evaluator.compliance_mode".to_owned(),
+                    required_delta_to_pass: Some((0.35 - audit.estimated_authorship_ratio).max(0.0)),
                 },
             );
         } else if audit.has_marshal_or_blob_loader || audit.has_generated_header {
@@ -792,6 +816,7 @@ impl Governor {
                         "remove generated headers or packed/marshal loaders ({findings_str})"
                     ),
                     config_key: "evaluator.compliance_mode".to_owned(),
+                    required_delta_to_pass: Some((0.35 - audit.estimated_authorship_ratio).max(0.0)),
                 },
             );
         }

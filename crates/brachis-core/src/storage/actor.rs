@@ -20,8 +20,8 @@ use crate::model::{
 use crate::storage::blobs::BlobStore;
 use crate::storage::ledger::{JsonlLedger, RunLedgerWriter, event_kinds};
 use crate::storage::sqlite::{
-    BanditStateRow, CandidateQuery, InsightHistoryRow, IslandStateRow, MapEliteCellRow,
-    MeasurementDetailRow, ParetoRow, RunRecord, SqliteStore, StrategyHistoryRow,
+    BanditStateRow, CandidateQuery, FullRunSnapshot, InsightHistoryRow, IslandStateRow,
+    MapEliteCellRow, MeasurementDetailRow, ParetoRow, RunRecord, SqliteStore, StrategyHistoryRow,
 };
 use crate::storage::sqlite_ledger::{EvaluationAttemptRow, RequestReceiptRow};
 use crate::traits::ForensicLedger;
@@ -557,6 +557,26 @@ impl PersistenceHandle {
         }
         self.send(PersistCommand::Shutdown).await
     }
+    /// Atomically replaces all SQLite rows for `run_id` from `snapshot` on the single-writer
+    /// actor thread and advances `run_control.revision`, returning the committed revision.
+    pub async fn restore_full_run_snapshot(
+        &self,
+        run_id: RunId,
+        snapshot: FullRunSnapshot,
+    ) -> Result<u64> {
+        self.execute_tx(move |store, state_dir| {
+            let blobs = BlobStore::for_run_lazy(state_dir, &run_id);
+            store.restore_full_run_snapshot(&run_id, &snapshot, Some(&blobs))?;
+            let (rev, _) = crate::storage::sqlite_ledger::check_and_advance_revision(
+                store.connection(),
+                &run_id,
+                None,
+            )?;
+            Ok(rev)
+        })
+        .await
+    }
+
     /// Replays a run's JSONL forensic ledger losslessly.
     pub async fn replay(&self, run_id: RunId) -> Result<crate::storage::ledger::ReplayState> {
         let ledger = self.ledger.clone();
@@ -608,6 +628,8 @@ impl PersistenceHandle {
         load_counterexamples(run_id: RunId) -> Vec<crate::storage::sqlite_synthesis::SynthesisItemRow> => |s, _sd| s.load_counterexamples(&run_id);
         /// Loads persisted verified primitive items for `run_id`.
         load_verified_primitives(run_id: RunId) -> Vec<crate::storage::sqlite_synthesis::SynthesisItemRow> => |s, _sd| s.load_verified_primitives(&run_id);
+        /// Captures all SQLite rows for `run_id` in one consistent read transaction.
+        export_full_run_snapshot(run_id: RunId) -> FullRunSnapshot => |s, sd| s.export_full_run_snapshot(&run_id, Some(&BlobStore::for_run_lazy(sd, &run_id)));
     }
 
     async fn read_only<T: Send + 'static>(

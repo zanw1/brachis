@@ -13,10 +13,6 @@ use brachis_core::supernet::{SupernetActionKind, SupernetActionReceipt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Input payload for `brachis_workspace(action="list_runs")` (zero arguments).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct EmptyParams {}
-
 /// Summary of one live or persisted SQLite run returned inside `ListRunsOutput`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunSummaryDto {
@@ -216,14 +212,88 @@ impl From<&AttributionVerdict> for AttributionMcpDto {
     }
 }
 
-/// Structured `DeltaEvolve` semantic momentum input accepted on `brachis_evaluate`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// Structured `DeltaEvolve` semantic momentum input accepted on `brachis_evaluate` and `precheck`.
+///
+/// Accepts either a structured JSON object (`{from_mechanism, to_mechanism, algebraic_invariant, sketch_id?}`)
+/// or a plain descriptive string (e.g. `"naive_loop -> bitmask_dp: preserves exact sum"`).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SemanticDeltaInput {
     pub from_mechanism: String,
     pub to_mechanism: String,
     pub algebraic_invariant: String,
     #[serde(default)]
     pub sketch_id: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SemanticDeltaInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Text(String),
+            Structured {
+                from_mechanism: String,
+                to_mechanism: String,
+                algebraic_invariant: String,
+                #[serde(default)]
+                sketch_id: Option<String>,
+            },
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Text(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "semantic_delta string must not be empty",
+                    ));
+                }
+                if let Some((lhs, rhs)) = trimmed.split_once("->") {
+                    let from_m = lhs.trim();
+                    let (to_m, inv) = match rhs.split_once(':') {
+                        Some((t, i)) if !t.trim().is_empty() && !i.trim().is_empty() => {
+                            (t.trim(), i.trim())
+                        }
+                        _ => (rhs.trim(), trimmed),
+                    };
+                    Ok(Self {
+                        from_mechanism: if from_m.is_empty() {
+                            "incumbent".to_owned()
+                        } else {
+                            from_m.to_owned()
+                        },
+                        to_mechanism: if to_m.is_empty() {
+                            trimmed.to_owned()
+                        } else {
+                            to_m.to_owned()
+                        },
+                        algebraic_invariant: inv.to_owned(),
+                        sketch_id: None,
+                    })
+                } else {
+                    Ok(Self {
+                        from_mechanism: "incumbent".to_owned(),
+                        to_mechanism: trimmed.to_owned(),
+                        algebraic_invariant: trimmed.to_owned(),
+                        sketch_id: None,
+                    })
+                }
+            }
+            Wire::Structured {
+                from_mechanism,
+                to_mechanism,
+                algebraic_invariant,
+                sketch_id,
+            } => Ok(Self {
+                from_mechanism,
+                to_mechanism,
+                algebraic_invariant,
+                sketch_id,
+            }),
+        }
+    }
 }
 
 impl SemanticDeltaInput {

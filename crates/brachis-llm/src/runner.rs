@@ -742,8 +742,9 @@ async fn run_engine_iteration_inner(task: &EngineWorkerTask) -> (Option<Candidat
                 "GepaParetoMerge complementary Pareto frontier recombination",
             );
         }
-        commit_gepa_merge_proposal(task, merge_prop).await;
-        return (Some(cid), 0, 0.0);
+        if commit_gepa_merge_proposal(task, merge_prop, None, &task.lang).await {
+            return (Some(cid), 0, 0.0);
+        }
     }
     let mut ticket = match task.engine.next_task().await {
         Ok(t) => t,
@@ -758,8 +759,12 @@ async fn run_engine_iteration_inner(task: &EngineWorkerTask) -> (Option<Candidat
         }
     };
     let active_op = ticket.supernet_ext.as_ref().map(|e| e.active_operator);
-    if (active_op == Some(OperatorNode::GepaParetoMerge)
-        || ticket.search_mode_directive.mode == SearchMode::MergeSpecialists)
+    let prop_lang = ticket
+        .parent
+        .as_ref()
+        .map_or(task.lang.as_str(), |p| p.language.as_str())
+        .to_owned();
+    if active_op == Some(OperatorNode::GepaParetoMerge)
         && let Ok(Some(mut merge_prop)) = try_gepa_merge_action(&task.engine).await
     {
         let _released = release_ticket_action(&task.engine, &ticket.ticket_id, false).await;
@@ -776,20 +781,19 @@ async fn run_engine_iteration_inner(task: &EngineWorkerTask) -> (Option<Candidat
                 "GepaParetoMerge complementary Pareto frontier recombination",
             );
         }
-        commit_gepa_merge_proposal(task, merge_prop).await;
-        return (Some(cid), 0, 0.0);
+        if commit_gepa_merge_proposal(task, merge_prop, Some(ticket.recommended_tier), &prop_lang)
+            .await
+        {
+            return (Some(cid), 0, 0.0);
+        }
+        refund_iteration_slot(task);
+        return (None, 0, 0.0);
     }
     let active_branch = ensure_dream_branch(task, &ticket).await;
     if let Some((idx, _)) = &active_branch {
         ticket.branch_index = Some(*idx);
         ticket.selection.branch_index = Some(*idx);
     }
-
-    let prop_lang = ticket
-        .parent
-        .as_ref()
-        .map_or(task.lang.as_str(), |p| p.language.as_str())
-        .to_owned();
 
     // Forced two-stage PlanSearch ideation via LLM + graceful fallback observations.
     let ideated = submit_ideation_if_needed(
@@ -884,7 +888,28 @@ async fn run_engine_iteration_inner(task: &EngineWorkerTask) -> (Option<Candidat
             );
         }
         prop = Some(tpe_prop);
-    } else {
+    } else if let Some(direct_prop) = op_prep.direct_proposal.clone() {
+        let direct_canonical = canonical_candidate_text(
+            &direct_prop.proposed_code,
+            &direct_prop.candidate_files,
+            direct_prop.entrypoint_path.as_deref(),
+        );
+        let direct_sha = brachis_core::code::code_sha256(&direct_canonical);
+        let already_evaluated = task.engine.has_code_hash(&direct_sha).await;
+        if !already_evaluated {
+            info!(
+                operator = ?op_prep.executed_operator,
+                "evaluating direct zero-LLM synthesized proposal without burning an LLM call"
+            );
+            prop = Some(direct_prop);
+        } else {
+            info!(
+                operator = ?op_prep.executed_operator,
+                "direct zero-LLM proposal already evaluated; falling back to LLM mutation with synthesis hint"
+            );
+        }
+    }
+    if prop.is_none() {
         for _ in 0..task.max_patch_attempts {
             if task.budget.is_exhausted()
                 || task.budget_stopped.load(Ordering::SeqCst)

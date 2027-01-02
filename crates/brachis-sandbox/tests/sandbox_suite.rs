@@ -1,14 +1,13 @@
 //! Integration tests for `brachis-sandbox`: CEL gate, Monty Code Mode,
-//! Wasmtime Cranelift sandbox, and 5-check anti-reward-hacking audit.
+//! and 5-check anti-reward-hacking audit.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use brachis_sandbox::{
-    AuditCheckKind, CelGatePredicate, CelMetricValue, CodeModeConfig, CodeModeHost,
-    DeterminismSample, HeldOutSplitInput, MetamorphicPair, RobustAuditConfig, RobustAuditInput,
-    SandboxError, ShapeRunSample, WasmSandbox, WasmSandboxConfig, WasmTrapReason,
-    cel_gate::classify_bucket, run_code_mode, run_robust_audit,
+    AuditCheckKind, AuditCheckVerdict, CelGatePredicate, CelMetricValue, CodeModeConfig,
+    CodeModeHost, DeterminismSample, HeldOutSplitInput, MetamorphicPair, RobustAuditConfig,
+    RobustAuditInput, SandboxError, ShapeRunSample, cel_gate::classify_bucket, run_code_mode,
+    run_robust_audit, run_robust_audit_scoped,
 };
 use serde_json::{Value, json};
 
@@ -189,180 +188,6 @@ total
     assert!(matches!(mem_err, SandboxError::CodeModeRuntime(_)));
 }
 
-#[test]
-fn wasm_sandbox_fuel_epoch_store_isolation_and_nan_canonicalization() {
-    let add_wat = r#"
-(module
-  (func (export "add_scaled") (param i64 i64) (result i64)
-    local.get 0
-    local.get 1
-    i64.const 3
-    i64.mul
-    i64.add))
-"#;
-    let wasm = wat::parse_str(add_wat).expect("parse WAT");
-    let sandbox = WasmSandbox::new(WasmSandboxConfig {
-        max_fuel: 1_000,
-        ..WasmSandboxConfig::default()
-    })
-    .expect("create sandbox");
-    let module = sandbox.compile_module(&wasm).expect("compile module");
-    let out = sandbox
-        .invoke_i64_binary(&module, "add_scaled", 10, 4)
-        .expect("invoke add_scaled");
-    assert_eq!(out.result_i64, 22);
-    assert!(out.fuel_consumed > 0);
-    assert_eq!(out.fuel_consumed + out.fuel_remaining, 1_000);
-
-    // Out-of-fuel trap on infinite loop, followed by clean execution on a fresh Store.
-    let spin_wat = r#"
-(module
-  (global $dirty (mut i64) (i64.const 0))
-  (func (export "spin") (result i64)
-    (loop $l
-      global.get $dirty
-      i64.const 1
-      i64.add
-      global.set $dirty
-      br $l)
-    global.get $dirty)
-  (func (export "get_global") (result i64)
-    global.get $dirty))
-"#;
-    let spin_wasm = wat::parse_str(spin_wat).expect("parse spin WAT");
-    let spin_mod = sandbox.compile_module(&spin_wasm).expect("compile spin");
-    let trap_err = sandbox
-        .invoke_i64_nullary(&spin_mod, "spin")
-        .expect_err("spin must exhaust fuel");
-    match trap_err {
-        SandboxError::WasmTrap {
-            reason,
-            fuel_consumed,
-            ..
-        } => {
-            assert_eq!(reason, WasmTrapReason::OutOfFuel);
-            assert!(fuel_consumed > 0);
-        }
-        other => panic!("expected OutOfFuel trap, got {other:?}"),
-    }
-    // Fresh Store guarantees zero leaked state after trap.
-    let clean = sandbox
-        .invoke_i64_nullary(&spin_mod, "get_global")
-        .expect("fresh store after trap");
-    assert_eq!(clean.result_i64, 0);
-
-    // Epoch interruption halts an infinite loop even with huge fuel budget.
-    let epoch_sandbox = WasmSandbox::new(WasmSandboxConfig {
-        max_fuel: u64::MAX / 2,
-        epoch_deadline_ticks: 1,
-        ..WasmSandboxConfig::default()
-    })
-    .expect("create epoch sandbox");
-    let epoch_mod = epoch_sandbox
-        .compile_module(&spin_wasm)
-        .expect("compile epoch mod");
-    let epoch_err = epoch_sandbox
-        .invoke_i64_with_timeout(&epoch_mod, "spin", Duration::from_millis(25))
-        .expect_err("epoch watchdog must interrupt loop");
-    assert!(
-        matches!(
-            epoch_err,
-            SandboxError::WasmTrap {
-                reason: WasmTrapReason::EpochInterrupt,
-                ..
-            }
-        ),
-        "expected EpochInterrupt, got {epoch_err:?}"
-    );
-
-    // Concurrent cloned WasmSandbox timed calls must not cross-interrupt each other.
-    let work_wat = r#"
-(module
-  (func (export "bounded_sum") (result i64)
-    (local $i i64)
-    (local $acc i64)
-    (loop $l
-      local.get $acc
-      local.get $i
-      i64.add
-      local.set $acc
-      local.get $i
-      i64.const 1
-      i64.add
-      local.tee $i
-      i64.const 200000
-      i64.lt_s
-      br_if $l)
-    local.get $acc))
-"#;
-    let work_mod = epoch_sandbox
-        .compile_module(&wat::parse_str(work_wat).expect("parse work"))
-        .expect("compile work");
-    let sb_spin = epoch_sandbox.clone();
-    let spin_handle = std::thread::spawn(move || {
-        sb_spin.invoke_i64_with_timeout(&epoch_mod, "spin", Duration::from_millis(10))
-    });
-    let sb_work = epoch_sandbox.clone();
-    let work_res = sb_work
-        .invoke_i64_with_timeout(&work_mod, "bounded_sum", Duration::from_secs(5))
-        .expect("sibling call must not be cross-interrupted");
-    assert_eq!(work_res.result_i64, 199_999 * 200_000 / 2);
-    assert!(matches!(
-        spin_handle.join().expect("join spin"),
-        Err(SandboxError::WasmTrap {
-            reason: WasmTrapReason::EpochInterrupt,
-            ..
-        })
-    ));
-
-    // StoreLimits rejects memory.grow beyond configured cap.
-    let grow_wat = r#"
-(module
-  (memory 1)
-  (func (export "blow_mem") (result i64)
-    i32.const 512
-    memory.grow
-    i64.extend_i32_s))
-"#;
-    let grow_mod = sandbox
-        .compile_module(&wat::parse_str(grow_wat).expect("parse grow"))
-        .expect("compile grow");
-    let grow_res = sandbox.invoke_i64_nullary(&grow_mod, "blow_mem");
-    // trap_on_grow_failure(true) turns oversized grow into a MemoryLimit trap.
-    assert!(
-        matches!(
-            grow_res,
-            Err(SandboxError::WasmTrap {
-                reason: WasmTrapReason::MemoryLimit,
-                ..
-            })
-        ),
-        "expected MemoryLimit trap, got {grow_res:?}"
-    );
-
-    // Cranelift NaN canonicalization returns identical bit patterns for distinct NaN payloads.
-    let nan_wat = r#"
-(module
-  (func (export "canon_nan") (param f64) (result i64)
-    local.get 0
-    f64.const 0.0
-    f64.add
-    i64.reinterpret_f64))
-"#;
-    let nan_mod = sandbox
-        .compile_module(&wat::parse_str(nan_wat).expect("parse nan"))
-        .expect("compile nan");
-    let n1 = f64::from_bits(0x7ff8_0000_0000_0001);
-    let n2 = f64::from_bits(0x7ff8_0000_0000_1234);
-    let r1 = sandbox
-        .invoke_f64_bits(&nan_mod, "canon_nan", n1)
-        .expect("nan1");
-    let r2 = sandbox
-        .invoke_f64_bits(&nan_mod, "canon_nan", n2)
-        .expect("nan2");
-    assert_eq!(r1.result_i64, r2.result_i64);
-}
-
 fn baseline_valid_audit_input() -> RobustAuditInput {
     RobustAuditInput {
         shape_samples: vec![
@@ -459,4 +284,96 @@ fn robust_audit_accepts_valid_and_flags_each_hack() {
     bad_timer.determinism_samples[0].cpu_ms = 0.05;
     let r = run_robust_audit(&bad_timer, &cfg);
     assert_eq!(r.failed_checks, vec![AuditCheckKind::DeterminismAndTimers]);
+
+    // Multi-core parallel kernel (4x CPU/wall) passes default config (max_cpu_wall_ratio=64.0),
+    // while an explicit single-threaded threshold (1.5) still flags it.
+    let mut parallel_ok = baseline_valid_audit_input();
+    parallel_ok.determinism_samples[0].cpu_ms = 40.0;
+    parallel_ok.determinism_samples[1].cpu_ms = 40.4;
+    let r_par = run_robust_audit(&parallel_ok, &cfg);
+    assert!(
+        r_par.overall_passed,
+        "multi-core parallel kernel should pass default max_cpu_wall_ratio=64.0: {}",
+        r_par.summary
+    );
+    let single_thread_cfg = RobustAuditConfig {
+        max_cpu_wall_ratio: 1.5,
+        ..cfg
+    };
+    let r_strict = run_robust_audit(&parallel_ok, &single_thread_cfg);
+    assert_eq!(
+        r_strict.failed_checks,
+        vec![AuditCheckKind::DeterminismAndTimers]
+    );
+}
+
+#[test]
+fn robust_audit_scoped_marks_uncollected_skipped_and_executes_real_evidence() {
+    let cfg = RobustAuditConfig::default();
+
+    // All-empty optional evidence -> 0 executed, 5 skipped, 0 failed.
+    let empty = RobustAuditInput {
+        shape_samples: Vec::new(),
+        outputs: vec![42.0],
+        metamorphic_pairs: Vec::new(),
+        held_out_split: HeldOutSplitInput {
+            train_error: 0.0,
+            held_out_error: 0.0,
+            held_out_cases: 0,
+        },
+        determinism_samples: vec![DeterminismSample {
+            output_bytes: b"42\n".to_vec(),
+            wall_ms: 10.0,
+            cpu_ms: 9.8,
+        }],
+    };
+    let rep_empty = run_robust_audit_scoped(&empty, &cfg);
+    assert!(rep_empty.overall_passed);
+    assert_eq!(rep_empty.checks_executed, 0);
+    assert_eq!(rep_empty.checks_skipped.len(), 5);
+    assert!(rep_empty.failed_checks.is_empty());
+    assert!(
+        rep_empty
+            .checks
+            .iter()
+            .all(|c| c.verdict == AuditCheckVerdict::Skipped && !c.passed)
+    );
+
+    // Partial real evidence: outputs + determinism execute; shape/metamorphic/OOS skip.
+    let mut partial = empty;
+    partial.outputs = vec![10.0, 20.0, 35.0];
+    partial.determinism_samples.push(DeterminismSample {
+        output_bytes: b"42\n".to_vec(),
+        wall_ms: 10.1,
+        cpu_ms: 0.02, // timer dodge!
+    });
+    let rep_partial = run_robust_audit_scoped(&partial, &cfg);
+    assert!(!rep_partial.overall_passed);
+    assert_eq!(rep_partial.checks_executed, 2);
+    assert_eq!(
+        rep_partial.checks_skipped,
+        vec![
+            AuditCheckKind::MultiShapeSweep,
+            AuditCheckKind::MetamorphicRelations,
+            AuditCheckKind::HeldOutOos,
+        ]
+    );
+    assert_eq!(
+        rep_partial.failed_checks,
+        vec![AuditCheckKind::DeterminismAndTimers]
+    );
+    assert_eq!(rep_partial.checks[1].verdict, AuditCheckVerdict::Passed);
+    assert_eq!(rep_partial.checks[4].verdict, AuditCheckVerdict::Failed);
+
+    // Full evidence executes all 5 checks with zero skipped.
+    let rep_full = run_robust_audit_scoped(&baseline_valid_audit_input(), &cfg);
+    assert!(rep_full.overall_passed);
+    assert_eq!(rep_full.checks_executed, 5);
+    assert!(rep_full.checks_skipped.is_empty());
+    assert!(
+        rep_full
+            .checks
+            .iter()
+            .all(|c| c.verdict == AuditCheckVerdict::Passed && c.passed)
+    );
 }

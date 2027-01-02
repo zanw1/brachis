@@ -241,6 +241,11 @@ pub struct AegraphReport {
     /// Positive = speedup savings; negative = uneliminated page-fault penalty.
     pub estimated_cost_delta: f64,
     pub estimated_peak_locals: usize,
+    /// `true` on compiled targets (`Rust`, `C`, `Cpp`, `Cuda`, `Go`) when all reported
+    /// rewrites are LLVM `-O3`-canonical scalar algebra with no genuine LICM hoisting,
+    /// dead-code/intrinsic reduction, or non-trivial multi-use CSE. Always `false` for `Python`.
+    #[serde(default)]
+    pub llvm_o3_equivalent: bool,
 }
 
 const PY_ALLOCS: &str = ".split(|use 64 KiB buffer|25;[0] *|hoist buffer|30;list(|reuse list|18;dict(|reuse dict|18;set(|reuse bitmask|18;sys.stdin.read(|stream 64 KiB|35";
@@ -864,8 +869,8 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
     let mut footer_lines = func.footer_lines.clone();
     let skip_eqsat_for_non_i64 = func.language == AegraphLang::Rust
         && rust_func_uses_non_i64_int(&func.header_lines, &pre, &body, &footer_lines);
-    let mut eqsat_rewrites = if skip_eqsat_for_non_i64 {
-        Vec::new()
+    let (mut eqsat_rewrites, mut genuine_eqsat_savings) = if skip_eqsat_for_non_i64 {
+        (Vec::new(), 0.0)
     } else {
         crate::eqsat::compute_safe_eqsat_rewrites_with_facts(
             &extracted_exprs,
@@ -951,12 +956,14 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
                 }
             }
             if !extra_exprs.is_empty() {
-                let extra_rw = crate::eqsat::compute_safe_eqsat_rewrites_with_facts(
-                    &extra_exprs,
-                    func.language,
-                    &inferred_domain_facts,
-                    |e| !walk_idents(e, None, is_py).1.is_empty(),
-                );
+                let (extra_rw, extra_savings) =
+                    crate::eqsat::compute_safe_eqsat_rewrites_with_facts(
+                        &extra_exprs,
+                        func.language,
+                        &inferred_domain_facts,
+                        |e| !walk_idents(e, None, is_py).1.is_empty(),
+                    );
+                genuine_eqsat_savings += extra_savings;
                 for pair in extra_rw {
                     if !eqsat_rewrites.contains(&pair) {
                         eqsat_rewrites.push(pair);
@@ -973,6 +980,19 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
             optimized_source = spliced;
         }
     }
+    let is_compiled = func.language != AegraphLang::Python;
+    let has_genuine_compiled_win = hoist > 0 || gvn > 0 || genuine_eqsat_savings > 1e-9;
+    let llvm_o3_equivalent = is_compiled && !has_genuine_compiled_win;
+    if is_compiled {
+        if llvm_o3_equivalent {
+            // Preserve negative allocation/page-fault warnings while zeroing phantom O3 scalar gains.
+            if delta > 0.0 {
+                delta = 0.0;
+            }
+        } else if genuine_eqsat_savings > 0.0 {
+            delta += genuine_eqsat_savings;
+        }
+    }
     AegraphReport {
         optimized_source,
         gvn_eliminated: gvn,
@@ -985,6 +1005,7 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
         inferred_domain_facts,
         estimated_cost_delta: normalize_zero(delta),
         estimated_peak_locals: live.len(),
+        llvm_o3_equivalent,
     }
 }
 
@@ -1649,5 +1670,77 @@ assert r_orig == r_opt, f'{expr}: orig={r_orig!r} opt={r_opt!r}\\n---OPT---\\n{o
             true,
             &empty
         ));
+    }
+
+    #[test]
+    fn compiled_targets_mark_llvm_o3_scalar_algebra_zero_savings_while_python_retains_gains() {
+        let cfg = ElaborationConfig::default();
+
+        // Compiled Rust scalar shift/mul/mod without LICM or GVN -> llvm_o3_equivalent=true, delta=0.0,
+        // including shift-combined forms like `(x * 8) + ((x << 1) << 2) -> (x << 4)`.
+        for rs_scalar in [
+            "fn scale_mod(x: i64) -> i64 {\n    (x * 2) + ((x << 2) << 3)\n}\n",
+            "fn scale_mod(x: i64) -> i64 {\n    (x * 8) + ((x << 1) << 2)\n}\n",
+        ] {
+            let rs_rep = elaborate_aegraph(
+                &lift_function_from_source(rs_scalar, "scale_mod", AegraphLang::Rust)
+                    .expect("lift rs"),
+                &cfg,
+            );
+            assert!(rs_rep.llvm_o3_equivalent, "expected O3 equiv: {rs_rep:?}");
+            assert!((rs_rep.estimated_cost_delta - 0.0).abs() < 1e-9);
+        }
+
+        // Compiled Rust with genuine LICM hoisting -> llvm_o3_equivalent=false, delta > 0.0.
+        let rs_licm = "fn hot_loop(arr: &[i64], k: i64) -> i64 {\n    let mut acc = 0;\n    for x in arr {\n        let scale = k * 3 + 7;\n        acc += x + scale;\n    }\n    acc\n}\n";
+        let rs_licm_rep = elaborate_aegraph(
+            &lift_function_from_source(rs_licm, "hot_loop", AegraphLang::Rust)
+                .expect("lift rs licm"),
+            &cfg,
+        );
+        assert!(rs_licm_rep.licm_hoisted >= 1);
+        assert!(!rs_licm_rep.llvm_o3_equivalent);
+        assert!(rs_licm_rep.estimated_cost_delta > 0.0);
+
+        // Python CPythonBigInt keeps full non-O3 optimization value (`llvm_o3_equivalent == false`).
+        let py_rep = py(
+            "def py_mask(a, b):\n    return (a & ~b) + (a * 2)\n",
+            "py_mask",
+        );
+        assert!(!py_rep.llvm_o3_equivalent);
+        assert!(py_rep.optimized_source.contains("((a | b) ^ b)"));
+    }
+
+    #[test]
+    fn c_family_nested_for_and_control_headers_never_inject_semicolon_after_brace() {
+        let c_src = r#"int solve_case(int n, int sn, const int *a) {
+    int total = 0;
+    for (int outer = 0; outer < n; outer++) {
+        for (int i = 0; i < sn; i++) {
+            if (a[i] > 0) {
+                total += a[i];
+            } else {
+                total -= a[i];
+            }
+        }
+    }
+    return total;
+}
+"#;
+        for lang in [AegraphLang::C, AegraphLang::Cpp, AegraphLang::Cuda] {
+            let lifted = lift_function_from_source(c_src, "solve_case", lang).expect("lift c");
+            let rep = elaborate_aegraph(&lifted, &ElaborationConfig::default());
+            assert!(
+                !rep.optimized_source.contains("{;"),
+                "stray semicolon after `{{` for {lang:?}:\n{}",
+                rep.optimized_source
+            );
+            assert!(
+                rep.optimized_source
+                    .contains("for (int i = 0; i < sn; i++) {"),
+                "nested C for header corrupted for {lang:?}:\n{}",
+                rep.optimized_source
+            );
+        }
     }
 }

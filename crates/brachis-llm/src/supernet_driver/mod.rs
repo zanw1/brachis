@@ -1,30 +1,35 @@
 //! Thin protocol helpers connecting `AutonomousRunner` to `brachis-core`'s unified
 //! True Supernet (`SupernetActionKind`, `supernet_ext`, `PlanSearch`, `aegraph`, `AutoFolio`,
-//! `SemanticDelta`, and zero-budget precheck repair).
+//! `SemanticDelta`, sandboxed CEGIS, and zero-budget precheck repair).
+
+mod cegis;
+mod synthesis;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use brachis_core::code::params::parse_evolve_params;
-use brachis_core::eqsat::{AegraphLang, AegraphReport, EqSatReport};
+use brachis_core::code::canonical_candidate_text;
 use brachis_core::governor::{
     ChangeManifest, FirstOrderObservation, PredictedDirection, ProfileTaskRequest,
-    SaturationAdvice, SemanticDelta, SupernetTier, TicketPhase, TpeSuggestOptions,
+    SaturationAdvice, SemanticDelta, SupernetTier, TicketPhase,
 };
-use brachis_core::portfolio::AutoFolioCvReport;
-use brachis_core::selection::BottleneckItem;
 use brachis_core::supernet::{
     OperatorNode, SupernetActionKind, SupernetActionReceipt, SupernetActionRequest,
     validate_strategy_policy_ir,
 };
-use brachis_core::tuner::TunerAlgorithm;
 use brachis_core::{
-    BrachisError, CandidateId, EngineHandle, GlobalProgress, ParadigmAttempt, ParadigmStatus,
-    Program, Proposal, Result, SearchMode, StrategyEvolver, TaskTicket, TpeTrial, VariationOpKind,
+    BrachisError, CandidateId, EngineHandle, EvalTier, GlobalProgress, ParadigmAttempt,
+    ParadigmStatus, Program, Proposal, Result, SearchMode, StrategyEvolver, TaskTicket, TpeTrial,
+    VariationOpKind,
 };
 use chrono::Utc;
 use tracing::{debug, info, warn};
 
+use self::cegis::run_active_cegis_fuzz;
+use self::synthesis::{
+    DirectProposalSpec, build_zero_llm_proposal, maybe_inject_tpe_hint, prepare_aegraph_operator,
+    prepare_autofolio_operator,
+};
 use crate::prompt::reflector::{LlmMetaReflector, forward_mcts_context};
 use crate::runner::{EngineWorkerTask, default_strategy_policy, is_halt_error};
 
@@ -190,7 +195,6 @@ pub(crate) async fn resolve_paradigm_guidance(
     if task.budget.is_exhausted() {
         return None;
     }
-    // Check persisted attempts first so guidance is reused across iterations and restarts.
     if let Ok(attempts) = task.engine.list_paradigm_attempts(6).await
         && let Some(active) = attempts.into_iter().find(|a| {
             a.status == ParadigmStatus::Proposed
@@ -271,8 +275,17 @@ pub(crate) struct OperatorPrep {
     pub(crate) tpe_direct_code: Option<(TpeTrial, String)>,
     /// Secondary `candidate_files` key matched by `maybe_inject_tpe_hint` (when not `parent.code`).
     pub(crate) tpe_target_file: Option<String>,
+    /// Direct zero-LLM executable proposal emitted by `AegraphEqSatSynthesize` or `AutoFolioDispatch`.
+    pub(crate) direct_proposal: Option<Proposal>,
     /// `true` when `EarlyExitConverged` observed converged EBR + `StopSaturated` advice.
     pub(crate) early_exit_stop: bool,
+}
+
+fn set_op_directive(ticket: &mut TaskTicket, directive: &str) {
+    ticket.selection.prompt_context.insert(
+        "operator_directive".to_owned(),
+        serde_json::Value::String(directive.to_owned()),
+    );
 }
 
 /// Executes or configures all 14 `OperatorNode` variants explicitly before candidate mutation.
@@ -315,12 +328,9 @@ pub(crate) async fn prepare_supernet_operator(
                 ticket.selection.variation_op = VariationOpKind::FullRewrite;
             }
             ticket.search_mode_directive.mode = SearchMode::ArchitecturalPivot;
-            ticket.selection.prompt_context.insert(
-                "operator_directive".to_owned(),
-                serde_json::Value::String(
-                    "Macro paradigm pivot: replace the core algorithm or data representation (do not make literal-only tweaks)."
-                        .to_owned(),
-                ),
+            set_op_directive(
+                ticket,
+                "Macro paradigm pivot: replace the core algorithm or data representation (do not make literal-only tweaks).",
             );
             prep.executed_operator = Some(OperatorNode::MacroParadigmPivot);
         }
@@ -328,12 +338,9 @@ pub(crate) async fn prepare_supernet_operator(
             if ticket.selection.mcts_node_id.is_none() {
                 ticket.selection.variation_op = VariationOpKind::Crossover;
             }
-            ticket.selection.prompt_context.insert(
-                "operator_directive".to_owned(),
-                serde_json::Value::String(
-                    "Contrastive crossover: compare parent and inspirations, combine complementary strengths, and discard weaker mechanisms."
-                        .to_owned(),
-                ),
+            set_op_directive(
+                ticket,
+                "Contrastive crossover: compare parent and inspirations, combine complementary strengths, and discard weaker mechanisms.",
             );
             prep.executed_operator = Some(OperatorNode::ContrastiveCrossover);
         }
@@ -342,55 +349,46 @@ pub(crate) async fn prepare_supernet_operator(
         }
         OperatorNode::MctsProgressiveExpand => {
             ticket.selection.variation_op = VariationOpKind::MctsExpand;
-            ticket.selection.prompt_context.insert(
-                "operator_directive".to_owned(),
-                serde_json::Value::String(
-                    "MCTS progressive expand: introduce one distinct unexplored branching hypothesis from this node."
-                        .to_owned(),
-                ),
+            set_op_directive(
+                ticket,
+                "MCTS progressive expand: introduce one distinct unexplored branching hypothesis from this node.",
             );
             prep.executed_operator = Some(OperatorNode::MctsProgressiveExpand);
         }
         OperatorNode::MctsThoughtAlign => {
             ticket.selection.variation_op = VariationOpKind::MctsExpand;
-            ticket.selection.prompt_context.insert(
-                "operator_directive".to_owned(),
-                serde_json::Value::String(
-                    "MCTS thought align: align the next hypothesis directly with the parent's measured evaluation feedback."
-                        .to_owned(),
-                ),
+            set_op_directive(
+                ticket,
+                "MCTS thought align: align the next hypothesis directly with the parent's measured evaluation feedback.",
             );
             if let Some(refl) = task.reflector.as_deref()
                 && !task.budget.is_exhausted()
                 && let Some(parent) = ticket.parent.as_ref()
                 && let Some(report) = parent.eval_report.as_ref()
             {
-                let seed_prop = Proposal {
-                    id: parent.id,
-                    parent_id: parent.parent_id,
-                    secondary_parent_ids: Vec::new(),
-                    island_id: parent.island_id,
-                    variation_op: parent.variation_op.unwrap_or(VariationOpKind::MctsExpand),
-                    proposed_code: parent.code.clone(),
-                    diff_patch: None,
-                    rationale: None,
-                    thought: None,
-                    model: None,
-                    cost_usd: None,
-                    latency_ms: None,
-                    tpe_trial: None,
-                    candidate_files: parent.candidate_files.clone(),
-                    entrypoint_path: parent.entrypoint_path.clone(),
-                    paradigm: parent.paradigm.clone(),
-                    search_mode: Some(ticket.search_mode_directive.mode),
-                    ticket_id: Some(ticket.ticket_id.clone()),
-                    branch_index: ticket.branch_index,
-                    mcts_node_id: ticket.selection.mcts_node_id,
-                    tpe_trial_id: None,
-                    tokens_used: None,
-                    require_structural_change: false,
-                    metadata: BTreeMap::new(),
-                };
+                let mut seed_prop = build_zero_llm_proposal(
+                    task,
+                    ticket,
+                    DirectProposalSpec {
+                        variation_op: parent.variation_op.unwrap_or(VariationOpKind::MctsExpand),
+                        proposed_code: parent.code.clone(),
+                        candidate_files: parent.candidate_files.clone(),
+                        entrypoint_path: parent.entrypoint_path.clone(),
+                        paradigm: parent.paradigm.clone(),
+                        search_mode: ticket.search_mode_directive.mode,
+                        rationale: String::new(),
+                        manifest_target: "",
+                        manifest_mechanism: "",
+                    },
+                );
+                seed_prop.id = parent.id;
+                seed_prop.parent_id = parent.parent_id;
+                seed_prop.island_id = parent.island_id;
+                seed_prop.rationale = None;
+                seed_prop.cost_usd = None;
+                seed_prop.latency_ms = None;
+                seed_prop.tokens_used = None;
+                seed_prop.metadata.clear();
                 if let Ok(aligned) = refl.align_thought(&seed_prop, report, lang).await
                     && !aligned.trim().is_empty()
                     && let Ok(true) =
@@ -409,56 +407,26 @@ pub(crate) async fn prepare_supernet_operator(
                 ticket.selection.variation_op = VariationOpKind::Diff;
             }
             ticket.search_mode_directive.mode = SearchMode::LocalTune;
-            ticket.selection.prompt_context.insert(
-                "operator_directive".to_owned(),
-                serde_json::Value::String(
-                    "Micro-slot refine: apply a minimal, focused diff inside the single hottest slot while keeping surrounding logic unchanged."
-                        .to_owned(),
-                ),
+            set_op_directive(
+                ticket,
+                "Micro-slot refine: apply a minimal, focused diff inside the single hottest slot while keeping surrounding logic unchanged.",
             );
             prep.executed_operator = Some(OperatorNode::MicroSlotRefine);
         }
         OperatorNode::AegraphEqSatSynthesize => {
-            if maybe_inject_aegraph_hint(&task.engine, ticket, lang).await {
+            if let Some(direct) = prepare_aegraph_operator(task, ticket, lang).await {
+                prep.direct_proposal = direct;
                 prep.executed_operator = Some(OperatorNode::AegraphEqSatSynthesize);
             }
         }
         OperatorNode::AdversarialCegisFuzz => {
-            let archive = task.engine.counterexample_archive().await;
-            let count = archive.len();
-            if count > 0 {
-                let samples: Vec<String> = archive
-                    .entries()
-                    .iter()
-                    .take(3)
-                    .map(|e| {
-                        format!(
-                            "{}(len={}, regret={:.3})",
-                            e.verdict_kind, e.shrunk_len, e.complexity_regret
-                        )
-                    })
-                    .collect();
-                ticket.selection.prompt_context.insert(
-                    "counterexample_summary".to_owned(),
-                    serde_json::Value::String(format!(
-                        "counterexamples={count}; samples=[{}]",
-                        samples.join(", ")
-                    )),
-                );
+            if run_active_cegis_fuzz(&task.engine, ticket, lang).await {
                 prep.executed_operator = Some(OperatorNode::AdversarialCegisFuzz);
-            } else {
-                // Do not credit AdversarialCegisFuzz when no verifier/counterexamples actually ran.
-                ticket.selection.prompt_context.insert(
-                    "counterexample_summary".to_owned(),
-                    serde_json::Value::String(
-                        "counterexamples=0 (no minimized adversarial failures archived yet)"
-                            .to_owned(),
-                    ),
-                );
             }
         }
         OperatorNode::AutoFolioDispatch => {
-            if maybe_inject_autofolio_hint(&task.engine, ticket, lang).await {
+            if let Some(direct) = prepare_autofolio_operator(task, ticket, lang).await {
+                prep.direct_proposal = direct;
                 prep.executed_operator = Some(OperatorNode::AutoFolioDispatch);
             }
         }
@@ -472,7 +440,6 @@ pub(crate) async fn prepare_supernet_operator(
                     prep.tpe_suggestion = Some((trial, Some(sub_code)));
                     prep.executed_operator = Some(OperatorNode::ParametricTpeSweep);
                 } else {
-                    // Never bind `tpe_trial_id` to a free LLM mutation fallback.
                     ticket.selection.tpe_trial = None;
                     prep.tpe_suggestion = None;
                 }
@@ -480,12 +447,9 @@ pub(crate) async fn prepare_supernet_operator(
         }
         OperatorNode::EvolveSearchStrategy => {
             if task.evolver.is_some() && !task.budget.is_exhausted() {
-                ticket.selection.prompt_context.insert(
-                    "operator_directive".to_owned(),
-                    serde_json::Value::String(
-                        "Strategy evolution scheduled post-commit; produce a clean diagnostic candidate."
-                            .to_owned(),
-                    ),
+                set_op_directive(
+                    ticket,
+                    "Strategy evolution scheduled post-commit; produce a clean diagnostic candidate.",
                 );
                 prep.executed_operator = Some(OperatorNode::EvolveSearchStrategy);
             }
@@ -581,69 +545,6 @@ async fn run_profile_task_hint(engine: &EngineHandle, ticket: &mut TaskTicket, l
     }
 }
 
-/// Scans `parent.code` and every `(path, content)` in `parent.candidate_files` for `# EVOLVE-PARAM`.
-fn find_tpe_target_source(parent: &Program) -> Option<(Option<&str>, &str)> {
-    if let Ok(schema) = parse_evolve_params(&parent.code)
-        && !schema.space.params.is_empty()
-    {
-        return Some((None, parent.code.as_str()));
-    }
-    for (path, content) in &parent.candidate_files {
-        if let Ok(schema) = parse_evolve_params(content)
-            && !schema.space.params.is_empty()
-        {
-            return Some((Some(path.as_str()), content.as_str()));
-        }
-    }
-    None
-}
-
-async fn maybe_inject_tpe_hint(
-    engine: &EngineHandle,
-    ticket: &mut TaskTicket,
-) -> Option<(TpeTrial, Option<String>, Option<String>)> {
-    let parent = ticket.parent.as_ref()?;
-    let (target_file, target_code) = find_tpe_target_source(parent)?;
-    let target_file_owned = target_file.map(str::to_owned);
-    match engine
-        .tpe_suggest_with_options(
-            Some(target_code),
-            None,
-            TunerAlgorithm::MultivariateTpe,
-            TpeSuggestOptions::default(),
-        )
-        .await
-    {
-        Ok(detail) => {
-            if detail
-                .substituted_code
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                let params_json = serde_json::to_string(&detail.trial.params).unwrap_or_default();
-                let file_note = target_file_owned
-                    .as_deref()
-                    .map(|p| format!(" file={p}"))
-                    .unwrap_or_default();
-                let hint = format!(
-                    "trial_id={} algo={} phase={}{file_note} params={params_json}",
-                    detail.trial.trial_id, detail.resolved_algorithm, detail.sampling_phase
-                );
-                ticket
-                    .selection
-                    .prompt_context
-                    .insert("tpe_hint".to_owned(), serde_json::Value::String(hint));
-                ticket.selection.tpe_trial = Some(detail.trial.clone());
-            }
-            Some((detail.trial, detail.substituted_code, target_file_owned))
-        }
-        Err(err) => {
-            debug!(error = %err, "tpe_suggest_with_options skipped");
-            None
-        }
-    }
-}
-
 /// Runs `PlanSearch` first-order observation ideation when required and sketches are absent.
 /// Returns `true` when observations were submitted on this call.
 pub(crate) async fn submit_ideation_if_needed(
@@ -702,7 +603,6 @@ pub(crate) async fn submit_ideation_if_needed(
 }
 
 /// Ensures at least 3 distinct `>= 12`-char observations, padding from ticket diagnostics on fallback.
-/// Returns `(observations, padded_with_fallback)`.
 pub(crate) fn ensure_min_distinct_observations(
     incoming: Vec<FirstOrderObservation>,
     ticket: &TaskTicket,
@@ -780,224 +680,6 @@ pub(crate) fn fallback_observations(ticket: &TaskTicket, lang: &str) -> Vec<Firs
     ]
 }
 
-/// Scans `parent.code` and every `(path, content)` in `parent.candidate_files` for the hottest
-/// function matching `bottlenecks` (falling back to preferred entrypoints or first function found).
-fn find_aegraph_target<'a>(
-    parent: &'a Program,
-    lang: &str,
-    bottlenecks: &[BottleneckItem],
-) -> Option<(Option<&'a str>, &'a str, AegraphLang, String)> {
-    let mut sources: Vec<(Option<&'a str>, &'a str, AegraphLang)> = Vec::new();
-    if let Some(ae_lang) = detect_aegraph_lang(lang, parent.entrypoint_path.as_deref()) {
-        sources.push((
-            parent.entrypoint_path.as_deref(),
-            parent.code.as_str(),
-            ae_lang,
-        ));
-    }
-    for (path, content) in &parent.candidate_files {
-        if parent.entrypoint_path.as_deref() == Some(path.as_str()) {
-            continue;
-        }
-        if let Some(ae_lang) = detect_aegraph_lang(lang, Some(path.as_str())) {
-            sources.push((Some(path.as_str()), content.as_str(), ae_lang));
-        }
-    }
-    if sources.is_empty() {
-        return None;
-    }
-    // Prefer an explicit bottleneck function match across all candidate files.
-    for b in bottlenecks {
-        let label = b.name.to_ascii_lowercase();
-        for &(path, code, ae_lang) in &sources {
-            if let Some(fn_name) =
-                find_hottest_function_name(code, ae_lang, std::slice::from_ref(b))
-                && label.contains(&fn_name.to_ascii_lowercase())
-            {
-                return Some((path, code, ae_lang, fn_name));
-            }
-        }
-    }
-    for (path, code, ae_lang) in sources {
-        if let Some(fn_name) = find_hottest_function_name(code, ae_lang, bottlenecks) {
-            return Some((path, code, ae_lang, fn_name));
-        }
-    }
-    None
-}
-
-/// Runs `optimize_function_aegraph` on the hottest candidate function when requested by the DAG.
-/// Returns `true` when an `aegraph_hint` was generated and injected into the ticket prompt context.
-pub(crate) async fn maybe_inject_aegraph_hint(
-    engine: &EngineHandle,
-    ticket: &mut TaskTicket,
-    lang: &str,
-) -> bool {
-    let active_op = ticket.supernet_ext.as_ref().map(|e| e.active_operator);
-    if active_op != Some(OperatorNode::AegraphEqSatSynthesize) {
-        return false;
-    }
-    let Some(ref parent) = ticket.parent else {
-        return false;
-    };
-    let Some((target_path, target_code, ae_lang, fn_name)) =
-        find_aegraph_target(parent, lang, &ticket.bottleneck_attribution)
-    else {
-        return false;
-    };
-    match engine
-        .optimize_function_aegraph(target_code, &fn_name, ae_lang, None)
-        .await
-    {
-        Ok((report, eqsat_reports)) => {
-            let mut hint = format_aegraph_hint(&fn_name, &report, &eqsat_reports);
-            if let Some(path) = target_path {
-                hint = format!("file={path} {hint}");
-            }
-            ticket
-                .selection
-                .prompt_context
-                .insert("aegraph_hint".to_owned(), serde_json::Value::String(hint));
-            true
-        }
-        Err(err) => {
-            debug!(fn_name = %fn_name, error = %err, "aegraph optimization hint skipped");
-            false
-        }
-    }
-}
-
-/// Runs `synthesize_autofolio_dispatch` when `AutoFolioDispatch` is the active operator.
-/// Returns `true` when `synthesize_autofolio_dispatch` completed successfully.
-pub(crate) async fn maybe_inject_autofolio_hint(
-    engine: &EngineHandle,
-    ticket: &mut TaskTicket,
-    lang: &str,
-) -> bool {
-    let active_op = ticket.supernet_ext.as_ref().map(|e| e.active_operator);
-    if active_op != Some(OperatorNode::AutoFolioDispatch) {
-        return false;
-    }
-    match engine.synthesize_autofolio_dispatch(BTreeMap::new()).await {
-        Ok(report) if report.beats_single_best || report.fold_count >= 4 => {
-            let hint = format_autofolio_hint(&report, lang);
-            ticket
-                .selection
-                .prompt_context
-                .insert("autofolio_hint".to_owned(), serde_json::Value::String(hint));
-            true
-        }
-        Ok(report) => {
-            debug!(
-                folds = report.fold_count,
-                beats = report.beats_single_best,
-                "autofolio dispatcher did not meet injection threshold"
-            );
-            false
-        }
-        Err(err) => {
-            debug!(error = %err, "autofolio dispatcher synthesis skipped");
-            false
-        }
-    }
-}
-
-/// Detects whether candidate source targets a supported `aegraph` language.
-#[must_use]
-pub(crate) fn detect_aegraph_lang(lang: &str, entrypoint: Option<&str>) -> Option<AegraphLang> {
-    if let Some(ep) = entrypoint
-        && let Some(ext) = std::path::Path::new(ep)
-            .extension()
-            .and_then(|e| e.to_str())
-        && let Some(detected) = AegraphLang::from_extension(ext)
-    {
-        return Some(detected);
-    }
-    AegraphLang::from_name(lang)
-}
-
-/// Picks the hottest function name matching bottleneck labels, common entrypoints, or first found.
-#[must_use]
-pub(crate) fn find_hottest_function_name(
-    source: &str,
-    lang: AegraphLang,
-    bottlenecks: &[BottleneckItem],
-) -> Option<String> {
-    let names = brachis_core::eqsat::detect_multilang_function_names(source, lang);
-    if names.is_empty() {
-        return None;
-    }
-    for b in bottlenecks {
-        let label = b.name.to_ascii_lowercase();
-        if let Some(hit) = names
-            .iter()
-            .find(|n| label.contains(&n.to_ascii_lowercase()))
-        {
-            return Some(hit.clone());
-        }
-    }
-    for preferred in ["solve", "compute", "kernel", "run", "main"] {
-        if let Some(hit) = names.iter().find(|n| n.as_str() == preferred) {
-            return Some(hit.clone());
-        }
-    }
-    names.into_iter().next()
-}
-
-/// Formats a compact `aegraph` + `eqsat` optimization hint for the mutation prompt.
-#[must_use]
-pub(crate) fn format_aegraph_hint(
-    fn_name: &str,
-    report: &AegraphReport,
-    eqsat_reports: &[EqSatReport],
-) -> String {
-    let mut summary = format!(
-        "fn={fn_name} gvn={} licm={} remat={} peak_locals={} pf_warnings={} cost_delta={:+.2}",
-        report.gvn_eliminated,
-        report.licm_hoisted,
-        report.rematerialized_count,
-        report.estimated_peak_locals,
-        report.page_fault_warnings.len(),
-        report.estimated_cost_delta
-    );
-    if let Some(best) = eqsat_reports
-        .iter()
-        .max_by(|a, b| a.cost_delta.total_cmp(&b.cost_delta))
-    {
-        summary.push_str(&format!(
-            " | eqsat: {} -> {} (delta={:+.2})",
-            best.input_sexpr, best.optimized_sexpr, best.cost_delta
-        ));
-    }
-    summary.chars().take(420).collect()
-}
-
-/// Formats a compact `AutoFolio` LOOCV dispatcher summary for the mutation prompt.
-#[must_use]
-pub(crate) fn format_autofolio_hint(report: &AutoFolioCvReport, lang: &str) -> String {
-    let is_rust = lang.to_ascii_lowercase().contains("rust") || lang.eq_ignore_ascii_case("rs");
-    let snippet = if is_rust {
-        &report.emitted_rust
-    } else {
-        &report.emitted_python
-    };
-    let head: String = snippet.trim().chars().take(280).collect();
-    let header = format!(
-        "folds={} members={} vbs={:.2}ms single_best={:.2}ms loocv={:.2}ms beats_single={}",
-        report.fold_count,
-        report.member_count,
-        report.vbs_cost_ms,
-        report.single_best_cost_ms,
-        report.loocv_cost_ms,
-        report.beats_single_best
-    );
-    if head.is_empty() {
-        header
-    } else {
-        format!("{header}\n{head}")
-    }
-}
-
 /// Binds ticket, branch, paradigm, search mode, MCTS lineage, TPE metadata, `executed_supernet_operator`,
 /// and `ConceptDiscovery` delta metadata.
 pub(crate) fn bind_proposal_to_ticket(
@@ -1028,7 +710,6 @@ pub(crate) fn bind_proposal_to_ticket(
         proposal.tpe_trial_id = Some(trial.trial_id);
         proposal.tpe_trial = Some(trial.clone());
     } else if proposal.variation_op != VariationOpKind::TpeSample {
-        // Guard against attaching a TPE trial ID to free LLM mutations.
         proposal.tpe_trial_id = None;
         proposal.tpe_trial = None;
     }
@@ -1109,7 +790,6 @@ pub(crate) fn ensure_semantic_delta(proposal: &mut Proposal, ticket: &TaskTicket
         };
         (from_m, prop_paradigm.chars().take(120).collect::<String>())
     } else {
-        // Without an explicit paradigm label, attach only on verified AST/structural changes.
         if parent_code.is_empty()
             || brachis_core::code::novelty::structural_change_ratio(
                 parent_code,
@@ -1145,7 +825,6 @@ pub(crate) fn ensure_semantic_delta(proposal: &mut Proposal, ticket: &TaskTicket
     }
 }
 
-/// Extracts a deterministic, code-grounded mechanism label from definitions and control-flow/bit ops.
 fn summarize_constructs(code: &str) -> Option<String> {
     let mut tags: Vec<String> = Vec::new();
     let lower = code.to_ascii_lowercase();
@@ -1195,7 +874,7 @@ fn summarize_constructs(code: &str) -> Option<String> {
 }
 
 /// Attaches a deterministic valid [`ChangeManifest`] for engine-synthesized proposals
-/// (`ParametricTpeSweep` / `GepaParetoMerge`) when `enforce_change_manifest` is active.
+/// when `enforce_change_manifest` is active.
 pub(crate) fn ensure_engine_change_manifest(
     proposal: &mut Proposal,
     higher_is_better: bool,
@@ -1267,7 +946,6 @@ pub(crate) async fn precheck_and_repair_proposal(
                     .await
                 {
                     Ok(mut repaired) => {
-                        // Free LLM fallback must never inherit direct TPE trial metadata.
                         active_prep.tpe_direct_code = None;
                         active_prep.tpe_target_file = None;
                         if active_prep.executed_operator == Some(OperatorNode::ParametricTpeSweep) {
@@ -1299,19 +977,87 @@ pub(crate) async fn precheck_and_repair_proposal(
     None
 }
 
-/// Evaluates and commits a GEPA merge proposal, setting `halted` on hard-stop errors.
-pub(crate) async fn commit_gepa_merge_proposal(task: &EngineWorkerTask, merge_prop: Proposal) {
-    if let Err(err) = task.engine.evaluate_and_commit(merge_prop, None).await {
+/// Evaluates and commits a GEPA merge proposal after checking `NoveltyFilter`, zero-budget
+/// `precheck_proposal`, and honoring `recommended_tier`. Returns `true` if evaluated & committed.
+pub(crate) async fn commit_gepa_merge_proposal(
+    task: &EngineWorkerTask,
+    merge_prop: Proposal,
+    recommended_tier: Option<EvalTier>,
+    lang: &str,
+) -> bool {
+    let canonical = canonical_candidate_text(
+        &merge_prop.proposed_code,
+        &merge_prop.candidate_files,
+        merge_prop.entrypoint_path.as_deref(),
+    );
+    let sha = brachis_core::code::code_sha256(&canonical);
+    if task.engine.has_code_hash(&sha).await {
+        task.novelty_rejections.fetch_add(1, Ordering::SeqCst);
+        info!("GEPA 3-way merge duplicate skipped by full-archive code_hash check");
+        return false;
+    }
+    let existing_codes: Vec<String> = task
+        .engine
+        .search_archive(brachis_core::storage::sqlite::CandidateQuery {
+            limit: 16,
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            canonical_candidate_text(&p.code, &p.candidate_files, p.entrypoint_path.as_deref())
+        })
+        .collect();
+    match task
+        .novelty
+        .check(merge_prop.variation_op, &canonical, lang, &existing_codes)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            task.novelty_rejections.fetch_add(1, Ordering::SeqCst);
+            info!("GEPA 3-way merge rejected by NoveltyFilter");
+            return false;
+        }
+        Err(BrachisError::Cancelled(msg)) => {
+            if msg.contains("budget") {
+                task.budget_stopped.store(true, Ordering::SeqCst);
+            }
+            return false;
+        }
+        Err(err) => warn!(error = %err, "novelty filter failed open on GEPA merge"),
+    }
+    match task.engine.precheck_proposal(merge_prop.clone()).await {
+        Ok(check) if !check.hard_rejections.is_empty() => {
+            task.patch_failures.fetch_add(1, Ordering::SeqCst);
+            warn!(
+                rejections = ?check.hard_rejections,
+                "GEPA 3-way merge rejected by zero-budget precheck"
+            );
+            return false;
+        }
+        Ok(_) => {}
+        Err(err) => warn!(error = %err, "precheck_proposal failed on GEPA merge; proceeding"),
+    }
+    if let Err(err) = task
+        .engine
+        .evaluate_and_commit_with_tier(merge_prop, None, recommended_tier)
+        .await
+    {
         if is_halt_error(&err) {
             info!(error = %err, "engine halted during GEPA 3-way merge; stopping dispatch loop");
             task.halted.store(true, Ordering::SeqCst);
         } else {
             warn!(error = %err, "GEPA 3-way merge evaluation failed");
         }
-    } else if task.engine.is_halted().await {
+        return false;
+    }
+    if task.engine.is_halted().await {
         info!("engine halted after GEPA merge; stopping dispatch loop");
         task.halted.store(true, Ordering::SeqCst);
     }
+    true
 }
 
 /// Runs EvoX strategy evolution and commits via `SupernetActionKind::EvolveStrategy`.
@@ -1397,134 +1143,83 @@ pub(crate) async fn maybe_evolve_strategy(
 
 #[cfg(test)]
 mod tests {
+    use super::synthesis::{find_aegraph_target, find_tpe_target_source};
     use super::*;
+    use brachis_core::eqsat::AegraphLang;
     use brachis_core::governor::{CompositeSketch, ProblemRegime, SaturationStatus, TaskProfile};
-    use brachis_core::selection::SearchModeDirective;
+    use brachis_core::selection::{BottleneckItem, SearchModeDirective};
     use brachis_core::{AcceptanceState, AdaptiveSignal, EvalTier, IslandId, RunId, SelectionPlan};
 
     fn minimal_ticket(tier: SupernetTier, sketch: Option<CompositeSketch>) -> TaskTicket {
-        TaskTicket {
-            ticket_id: "tk-1".to_owned(),
-            run_id: RunId::from_slug("demo"),
-            iteration: 1,
+        let mut parent: Program = serde_json::from_value(serde_json::json!({
+            "id": CandidateId::new(), "run_id": RunId::from_slug("demo"),
+            "parent_id": null, "island_id": 0, "generation": 0, "iteration_found": 0,
+            "code": "def solve(): return 1\n", "language": "python", "code_hash": "hash-demo",
+            "git_oid": null, "eval_report": null, "variation_op": null, "created_at": Utc::now(),
+        }))
+        .expect("parent");
+        parent.entrypoint_path = Some("candidate.py".to_owned());
+        parent.paradigm = Some("naive_scan".to_owned());
+        parent.search_mode = Some(SearchMode::ArchitecturalPivot);
+        parent.acceptance = AcceptanceState::SteppingStone;
+        let selection = SelectionPlan {
             island_id: IslandId::new(0),
-            branch_index: None,
-            selection: SelectionPlan {
-                island_id: IslandId::new(0),
-                parent_id: None,
-                inspirations: Vec::new(),
-                secondary_parents: Vec::new(),
-                variation_op: VariationOpKind::FullRewrite,
-                prompt_context: BTreeMap::new(),
-                tpe_trial: None,
-                strategy_id: None,
-                mcts_node_id: None,
-                branch_index: None,
-                heterogeneous_genesis: false,
-                operator_weights: BTreeMap::new(),
-            },
-            parent: Some(Program {
-                id: CandidateId::new(),
-                run_id: RunId::from_slug("demo"),
-                parent_id: None,
-                secondary_parent_ids: Vec::new(),
-                island_id: IslandId::new(0),
-                generation: 0,
-                iteration_found: 0,
-                code: "def solve(): return 1\n".to_owned(),
-                language: "python".to_owned(),
-                code_hash: "hash-demo".to_owned(),
-                git_oid: None,
-                metrics: BTreeMap::new(),
-                features: BTreeMap::new(),
-                eval_report: None,
-                variation_op: None,
-                migrant: false,
-                offspring_count: 0,
-                candidate_files: BTreeMap::new(),
-                entrypoint_path: Some("candidate.py".to_owned()),
-                paradigm: Some("naive_scan".to_owned()),
-                search_mode: Some(SearchMode::ArchitecturalPivot),
-                branch_index: None,
-                acceptance: AcceptanceState::SteppingStone,
-                tokens_used: None,
-                changes_description: None,
-                tpe_params: None,
-                migrated_from_island: None,
-                migration_reason: None,
-                metadata: BTreeMap::new(),
-                created_at: Utc::now(),
-            }),
+            parent_id: None,
             inspirations: Vec::new(),
-            adaptive_signal: AdaptiveSignal::default(),
-            insights: None,
-            recommended_tier: EvalTier::Full,
-            strategy_policy: None,
-            search_mode_directive: SearchModeDirective {
-                mode: SearchMode::ArchitecturalPivot,
-                reason: "test".to_owned(),
-                target_bottleneck: None,
-                specialist_pair: None,
-                evals_since_pivot: 0,
-                evals_since_meaningful_gain: 0,
+            secondary_parents: Vec::new(),
+            variation_op: VariationOpKind::FullRewrite,
+            prompt_context: BTreeMap::new(),
+            tpe_trial: None,
+            strategy_id: None,
+            mcts_node_id: None,
+            branch_index: None,
+            heterogeneous_genesis: false,
+            operator_weights: BTreeMap::new(),
+        };
+        let mut ticket: TaskTicket = serde_json::from_value(serde_json::json!({
+            "ticket_id": "tk-1", "run_id": RunId::from_slug("demo"), "iteration": 1,
+            "island_id": 0, "selection": selection, "parent": parent,
+            "inspirations": [], "insights": null, "strategy_policy": null,
+            "adaptive_signal": AdaptiveSignal::default(), "recommended_tier": EvalTier::Full,
+            "search_mode_directive": SearchModeDirective {
+                mode: SearchMode::ArchitecturalPivot, reason: "test".to_owned(),
+                target_bottleneck: None, specialist_pair: None,
+                evals_since_pivot: 0, evals_since_meaningful_gain: 0,
             },
-            bottleneck_attribution: Vec::new(),
-            compile_tax_pct: None,
-            dead_ends: Vec::new(),
-            recent_failures: Vec::new(),
-            specialist_pair: None,
-            dream_candidates: Vec::new(),
-            evaluator_contract_digest: None,
-            top_residual_cluster: None,
-            recommended_morphism: None,
-            sibling_tabu: Vec::new(),
-            slowest_instances: Vec::new(),
-            evox_needs_strategy_evolution: false,
-            ada_needs_meta_guidance: false,
-            ada_exploration_intensity: 0.5,
-            active_regime: ProblemRegime::CombinatorialSearch,
-            regime_reason: None,
-            island_role: brachis_core::governor::IslandRole::OrthogonalExploration,
-            saturation_status: SaturationStatus::default(),
-            phase: TicketPhase::Implementation,
-            bound_sketch: sketch,
-            task_profile: Some(TaskProfile {
-                supernet_tier: tier,
-                ..TaskProfile::default()
-            }),
-            progressive_disclosure: None,
-            bytecode_quotas_active: false,
-            supernet_ext: None,
-        }
+            "bottleneck_attribution": [], "dead_ends": [], "recent_failures": [],
+            "dream_candidates": [], "sibling_tabu": [], "slowest_instances": [],
+            "evox_needs_strategy_evolution": false, "ada_needs_meta_guidance": false,
+            "ada_exploration_intensity": 0.5,
+            "active_regime": ProblemRegime::CombinatorialSearch,
+            "island_role": brachis_core::governor::IslandRole::OrthogonalExploration,
+            "saturation_status": SaturationStatus::default(),
+            "phase": TicketPhase::Implementation,
+            "bytecode_quotas_active": false,
+        }))
+        .expect("ticket");
+        ticket.bound_sketch = sketch;
+        ticket.task_profile = Some(TaskProfile {
+            supernet_tier: tier,
+            ..TaskProfile::default()
+        });
+        ticket
     }
 
     fn minimal_proposal(paradigm: Option<&str>, rationale: Option<&str>) -> Proposal {
-        Proposal {
-            id: CandidateId::new(),
-            parent_id: None,
-            secondary_parent_ids: Vec::new(),
-            island_id: IslandId::new(0),
-            variation_op: VariationOpKind::FullRewrite,
-            proposed_code: "def solve(): return 2\n".to_owned(),
-            diff_patch: None,
-            rationale: rationale.map(str::to_owned),
-            thought: None,
-            model: None,
-            cost_usd: None,
-            latency_ms: None,
-            tpe_trial: None,
-            candidate_files: BTreeMap::new(),
-            entrypoint_path: Some("candidate.py".to_owned()),
-            paradigm: paradigm.map(str::to_owned),
-            search_mode: Some(SearchMode::ArchitecturalPivot),
-            ticket_id: Some("tk-1".to_owned()),
-            branch_index: None,
-            mcts_node_id: None,
-            tpe_trial_id: None,
-            tokens_used: None,
-            require_structural_change: true,
-            metadata: BTreeMap::new(),
-        }
+        let mut prop: Proposal = serde_json::from_value(serde_json::json!({
+            "id": CandidateId::new(), "parent_id": null, "island_id": 0,
+            "variation_op": VariationOpKind::FullRewrite,
+            "proposed_code": "def solve(): return 2\n",
+            "diff_patch": null, "rationale": rationale, "thought": null, "model": null,
+            "cost_usd": null, "latency_ms": null, "tpe_trial": null,
+        }))
+        .expect("proposal");
+        prop.entrypoint_path = Some("candidate.py".to_owned());
+        prop.paradigm = paradigm.map(str::to_owned);
+        prop.search_mode = Some(SearchMode::ArchitecturalPivot);
+        prop.ticket_id = Some("tk-1".to_owned());
+        prop.require_structural_change = true;
+        prop
     }
 
     #[test]
@@ -1620,6 +1315,7 @@ mod tests {
             tpe_suggestion: Some((fake_trial, None)),
             tpe_direct_code: None,
             tpe_target_file: None,
+            direct_proposal: None,
             early_exit_stop: false,
         };
         bind_proposal_to_ticket(&mut proposal, &ticket, None, &prep);

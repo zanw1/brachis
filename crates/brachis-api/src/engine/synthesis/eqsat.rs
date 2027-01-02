@@ -379,16 +379,58 @@ fn run_empirical_python_verification(
     }
 }
 
+fn is_compiled_source_ext(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "cu" | "cuh" | "rs" | "go"
+    )
+}
+
 impl EngineBackend {
     pub(in crate::engine) async fn eqsat_optimize_impl(
         &self,
         params: EqSatOptimizeParams,
     ) -> Result<EqSatOptimizeOutput, ApiError> {
         Self::reject_ser(&params)?;
+        let source_path = params
+            .source_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let function_name = params
+            .function_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_target = crate::engine::EQSAT_EXPLICIT_TARGET
+            .try_with(|v| *v)
+            .unwrap_or(false);
+        let resolved_target = if !explicit_target
+            && params.target == CostTargetArg::CpythonBigint
+            && (source_path.is_some_and(is_compiled_source_ext)
+                || matches!(
+                    params.language,
+                    Some(
+                        AegraphLangArg::C
+                            | AegraphLangArg::Cpp
+                            | AegraphLangArg::Cuda
+                            | AegraphLangArg::Rust
+                            | AegraphLangArg::Go
+                    )
+                )) {
+            CostTargetArg::NativeWord64
+        } else {
+            params.target
+        };
         let positive_vars_list = params.positive_vars.clone();
         let positive_vars: BTreeSet<String> = params.positive_vars.into_iter().collect();
         let mut cfg = EqSatConfig {
-            target: params.target.into_core(),
+            target: resolved_target.into_core(),
             non_negative_inputs: params.non_negative_inputs,
             positive_vars,
             ..EqSatConfig::default()
@@ -413,16 +455,6 @@ impl EngineBackend {
             })
             .collect();
 
-        let source_path = params
-            .source_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let function_name = params
-            .function_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         if source_path.is_some() != function_name.is_some() {
             return Err(ApiError::InvalidInput(
                 "brachis_synthesize(action=\"eqsat_fuse\") requires both source_path and function_name for aegraph optimization"
@@ -484,7 +516,7 @@ impl EngineBackend {
                 .await?;
             ae_cost_delta = ae_rep.estimated_cost_delta;
             aegraph_summary = Some(format!(
-                "aegraph({fn_name}): lang={}, gvn={}, licm={}, remat={}, preinits={}, extracted={}, peak_locals={}, est_delta={:+.2}",
+                "aegraph({fn_name}): lang={}, gvn={}, licm={}, remat={}, preinits={}, extracted={}, peak_locals={}, llvm_o3_equiv={}, est_delta={:+.2}",
                 ae_lang.as_str(),
                 ae_rep.gvn_eliminated,
                 ae_rep.licm_hoisted,
@@ -492,9 +524,12 @@ impl EngineBackend {
                 ae_rep.load_fast_check_preinits,
                 ae_rep.extracted_exprs.len(),
                 ae_rep.estimated_peak_locals,
+                ae_rep.llvm_o3_equivalent,
                 ae_rep.estimated_cost_delta
             ));
-            optimized_function_code = Some(ae_rep.optimized_source);
+            optimized_function_code = (ae_rep.estimated_cost_delta > 0.0
+                && !ae_rep.llvm_o3_equivalent)
+                .then_some(ae_rep.optimized_source);
             estimated_peak_locals = Some(ae_rep.estimated_peak_locals);
             page_fault_warnings = ae_rep.page_fault_warnings;
             for (idx, rep) in expr_reps.iter().enumerate() {
@@ -546,7 +581,7 @@ impl EngineBackend {
 
         let should_verify_py = params
             .verify_python
-            .unwrap_or(params.target == CostTargetArg::CpythonBigint);
+            .unwrap_or(resolved_target == CostTargetArg::CpythonBigint);
 
         if let Some(report) = report_opt {
             let mut cost_delta = round_dp(report.cost_delta, 3);
@@ -590,7 +625,7 @@ impl EngineBackend {
 
             return Ok(EqSatOptimizeOutput {
                 run_id: params.run_id,
-                target: params.target,
+                target: resolved_target,
                 input_sexpr: report.input_sexpr,
                 optimized_sexpr: report.optimized_sexpr,
                 python_code: report.python_code,
@@ -642,7 +677,7 @@ impl EngineBackend {
         };
         Ok(EqSatOptimizeOutput {
             run_id: params.run_id,
-            target: params.target,
+            target: resolved_target,
             input_sexpr: format!("(fn {fn_label})"),
             optimized_sexpr: format!("(fn {fn_label})"),
             python_code,

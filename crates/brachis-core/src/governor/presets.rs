@@ -13,10 +13,11 @@ use crate::config::{EvolutionConfig, Preset};
 use crate::error::Result;
 use crate::model::{IslandId, VariationOpKind};
 use crate::selection::{
-    AsymmetricUcb, BREAKTHROUGH_OPERATORS, DecayedMagnitudeUcb, FixedWeighted, ParentStrategyKind,
-    ThompsonSampler,
+    AsymmetricUcb, DecayedMagnitudeUcb, FixedWeighted, ParentStrategyKind, ThompsonSampler,
 };
 use crate::traits::ArmScheduler;
+
+use super::search_spine::BREAKTHROUGH_OPERATORS;
 
 /// Minimum recommended evaluation budget per evolutionary island before clamping/warning.
 pub const MIN_ITERATIONS_PER_ISLAND: u64 = 10;

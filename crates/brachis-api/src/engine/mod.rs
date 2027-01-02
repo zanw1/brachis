@@ -37,6 +37,21 @@ use crate::backend::{ServiceBackend, fitness_score};
 use crate::error::ApiError;
 use crate::types::*;
 
+/// Task-local carrier enabling real multi-pass evidence collection when `robust_audit=true`.
+#[derive(Debug, Default)]
+pub(crate) struct RobustAuditContext {
+    pub(crate) is_t3_full_bench: bool,
+    pub(crate) captured: std::sync::Mutex<Option<brachis_sandbox::RobustAuditInput>>,
+}
+
+tokio::task_local! {
+    pub(crate) static ROBUST_AUDIT_CTX: Arc<RobustAuditContext>;
+    pub(crate) static EMPIRICAL_TCI_OVERRIDE: Option<bool>;
+    pub(crate) static ROLLBACK_INCLUDE_PAYLOAD: bool;
+    pub(crate) static GATE_MARGINS_LIMIT: Option<usize>;
+    pub(crate) static EQSAT_EXPLICIT_TARGET: bool;
+}
+
 struct TempStateGuard(PathBuf);
 impl Drop for TempStateGuard {
     fn drop(&mut self) {
@@ -546,6 +561,81 @@ impl EngineBackend {
             }
         }
         Err(ApiError::NotFound(format!("run/session {id:?} not found")))
+    }
+
+    /// Resolves a read-only [`EvalPipeline`] for secondary verification probes and empirical
+    /// counterfactual TCI evaluations without mutating archive state.
+    pub(super) fn resolve_run_evaluator(&self, run: &ManagedRun) -> Option<Arc<dyn EvalPipeline>> {
+        if let Some(ref eval) = self.default_evaluator {
+            return Some(Arc::clone(eval));
+        }
+        let cfg = &run.base_config;
+        let timeout = std::time::Duration::from_secs(cfg.evaluator.timeout_secs.max(1));
+        let parallel = cfg.evaluator.parallel_evaluations.max(1);
+        let sandbox = probe_tpe::build_sandbox_for_run(run, &[]);
+        if cfg.evaluator.sandbox_mode == SandboxMode::Docker {
+            return None;
+        }
+        if let Some(ref eval_file) = cfg.evaluator_file {
+            let resolved_eval = if eval_file.is_absolute() {
+                eval_file.clone()
+            } else {
+                run.workspace_dir.join(eval_file)
+            };
+            if resolved_eval.extension().and_then(|e| e.to_str()) == Some("py")
+                && resolved_eval.is_file()
+            {
+                let mut bridge =
+                    brachis_core::eval::PythonBridgeEvaluator::new(resolved_eval, timeout)
+                        .with_python_bin(run.python_bin.clone())
+                        .with_cascade(
+                            cfg.evaluator.cascade_evaluation,
+                            cfg.evaluator.cascade_thresholds.clone(),
+                        )
+                        .with_feature_dimensions(cfg.database.feature_dimensions.clone())
+                        .with_parallel_evaluations(parallel)
+                        .with_memory_limit_mb(cfg.evaluator.memory_limit_mb)
+                        .with_max_processes(cfg.evaluator.max_processes)
+                        .with_evaluator_args(cfg.evaluator.evaluator_args.clone())
+                        .with_enable_artifacts(cfg.evaluator.enable_artifacts);
+                if let Some(ext) = cfg.file_suffix.as_deref() {
+                    let s = if ext.starts_with('.') {
+                        ext.to_owned()
+                    } else {
+                        format!(".{ext}")
+                    };
+                    bridge = bridge.with_suffix(s);
+                } else if let Some(ext) = cfg
+                    .initial_program
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                {
+                    bridge = bridge.with_suffix(format!(".{ext}"));
+                }
+                if let Some(sb) = sandbox {
+                    bridge = bridge.with_sandbox(sb);
+                }
+                return Some(Arc::new(bridge));
+            }
+        }
+        if let Some(ref cmd_str) = cfg.evaluator.command {
+            let mut parts = cmd_str.split_whitespace();
+            if let Some(prog) = parts.next() {
+                let args: Vec<String> = parts.map(str::to_owned).collect();
+                let mut ev =
+                    brachis_core::eval::JsonProtocolEvaluator::new(prog, args, timeout, parallel)
+                        .with_max_processes(cfg.evaluator.max_processes);
+                if let Some(sb) = sandbox {
+                    ev = ev.with_sandbox(sb);
+                }
+                if let Some(mb) = cfg.evaluator.memory_limit_mb {
+                    ev = ev.with_memory_limit(mb.saturating_mul(1024 * 1024));
+                }
+                return Some(Arc::new(ev));
+            }
+        }
+        None
     }
 
     pub(super) async fn stored_count(handle: &EngineHandle, fallback: u64) -> usize {

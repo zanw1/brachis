@@ -387,6 +387,7 @@ impl EngineHandle {
                 parent_baseline: None,
                 remediation_hint: "pass the ticket's parent_id or omit ticket_id when branching from another parent".to_owned(),
                 config_key: "ticket_id".to_owned(),
+                required_delta_to_pass: None,
             });
             hard_rejections.push(msg);
         }
@@ -400,25 +401,65 @@ impl EngineHandle {
     }
 
     /// Submits first-order mathematical/VM observations into the run's [`PlanSearchTree`],
-    /// generating second-order composite sketches and persisting them atomically.
+    /// generating second-order composite sketches, releasing superseded `phase=ideation` tickets
+    /// so `ask_ticket` is immediately unlocked for `implementation`, and persisting atomically.
     pub async fn submit_observations(
         &self,
         observations: Vec<FirstOrderObservation>,
         max_sketches: usize,
     ) -> Result<PlanSearchTree> {
-        let (tree, json_val) = {
+        let (tree, plan_json, tickets_json, supernet_json) = {
             let mut gov = self.inner.lock().await;
             gov.plan_search
                 .submit_observations(observations, max_sketches)
                 .map_err(BrachisError::Validation)?;
+            let mut released_any = false;
+            if gov.plan_search.has_sketches() {
+                let stale_ideation_ids: Vec<String> = gov
+                    .active_tickets
+                    .iter()
+                    .filter(|(_, t)| t.phase == super::supernet::TicketPhase::Ideation)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for tid in stale_ideation_ids {
+                    released_any |= gov.release_ticket(&tid, false);
+                    released_any |= gov.true_supernet.release_ticket_binding(&tid);
+                }
+            }
             let snapshot = gov.plan_search.clone();
             let val = serde_json::to_value(&snapshot)?;
-            (snapshot, val)
+            let tickets_val = released_any
+                .then(|| serde_json::to_value(&gov.active_tickets))
+                .transpose()?;
+            let supernet_val = released_any
+                .then(|| serde_json::to_value(&gov.true_supernet))
+                .transpose()?;
+            (snapshot, val, tickets_val, supernet_val)
         };
         let _ev = self
             .persistence
-            .upsert_bandit_state(self.run_id.clone(), PLAN_SEARCH_KEY.to_owned(), json_val)
+            .upsert_bandit_state(self.run_id.clone(), PLAN_SEARCH_KEY.to_owned(), plan_json)
             .await?;
+        if let Some(t_val) = tickets_json {
+            let _ev_t = self
+                .persistence
+                .upsert_bandit_state(
+                    self.run_id.clone(),
+                    super::types::ACTIVE_TICKETS_KEY.to_owned(),
+                    t_val,
+                )
+                .await?;
+        }
+        if let Some(s_val) = supernet_json {
+            let _ev_s = self
+                .persistence
+                .upsert_bandit_state(
+                    self.run_id.clone(),
+                    super::types::TRUE_SUPERNET_KEY.to_owned(),
+                    s_val,
+                )
+                .await?;
+        }
         self.refresh_loaded_db_stamp().await;
         Ok(tree)
     }

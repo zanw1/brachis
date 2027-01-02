@@ -92,7 +92,8 @@ impl EngineBackend {
                 seed_ms: round_dp(s.seed_ms, 3),
                 best_ms: round_dp(s.best_ms, 3),
             });
-        let operator_bandit_weights = run.handle.operator_bandit_weights().await;
+        let spine_summary = run.handle.search_spine_summary().await;
+        let operator_bandit_weights = spine_arm_weights_map(&spine_summary);
         let pending_confirm_ids: Vec<String> = run
             .handle
             .pending_confirm_candidates()
@@ -488,6 +489,40 @@ fn collapse_bandit_weights_global(
     if !compact.is_empty() {
         weights.insert("global".to_owned(), compact);
     }
+}
+
+/// Converts live [`brachis_core::governor::SearchSpineSummaryDto`] arm telemetry into the
+/// compact `operator_bandit_weights` projection map (`"search_spine"` -> arm -> weight).
+fn spine_arm_weights_map(
+    summary: &brachis_core::governor::SearchSpineSummaryDto,
+) -> BTreeMap<String, BTreeMap<String, f64>> {
+    let mut arms = BTreeMap::new();
+    let total_pulls: u64 = summary.arm_pulls.values().copied().sum();
+    if !summary.arm_win_rates.is_empty() {
+        for (name, &win_rate) in &summary.arm_win_rates {
+            let weight = if total_pulls > 0 {
+                let pull_share =
+                    summary.arm_pulls.get(name).copied().unwrap_or(0) as f64 / total_pulls as f64;
+                round_dp(
+                    (0.5 * win_rate.clamp(0.0, 1.0) + 0.5 * pull_share).clamp(0.0, 1.0),
+                    3,
+                )
+            } else {
+                round_dp(win_rate.clamp(0.0, 1.0), 3)
+            };
+            arms.insert(name.clone(), weight);
+        }
+    } else {
+        let uniform = round_dp(1.0 / 6.0, 3);
+        for action in brachis_core::governor::ALL_SPINE_ACTIONS {
+            arms.insert(action.as_str().to_owned(), uniform);
+        }
+    }
+    let mut out = BTreeMap::new();
+    if !arms.is_empty() {
+        out.insert("search_spine".to_owned(), arms);
+    }
+    out
 }
 
 /// Trims `gate_attribution_summary` to at most `cap` gates ordered by highest total count.

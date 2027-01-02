@@ -43,9 +43,23 @@ fn dream_policy_from_input(input: DreamPolicyInput) -> StrategyPolicy {
             operator_weights.insert(kind, v);
         }
     }
+    let trimmed_id = input.id.trim();
+    let trimmed_name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_id = if !trimmed_id.is_empty() {
+        trimmed_id.to_owned()
+    } else if let Some(name) = trimmed_name {
+        name.to_owned()
+    } else {
+        format!("policy-{}", uuid::Uuid::now_v7().simple())
+    };
+    let resolved_name = trimmed_name.map_or_else(|| resolved_id.clone(), str::to_owned);
     StrategyPolicy {
-        id: input.id.clone(),
-        name: input.name.unwrap_or(input.id),
+        id: resolved_id,
+        name: resolved_name,
         version: 0,
         prompt_template: None,
         operator_weights,

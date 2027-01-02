@@ -167,6 +167,70 @@ pub struct StrategyHistoryRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// Complete persisted measurement row captured inside [`FullRunSnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasurementSnapshotRow {
+    pub candidate_id: CandidateId,
+    pub tier: String,
+    pub status: String,
+    pub primary_score: Option<f64>,
+    pub duration_ms: u64,
+    pub runtime_ms: Option<f64>,
+    pub cost_usd: Option<f64>,
+    pub scalar_scores_json: String,
+    pub per_task_scores_json: String,
+    pub sample_stats_json: String,
+    pub artifacts_json: String,
+    pub evidence_blob_hash: Option<String>,
+    pub error_message: Option<String>,
+    pub evaluated_at: DateTime<Utc>,
+}
+
+/// Complete persisted TPE trial row captured inside [`FullRunSnapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TpeTrialSnapshotRow {
+    pub trial: TpeTrial,
+    pub candidate_id: Option<CandidateId>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Atomic full-state SQLite + Git snapshot for one evolution run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullRunSnapshot {
+    pub run_row: RunRecord,
+    pub programs: Vec<Program>,
+    pub measurements: Vec<MeasurementSnapshotRow>,
+    pub islands: Vec<IslandStateRow>,
+    pub map_elites: Vec<MapEliteCellRow>,
+    pub pareto_frontier: Vec<ParetoRow>,
+    pub bandit_states: Vec<BanditStateRow>,
+    pub tpe_trials: Vec<TpeTrialSnapshotRow>,
+    pub portfolio_specialists: Vec<crate::storage::sqlite_synthesis::SynthesisItemRow>,
+    pub counterexample_archive: Vec<crate::storage::sqlite_synthesis::SynthesisItemRow>,
+    pub verified_primitives: Vec<crate::storage::sqlite_synthesis::SynthesisItemRow>,
+    pub git_accepted_oid: Option<String>,
+    #[serde(default)]
+    pub insights: Vec<InsightSnapshot>,
+    #[serde(default)]
+    pub strategies: Vec<StrategyHistoryRow>,
+    #[serde(default)]
+    pub paradigm_attempts: Vec<ParadigmAttempt>,
+    #[serde(default)]
+    pub tpe_trial_metadata: Vec<crate::storage::sqlite_external::TpeTrialMetadataRow>,
+    #[serde(default)]
+    pub export_receipts: Vec<crate::storage::sqlite_external::ExportReceiptRow>,
+    #[serde(default)]
+    pub request_receipts: Vec<crate::storage::sqlite_ledger::RequestReceiptRow>,
+    #[serde(default)]
+    pub evaluation_attempts: Vec<crate::storage::sqlite_ledger::EvaluationAttemptRow>,
+    #[serde(default)]
+    pub measurement_reviews: Vec<crate::storage::sqlite_ledger::MeasurementReviewRow>,
+    #[serde(default)]
+    pub outbox: Vec<crate::storage::sqlite_ledger::OutboxRow>,
+    #[serde(default)]
+    pub usage_events: Vec<crate::storage::sqlite_ledger::UsageEventRow>,
+}
+
 /// Persisted structured candidate payload (externalized to `BlobStore` when >64 KB).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CandidatePayload {
@@ -1162,6 +1226,340 @@ impl SqliteStore {
             "verified_primitives",
             run_id,
         )
+    }
+
+    /// Captures all SQLite rows belonging to `run_id` in one consistent read transaction.
+    pub fn export_full_run_snapshot(
+        &self,
+        run_id: &RunId,
+        blobs: Option<&BlobStore>,
+    ) -> Result<FullRunSnapshot> {
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.conn.execute("BEGIN DEFERRED", [])?;
+        }
+        let res = (|| -> Result<FullRunSnapshot> {
+            let run_row = self
+                .get_run(run_id)?
+                .ok_or_else(|| BrachisError::NotFound(format!("run {run_id} not found")))?;
+            let programs = self.list_candidates_for_run(run_id, blobs)?;
+            let measurements = self.query_vec(
+                "SELECT candidate_id, tier, status, primary_score, duration_ms, runtime_ms, cost_usd, scalar_scores_json, per_task_scores_json, sample_stats_json, artifacts_json, evidence_blob_hash, error_message, evaluated_at FROM measurements WHERE run_id = ?1 ORDER BY id ASC",
+                params![run_id.as_str()],
+                |r| {
+                    Ok(MeasurementSnapshotRow {
+                        candidate_id: parse_cid_sql(col_str(r, 0)?, 0)?,
+                        tier: r.get(1)?,
+                        status: r.get(2)?,
+                        primary_score: r.get(3)?,
+                        duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                        runtime_ms: r.get(5)?,
+                        cost_usd: r.get(6)?,
+                        scalar_scores_json: r.get(7)?,
+                        per_task_scores_json: r.get(8)?,
+                        sample_stats_json: r.get(9)?,
+                        artifacts_json: r.get(10)?,
+                        evidence_blob_hash: r.get(11)?,
+                        error_message: r.get(12)?,
+                        evaluated_at: parse_dt_sql(col_str(r, 13)?, 13)?,
+                    })
+                },
+            )?;
+            let islands = self.list_islands(run_id)?;
+            let map_elites = self.list_map_elite_cells(run_id, None)?;
+            let pareto_frontier = self.list_pareto_frontier(run_id, None)?;
+            let bandit_states = self.list_bandit_states(run_id)?;
+            let tpe_trials = self.query_vec(
+                "SELECT trial_id, params_json, score, state, candidate_id, created_at FROM tpe_trials WHERE run_id = ?1 ORDER BY trial_id ASC",
+                params![run_id.as_str()],
+                |r| {
+                    Ok(TpeTrialSnapshotRow {
+                        trial: TpeTrial {
+                            trial_id: r.get::<_, i64>(0)? as u64,
+                            params: json_map_sql(col_str(r, 1)?, 1)?,
+                            score: r.get(2)?,
+                            state: enum_from_sql(col_str(r, 3)?, 3)?,
+                        },
+                        candidate_id: col_opt_str(r, 4)?
+                            .map(|s| parse_cid_sql(s, 4))
+                            .transpose()?,
+                        created_at: parse_dt_sql(col_str(r, 5)?, 5)?,
+                    })
+                },
+            )?;
+            let portfolio_specialists = self.load_portfolio_specialists(run_id)?;
+            let counterexample_archive = self.load_counterexamples(run_id)?;
+            let verified_primitives = self.load_verified_primitives(run_id)?;
+            let insights = self.query_vec(
+                "SELECT iteration, summary, recommendations_json, avoid_patterns_json, promising_patterns_json, short_term_notes_json, long_term_notes_json, updated_at FROM insights WHERE run_id = ?1 ORDER BY id ASC",
+                params![run_id.as_str()],
+                |r| {
+                    Ok(InsightSnapshot {
+                        iteration: r.get::<_, i64>(0)?.max(0) as u64,
+                        summary: r.get(1)?,
+                        recommendations: json_vec_sql(col_str(r, 2)?, 2)?,
+                        avoid_patterns: json_vec_sql(col_str(r, 3)?, 3)?,
+                        promising_patterns: json_vec_sql(col_str(r, 4)?, 4)?,
+                        short_term_notes: json_vec_sql(col_str(r, 5)?, 5)?,
+                        long_term_notes: json_vec_sql(col_str(r, 6)?, 6)?,
+                        updated_at: parse_dt_sql(col_str(r, 7)?, 7)?,
+                    })
+                },
+            )?;
+            let strategies = self.list_strategies(run_id)?;
+            let paradigm_attempts = if self.has_paradigm_table {
+                self.query_vec(
+                    "SELECT id, run_id, paradigm, search_mode, hypothesis, candidate_id, status, baseline_score, achieved_score, bottleneck_delta, failure_reason, evidence_summary, created_at FROM paradigm_ledger WHERE run_id = ?1 ORDER BY rowid ASC",
+                    params![run_id.as_str()],
+                    parse_paradigm_row,
+                )?
+            } else {
+                Vec::new()
+            };
+            let git_accepted_oid = run_row
+                .git_accepted_oid
+                .as_ref()
+                .map(|oid| oid.as_str().to_owned());
+            let tpe_trial_metadata =
+                crate::storage::sqlite_external::list_tpe_trial_metadata(&self.conn, run_id)?;
+            let export_receipts =
+                crate::storage::sqlite_external::list_export_receipts(&self.conn, run_id)?;
+            let request_receipts =
+                crate::storage::sqlite_ledger::list_request_receipts(&self.conn, run_id)?;
+            let evaluation_attempts =
+                crate::storage::sqlite_ledger::list_evaluation_attempts(&self.conn, run_id)?;
+            let measurement_reviews =
+                crate::storage::sqlite_ledger::list_measurement_reviews(&self.conn, run_id)?;
+            let outbox = crate::storage::sqlite_ledger::list_all_outbox(&self.conn, run_id)?;
+            let usage_events =
+                crate::storage::sqlite_ledger::list_usage_events(&self.conn, run_id)?;
+            Ok(FullRunSnapshot {
+                run_row,
+                programs,
+                measurements,
+                islands,
+                map_elites,
+                pareto_frontier,
+                bandit_states,
+                tpe_trials,
+                portfolio_specialists,
+                counterexample_archive,
+                verified_primitives,
+                git_accepted_oid,
+                insights,
+                strategies,
+                paradigm_attempts,
+                tpe_trial_metadata,
+                export_receipts,
+                request_receipts,
+                evaluation_attempts,
+                measurement_reviews,
+                outbox,
+                usage_events,
+            })
+        })();
+        if own_tx {
+            match res {
+                Ok(snap) => {
+                    self.commit()?;
+                    Ok(snap)
+                }
+                Err(err) => {
+                    self.rollback();
+                    Err(err)
+                }
+            }
+        } else {
+            res
+        }
+    }
+
+    /// Atomically replaces all SQLite rows for `run_id` from `snapshot` in one write transaction.
+    pub fn restore_full_run_snapshot(
+        &self,
+        run_id: &RunId,
+        snapshot: &FullRunSnapshot,
+        blobs: Option<&BlobStore>,
+    ) -> Result<()> {
+        if snapshot.run_row.id != *run_id {
+            return Err(BrachisError::Validation(format!(
+                "snapshot run_id '{}' does not match target run '{}'",
+                snapshot.run_row.id, run_id
+            )));
+        }
+        let rid = run_id.as_str();
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.begin_immediate()?;
+        }
+        let res = (|| -> Result<()> {
+            for table in [
+                "portfolio_specialists",
+                "counterexample_archive",
+                "verified_primitives",
+                "paradigm_ledger",
+                "strategy_history",
+                "tpe_trials",
+                "insights",
+                "bandit_states",
+                "pareto_frontier",
+                "map_elites_cells",
+                "islands",
+                "measurements",
+                "candidates",
+            ] {
+                if table_exists(&self.conn, table)? {
+                    let sql = format!("DELETE FROM {table} WHERE run_id = ?1");
+                    self.conn.prepare_cached(&sql)?.execute(params![rid])?;
+                }
+            }
+            let mut run_row = snapshot.run_row.clone();
+            if snapshot.git_accepted_oid.is_some() {
+                run_row.git_accepted_oid = snapshot.git_accepted_oid.clone().map(GitOid::new);
+            }
+            self.upsert_run(&run_row)?;
+            for prog in &snapshot.programs {
+                self.upsert_candidate(prog, blobs)?;
+            }
+            {
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO measurements (run_id, candidate_id, tier, status, primary_score, duration_ms, runtime_ms, cost_usd, scalar_scores_json, per_task_scores_json, sample_stats_json, artifacts_json, evidence_blob_hash, error_message, evaluated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                )?;
+                for m in &snapshot.measurements {
+                    ins.execute(params![
+                        rid,
+                        m.candidate_id.to_string(),
+                        m.tier,
+                        m.status,
+                        m.primary_score,
+                        m.duration_ms as i64,
+                        m.runtime_ms,
+                        m.cost_usd,
+                        m.scalar_scores_json,
+                        m.per_task_scores_json,
+                        m.sample_stats_json,
+                        m.artifacts_json,
+                        m.evidence_blob_hash,
+                        m.error_message,
+                        m.evaluated_at.to_rfc3339(),
+                    ])?;
+                }
+            }
+            for island in &snapshot.islands {
+                self.upsert_island(island)?;
+            }
+            for cell in &snapshot.map_elites {
+                self.upsert_map_elite_cell(cell)?;
+            }
+            {
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO pareto_frontier (run_id, frontier_type, frontier_key, candidate_id, score, objective_values_json, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                )?;
+                for row in &snapshot.pareto_frontier {
+                    ins.execute(params![
+                        rid,
+                        row.frontier_type,
+                        row.frontier_key,
+                        row.candidate_id.to_string(),
+                        row.score,
+                        serde_json::to_string(&row.objective_values)?,
+                        row.updated_at.to_rfc3339(),
+                    ])?;
+                }
+            }
+            {
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO bandit_states (run_id, name, state_json, updated_at) VALUES (?1,?2,?3,?4)",
+                )?;
+                for row in &snapshot.bandit_states {
+                    ins.execute(params![
+                        rid,
+                        row.name,
+                        serde_json::to_string(&row.state)?,
+                        row.updated_at.to_rfc3339(),
+                    ])?;
+                }
+            }
+            {
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO tpe_trials (run_id, trial_id, params_json, score, state, candidate_id, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                )?;
+                for row in &snapshot.tpe_trials {
+                    ins.execute(params![
+                        rid,
+                        row.trial.trial_id as i64,
+                        serde_json::to_string(&row.trial.params)?,
+                        row.trial.score,
+                        enum_to_str(row.trial.state)?,
+                        row.candidate_id.map(|c| c.to_string()),
+                        row.created_at.to_rfc3339(),
+                    ])?;
+                }
+            }
+            for ins in &snapshot.insights {
+                self.insert_insight(run_id, ins)?;
+            }
+            {
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO strategy_history (run_id, strategy_id, name, version, score, policy_json, window_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                )?;
+                for row in &snapshot.strategies {
+                    ins.execute(params![
+                        rid,
+                        row.policy.id,
+                        row.policy.name,
+                        row.policy.version as i64,
+                        row.policy.score,
+                        serde_json::to_string(&row.policy)?,
+                        row.window.as_ref().map(serde_json::to_string).transpose()?,
+                        row.created_at.to_rfc3339(),
+                    ])?;
+                }
+            }
+            if self.has_paradigm_table {
+                for attempt in &snapshot.paradigm_attempts {
+                    self.insert_paradigm_attempt(run_id, attempt)?;
+                }
+            }
+            for (table, items) in [
+                ("portfolio_specialists", &snapshot.portfolio_specialists),
+                ("counterexample_archive", &snapshot.counterexample_archive),
+                ("verified_primitives", &snapshot.verified_primitives),
+            ] {
+                if table_exists(&self.conn, table)? {
+                    let sql = format!(
+                        "INSERT INTO {table} (run_id, item_id, payload_json, updated_at) VALUES (?1, ?2, ?3, ?4)"
+                    );
+                    let mut ins = self.conn.prepare_cached(&sql)?;
+                    for item in items {
+                        ins.execute(params![
+                            rid,
+                            item.item_id,
+                            serde_json::to_string(&item.payload)?,
+                            item.updated_at.to_rfc3339(),
+                        ])?;
+                    }
+                }
+            }
+            crate::storage::sqlite_ledger::restore_protocol_tables_for_snapshot(
+                &self.conn, run_id, snapshot,
+            )?;
+            Ok(())
+        })();
+        if own_tx {
+            match res {
+                Ok(()) => {
+                    self.commit()?;
+                    Ok(())
+                }
+                Err(err) => {
+                    self.rollback();
+                    Err(err)
+                }
+            }
+        } else {
+            res
+        }
     }
 
     /// Atomically purges a run and all dependent child rows so `if_exists = Reset` starts clean.

@@ -723,3 +723,452 @@ proptest! {
         prop_assert!(matches!(gate.decide(&prog, &r_single, &progress), GateDecision::Accept { .. }), "expected Accept for single fallback");
     }
 }
+
+// (21) governor/tci_attribution.rs: empirical counterfactual TCI isolates planted regressing hunk
+// and flags individually beneficial hunks in `salvageable_hunks`.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn prop_empirical_tci_identifies_planted_regressing_hunk_and_salvages_good_hunk(
+        base_score in 10.0f64..100.0,
+        good_gain in 1.0f64..25.0,
+        bad_penalty in 2.0f64..40.0,
+        neutral_tag in 1u32..500,
+    ) {
+        use brachis_core::governor::tci_attribution::compute_empirical_counterfactual_tci;
+
+        let parent_src = "\
+# header context line 1
+# header context line 2
+FAST_PATH = False
+# separator A1
+# separator A2
+NEUTRAL_TAG = 0
+# separator B1
+# separator B2
+REGRESS_BUG = False
+# footer line
+";
+        let cand_src = format!(
+            "\
+# header context line 1
+# header context line 2
+FAST_PATH = True
+# separator A1
+# separator A2
+NEUTRAL_TAG = {neutral_tag}
+# separator B1
+# separator B2
+REGRESS_BUG = True
+# footer line
+"
+        );
+
+        let eval_src = |src: &str| -> Option<(f64, BTreeMap<String, f64>)> {
+            let has_fast = src.contains("FAST_PATH = True");
+            let has_bug = src.contains("REGRESS_BUG = True");
+            let score = base_score
+                + if has_fast { good_gain } else { 0.0 }
+                - if has_bug { bad_penalty } else { 0.0 };
+            let solve_ms = 25.0
+                - if has_fast { 5.0 } else { 0.0 }
+                + if has_bug { 15.0 } else { 0.0 };
+            Some((score, BTreeMap::from([("solve_ms".to_owned(), solve_ms)])))
+        };
+
+        let cand_score = eval_src(&cand_src).expect("cand eval").0;
+        let report = compute_empirical_counterfactual_tci(
+            CandidateId::new(),
+            Some(CandidateId::new()),
+            "solver.py",
+            parent_src,
+            &cand_src,
+            cand_score,
+            eval_src,
+        );
+
+        prop_assert!(report.empirical_mode, "expected empirical_mode=true");
+        prop_assert_eq!(report.hunks.len(), 3, "expected 3 discrete diff hunks");
+        prop_assert_eq!(
+            report.dominant_hunk,
+            Some(2),
+            "planted regressing hunk (2) must be dominant_hunk: {:?}",
+            report
+        );
+        prop_assert!(
+            report.salvageable_hunks.contains(&0),
+            "beneficial hunk (0) must appear in salvageable_hunks: {:?}",
+            report.salvageable_hunks
+        );
+        prop_assert!(
+            !report.salvageable_hunks.contains(&2),
+            "regressing hunk (2) must never be marked salvageable"
+        );
+
+        let bad_hunk = report.hunks.iter().find(|h| h.hunk_index == 2).expect("hunk 2");
+        let good_hunk = report.hunks.iter().find(|h| h.hunk_index == 0).expect("hunk 0");
+        prop_assert!(
+            (bad_hunk.empirical_score_delta.expect("bad delta") - bad_penalty).abs() < 1e-9
+        );
+        prop_assert!(
+            (good_hunk.empirical_score_delta.expect("good delta") + good_gain).abs() < 1e-9
+        );
+        prop_assert!(bad_hunk.phase_deltas_ms.contains_key("solve_ms"));
+    }
+}
+
+// (22) dream/replay.rs: clipped IPS + Kish ESS blocks low-ESS survivor bias while permitting
+// genuinely supported policy improvements.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn prop_dream_replay_ips_blocks_low_ess_survivor_bias(
+        win_score in 8.0f64..50.0,
+        weak_score in 0.5f64..2.0,
+        tiny_nodes in 2usize..=3,
+    ) {
+        use brachis_core::dream::directions::OutcomeClass;
+        use brachis_core::dream::replay::{DreamReplayConfig, compare_policies_on_traces};
+        use brachis_core::dream::trace::{TraceNode, TraceWorld};
+        use brachis_core::model::StrategyPolicy;
+
+        let mk_policy = |id: &str, params: BTreeMap<String, f64>| StrategyPolicy {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: 1,
+            prompt_template: None,
+            operator_weights: BTreeMap::new(),
+            exploration_coeff: 1.0,
+            rhai_script: None,
+            parameters: params,
+            score: None,
+        };
+
+        // Case 1: Tiny trace (< 4 evaluated nodes) must NEVER promote due to IPS min-node guard.
+        let tiny_trace = TraceWorld {
+            schema_version: 1,
+            run_id: "tiny-ips".into(),
+            cycle: 1,
+            task_name: "tiny".into(),
+            baseline_score: weak_score,
+            best_score: win_score,
+            nodes: (0..tiny_nodes)
+                .map(|i| TraceNode {
+                    id: format!("b{i}_a0"),
+                    branch: i,
+                    seq: i,
+                    attempt: 0,
+                    parent_id: None,
+                    score: if i == 0 { win_score } else { weak_score },
+                    valid: true,
+                    evaluated: true,
+                    outcome_class: OutcomeClass::Success,
+                    direction_id: Some(format!("dir_{i}")),
+                    mechanism: format!("mech_{i}"),
+                    tags: Vec::new(),
+                    cost_usd: 0.01,
+                })
+                .collect(),
+            created_at: Utc::now(),
+        };
+        let incumbent = mk_policy("inc", BTreeMap::from([("prune_ratio".into(), 0.0)]));
+        let narrow_cand = mk_policy(
+            "narrow",
+            BTreeMap::from([
+                ("branch_count".into(), 1.0),
+                ("refine_count".into(), 1.0),
+                ("prune_ratio".into(), 0.9),
+            ]),
+        );
+        let cmp_tiny = compare_policies_on_traces(
+            &narrow_cand,
+            &incumbent,
+            &[tiny_trace],
+            DreamReplayConfig::default(),
+        )
+        .expect("tiny replay");
+        prop_assert!(!cmp_tiny.should_promote, "tiny trace (<4 nodes) must block promotion");
+        prop_assert!(cmp_tiny.effective_sample_size.is_finite());
+
+        // Case 2: 16-node trace (min_ess = 4.0) where a degenerate 1x1 cherry-picking candidate
+        // collapses visits onto <= 2 nodes (ESS < 4.0) -> blocked even if raw reward_delta > 0!
+        let mut nodes16 = Vec::new();
+        let mut seq = 0usize;
+        for b in 0..4 {
+            for a in 0..4 {
+                let score = match (b, a) {
+                    (0, 0) => (win_score + weak_score) * 0.5,
+                    (0, 1..=3) => win_score,
+                    _ => weak_score + 0.05 * a as f64,
+                };
+                nodes16.push(TraceNode {
+                    id: format!("b{b}_a{a}"),
+                    branch: b,
+                    seq,
+                    attempt: a,
+                    parent_id: (a > 0).then(|| format!("b{b}_a{}", a - 1)),
+                    score,
+                    valid: true,
+                    evaluated: true,
+                    outcome_class: OutcomeClass::Success,
+                    direction_id: Some(format!("dir_{b}")),
+                    mechanism: format!("mech_{b}"),
+                    tags: Vec::new(),
+                    cost_usd: 0.01,
+                });
+                seq += 1;
+            }
+        }
+        let full_trace = TraceWorld {
+            schema_version: 1,
+            run_id: "ips-16".into(),
+            cycle: 1,
+            task_name: "ips16".into(),
+            baseline_score: weak_score,
+            best_score: win_score,
+            nodes: nodes16,
+            created_at: Utc::now(),
+        };
+
+        let cmp_low_ess = compare_policies_on_traces(
+            &narrow_cand,
+            &incumbent,
+            std::slice::from_ref(&full_trace),
+            DreamReplayConfig::default(),
+        )
+        .expect("low ess replay");
+        prop_assert!(
+            cmp_low_ess.effective_sample_size < 4.0,
+            "expected low ESS < 4.0 for 1x1 policy, got {}",
+            cmp_low_ess.effective_sample_size
+        );
+        prop_assert!(
+            !cmp_low_ess.should_promote,
+            "low-ESS survivor-biased policy promoted unexpectedly: {}",
+            cmp_low_ess.reason
+        );
+        prop_assert!(
+            cmp_low_ess.ips_reward_delta.abs() <= cmp_low_ess.reward_delta.abs() + 1e-9
+        );
+
+        // Case 3: Well-supported adaptive pruning candidate (ESS >= 4.0) promotes cleanly.
+        let good_cand = mk_policy(
+            "supported_prune",
+            BTreeMap::from([
+                ("prune_ratio".into(), 0.75),
+                ("min_keep_fraction".into(), 0.25),
+                ("max_stall_waves".into(), 2.0),
+            ]),
+        );
+        let cmp_good = compare_policies_on_traces(
+            &good_cand,
+            &incumbent,
+            &[full_trace],
+            DreamReplayConfig::default(),
+        )
+        .expect("good replay");
+        prop_assert!(cmp_good.effective_sample_size >= 4.0);
+        prop_assert!(cmp_good.ips_reward_delta > 0.0);
+        prop_assert!(cmp_good.should_promote, "valid high-ESS candidate blocked: {}", cmp_good.reason);
+    }
+}
+
+// (22b) dream/replay.rs + eval/sandbox.rs Wave 2 audit regressions:
+// - 4-out-of-1,000 cherry-picking (`ESS <= 4.0 < min_ess = 250.0`) must be blocked.
+// - `render_bwrap_args` must never bind-mount host `/tmp` over `--tmpfs /tmp`.
+#[test]
+fn bug22b_dream_replay_blocks_four_of_thousand_cherry_picking_and_bwrap_protects_tmp() {
+    use brachis_core::dream::directions::OutcomeClass;
+    use brachis_core::dream::replay::{DreamReplayConfig, compare_policies_on_traces};
+    use brachis_core::dream::trace::{TraceNode, TraceWorld};
+    use brachis_core::eval::sandbox::{SandboxProfile, render_bwrap_args};
+    use brachis_core::model::StrategyPolicy;
+
+    // 250 branches x 4 attempts = 1,000 evaluated nodes => min_ess = max(4.0, 0.25 * 1000) = 250.0.
+    let mut nodes = Vec::with_capacity(1000);
+    let mut seq = 0usize;
+    for b in 0..250 {
+        for a in 0..4 {
+            let score = if b == 0 {
+                if a == 0 { 10.0 } else { 50.0 }
+            } else {
+                1.0 + 0.01 * a as f64
+            };
+            nodes.push(TraceNode {
+                id: format!("b{b}_a{a}"),
+                branch: b,
+                seq,
+                attempt: a,
+                parent_id: (a > 0).then(|| format!("b{b}_a{}", a - 1)),
+                score,
+                valid: true,
+                evaluated: true,
+                outcome_class: OutcomeClass::Success,
+                direction_id: Some(format!("dir_{b}")),
+                mechanism: format!("mech_{b}"),
+                tags: Vec::new(),
+                cost_usd: 0.01,
+            });
+            seq += 1;
+        }
+    }
+    let big_trace = TraceWorld {
+        schema_version: 1,
+        run_id: "ips-1000".into(),
+        cycle: 1,
+        task_name: "ips1000".into(),
+        baseline_score: 1.0,
+        best_score: 50.0,
+        nodes,
+        created_at: Utc::now(),
+    };
+    let incumbent = StrategyPolicy {
+        id: "inc-1000".into(),
+        name: "exhaustive".into(),
+        version: 1,
+        prompt_template: None,
+        operator_weights: BTreeMap::new(),
+        exploration_coeff: 1.0,
+        rhai_script: None,
+        parameters: BTreeMap::from([("prune_ratio".into(), 0.0)]),
+        score: None,
+    };
+    let cherry_picker = StrategyPolicy {
+        id: "cherry-4-of-1000".into(),
+        name: "cherry_picker".into(),
+        version: 2,
+        prompt_template: None,
+        operator_weights: BTreeMap::new(),
+        exploration_coeff: 1.0,
+        rhai_script: None,
+        parameters: BTreeMap::from([
+            ("branch_count".into(), 1.0),
+            ("refine_count".into(), 4.0),
+            ("prune_ratio".into(), 0.99),
+        ]),
+        score: None,
+    };
+    let cmp = compare_policies_on_traces(
+        &cherry_picker,
+        &incumbent,
+        &[big_trace],
+        DreamReplayConfig::default(),
+    )
+    .expect("1000-node replay");
+    assert!(
+        cmp.effective_sample_size <= 4.0 + 1e-6,
+        "expected ESS <= 4.0 for 4-of-1000 cherry-picking, got {}",
+        cmp.effective_sample_size
+    );
+    assert!(
+        !cmp.should_promote,
+        "4-of-1000 cherry-picking (ESS={:.2} < 250.0) must be blocked: {}",
+        cmp.effective_sample_size, cmp.reason
+    );
+
+    // Verify `render_bwrap_args` strips bare `/tmp` while keeping specific subdirs.
+    let profile = SandboxProfile::restricted(vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/eval-scratch-unit"),
+    ])
+    .with_read_only_dirs([PathBuf::from("/tmp"), PathBuf::from("/work/repo")]);
+    let bwrap_args = render_bwrap_args("python3", &["run.py".to_owned()], &profile);
+    assert!(bwrap_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+    assert!(
+        !bwrap_args
+            .windows(3)
+            .any(|w| w == ["--bind", "/tmp", "/tmp"]),
+        "bwrap must never bind /tmp over --tmpfs /tmp: {bwrap_args:?}"
+    );
+    assert!(
+        !bwrap_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/tmp", "/tmp"]),
+        "bwrap must never ro-bind /tmp over --tmpfs /tmp: {bwrap_args:?}"
+    );
+    assert!(
+        bwrap_args
+            .windows(3)
+            .any(|w| { w == ["--bind", "/tmp/eval-scratch-unit", "/tmp/eval-scratch-unit",] })
+    );
+}
+
+// (23) eqsat/{aegraph,mod}.rs: compiled targets treat LLVM -O3 scalar algebra honestly as 0 net
+// savings (`llvm_o3_equivalent = true`) unless genuine LICM/GVN/CSE occurs, while Python keeps
+// CPythonBigInt savings (`a & ~b` -> `((a | b) ^ b)`).
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn prop_eqsat_compiled_vs_cpython_cost_honesty(
+        shift_pow in 1u32..=4,
+        k_mul in 3i64..=11,
+        k_add in 1i64..=19,
+    ) {
+        use brachis_core::eqsat::{
+            AegraphLang, CostTarget, ElaborationConfig, EqSatConfig, EqSatOptimizer,
+            elaborate_aegraph, lift_function_from_source,
+        };
+
+        let cfg = ElaborationConfig::default();
+        let factor = 1i64 << shift_pow;
+
+        // 1. Compiled Rust pure scalar shift/mul without LICM or GVN -> llvm_o3_equivalent=true, delta=0.0.
+        let rs_scalar = format!(
+            "fn scale_scalar(x: i64) -> i64 {{\n    (x * {factor}) + ((x << 1) << 2)\n}}\n"
+        );
+        let rs_rep = elaborate_aegraph(
+            &lift_function_from_source(&rs_scalar, "scale_scalar", AegraphLang::Rust)
+                .expect("lift rs scalar"),
+            &cfg,
+        );
+        prop_assert!(
+            rs_rep.llvm_o3_equivalent,
+            "compiled scalar algebra should set llvm_o3_equivalent=true: {rs_rep:?}"
+        );
+        prop_assert!(
+            rs_rep.estimated_cost_delta.abs() < 1e-9,
+            "compiled LLVM-O3 scalar algebra claimed non-zero savings: {}",
+            rs_rep.estimated_cost_delta
+        );
+
+        // Expression-level NativeWord64 optimizer also flags x * 2^k as llvm_o3_equivalent with 0 delta.
+        let opt_native = EqSatOptimizer::new(EqSatConfig {
+            target: CostTarget::NativeWord64,
+            ..EqSatConfig::default()
+        });
+        let expr_rep = opt_native
+            .optimize_for_lang(&format!("x * {factor}"), AegraphLang::Rust)
+            .expect("optimize native expr");
+        prop_assert!(expr_rep.llvm_o3_equivalent);
+        prop_assert!(expr_rep.cost_delta.abs() < 1e-9);
+
+        // 2. Compiled Rust with genuine LICM loop hoisting -> llvm_o3_equivalent=false, delta > 0.0.
+        let rs_licm = format!(
+            "fn hot_loop(arr: &[i64], k: i64) -> i64 {{\n    let mut acc = 0;\n    for x in arr {{\n        let inv = k * {k_mul} + {k_add};\n        acc += x + inv;\n    }}\n    acc\n}}\n"
+        );
+        let rs_licm_rep = elaborate_aegraph(
+            &lift_function_from_source(&rs_licm, "hot_loop", AegraphLang::Rust)
+                .expect("lift rs licm"),
+            &cfg,
+        );
+        prop_assert!(rs_licm_rep.licm_hoisted >= 1);
+        prop_assert!(!rs_licm_rep.llvm_o3_equivalent);
+        prop_assert!(rs_licm_rep.estimated_cost_delta > 0.0);
+
+        // 3. Interpreted Python retains genuine CPythonBigInt optimization (`~`-free `((a | b) ^ b)`).
+        let py_src = format!(
+            "def py_kernel(a, b):\n    return (a & ~b) + (a * {factor})\n"
+        );
+        let py_rep = elaborate_aegraph(
+            &lift_function_from_source(&py_src, "py_kernel", AegraphLang::Python)
+                .expect("lift py"),
+            &cfg,
+        );
+        prop_assert!(!py_rep.llvm_o3_equivalent);
+        prop_assert!(
+            py_rep.optimized_source.contains("((a | b) ^ b)"),
+            "expected ~-free CPythonBigInt rewrite in: {}",
+            py_rep.optimized_source
+        );
+    }
+}
