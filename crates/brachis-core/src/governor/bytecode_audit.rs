@@ -246,6 +246,9 @@ pub struct BytecodeVerdict {
     /// Structured per-finding diagnostics carrying observed/threshold/parent/config metadata.
     #[serde(default)]
     pub diagnostics: Vec<GateDiagnosticEntry>,
+    /// Continuous signed physical margins emitted for soft bytecode/compile-tax budgets.
+    #[serde(default)]
+    pub soft_margins: Vec<crate::eval::SignedMargin>,
     /// Underlying audit report produced by [`audit_python_sources`].
     pub report: BytecodeAuditReport,
 }
@@ -586,6 +589,7 @@ pub fn evaluate_bytecode_policy_with_parent(
     let mut hard_violations = Vec::new();
     let mut warnings = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut soft_margins = Vec::new();
     let mut require_measured_gain = false;
 
     if let Some(err) = &report.syntax_error {
@@ -609,12 +613,20 @@ pub fn evaluate_bytecode_policy_with_parent(
             warnings,
             require_measured_gain,
             diagnostics,
+            soft_margins,
             report: report.clone(),
         };
     }
 
     let parent_valid = parent_report.filter(|p| !p.skipped && p.syntax_error.is_none());
 
+    if let Some(max_bytes) = policy.max_compile_tax_bytes {
+        soft_margins.push(crate::eval::margin_compile_tax(
+            report.total_source_bytes as f64,
+            max_bytes as f64,
+            "bytes_ratio",
+        ));
+    }
     if let Some(max_bytes) = policy.max_compile_tax_bytes
         && report.total_source_bytes > max_bytes
     {
@@ -675,6 +687,7 @@ pub fn evaluate_bytecode_policy_with_parent(
     }
 
     let parent_max_hot = parent_valid.and_then(|p| p.max_hot_locals(&policy.hot_function_names));
+    let mut hot_local_margins: BTreeMap<String, crate::eval::SignedMargin> = BTreeMap::new();
 
     for func in &report.functions {
         let is_hot = func.is_hot_candidate
@@ -692,6 +705,18 @@ pub fn evaluate_bytecode_policy_with_parent(
             .or(parent_max_hot);
         let cand_hot_locals = func.effective_hot_locals();
         let effective_pass_cap = policy.warn_hot_locals.max(parent_hot_locals.unwrap_or(0));
+        let candidate_margin = crate::eval::margin_hot_local_slots_for(
+            &func.name,
+            cand_hot_locals,
+            effective_pass_cap.max(policy.warn_hot_locals),
+        );
+        // Keep the tightest/worst observed headroom per function name to eliminate duplicate spam.
+        match hot_local_margins.get(&func.name) {
+            Some(existing) if existing.signed_margin() <= candidate_margin.signed_margin() => {}
+            _ => {
+                hot_local_margins.insert(func.name.clone(), candidate_margin);
+            }
+        }
 
         if cand_hot_locals > effective_pass_cap {
             let overflow_slice = func.active_overflow_locals();
@@ -839,11 +864,35 @@ pub fn evaluate_bytecode_policy_with_parent(
         }
     }
 
+    const MAX_HOT_LOCAL_MARGINS: usize = 8;
+    let mut ranked_hot_margins: Vec<crate::eval::SignedMargin> =
+        hot_local_margins.into_values().collect();
+    ranked_hot_margins.sort_by(|a, b| {
+        a.signed_margin()
+            .total_cmp(&b.signed_margin())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    if ranked_hot_margins.len() > MAX_HOT_LOCAL_MARGINS {
+        let overflow = ranked_hot_margins.split_off(MAX_HOT_LOCAL_MARGINS);
+        if let Some(worst_other) = overflow.into_iter().next() {
+            ranked_hot_margins.push(crate::eval::SignedMargin::new(
+                "hot_local_slots:other_max",
+                worst_other.observed,
+                worst_other.budget,
+                worst_other.weight,
+                worst_other.direction,
+                worst_other.unit,
+            ));
+        }
+    }
+    soft_margins.extend(ranked_hot_margins);
+
     BytecodeVerdict {
         hard_violations,
         warnings,
         require_measured_gain,
         diagnostics,
+        soft_margins,
         report: report.clone(),
     }
 }
@@ -1008,6 +1057,67 @@ def bloated_hot(items, flag):
                 .hard_violations
                 .iter()
                 .any(|v| v.contains("syntax error"))
+        );
+    }
+
+    #[test]
+    fn hot_local_slot_margins_deduplicate_label_and_cap() {
+        let mk_fn =
+            |file: &str, name: &str, lineno: usize, overflow: usize| FunctionBytecodeStats {
+                file: file.to_owned(),
+                name: name.to_owned(),
+                lineno,
+                co_nlocals: 16 + overflow,
+                overflowing_locals: (0..overflow).map(|i| format!("v{i}")).collect(),
+                inner_loop_hot_locals: 16,
+                inner_loop_overflow_locals: (0..overflow).map(|i| format!("v{i}")).collect(),
+                inner_loop_load_fast_check_count: 0,
+                load_fast_check_count: 0,
+                load_fast_check_lines: Vec::new(),
+                load_fast_load_fast_count: 0,
+                total_instructions: 10,
+                ast_nodes: 10,
+                is_hot_candidate: true,
+                has_nested_loop: true,
+                is_recursive: false,
+            };
+        let mut funcs = Vec::new();
+        for idx in 0..11 {
+            let name = if idx == 0 {
+                "dup_hot".to_owned()
+            } else {
+                format!("hot_{idx}")
+            };
+            funcs.push(mk_fn("solution.py", &name, idx + 1, idx));
+        }
+        // Add a worse duplicate of `dup_hot` to verify deduplication keeps tightest headroom.
+        funcs.push(mk_fn("other.py", "dup_hot", 99, 12));
+        let report = BytecodeAuditReport {
+            python_version: "3.13.0".to_owned(),
+            syntax_error: None,
+            total_source_bytes: 100,
+            total_ast_nodes: 100,
+            functions: funcs,
+            raw_split_sites: Vec::new(),
+            audit_elapsed_ms: 1.0,
+            skipped: false,
+            skip_reason: None,
+        };
+        let verdict = evaluate_bytecode_policy(&report, &BytecodePolicy::default());
+        // 11 unique names capped at top 8 + 1 `hot_local_slots:other_max` aggregate = 9.
+        assert_eq!(verdict.soft_margins.len(), 9, "{:?}", verdict.soft_margins);
+        let dup_hits: Vec<_> = verdict
+            .soft_margins
+            .iter()
+            .filter(|m| m.name == "hot_local_slots:dup_hot")
+            .collect();
+        assert_eq!(dup_hits.len(), 1);
+        assert!(dup_hits[0].signed_margin() < 0.0);
+        assert!(
+            verdict
+                .soft_margins
+                .iter()
+                .any(|m| m.name == "hot_local_slots:other_max")
         );
     }
 }

@@ -3,6 +3,8 @@
 //! Exercises deterministic mock evaluators and historical 15-Puzzle ledger fixtures without
 //! running competition benchmarks on macOS (`Plan 01 Sections 2–8`).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use brachis_api::EngineBackend;
+use brachis_api::ServiceBackend;
+use brachis_api::types::*;
 use brachis_core::eval::manifest::{ArtifactManifest, ManifestEntry, engine_build_id, sha256_hex};
 use brachis_core::governor::EngineHandle;
 use brachis_core::model::{
@@ -17,11 +22,7 @@ use brachis_core::model::{
     RunId, SandboxHandle, TpeTrial,
 };
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::EngineMcpBackend;
-use brachis_mcp::backend::McpBackend;
 use brachis_mcp::tasks::EvalTaskCoordinator;
-use brachis_mcp::tools;
-use brachis_mcp::types::*;
 use chrono::Utc;
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
@@ -158,7 +159,7 @@ fn make_passed_report(
 }
 
 async fn init_standard_run(
-    backend: &EngineMcpBackend,
+    backend: &EngineBackend,
     ws: &Path,
     run_name: &str,
     seed_score: f64,
@@ -200,7 +201,7 @@ async fn e01_repeated_branch_prefix_and_missing_branch_file_never_fallback_to_ro
     let eval = Arc::new(CountingMockEvaluator::new(Arc::clone(&calls), |p, tier| {
         Ok(make_passed_report(p, tier, 99.0, None, None))
     }));
-    let backend = EngineMcpBackend::new(&st).with_evaluator(eval);
+    let backend = EngineBackend::new(&st).with_evaluator(eval);
     let init = init_standard_run(&backend, &ws, "puzzle15-e01", 28.849904).await;
 
     let br1 = backend
@@ -356,7 +357,7 @@ async fn e02_and_e03_runtime_manifest_mismatch_quarantine_and_same_artifact_rete
         },
     ));
 
-    let backend = EngineMcpBackend::new(&st).with_evaluator(eval);
+    let backend = EngineBackend::new(&st).with_evaluator(eval);
     let init = init_standard_run(&backend, &ws, "puzzle15-e02-e03", 28.849904).await;
 
     // --- E02: Correct source paired with wrong runtime PDB ---
@@ -469,7 +470,7 @@ async fn e04_false_champion_invalidation_shadow_rebuild_and_idempotent_replay() 
         let score = parse_score_tag(&p.proposed_code, 29.0);
         Ok(make_passed_report(p, tier, score, None, None))
     }));
-    let backend = EngineMcpBackend::new(&st).with_evaluator(eval);
+    let backend = EngineBackend::new(&st).with_evaluator(eval);
     let init = init_standard_run(&backend, &ws, "puzzle15-e04", 28.849904).await;
 
     // 1. Valid Champion #5 (30.407678)
@@ -647,7 +648,7 @@ async fn e05_three_restart_cutpoints_preserve_single_ticket_and_idempotent_submi
     let calls = Arc::new(AtomicUsize::new(0));
     let mk_backend = || {
         let c = Arc::clone(&calls);
-        EngineMcpBackend::new(&st).with_evaluator(Arc::new(CountingMockEvaluator::new(
+        EngineBackend::new(&st).with_evaluator(Arc::new(CountingMockEvaluator::new(
             c,
             |p, tier| {
                 let sc = parse_score_tag(&p.proposed_code, 29.5);
@@ -748,7 +749,7 @@ async fn e06_and_section_5_3_forensic_2244_five_cutpoints_and_mechanism_failure_
     let (ws, _wg) = temp_dir("e06-ws");
     let (st, _sg) = temp_dir("e06-st");
     let calls = Arc::new(AtomicUsize::new(0));
-    let backend = EngineMcpBackend::new(&st).with_evaluator(Arc::new(CountingMockEvaluator::new(
+    let backend = EngineBackend::new(&st).with_evaluator(Arc::new(CountingMockEvaluator::new(
         Arc::clone(&calls),
         |p, tier| {
             Ok(make_passed_report(
@@ -837,7 +838,7 @@ async fn e06_and_section_5_3_forensic_2244_five_cutpoints_and_mechanism_failure_
     drop(handle);
 
     // Fresh backend simulating full chat wipe (`E06`):
-    let fresh_backend = EngineMcpBackend::new(&st);
+    let fresh_backend = EngineBackend::new(&st);
 
     // First, invalid Trial 0 is surfaced for explicit auditable closure (`Section 5.3`).
     let snap_invalid_t0 = fresh_backend
@@ -990,8 +991,9 @@ async fn e07_and_e08_dual_client_lease_arbitration_stale_archive_and_unknown_asy
     let (ws, _wg) = temp_dir("e07-ws");
     let (st, _sg) = temp_dir("e07-st");
     let calls = Arc::new(AtomicUsize::new(0));
-    let backend_one = EngineMcpBackend::new(&st).with_evaluator(Arc::new(
-        CountingMockEvaluator::new(Arc::clone(&calls), |p, tier| {
+    let backend_one = EngineBackend::new(&st).with_evaluator(Arc::new(CountingMockEvaluator::new(
+        Arc::clone(&calls),
+        |p, tier| {
             Ok(make_passed_report(
                 p,
                 tier,
@@ -999,8 +1001,8 @@ async fn e07_and_e08_dual_client_lease_arbitration_stale_archive_and_unknown_asy
                 None,
                 None,
             ))
-        }),
-    ));
+        },
+    )));
     let init = init_standard_run(&backend_one, &ws, "puzzle15-e07-e08", 28.85).await;
 
     // --- E07: Two simultaneous recovery clients ---
@@ -1131,7 +1133,7 @@ async fn e07_and_e08_dual_client_lease_arbitration_stale_archive_and_unknown_asy
     drop(backend_one);
 
     // Restart MCP backend + fresh empty in-memory EvalTaskCoordinator!
-    let restarted_backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&st));
+    let restarted_backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&st));
     let fresh_tasks = EvalTaskCoordinator::new();
     let mut poll_req = CallToolRequestParams::new("brachis_eval_poll");
     poll_req.arguments = Some(
@@ -1140,14 +1142,16 @@ async fn e07_and_e08_dual_client_lease_arbitration_stale_archive_and_unknown_asy
             .unwrap()
             .clone(),
     );
-    let poll_resp = tools::call_tool(&restarted_backend, &fresh_tasks, poll_req, false)
-        .await
-        .expect("poll across restart");
-    let rmcp::model::CallToolResponse::Complete(poll_res) = poll_resp else {
-        panic!("expected synchronous poll response");
-    };
-    let poll_json: EvalPollOutput =
-        serde_json::from_value(poll_res.structured_content.unwrap()).unwrap();
+    let (poll_val, _blocks, is_err) = common::invoke(
+        &restarted_backend,
+        &fresh_tasks,
+        "brachis_eval_poll",
+        json!({ "job_id": "remote_kvm_job_77", "cancel": false }),
+        false,
+    )
+    .await;
+    assert!(!is_err, "poll failed: {poll_val}");
+    let poll_json: EvalPollOutput = serde_json::from_value(poll_val).unwrap();
     assert_eq!(
         poll_json.status, "unknown",
         "restarted server with unreachable executor must return 'unknown', not fail or launch duplicate"
@@ -1182,7 +1186,7 @@ async fn e09_oversized_handoff_brief_preserves_first_screen_actions_and_rolls_ba
  {
     let (ws, _wg) = temp_dir("e09-ws");
     let (st, _sg) = temp_dir("e09-st");
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = init_standard_run(&backend, &ws, "puzzle15-e09", 30.407678).await;
 
     // Push > 4 KB of long insights and dead-end descriptions.
@@ -1302,7 +1306,7 @@ guard_metrics = { max_mem_mb = 0.15 }
     )
     .unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -1425,7 +1429,7 @@ guard_metrics = { max_mem_mb = 0.10 }
             ))
         },
     ));
-    let backend2 = EngineMcpBackend::new(&st2).with_evaluator(mock_e11);
+    let backend2 = EngineBackend::new(&st2).with_evaluator(mock_e11);
     let init2 = init_standard_run(&backend2, &ws2, "e10-e11-gates", 30.0).await;
 
     for (marker, label) in [
@@ -1535,7 +1539,7 @@ min_paired_samples = 4
             })),
         ))
     }));
-    let backend = EngineMcpBackend::new(&st).with_evaluator(eval);
+    let backend = EngineBackend::new(&st).with_evaluator(eval);
     let init = init_standard_run(&backend, &ws, "e12-e13-run", 28.85).await;
 
     fs::write(

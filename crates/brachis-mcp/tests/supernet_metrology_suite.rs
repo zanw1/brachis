@@ -7,16 +7,16 @@ mod common;
 use std::fs;
 use std::sync::Arc;
 
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
+use brachis_api::{EngineBackend, ServiceBackend};
+use brachis_mcp::server as tools;
 use brachis_mcp::tasks::EvalTaskCoordinator;
-use brachis_mcp::tools;
 use common::{invoke, temp_dir};
 use serde_json::json;
 
 #[tokio::test]
 async fn supernet_two_stage_precheck_and_cleanroom_export() {
     let catalog = tools::list_tools();
-    assert_eq!(catalog.len(), 31);
+    assert_eq!(catalog.len(), 6);
     for removed in [
         "evolve_init",
         "evolve_propose",
@@ -52,7 +52,7 @@ async fn supernet_two_stage_precheck_and_cleanroom_export() {
     )
     .unwrap();
 
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     // 1. Initialize run using legacy alias `hybrid` -> normalized to `adaptive`.
@@ -228,7 +228,7 @@ async fn wave3_supernet_aegraph_and_autofolio_fallback() {
     )
     .unwrap();
 
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     let (init_val, _, is_err) = invoke(
@@ -298,7 +298,7 @@ async fn wave3_supernet_aegraph_and_autofolio_fallback() {
         assert!(pd.chars().count() <= 120, "progressive_disclosure too long");
     }
     let task_json = serde_json::to_string(&task).unwrap();
-    let est_tokens = brachis_mcp::types::estimate_tokens(&task_json);
+    let est_tokens = brachis_api::types::estimate_tokens(&task_json);
     assert!(
         est_tokens < 400,
         "NextTaskOutput exceeded 400 tokens ({est_tokens} tokens, {} bytes): {task_json}",

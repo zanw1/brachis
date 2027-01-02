@@ -8,72 +8,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use brachis_api::projections::{
+    AttributionViewDto, SaturationViewDto, SupernetSummaryViewDto, TaskProfileViewDto,
+};
 pub use brachis_core::storage::{
     IslandStateRow as IslandDto, MeasurementDetailRow as MeasurementRowDto,
     ParetoRow as ParetoEntryDto,
 };
 
 use super::finite_opt;
-
-/// Actionable saturation diagnostics distinguishing true stagnation from pre-gate stalls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SaturationViewDto {
-    pub valid_evals_since_champion: u64,
-    pub pregate_rejected_streak: u64,
-    #[serde(default)]
-    pub valid_evaluations: u64,
-    #[serde(default)]
-    pub total_evaluations: u64,
-    pub effective_eval_ratio: f64,
-    pub recent_best_rel_gain: f64,
-    pub advice: String,
-    pub reason: String,
-}
-
-/// Persisted domain & supernet task profile surfaced in Brachis views.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskProfileViewDto {
-    pub problem_keywords: Vec<String>,
-    pub compile_tax_pct: f64,
-    pub instance_count: usize,
-    pub instance_cost_cv: f64,
-    pub is_grid_or_gf2: bool,
-    pub is_sparse_graph: bool,
-    pub max_integer_bits: usize,
-    pub incumbent_steady_ms: Option<f64>,
-    pub target_steady_ms: Option<f64>,
-    pub gap_ratio_eta: Option<f64>,
-    pub supernet_tier: String,
-    pub recommended_mode: String,
-    pub matched_card_ids: Vec<String>,
-    pub notes: Vec<String>,
-}
-
-/// AHE 2-Bit falsifiable `ChangeManifest` attribution summary for a candidate or run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttributionViewDto {
-    pub outcome: String,
-    pub score_improved: bool,
-    pub prediction_hit: Option<bool>,
-    pub observed_metric: String,
-    pub baseline_value: Option<f64>,
-    pub candidate_value: Option<f64>,
-    pub observed_delta_pct: Option<f64>,
-    pub reason: String,
-}
-
-/// Compact summary of persisted `true_supernet_state` (EBR, SXM, ASG, MaAS DAG, strategy space).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SupernetSummaryViewDto {
-    pub ebr_updates: u64,
-    pub ebr_delta_conv: f64,
-    pub asg_state_count: usize,
-    pub asg_last_state: Option<String>,
-    pub dag_policy_updates: u64,
-    pub last_active_operator: Option<String>,
-    pub strategy_candidate_count: usize,
-    pub sxm_assigned_count: usize,
-}
 
 /// High-level summary of one persisted evolution run listed in the dashboard sidebar.
 #[derive(Debug, Clone, Serialize, Deserialize)]

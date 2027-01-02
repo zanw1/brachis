@@ -334,14 +334,14 @@ impl Governor {
             }
         }
 
-        // Local novelty gate: exact SHA-256 duplicate is always hard-rejected (unless explicit
-        // retest); non-exact alpha-skeleton and MinHash checks skip on `disable_novelty_gate` or
-        // `NoveltyPolicy::Bypass`, and emit soft Warnings when `database.soft_novelty_gate = true`.
+        // Local novelty gate: exact SHA-256 duplicate is hard-rejected unless explicit retest,
+        // unevaluated pending seed, or `database.disable_novelty_gate = true`; non-exact checks
+        // also skip on `NoveltyPolicy::Bypass` and emit soft Warnings when `soft_novelty_gate = true`.
         self.check_novelty_gate(proposal, parent, is_tpe_trial, &mut acc);
 
         // Enforce AHE ChangeManifest presence and validity when `metrology.enforce_change_manifest` is enabled.
+        // Never allow `tpe_trial_id` to bypass manifest, safety, or compliance gates.
         if self.config.metrology.enforce_change_manifest
-            && !is_tpe_trial
             && proposal.variation_op != VariationOpKind::Seed
         {
             match proposal.metadata.get("change_manifest") {
@@ -406,13 +406,8 @@ impl Governor {
         self.check_concept_discovery_gate(proposal, reference_parent, is_tpe_trial, &mut acc);
 
         // Parent-relative tiered CPython bytecode & page-fault anti-pattern audit.
-        self.check_bytecode_gate(
-            proposal,
-            reference_parent,
-            is_tpe_trial,
-            precomputed_audit,
-            &mut acc,
-        );
+        // Syntax errors remain hard rejects (including for TPE trials); soft quotas feed `soft_margins`.
+        self.check_bytecode_gate(proposal, reference_parent, precomputed_audit, &mut acc);
 
         // Make.fun authorship & packed-blob compliance pre-gate.
         self.check_compliance_gate(proposal, &mut acc);
@@ -518,7 +513,7 @@ impl Governor {
                     observed: self.plan_search.observations.len().to_string(),
                     threshold: format!(">= {}", super::supernet::MIN_FIRST_ORDER_OBSERVATIONS),
                     parent_baseline: Some(format!("eta_rival={eta_rival_str}")),
-                    remediation_hint: "call brachis_submit_observations with >= 3 distinct observations before coding in ConceptDiscovery".to_owned(),
+                    remediation_hint: "call brachis_evolve(action=\"submit_observations\") with >= 3 distinct observations before coding in ConceptDiscovery".to_owned(),
                     config_key: "metrology.rival_steady_ms".to_owned(),
                 },
             );
@@ -661,27 +656,19 @@ impl Governor {
         &self,
         proposal: &Proposal,
         reference_parent: Option<&Program>,
-        is_tpe_trial: bool,
         precomputed_audit: Option<&super::bytecode_audit::BytecodeAuditReport>,
         acc: &mut PreGateAccumulator,
     ) {
-        if is_tpe_trial || proposal.variation_op == VariationOpKind::Seed {
+        if proposal.variation_op == VariationOpKind::Seed {
             return;
         }
         let py_files = collect_python_files_from_proposal(proposal);
         if py_files.is_empty() {
             return;
         }
-        let is_concept_draft =
-            self.task_profile.as_ref().is_some_and(|tp| {
-                tp.supernet_tier == super::supernet::SupernetTier::ConceptDiscovery
-            }) && proposal.branch_index.is_some_and(|b| {
-                self.dream_engine
-                    .branch_grid()
-                    .get(b)
-                    .is_some_and(|s| s.refine_step == 0)
-            });
-        let enforce_hard = self.config.metrology.enforce_bytecode_quotas && !is_concept_draft;
+        // Demote non-syntax bytecode quota findings to soft signed margins in `soft_gate.rs`;
+        // syntax errors remain unconditional hard rejects inside `evaluate_bytecode_policy_with_parent`.
+        let enforce_hard = false;
         let py_bin = self
             .config
             .evaluator
@@ -733,6 +720,7 @@ impl Governor {
             acc.warnings.push(format!("bytecode gate warning: {warn}"));
         }
         acc.diagnostics.extend(verdict.diagnostics);
+        acc.soft_margins.extend(verdict.soft_margins);
     }
 
     fn check_compliance_gate(&self, proposal: &Proposal, acc: &mut PreGateAccumulator) {

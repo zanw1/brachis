@@ -10,10 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use brachis_core::eval::manifest::sha256_hex;
-use brachis_mcp::EngineMcpBackend;
-use brachis_mcp::backend::McpBackend;
-use brachis_mcp::types::{
+use brachis_api::EngineBackend;
+use brachis_api::ServiceBackend;
+use brachis_api::types::{
     AdversarialCegisParams, BaselineModeArg, BranchOriginArg, CheckoutBranchParams,
     CommitExternalResultParams, CostTargetArg, DreamPolicyInput, DreamReplayParams,
     EqSatOptimizeParams, EvaluateParams, ExecutionModeArg, ExternalJobStateArg,
@@ -23,6 +22,7 @@ use brachis_mcp::types::{
     ProtocolContractDto, ReviewMeasurementParams, ReviewOperationArg, RunInitParams,
     SandboxModeArg, SourceLangArg, StatusParams, TpeSuggestParams,
 };
+use brachis_core::eval::manifest::sha256_hex;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -108,7 +108,7 @@ paired_abba_repeats = 0
     .unwrap();
     init_git_repo(&ws);
 
-    let backend_one = EngineMcpBackend::new(&st);
+    let backend_one = EngineBackend::new(&st);
     let init_one = backend_one
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -280,9 +280,9 @@ paired_abba_repeats = 0
         "archiving current trace must not duplicate the live trace snapshot"
     );
 
-    // D3: Brand-new EngineMcpBackend (simulating MCP server restart) transparently auto-resumes
+    // D3: Brand-new EngineBackend (simulating MCP server restart) transparently auto-resumes
     // `toml-run` on `status` and surfaces persisted runs in `list_sessions`.
-    let backend_two = EngineMcpBackend::new(&st);
+    let backend_two = EngineBackend::new(&st);
     let listed = backend_two.list_runs().await.expect("list_runs");
     assert!(
         listed.runs.iter().any(|s| s.run_id == "toml-run"),
@@ -342,7 +342,7 @@ async fn d2_portfolio_dispatch_isolates_custom_members_when_include_archive_fals
 "#,
     )
     .unwrap();
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -399,7 +399,7 @@ async fn d2_portfolio_dispatch_isolates_custom_members_when_include_archive_fals
             max_depth: Some(2),
             lambda_leaf: Some(1.0),
             min_leaf_support: Some(2),
-            target_lang: brachis_mcp::types::DispatchTargetLangArg::Python,
+            target_lang: brachis_api::types::DispatchTargetLangArg::Python,
             emit_to_branch: None,
             emit_filename: None,
             include_archive_members: false,
@@ -414,7 +414,7 @@ async fn d2_portfolio_dispatch_isolates_custom_members_when_include_archive_fals
 
 #[tokio::test]
 async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
-    let backend = EngineMcpBackend::in_memory();
+    let backend = EngineBackend::in_memory();
     let infix_out = backend
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
@@ -432,8 +432,8 @@ async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
         })
         .await
         .expect("python infix eqsat");
-    assert_eq!(infix_out.optimized_sexpr, "(and a (not b))");
-    assert!(infix_out.cost_delta > 0.0);
+    assert_eq!(infix_out.optimized_sexpr, "(xor (or a b) b)");
+    assert!(infix_out.cost_delta.abs() < 1e-9);
 
     let keep_and_not = backend
         .eqsat_optimize(EqSatOptimizeParams {
@@ -452,8 +452,8 @@ async fn d7_eqsat_accepts_python_infix_and_unary_neg() {
         })
         .await
         .expect("python infix and_not untouched");
-    assert_eq!(keep_and_not.optimized_sexpr, "(and a (not b))");
-    assert!(keep_and_not.cost_delta.abs() < 1e-9);
+    assert_eq!(keep_and_not.optimized_sexpr, "(xor (or a b) b)");
+    assert!(keep_and_not.cost_delta > 0.0);
 
     let neg_out = backend
         .eqsat_optimize(EqSatOptimizeParams {
@@ -503,7 +503,7 @@ os._exit(0)
     fs::write(ws.join("buggy.py"), buggy_py).unwrap();
     fs::write(ws.join("gen.py"), gen_py).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -598,7 +598,7 @@ paired_abba_repeats = 0
     .unwrap();
     init_git_repo(&ws);
 
-    let backend_one = EngineMcpBackend::new(&st);
+    let backend_one = EngineBackend::new(&st);
     let init = backend_one
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -741,8 +741,8 @@ paired_abba_repeats = 0
     assert_eq!(task.branch_index, Some(0));
     assert!(task.regime_reason.is_some());
 
-    // Cold restart on a fresh EngineMcpBackend MUST NOT inflate valid_evaluations with migrants.
-    let backend_two = EngineMcpBackend::new(&st);
+    // Cold restart on a fresh EngineBackend MUST NOT inflate valid_evaluations with migrants.
+    let backend_two = EngineBackend::new(&st);
     let status = backend_two
         .status(StatusParams {
             run_id: init.run_id,
@@ -774,7 +774,7 @@ async fn tpe_branch_scope_ignores_sibling_seed_and_keeps_contiguous_ids() {
     .unwrap();
     init_git_repo(&ws);
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -861,7 +861,7 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
         "def evaluate(path): return {'combined_score': 10.0}\n",
     )
     .unwrap();
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -920,7 +920,7 @@ async fn portfolio_dispatch_autoscales_lambda_leaf_and_extract_primitives_and_eq
             max_depth: Some(2),
             lambda_leaf: None,
             min_leaf_support: Some(3),
-            target_lang: brachis_mcp::types::DispatchTargetLangArg::Python,
+            target_lang: brachis_api::types::DispatchTargetLangArg::Python,
             emit_to_branch: None,
             emit_filename: None,
             include_archive_members: false,
@@ -1030,7 +1030,7 @@ def evaluate(path):
     .unwrap();
     init_git_repo(&ws);
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -1211,7 +1211,7 @@ def evaluate(path):
             max_depth: Some(3),
             lambda_leaf: None,
             min_leaf_support: Some(2),
-            target_lang: brachis_mcp::types::DispatchTargetLangArg::Python,
+            target_lang: brachis_api::types::DispatchTargetLangArg::Python,
             emit_to_branch: None,
             emit_filename: None,
             include_archive_members: false,
@@ -1262,7 +1262,7 @@ os._exit(0)
     .unwrap();
     init_git_repo(&ws);
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -1404,7 +1404,7 @@ async fn cross_dataset_re_evaluation_mints_distinct_measurement_ids_and_preserve
     fs::write(ws.join("main.py"), seed_code).unwrap();
     init_git_repo(&ws);
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let protocol_spec = ProtocolContractDto {
         contract_version: 1,
         dataset_splits: BTreeMap::from([

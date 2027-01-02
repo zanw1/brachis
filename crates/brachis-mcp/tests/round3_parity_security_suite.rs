@@ -13,15 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use brachis_api::EngineBackend;
+use brachis_api::ServiceBackend;
+use brachis_api::types::*;
 use brachis_core::model::{
     EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks, MeasurementTensor, Proposal,
     SandboxHandle,
 };
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::backend::McpBackend;
-use brachis_mcp::backend::engine::EngineMcpBackend;
 use brachis_mcp::resources::{ResourceTarget, parse_resource_uri};
-use brachis_mcp::types::*;
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -171,7 +171,7 @@ async fn probe_rejects_outside_input_path_input_dir_and_escaping_symlink() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_file, ws.join("escape_link.txt")).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(base_init_params(
             &ws,
@@ -271,7 +271,7 @@ async fn cegis_rejects_dangerous_env_custom_python_and_blocks_loopback_tcp() {
     fs::write(ws.join("main.py"), seed_py).unwrap();
     fs::write(ws.join("cand.py"), cand_py).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(base_init_params(&ws, "cegis-sec", SandboxModeArg::Local))
         .await
@@ -359,7 +359,7 @@ else:
     fs::write(ws.join("main.py"), seed).unwrap();
     fs::write(ws.join("cand.py"), buggy).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(base_init_params(&ws, "cegis-argv", SandboxModeArg::Local))
         .await
@@ -394,7 +394,7 @@ async fn export_champion_rejects_outside_target_and_external_artifact_dirs() {
     let (outside, _og) = temp_dir("exp-sec-out");
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&st).with_evaluator(Arc::new(SimpleScoreEval));
+    let backend = EngineBackend::new(&st).with_evaluator(Arc::new(SimpleScoreEval));
     let mut params = base_init_params(&ws, "exp-sec", SandboxModeArg::Local);
     params.evaluate_seed = Some(true);
     let init = backend.run_init(params).await.expect("run_init");
@@ -427,7 +427,7 @@ async fn evaluate_validates_executed_operator_and_resource_alias_matches() {
     let (st, _sg) = temp_dir("op-st");
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&st).with_evaluator(Arc::new(SimpleScoreEval));
+    let backend = EngineBackend::new(&st).with_evaluator(Arc::new(SimpleScoreEval));
     let mut params = base_init_params(&ws, "exec-op", SandboxModeArg::TrustedHost);
     params.evaluate_seed = Some(true);
     let init = backend.run_init(params).await.expect("run_init");
@@ -508,7 +508,7 @@ async fn commit_paradigm_without_created_at_surfaces_won_status_in_inspect() {
     let (st, _sg) = temp_dir("par-st");
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(base_init_params(&ws, "par-won", SandboxModeArg::Local))
         .await

@@ -21,6 +21,7 @@ pub(crate) mod python_bridge_report;
 pub mod sandbox;
 pub mod sequential_cs;
 pub mod slot_pool;
+pub mod soft_gate;
 pub mod tiered_racing;
 pub mod timing;
 pub mod yardstick;
@@ -86,12 +87,20 @@ pub use slot_pool::{
     BenchmarkLeaseMode, BenchmarkSlotLease, ThreadTuningOutcome, apply_benchmark_thread_tuning,
     parse_cpuset_spec, resolve_pool_dir,
 };
+pub use soft_gate::{
+    ConstraintDirection, DEFAULT_SOFT_GATE_CP, DEFAULT_SOFT_GATE_SMOOTH_RATIO,
+    DEFAULT_SOFT_GATE_TC_RATIO, DEFAULT_SOFT_GATE_THETA, EpsilonCandidate, EpsilonSchedule,
+    SignedMargin, SoftGateConfig, cmp_epsilon_lexicographic, margin_ast_growth, margin_compile_tax,
+    margin_guard_metric, margin_hot_local_slots, margin_hot_local_slots_for, margin_latency_budget,
+    margin_memory_budget, total_violation,
+};
 pub use tiered_racing::{
     ABBA_RACING_MIXTURE_LAMBDAS, ABBA_TIMING_ONLY_ENV, AKELLY_MAX_LAMBDA, AKELLY_VARIANCE_EPS,
-    AbbaBlockRecord, AbbaRacingSession, AbbaRacingVerdict, DEFAULT_DEADLINE_RESERVE_RATIO,
-    DEFAULT_FUTILITY_ALPHA, DEFAULT_FUTILITY_SE_Z, DEFAULT_LOG_RATIO_PRIOR_SCALE,
-    DEFAULT_MAX_ABBA_PAIRS, OracleVerificationCache, RacingTier, SalvagedAbbaData,
-    TieredRacingConfig, compute_predictable_block_scale, read_salvaged_abba_blocks,
+    AbbaBlockRecord, AbbaRacingSession, AbbaRacingVerdict, AsymmetricCostPolicy,
+    DEFAULT_DEADLINE_RESERVE_RATIO, DEFAULT_FUTILITY_ALPHA, DEFAULT_FUTILITY_SE_Z,
+    DEFAULT_LOG_RATIO_PRIOR_SCALE, DEFAULT_MAX_ABBA_PAIRS, OracleVerificationCache, RacingTier,
+    SalvagedAbbaData, ThreeWayDecision, TieredRacingConfig, compute_predictable_block_scale,
+    read_salvaged_abba_blocks,
 };
 pub use timing::{
     BoundedTimingRunner, DecomposeOptions, DecomposeReport, NullCalibrator, ProcessSpec,

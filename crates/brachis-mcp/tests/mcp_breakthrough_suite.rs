@@ -10,16 +10,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use brachis_api::EngineBackend;
+use brachis_api::ServiceBackend;
+use brachis_api::types::*;
 use brachis_core::governor::EngineHandle;
 use brachis_core::model::{
     EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks, MeasurementTensor, Proposal,
     RunId, SandboxHandle,
 };
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::backend::McpBackend;
-use brachis_mcp::backend::engine::EngineMcpBackend;
-use brachis_mcp::tools;
-use brachis_mcp::types::*;
+use brachis_mcp::server as tools;
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -86,10 +86,10 @@ impl EvalPipeline for FileCountScoreEval {
 
 #[tokio::test]
 async fn list_tools_reports_37_and_status_exposes_binary_staleness_field() {
-    assert_eq!(tools::list_tools().len(), 31);
+    assert_eq!(tools::list_tools().len(), 6);
     let (ws, _wg) = temp_dir("stale-ws");
     let (st, _sg) = temp_dir("stale-st");
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
 
     let init = backend
@@ -148,7 +148,7 @@ async fn list_tools_reports_37_and_status_exposes_binary_staleness_field() {
 async fn portfolio_dispatch_synthesizes_cv_passing_bimodal_dispatcher_and_persists() {
     let (ws, _wg) = temp_dir("port-ws");
     let (st, _sg) = temp_dir("port-st");
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
 
     let init = backend
@@ -271,7 +271,7 @@ async fn adversarial_cegis_catches_wrong_output_and_timeout_and_persists() {
     fs::write(ws.join("wrong.py"), wrong_py).unwrap();
     fs::write(ws.join("loop.py"), loop_py).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -396,7 +396,7 @@ def evaluate_stage2(path):
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
     fs::write(ws.join("eval.py"), eval_py).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -485,11 +485,11 @@ def evaluate_stage2(path):
 
 #[tokio::test]
 async fn eqsat_optimize_rewrites_and_not_and_falsifies_unsound_rule() {
-    let backend = EngineMcpBackend::in_memory();
+    let backend = EngineBackend::in_memory();
     let out = backend
         .eqsat_optimize(EqSatOptimizeParams {
             run_id: None,
-            expr: "(xor (or a b) b)".to_owned(),
+            expr: "(and a (not b))".to_owned(),
             source_path: None,
             function_name: None,
             target: CostTargetArg::CpythonBigint,
@@ -509,8 +509,8 @@ async fn eqsat_optimize_rewrites_and_not_and_falsifies_unsound_rule() {
         .await
         .expect("eqsat_optimize");
 
-    assert_eq!(out.optimized_sexpr, "(and a (not b))");
-    assert_eq!(out.python_code, "(a & (~b))");
+    assert_eq!(out.optimized_sexpr, "(xor (or a b) b)");
+    assert_eq!(out.python_code, "((a | b) ^ b)");
     assert!(out.cost_delta > 0.3 && out.rewrite_cost_delta > 0.3);
     assert_eq!(out.rejected_custom_rules.len(), 1);
     assert_eq!(out.rejected_custom_rules[0].rule_name, "unsound_and_to_or");
@@ -523,7 +523,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
     let out_dir = st.join("exp-out");
     fs::create_dir_all(&out_dir).unwrap();
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
 
     // 1. Run with NO promoted champion must refuse export.
     let unpromoted = backend
@@ -578,7 +578,7 @@ async fn export_champion_verifies_sha_cleans_stale_modules_and_refuses_unpromote
     );
 
     // 2. Promoted multi-file champion exports cleanly and removes stale module files.
-    let eval_backend = EngineMcpBackend::new(&st).with_evaluator(Arc::new(FileCountScoreEval));
+    let eval_backend = EngineBackend::new(&st).with_evaluator(Arc::new(FileCountScoreEval));
     fs::write(ws.join("helper_a.py"), "def ha(x):\n    return x + 1\n").unwrap();
     let promoted = eval_backend
         .run_init(RunInitParams {
@@ -660,7 +660,7 @@ print(int(text) * 3)
     fs::write(ws.join("solver.py"), script).unwrap();
     fs::write(ext_in.join("data.txt"), "7\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -800,7 +800,7 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
     fs::write(ws.join("mod_a.py"), "def a(x):\n    return x + 1\n").unwrap();
     fs::write(ws.join("eval.py"), eval_py).unwrap();
 
-    let backend = EngineMcpBackend::new(&st).with_evaluator(Arc::new(FileCountScoreEval));
+    let backend = EngineBackend::new(&st).with_evaluator(Arc::new(FileCountScoreEval));
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -972,7 +972,9 @@ async fn next_task_synthesis_context_dynamic_third_file_and_pregate_not_refuted(
         "expected sibling_tabu to contain tried sibling paradigm: {:?}",
         task.sibling_tabu
     );
-    assert!(task.recommended_morphism.is_some());
+    // Reformulation blueprint ranking moved off the online `next_task` hot-path to
+    // deferred `consolidate_dream` / explicit `synthesize(sketch_expand)`.
+    assert!(task.recommended_morphism.is_none());
 }
 
 #[tokio::test]
@@ -991,7 +993,7 @@ async fn cegis_argv_protocol_passes_sys_argv1_and_blocks_path_escapes() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_py, ws.join("escape_link.py")).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -1150,7 +1152,7 @@ async fn export_kind_is_snake_case_portfolio_rejects_orphan_emit_filename_and_in
     fs::write(ws.join("solver.py"), "def solve(x):\n    return x\n").unwrap();
     fs::write(ws.join("helper.py"), "def helper(x):\n    return x\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),

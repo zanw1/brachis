@@ -621,10 +621,9 @@ impl StatisticalPromoteGate {
         if is_abba_optional_stopping(report)
             && let Some(seq_e) = extract_report_scalar(report, "sequential_e_value")
         {
-            let base_thresh = 1.0 / self.alpha.clamp(1e-9, 1.0);
-            let fdr_thresh =
-                extract_report_scalar(report, "online_fdr_threshold").filter(|v| *v > 0.0);
-            let eff_thresh = fdr_thresh.unwrap_or(base_thresh);
+            // Compare strictly against base 1/alpha here so Tier 3 `e-LOND` runs exactly once
+            // afterward on positive-direction champion attempts (zero double-gating / ordering bug).
+            let eff_thresh = 1.0 / self.alpha.clamp(1e-9, 1.0);
             let sig = seq_e >= eff_thresh && (hl_shift > 0.0 || mean_diff > 0.0);
             return Some(stat_decision(
                 sig,

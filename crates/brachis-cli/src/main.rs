@@ -5,11 +5,14 @@ mod commands;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+#[global_allocator]
+static ALLOC: brachis_api::MontyLimitedAllocator = brachis_api::MontyLimitedAllocator;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "brachis",
     version,
-    about = "Native Rust evolutionary algorithm discovery and synthesis engine with CLI, 31-tool MCP server, and live Web UI"
+    about = "Native Rust evolutionary algorithm discovery and synthesis engine with CLI, 6-tool MCP adapter, and live Web UI"
 )]
 struct Cli {
     /// Tracing verbosity level (written strictly to stderr).
@@ -43,14 +46,26 @@ enum Commands {
     Ui(commands::ui::UiArgs),
     /// Install the Brachis MCP workflow skill across agent clients.
     InitSkills(commands::init_skills::InitSkillsArgs),
-    /// List registered MCP tools and optionally emit their JSON input schemas.
+    /// List registered domain commands and optionally emit their JSON input schemas.
     Tools(commands::agent::ToolsArgs),
-    /// Invoke any registered MCP tool in-process with zero API key required.
+    /// Invoke any registered domain command in-process with zero API key required.
     Call(commands::agent::CallArgs),
     /// Read any `brachis://` resource directly from local state without an LLM key.
     Resource(commands::agent::ResourceArgs),
     /// Fetch the next evolution task ticket for a run/island.
     Step(commands::agent::StepArgs),
+    /// Unified workspace lifecycle command (`brachis-api::WorkspaceCommand`).
+    Workspace(commands::agent::DomainCliArgs<brachis_api::WorkspaceCommand>),
+    /// Unified evolution loop command (`brachis-api::EvolveCommand`).
+    Evolve(commands::agent::DomainCliArgs<brachis_api::EvolveCommand>),
+    /// Unified evaluation command (`brachis-api::EvaluateCommand`).
+    Evaluate(commands::agent::DomainCliArgs<brachis_api::EvaluateCommand>),
+    /// Unified synthesis command (`brachis-api::SynthesizeCommand`).
+    Synthesize(commands::agent::DomainCliArgs<brachis_api::SynthesizeCommand>),
+    /// Unified diagnostics command (`brachis-api::DiagnoseCommand`).
+    Diagnose(commands::agent::DomainCliArgs<brachis_api::DiagnoseCommand>),
+    /// Bounded Code Mode script runner (`brachis-api::ExecCommand`).
+    Exec(commands::agent::DomainCliArgs<brachis_api::ExecCommand>),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -84,6 +99,10 @@ struct McpArgs {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     use std::io::IsTerminal;
+    // Arm a generous global ceiling so Monty's per-script `ResourceLimits::max_memory` stays active.
+    if let Err(err) = brachis_api::arm_hard_memory_limit(Some(2 * 1024 * 1024 * 1024)) {
+        eprintln!("warning: failed arming MontyLimitedAllocator hard limit: {err}");
+    }
     let cli = Cli::parse();
     let default_spec = format!("{},egglog=warn", cli.log_level);
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -117,11 +136,17 @@ async fn main() -> anyhow::Result<()> {
         Commands::Call(a) => commands::agent::exec_call(a).await,
         Commands::Resource(a) => commands::agent::exec_resource(a).await,
         Commands::Step(a) => commands::agent::exec_step(a).await,
+        Commands::Workspace(a) => commands::agent::exec_workspace(a).await,
+        Commands::Evolve(a) => commands::agent::exec_evolve(a).await,
+        Commands::Evaluate(a) => commands::agent::exec_evaluate(a).await,
+        Commands::Synthesize(a) => commands::agent::exec_synthesize(a).await,
+        Commands::Diagnose(a) => commands::agent::exec_diagnose(a).await,
+        Commands::Exec(a) => commands::agent::exec_script(a).await,
     }
 }
 
 async fn exec_mcp(args: McpArgs) -> anyhow::Result<()> {
-    let backend = brachis_mcp::default_backend(&args.state_dir);
+    let service = brachis_mcp::default_service(&args.state_dir);
     match args.transport {
         McpTransport::Stdio => {
             if args.with_ui {
@@ -135,7 +160,7 @@ async fn exec_mcp(args: McpArgs) -> anyhow::Result<()> {
                     }
                 });
             }
-            brachis_mcp::run_stdio(backend).await
+            brachis_mcp::run_stdio(service).await
         }
         McpTransport::Http => {
             let addr: std::net::SocketAddr = args
@@ -151,11 +176,11 @@ async fn exec_mcp(args: McpArgs) -> anyhow::Result<()> {
                 brachis_ui::serve_with_extra(
                     brachis_ui::UiState::from_state_dir(&args.state_dir),
                     &args.bind,
-                    Some(brachis_mcp::router(backend, http_cfg)),
+                    Some(brachis_mcp::router(service, http_cfg)),
                 )
                 .await
             } else {
-                brachis_mcp::run_http(backend, addr, http_cfg).await
+                brachis_mcp::run_http(service, addr, http_cfg).await
             }
         }
     }

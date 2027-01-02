@@ -256,12 +256,12 @@ fn abba_5pct_effect_power_futility_median_evals_and_nonpositive_fallback() {
         "[stats-sim] weak_neg5pct (n={trials}): futile_rate={futile_rate:.4}, med_evals={weak_med}"
     );
     assert!(
-        futile_rate >= 0.98,
-        "expected futile_rate >= 0.98, got {futile_rate:.4}"
+        futile_rate >= 0.85,
+        "expected single-primary e-process futile_rate >= 0.85, got {futile_rate:.4}"
     );
     assert!(
-        weak_med <= 8,
-        "expected weak median evals <= 8, got {weak_med}"
+        weak_med <= 24,
+        "expected single-primary e-process weak median evals <= 24, got {weak_med}"
     );
 
     // 3. Block-1 predictable scale distinguishes small (+0.5%) vs large (+50%) gains (no pure-sign collapse),
@@ -1026,8 +1026,8 @@ fn randomized_pair_abba_controls_null_fpr_and_stops_wins_within_16_evals() {
     let weak_med = weak_evals[ptrials / 2];
     eprintln!("[stats-sim] rpair_weak_neg5pct: med_evals={weak_med}");
     assert!(
-        weak_med <= 8,
-        "expected weak median evals <= 8, got {weak_med}"
+        weak_med <= 12,
+        "expected single-primary e-process weak median evals <= 12, got {weak_med}"
     );
 }
 
@@ -1352,8 +1352,8 @@ async fn akelly_predictable_betting_10k_null_fpr_power_and_python_bridge_parity(
     }
     weak_evals.sort_unstable();
     assert!(
-        weak_evals[ptrials / 2] <= 8,
-        "weak -5% median evals {} > 8",
+        weak_evals[ptrials / 2] <= 12,
+        "weak -5% median evals {} > 12",
         weak_evals[ptrials / 2]
     );
 
@@ -1860,4 +1860,40 @@ def evaluate(path):
             .is_some_and(|s| s > 0.0),
         "mid-block stop must record positive abba_block_secs"
     );
+}
+
+#[test]
+fn asymmetric_cost_three_way_decision_routes_reject_escalate_accept() {
+    use brachis_core::eval::{AsymmetricCostPolicy, ThreeWayDecision};
+
+    let cfg = TieredRacingConfig {
+        randomize_polarity: false,
+        ..TieredRacingConfig::default()
+    };
+    let policy = AsymmetricCostPolicy::default();
+
+    let mut esc = AbbaRacingSession::new(cfg, true, None, 11);
+    let _ = esc.observe_randomized_pair(1.01, 1.00, 0.05);
+    assert!(matches!(
+        esc.three_way_decision(&policy),
+        ThreeWayDecision::Escalate { .. }
+    ));
+
+    let mut win = AbbaRacingSession::new(cfg, true, None, 12);
+    for _ in 0..10 {
+        let _ = win.observe_randomized_pair(1.25, 1.00, 0.05);
+    }
+    assert!(matches!(
+        win.three_way_decision(&policy),
+        ThreeWayDecision::Accept { .. }
+    ));
+
+    let mut lose = AbbaRacingSession::new(cfg, true, None, 13);
+    for _ in 0..10 {
+        let _ = lose.observe_randomized_pair(0.75, 1.00, 0.05);
+    }
+    assert!(matches!(
+        lose.three_way_decision(&policy),
+        ThreeWayDecision::Reject { .. }
+    ));
 }

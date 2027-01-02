@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::{
     ArchiveViewConfig, EpsilonMode, FrontierType, LexicaseCase, MetricDirection, MigrationTopology,
+    QdContainerKind,
 };
 use crate::config::{EvolutionConfig, Preset};
 use crate::error::Result;
@@ -168,6 +169,7 @@ impl PresetProfile {
                 elite_capacity: cfg.database.archive_size,
                 migration_topology: MigrationTopology::OpenEvolveRing,
                 seed: cfg.random_seed,
+                qd_container_kind: QdContainerKind::MapElites,
             },
             parent_strategy: ParentStrategyKind::ThreeWayRatio {
                 exploration_ratio: cfg.database.exploration_ratio,
@@ -223,6 +225,7 @@ pub fn preset_profile(preset: Preset, cfg: &EvolutionConfig) -> PresetProfile {
         }
         Preset::Breakthrough => {
             p.archive_view.migration_topology = MigrationTopology::AdaEvolveRing;
+            p.archive_view.qd_container_kind = QdContainerKind::DnsPareto;
             p.parent_strategy = ParentStrategyKind::NormUctLinearDecay {
                 lambda_0: 0.1,
                 alpha: 0.5,
@@ -253,6 +256,7 @@ pub fn preset_profile(preset: Preset, cfg: &EvolutionConfig) -> PresetProfile {
             p.use_eprocess_gate = true;
         }
         Preset::Portfolio => {
+            p.archive_view.qd_container_kind = QdContainerKind::DnsPareto;
             p.parent_strategy = ParentStrategyKind::ParetoFrequency;
             p.bandit_kind = BanditKind::ThompsonSampler;
             p.default_op = VariationOpKind::Diff;

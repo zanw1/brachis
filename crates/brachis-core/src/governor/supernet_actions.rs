@@ -22,7 +22,7 @@ use crate::traits::ArchiveIndex;
 use super::super::handle::EngineHandle;
 use super::super::types::{ADA_PARADIGM_POOL_KEY, MCTS_TREE_KEY, TRUE_SUPERNET_KEY};
 
-/// Output returned by `brachis_supernet(action="gepa_merge")` carrying runnable merged code.
+/// Output returned by `brachis_evolve(action="supernet_op", supernet_action="gepa_merge")` carrying runnable merged code.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GepaMergeActionResult {
     pub proposal: Option<Proposal>,

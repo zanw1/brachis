@@ -425,6 +425,7 @@ fn no_internal_versioned_identifiers_in_workspace() {
     // External OS/RFC/vendor/wire-contract identifiers that cannot be renamed.
     let allowlist_tokens = [
         "now_v7",
+        "new_v5",
         "rusage_info_v2",
         "RusageInfoV2",
         "v1beta",

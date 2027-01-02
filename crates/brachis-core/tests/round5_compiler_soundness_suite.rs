@@ -739,3 +739,429 @@ fn round6_eqsat_nonneg_guards_64bit_falsifier_target_rules_and_parser() {
         );
     }
 }
+
+#[test]
+fn wave4_egglog_to_aegraph_cst_splice_and_preserved_analyses_cache() {
+    use brachis_core::eqsat::{
+        AnalysisCacheKey, AnalysisPass, PreservedAnalysesCache, RegionMarkerKind,
+        elaborate_aegraph_cached,
+    };
+
+    // 1. Nested Python expression inside `return` and call arg splices egglog output losslessly
+    //    while keeping comments and string literals verbatim, avoiding negative `~` on CPythonBigInt.
+    let py_src = "\
+def update_masks(once, twice, items):
+    label = \"(once & (~twice))\"  # keep literal
+    out = []
+    for x in items:
+        out.append((x << 2) << 3)  # keep shift comment
+    return 1 + (once & (~twice))
+";
+    let lifted = lift_function_from_source(py_src, "update_masks", AegraphLang::Python)
+        .expect("lift update_masks");
+    let mut cache = PreservedAnalysesCache::new(8);
+    let cfg = ElaborationConfig::default();
+    let (rep, hit1) = elaborate_aegraph_cached(&lifted, &cfg, &mut cache);
+    assert!(!hit1);
+    assert_eq!(cache.misses(), 1);
+    assert_eq!(cache.hits(), 0);
+    assert!(
+        rep.optimized_source.contains("((once | twice) ^ twice)"),
+        "expected egglog rewrite spliced into nested return expr:\n{}",
+        rep.optimized_source
+    );
+    assert!(
+        rep.optimized_source.contains("(x << 5)"),
+        "expected egglog shift coalesce spliced into call arg:\n{}",
+        rep.optimized_source
+    );
+    assert!(
+        rep.optimized_source
+            .contains("label = \"(once & (~twice))\""),
+        "string literal must remain untouched:\n{}",
+        rep.optimized_source
+    );
+    assert!(rep.optimized_source.contains("# keep shift comment"));
+    // Verify lossless CST splicing directly preserves inline comments on assignment lines too.
+    let (direct_spliced, direct_hits) = brachis_core::eqsat::cst_splice_expressions(
+        py_src,
+        &[(
+            "(once & (~twice))".to_owned(),
+            "((once | twice) ^ twice)".to_owned(),
+        )],
+        AegraphLang::Python,
+    );
+    assert_eq!(direct_hits, 1);
+    assert!(direct_spliced.contains("# keep literal"));
+    assert!(direct_spliced.contains("# keep shift comment"));
+    assert!(direct_spliced.contains("return 1 + ((once | twice) ^ twice)"));
+    assert_eq!(
+        run_python(&format!(
+            "{}\nprint(update_masks(0b1101, 0b0101, [1, 3]))",
+            rep.optimized_source
+        )),
+        "9"
+    );
+
+    // 2. Second lookup reuses cached result; partial invalidation forces recompute.
+    let (rep2, hit2) = elaborate_aegraph_cached(&lifted, &cfg, &mut cache);
+    assert!(hit2);
+    assert_eq!(cache.hits(), 1);
+    assert_eq!(rep2.optimized_source, rep.optimized_source);
+    let key = AnalysisCacheKey::compute(&lifted, &cfg);
+    cache.invalidate_except(&key, &[AnalysisPass::DomainFacts]);
+    assert!(cache.is_preserved(&key, AnalysisPass::DomainFacts));
+    assert!(!cache.is_preserved(&key, AnalysisPass::EqSatRewrites));
+    let (_rep3, hit3) = elaborate_aegraph_cached(&lifted, &cfg, &mut cache);
+    assert!(!hit3);
+    assert_eq!(cache.misses(), 2);
+
+    // 3. Rust nested expression writeback compiles cleanly under rustc.
+    //    (On NativeWord64, `((a | b) ^ b)` and `(a & (~b))` tie at 2.0, while shift coalescing
+    //    strictly drops cost 2.0 -> 1.0.)
+    let rs_src = "fn mix_nested(a: i64, b: i64) -> i64 {\n    b + ((a << 2) << 3)\n}\n";
+    let rs_rep = elaborate_aegraph(
+        &lift_function_from_source(rs_src, "mix_nested", AegraphLang::Rust).expect("lift rs"),
+        &cfg,
+    );
+    assert!(
+        rs_rep.optimized_source.contains("(a << 5)"),
+        "expected rust CST splice:\n{}",
+        rs_rep.optimized_source
+    );
+    assert_eq!(
+        run_rustc(
+            "wave4_cst_splice",
+            &format!(
+                "{}\nfn main() {{ println!(\"{{}}\", mix_nested(3, 5)); }}",
+                rs_rep.optimized_source
+            )
+        ),
+        "101"
+    );
+
+    // 4. Luminal-style typed region markers remain explicit inside egglog e-graph.
+    let opt = EqSatOptimizer::new(EqSatConfig {
+        target: CostTarget::CPythonBigInt,
+        ..EqSatConfig::default()
+    });
+    let (fused_rep, fused_markers) = opt
+        .optimize_with_region_markers("(and a (not b))", "mask_fusion", false)
+        .expect("fusion region");
+    assert_eq!(fused_rep.optimized_sexpr, "(xor (or a b) b)");
+    assert_eq!(
+        fused_markers,
+        vec![RegionMarkerKind::FusionStart, RegionMarkerKind::FusionEnd]
+    );
+    let (loop_rep, loop_markers) = opt
+        .optimize_with_region_markers("(mul x 8)", "hot_loop", true)
+        .expect("loop region");
+    assert_eq!(loop_rep.optimized_sexpr, "(shl x 3)");
+    assert_eq!(
+        loop_markers,
+        vec![
+            RegionMarkerKind::LoopStart,
+            RegionMarkerKind::LoopInput,
+            RegionMarkerKind::LoopOutput,
+            RegionMarkerKind::LoopEnd,
+        ]
+    );
+}
+
+#[test]
+fn wave4_oxiz_smt_and_sketch_ir_templates() {
+    use brachis_core::cegis::{
+        BvDomainAssumptions, SmtCheckOutcome, verify_bv_equiv, verify_fusion_mask_disjoint,
+    };
+    use brachis_core::reformulate::{
+        SketchQuery, SketchTemplateKind, expand_sketches, instantiate_sketch,
+    };
+    use brachis_core::selection::BottleneckItem;
+
+    assert_eq!(
+        verify_bv_equiv(
+            "(xor (or a b) b)",
+            "(and a (not b))",
+            16,
+            BvDomainAssumptions::default()
+        ),
+        SmtCheckOutcome::Proved
+    );
+    assert!(matches!(
+        verify_bv_equiv(
+            "(and a (not b))",
+            "(xor a b)",
+            16,
+            BvDomainAssumptions::default()
+        ),
+        SmtCheckOutcome::Counterexample { .. }
+    ));
+    assert_eq!(
+        verify_fusion_mask_disjoint("(and x (not m))", "(and x m)", 16),
+        SmtCheckOutcome::Proved
+    );
+
+    let sketches = expand_sketches(&SketchQuery {
+        language: AegraphLang::Rust,
+        bottlenecks: vec![BottleneckItem {
+            name: "io_parse".to_owned(),
+            ms: 11.0,
+            pct: 21.0,
+            is_compile_tax: false,
+        }],
+        signals: vec!["set-cover".to_owned(), "bitmask".to_owned()],
+        max_input_scale: 761,
+        excluded_kinds: BTreeSet::new(),
+    });
+    assert_eq!(sketches.len(), 6);
+    assert!(
+        sketches
+            .iter()
+            .any(|s| s.kind == SketchTemplateKind::MultiVersionDispatch)
+    );
+    let dispatch = sketches
+        .iter()
+        .find(|s| s.kind == SketchTemplateKind::MultiVersionDispatch)
+        .expect("dispatch sketch");
+    let code = instantiate_sketch(
+        dispatch,
+        &[
+            ("SMALL_N_CUTOFF".to_owned(), "64".to_owned()),
+            ("MEDIUM_N_CUTOFF".to_owned(), "512".to_owned()),
+        ],
+    );
+    assert!(code.contains("n <= 64") && code.contains("n <= 512"));
+}
+
+#[test]
+fn cycle2_rust_block_expr_typed_literals_trunc_rem_and_dead_preinit() {
+    use brachis_core::eqsat::normalize_kernel_expr_input_for_lang;
+
+    // 1. Rust multi-line `if` block initializer & typed `0u32` literals must never emit `{;`
+    //    or alias `let mut twice = 0u32;` to `once`; verify via `rustc --edition 2024 --crate-type lib`.
+    let rs_src = "\
+pub fn solve_case(n: usize, measure_phases: bool, words: &[u32]) -> u32 {
+    let tp = if measure_phases {
+        1u32
+    } else {
+        0u32
+    };
+    let full = if n == 32 {
+        0xffff_ffff_u32
+    } else {
+        (1u32 << n) - 1u32
+    };
+    let mut once = 0u32;
+    let mut twice = 0u32;
+    for &w in words {
+        let m = w & full;
+        twice |= once & m;
+        once ^= m;
+    }
+    once ^ twice ^ tp
+}
+";
+    let rs_rep = elaborate_aegraph(
+        &lift_function_from_source(rs_src, "solve_case", AegraphLang::Rust).expect("lift rs"),
+        &ElaborationConfig::default(),
+    );
+    assert!(
+        !rs_rep.optimized_source.contains("{;"),
+        "must never append ';' after block open '{{':\n{}",
+        rs_rep.optimized_source
+    );
+    assert!(
+        !rs_rep.optimized_source.contains("let mut twice = once;"),
+        "must never alias typed literal 0u32 to once:\n{}",
+        rs_rep.optimized_source
+    );
+    let lib_dir = std::env::temp_dir().join(format!("brachis_c2_rs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&lib_dir);
+    std::fs::create_dir_all(&lib_dir).expect("mkdir");
+    let lib_rs = lib_dir.join("lib.rs");
+    let lib_out = lib_dir.join("libcheck.rlib");
+    std::fs::write(&lib_rs, &rs_rep.optimized_source).expect("write lib.rs");
+    let comp = Command::new("rustc")
+        .args(["--edition", "2024", "--crate-type", "lib"])
+        .arg(&lib_rs)
+        .arg("-o")
+        .arg(&lib_out)
+        .output()
+        .expect("spawn rustc");
+    let _ = std::fs::remove_dir_all(&lib_dir);
+    assert!(
+        comp.status.success(),
+        "spliced Rust failed rustc:\nstderr: {}\nsource:\n{}",
+        String::from_utf8_lossy(&comp.stderr),
+        rs_rep.optimized_source
+    );
+
+    // 2. Rust `%` maps to truncating `rem` (never `floormod`) and `gcd(u64, u64)` never emits `i64` floormod.
+    assert_eq!(
+        normalize_kernel_expr_input_for_lang("a % b", AegraphLang::Rust).expect("rs %"),
+        "(rem a b)"
+    );
+    assert_eq!(
+        normalize_kernel_expr_input_for_lang("a % b", AegraphLang::Python).expect("py %"),
+        "(floormod a b)"
+    );
+    let gcd_src = "\
+pub fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+";
+    let gcd_rep = elaborate_aegraph(
+        &lift_function_from_source(gcd_src, "gcd", AegraphLang::Rust).expect("lift gcd"),
+        &ElaborationConfig::default(),
+    );
+    assert!(
+        !gcd_rep.optimized_source.contains("let _fa: i64"),
+        "unsigned gcd must not lower % to i64 floormod block:\n{}",
+        gcd_rep.optimized_source
+    );
+
+    // 3. Python dead pre-init: strictly branch-local `old` must NOT emit `old = None`.
+    let peel_src = "\
+def _peel_unique(items, d):
+    total = 0
+    for k in items:
+        if k in d:
+            old = d[k]
+            total += old
+    return total
+";
+    let peel_rep = elaborate_aegraph(
+        &lift_function_from_source(peel_src, "_peel_unique", AegraphLang::Python)
+            .expect("lift peel"),
+        &ElaborationConfig::default(),
+    );
+    assert!(
+        !peel_rep.optimized_source.contains("old = None")
+            && !peel_rep.optimized_source.contains("old = 0"),
+        "must not emit dead pre-init for strictly branch-local `old`:\n{}",
+        peel_rep.optimized_source
+    );
+    assert_eq!(
+        run_python(&format!(
+            "{}\nprint(_peel_unique(['a', 'z', 'b'], {{'a': 3, 'b': 4}}))",
+            peel_rep.optimized_source
+        )),
+        "7"
+    );
+
+    // 4. `cpython_bigint` keeps `((a | b) ^ b) + (a * 1)` free of `~` and rewrites `a & ~b`.
+    let g_src = "def g(a, b):\n    return ((a | b) ^ b) + (a * 1)\n";
+    let g_rep = elaborate_aegraph(
+        &lift_function_from_source(g_src, "g", AegraphLang::Python).expect("lift g"),
+        &ElaborationConfig::default(),
+    );
+    assert!(
+        !g_rep.optimized_source.contains('~'),
+        "cpython_bigint must not introduce `~` into g(a, b):\n{}",
+        g_rep.optimized_source
+    );
+    assert_eq!(
+        run_python(&format!("{}\nprint(g(13, 5))", g_rep.optimized_source)),
+        "21"
+    );
+}
+
+#[test]
+fn cycle2_real_peel_unique_no_dead_old_and_rust_destructured_for_binders() {
+    // 1. Exact `_peel_unique` structure from Track A `main_w4.py`: `old = ng(m2)` followed by
+    //    nested `if old is None: ... elif c < old:` inside `if m2:` must NOT emit dead `old = None`.
+    let real_peel = "\
+def _peel_unique(rem, items, base_c, once, twice):
+    \"\"\"Iteratively force subsets uniquely covering an element.\"\"\"
+    uniq = once & ~twice
+    while uniq and rem:
+        nxt = []
+        for mk, c in items:
+            if mk & uniq:
+                base_c += c
+                rem &= ~mk
+            else:
+                nxt.append((mk, c))
+        if not rem:
+            return 0, items, base_c, 0, 0
+        nd = {}
+        ng = nd.get
+        once = twice = 0
+        for mk, c in nxt:
+            m2 = mk & rem
+            if m2:
+                old = ng(m2)
+                if old is None:
+                    nd[m2] = c
+                    twice |= once & m2
+                    once |= m2
+                elif c < old:
+                    nd[m2] = c
+        if once != rem:
+            return -1, items, base_c, once, twice
+        items = list(nd.items())
+        uniq = once & ~twice
+    return rem, items, base_c, once, twice
+";
+    let peel_rep = elaborate_aegraph(
+        &lift_function_from_source(real_peel, "_peel_unique", AegraphLang::Python)
+            .expect("lift real _peel_unique"),
+        &ElaborationConfig::default(),
+    );
+    assert!(
+        !peel_rep.optimized_source.contains("old = None")
+            && !peel_rep.optimized_source.contains("old = 0"),
+        "must not inject dead `old = None` into _peel_unique:\n{}",
+        peel_rep.optimized_source
+    );
+    assert_eq!(
+        run_python(&format!(
+            "{}\nprint(_peel_unique(0b111, [(0b001, 2), (0b110, 5), (0b110, 3)], 0, 0b111, 0b110))",
+            peel_rep.optimized_source
+        )),
+        "(0, [(6, 3)], 5, 0, 0)"
+    );
+
+    // 2. Rust destructured reference-tuple `for &(mk, _c) in items` must keep `mk` loop-bound
+    //    and never hoist `let mut x = mk * 1;` outside the loop.
+    let rs_destructured = "\
+pub fn scan_masks(items: &[(i64, i64)]) -> i64 {
+    let mut acc = 0_i64;
+    for &(mk, _c) in items {
+        let mut x = mk * 1;
+        x += 1;
+        acc ^= x;
+    }
+    acc
+}
+";
+    let rs_rep = elaborate_aegraph(
+        &lift_function_from_source(rs_destructured, "scan_masks", AegraphLang::Rust)
+            .expect("lift scan_masks"),
+        &ElaborationConfig::default(),
+    );
+    let loop_pos = rs_rep
+        .optimized_source
+        .find("for &(mk, _c) in items")
+        .expect("for header retained");
+    assert!(
+        !rs_rep.optimized_source[..loop_pos].contains("mk"),
+        "must not hoist destructured loop binder `mk` out of loop:\n{}",
+        rs_rep.optimized_source
+    );
+    assert_eq!(
+        run_rustc(
+            "cycle2_destructured_for",
+            &format!(
+                "{}\nfn main() {{ println!(\"{{}}\", scan_masks(&[(2, 10), (5, 20)])); }}",
+                rs_rep.optimized_source
+            )
+        ),
+        "5"
+    );
+}

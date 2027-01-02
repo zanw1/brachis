@@ -20,107 +20,13 @@ use super::evolve_next::{resolve_evolve_next_telemetry, saturation_to_dto};
 use super::snapshot::sanitize_islands;
 use super::views::collect_migrations;
 use super::{UiError, enum_label, finite_opt, finite_zero, truncate_utf8};
+pub use brachis_api::projections::{
+    ArchTransitionViewDto, BranchSlotViewDto, DirectionSummaryViewDto, IslandRoleViewDto,
+    PesSummaryViewDto, PortfolioMemberViewDto, PortfolioSummaryViewDto, PrimitiveSummaryViewDto,
+};
 
 const PORTFOLIO_META_KEY: &str = "__portfolio_meta__";
 const PRIMITIVE_BANK_META_KEY: &str = "__primitive_bank_meta__";
-
-/// Single recorded problem-regime transition returned in the architecture view.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArchTransitionViewDto {
-    pub iteration: u64,
-    pub from_regime: String,
-    pub to_regime: String,
-    pub reason: String,
-    pub trigger_signals: BTreeMap<String, f64>,
-}
-
-/// Latest PES (`Plan-Execute-Evaluate-Summarize`) digest rendered in the UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PesSummaryViewDto {
-    pub iteration: u64,
-    pub outcome_nature: String,
-    pub causal_factor: String,
-    pub sibling_rank: Option<usize>,
-    pub lineage_weight: f64,
-    pub recommended_next_action: String,
-}
-
-/// Island telemetry combined with its functional specialization role and migration counts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IslandRoleViewDto {
-    pub island_id: usize,
-    pub role: String,
-    pub size: usize,
-    pub generation: u64,
-    pub best_score: Option<f64>,
-    pub mean_score: Option<f64>,
-    pub diversity: f64,
-    pub stagnation_steps: u64,
-    pub inbound_migrations: usize,
-    pub outbound_migrations: usize,
-}
-
-/// Snapshot of one physical `BranchGrid` slot (`b0..b{W-1}`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BranchSlotViewDto {
-    pub branch_index: usize,
-    pub island_id: usize,
-    pub origin: String,
-    pub direction_id: Option<String>,
-    pub baseline_mode: String,
-    pub refine_step: usize,
-    pub max_refine_steps: usize,
-    pub head_score: Option<f64>,
-    pub status: String,
-}
-
-/// Summary row for one tracked direction inside the 9-state `DirectionCatalog`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DirectionSummaryViewDto {
-    pub id: String,
-    pub title: String,
-    pub status: String,
-    pub total_attempts: usize,
-    pub valid_attempts: usize,
-    pub improvements: usize,
-    pub stall_streak: usize,
-    pub best_score: Option<f64>,
-    pub target_bottleneck: String,
-}
-
-/// Single specialist member inside the persisted Hydra portfolio.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PortfolioMemberViewDto {
-    pub candidate_id: String,
-    pub label: String,
-    pub instance_count: usize,
-    pub total_cost_ms: f64,
-    pub shapley_share: f64,
-}
-
-/// Aggregated Hydra specialist portfolio metrics (VBS vs single best + Shapley shares).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PortfolioSummaryViewDto {
-    pub member_count: usize,
-    pub vbs_total_cost_ms: f64,
-    pub single_best_cost_ms: f64,
-    pub vbs_gap_pct: f64,
-    pub members: Vec<PortfolioMemberViewDto>,
-}
-
-/// Summary row for one extracted (and optionally AST-verified) MDL primitive.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrimitiveSummaryViewDto {
-    pub id: String,
-    pub name: String,
-    pub language: String,
-    pub arity: usize,
-    pub occurrence_count: usize,
-    pub mdl_utility: i64,
-    pub verified: bool,
-    pub verification_note: Option<String>,
-    pub snippet: String,
-}
 
 /// Unified architecture, adaptive routing, branching, and synthesis payload for `brachis-ui`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

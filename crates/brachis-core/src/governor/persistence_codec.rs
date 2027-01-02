@@ -24,10 +24,10 @@ use super::super::two_stage_promote::CONFIRM_QUEUE_STATE_KEY;
 use super::super::types::{
     ACTIVE_TICKETS_KEY, ADA_PARADIGM_POOL_KEY, ADAEVOLVE_STATE_KEY, ADAPTIVE_ARCH_KEY,
     ADAPTIVE_BOLTZMANN_KEY, DNS_ARCHIVE_KEY, DREAM_ENGINE_KEY, E_DETECTOR_KEY, EPROCESS_STATE_KEY,
-    FINAL_SIM_KEY, HARD_STOP_STATE_KEY, LEXICASE_STATE_KEY, MAX_TRACE_HISTORY, MCTS_TREE_KEY,
-    MERGE_TRACKER_KEY, ONLINE_FDR_KEY, PARADIGM_SCHEDULER_KEY, PHASE_BREAKDOWN_KEY,
-    PLAN_SEARCH_KEY, SCHEDULER_STATE_KEY, TASK_PROFILE_KEY, TRUE_SUPERNET_KEY, WINDOW_MONITOR_KEY,
-    WindowAccum, YARDSTICK_STATE_KEY,
+    FINAL_SIM_KEY, GATE_RECEIPTS_STATE_KEY, HARD_STOP_STATE_KEY, LEXICASE_STATE_KEY,
+    MAX_TRACE_HISTORY, MCTS_TREE_KEY, MERGE_TRACKER_KEY, ONLINE_FDR_KEY, PARADIGM_SCHEDULER_KEY,
+    PHASE_BREAKDOWN_KEY, PLAN_SEARCH_KEY, SCHEDULER_STATE_KEY, SOFT_GATE_STATE_KEY,
+    TASK_PROFILE_KEY, TRUE_SUPERNET_KEY, WINDOW_MONITOR_KEY, WindowAccum, YARDSTICK_STATE_KEY,
 };
 
 impl Governor {
@@ -205,6 +205,16 @@ impl Governor {
             Ok(v) => states.push((ONLINE_FDR_KEY.to_owned(), v)),
             Err(err) => tracing::warn!(error = %err, "failed serializing ELondController"),
         }
+        match serde_json::to_value(&self.soft_gate_schedule) {
+            Ok(v) => states.push((SOFT_GATE_STATE_KEY.to_owned(), v)),
+            Err(err) => tracing::warn!(error = %err, "failed serializing EpsilonSchedule"),
+        }
+        if !self.gate_receipts.is_empty() {
+            match serde_json::to_value(&self.gate_receipts) {
+                Ok(v) => states.push((GATE_RECEIPTS_STATE_KEY.to_owned(), v)),
+                Err(err) => tracing::warn!(error = %err, "failed serializing gate_receipts"),
+            }
+        }
         match (
             serde_json::to_value(&self.drift_sr),
             serde_json::to_value(&self.drift_cusum),
@@ -215,6 +225,8 @@ impl Governor {
                     "sr": sr,
                     "cusum": cusum,
                     "anchor_ref_ms": self.anchor_ref_ms,
+                    "anchor_ref_unit": self.anchor_ref_ms.map(|_| "ms"),
+                    "anchor_ref_score": self.progress.best_score,
                     "anchor_champion_id": self.anchor_champion_id.map(|id| id.to_string()),
                 }),
             )),

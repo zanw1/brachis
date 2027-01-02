@@ -2,7 +2,7 @@
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "brachis",
   "version": "0.1.0",
-  "description": "Brachis — Unified Workspace-First evolutionary optimization engine, 31-tool MCP server, headless CLI parity, and cross-client brachis-mcp skill.",
+  "description": "Brachis — 7-crate hexagonal evolutionary optimization engine, thin 6-tool MCP adapter (~8.1 KB schema), Monty/Rhai Code Mode, headless CLI parity, and cross-client brachis-mcp skill.",
   "owner": {
     "name": "zanw1",
     "url": "https://github.com/zanw1/brachis"
@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "brachis",
-      "description": "Brachis: 31-tool pure Workspace-First MCP server (8 brachis:// resources, 3 prompts) with headless CLI parity (`brachis tools`, `brachis call`, `brachis resource`, `brachis step`), unified True Supernet scheduling, breakthrough synthesis engines, and the bundled brachis-mcp skill.",
+      "description": "Brachis: thin 6-tool pure Workspace-First MCP adapter (1 static + 16 templated brachis:// resources, 3 prompts) with bounded Monty/Rhai Code Mode, 21-subcommand CLI parity (`brachis workspace|evolve|evaluate|synthesize|diagnose|exec`, `tools`, `call`, `resource`, `step`), unified True Supernet scheduling, ast-grep/egglog/oxiz/Sketch-IR synthesis engines, and the bundled brachis-mcp skill.",
       "version": "0.1.0",
       "source": "./",
       "category": "productivity"

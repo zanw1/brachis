@@ -4,9 +4,9 @@
 
 **基于原生 Rust 构建的自主算法发现与统计学严谨代码优化引擎。**
 
-*问题自适应多岛演化 · 统一真超网 · 物理 Git 分支工作树 · 三层任意时刻有效统计门禁 · 四大原生合成引擎 · 31 工具 MCP 服务 · 无头 CLI 对等入口 · 零 Node 内嵌实时控制台*
+*7-Crate 六边形微内核 · 问题自适应多岛演化 · 统一真超网 · 物理 Git 分支工作树 · Takahama-Sakai 软门控与任意时刻有效统计门禁 · `ast-grep` / `egglog` / `oxiz` / `Sketch-IR` 合成引擎 · 6 工具极简 MCP 适配器（`~8.1 KB`）· Monty 与 Rhai 代码模式 · 21 子命令 CLI 对等入口 · 零 Node 内嵌实时控制台*
 
-[![Rust 2024](https://img.shields.io/badge/Rust-2024_%28%E2%89%A51.90%29-0F766E?logo=rust&logoColor=white)](./Cargo.toml)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024_%281.90%2B_%2F_1.98%2B_sandbox%29-0F766E?logo=rust&logoColor=white)](./Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-1E40AF)](./Cargo.toml)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-1F2937)](./crates/brachis-mcp)
 [![Zero-Node UI](https://img.shields.io/badge/Dashboard-Embedded_Zero--Node-B45309)](./crates/brachis-ui)
@@ -19,47 +19,52 @@
 
 ---
 
-`Brachis`（单一二进制产物 `evolve`）是一套面向算法发现、多文件代码重构与高性能内核加速的原生 Rust 演化优化引擎，以微秒级净 CPU 遥测与统计学显著性门禁核验每一次性能跃迁。
+`Brachis`（单一原生二进制 `brachis`）是一套面向算法发现、多文件代码重构与高性能内核加速的原生 Rust 演化优化引擎，以微秒级净 CPU 遥测、统计学显著性门禁与沙盒化程序合成核验每一次性能跃迁。
 
-同一个确定性 Rust 内核原生驱动**三种一等工作流**：
+同一个确定性六边形内核（`brachis-core` + `brachis-sandbox` + `brachis-api`）原生驱动**三种一等工作流**：
 
-- **全自动 CLI 运行器（`brachis run`）**：接入 13 种 LLM 后端，提供硬预算上限、多文件反思补丁与自动化参数寻优。
-- **低上下文 MCP 服务器（`brachis mcp`）与无头 CLI 对等入口**：暴露 **31 个纯工作区优先工具**（新增 `brachis_supernet`）、8 个按行切片的 `brachis://` 资源与 3 个工作流提示词，并可通过 `brachis tools`、`brachis call`、`brachis resource`、`brachis step` 零 API Key 无头调用，让编程智能体以 `<400` token/轮 的极低上下文开销在物理隔离的 Git 工作树中直接迭代代码。
-- **嵌入式实时 Web 控制台（`brachis ui`）**：直接观测崩溃安全 WAL SQLite 与 SHA-256 哈希链账本，零 Node 依赖，开箱即用。
+- **全自动 CLI 运行器（`brachis run`）**：接入 13 种 LLM 后端，提供硬预算上限、多文件反思补丁、独立临时目录候选暂存与纯 Rust 参数寻优。
+- **极简 6 工具 MCP 适配器（`brachis mcp`）与 21 子命令 CLI 对等入口**：严格暴露 **6 个规范领域工具**（`brachis_workspace`、`brachis_evolve`、`brachis_evaluate`、`brachis_synthesize`、`brachis_diagnose`、`brachis_exec` —— `tools/list` 仅约 `8.1 KB`，较旧多工具表面**缩减 ~95.4%**）、**1 个静态 + 16 个模板只读 `brachis://` 资源**（支持按需懒加载 action schema 与 `?lines=start-end` 行切片）、**3 个工作流提示词**以及**受限 Monty Python + Rhai 代码模式**，并可通过 `brachis workspace|evolve|evaluate|synthesize|diagnose|exec` 与 `brachis tools|call|resource|step` 零 API Key 无头调用。
+- **嵌入式实时 Web 控制台（`brachis ui`）**：复用 `brachis-api` 统一读投影直接观测崩溃安全 WAL SQLite 与 SHA-256 哈希链账本，零 Node 依赖，开箱即用。
 
 ```bash
-# 编译原生 Release 二进制（Rust >= 1.90，edition 2024）
+# 编译原生 Release 二进制（Rust 2024；工作区 MSRV 1.90，含 brachis-sandbox 的全量构建需 >= 1.98）
 cargo build --release
 
 # 初始化工作区，拆解编译税与净求解耗时，并挂载实时控制台启动优化
-brachis init my-opt --preset hybrid --name kernel-sprint
+brachis init my-opt --preset adaptive --name kernel-sprint
 brachis bench --entry ./src/solver.py --decompose
 brachis run -c my-opt/brachis.toml --candidate-files src/solver.py --iterations 60 --with-ui
 ```
 
 ## 核心特性
 
-传统的单文件循环微调在真实工程攻坚中常因四个根因失效：原地覆写会把搜索锁死在旧算法的局部最优里，计时抖动会把偶然高分误判为假冠军，写死的搜索启发式无法跟随负载结构切换，缺乏约束的补丁叠加则会不断推高代码膨胀并在样本外退化。`Brachis` 从底层系统架构逐一消除这些痛点：
+传统的单文件循环微调在真实工程攻坚中常因四个根因失效：原地覆写会把搜索锁死在旧算法的局部最优里，计时抖动会把偶然高分误判为假冠军，不透明的硬门控在拒绝踏脚石时缺乏可操作归因，而臃肿的工具定义在读代码前就耗尽了智能体上下文窗口。`Brachis` 从底层系统架构逐一消除这些痛点：
 
-- **问题自适应架构路由**：持续追踪编译/导入开销占比（`compile_tax_pct`）、多实例耗时异构度（VBS 差距与变异系数）、位运算密度及参数调优活跃度，在 **5 个问题架构区**（`cold_start_micro_constant`、`combinatorial_search`、`heterogeneous_portfolio`、`bitwise_numeric_kernel`、`parametric_continuous`）间带滞回自动切换，联动调整父代选择策略、变异算子权重与可操作饱和度建议（`continue`、`pivot_paradigm`、`switch_regime`、`stop_saturated`）。
-- **物理 `W × R` Git 工作树与角色分化多岛迁移**：为不同算法假设在 `.brachis/runs/<run_id>/branches/b<idx>/` 检出独立 Git 分支工作树，配合 9 状态语义方向目录严格区分概念死胡同与可修复实现缺陷。多岛拓扑自动将 0 号岛专用于冠军精炼、中间岛专用于带跨谷孵化保护的正交探索、末号岛专用于跨岛精英与专家融合，同时支持周期性与停滞触发的紧急迁移。
-- **统一真超网（`brachis-core::supernet`）**：默认启用轻量 `lightweight_bandit` 快速路径（支持按需切换至 `full_telemetry` 开启单位 RMS 球面 `EBR` + SXM 75% 生态位池），融合确定性 `ASG/FSM-D/Hier-IB` 轨迹自动机、`MaAS/AgentConductor` 14 算子 DAG 策略与 `SeaEvo/Evade/DGM` 策略空间，持久化于 `true_supernet_state`，并由 `brachis_supernet` 统一控制（8 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket` 以及确定性零 LLM 变异动作 `vary_candidate`，支持 `gepa_merge`/`perturb_params`/`aegraph_simplify` 并可直接落盘到分支工作树）。
-- **三层正交验收与任意时刻有效统计门禁**：彻底解耦*有效测量*（相对父代增益更新老虎机奖励）、*踏脚石准入*（质量底线、`+25%` AST 膨胀护栏、分层字节码 `require_measured_gain`、MAP-Elites 网格与方向感知 Pareto 前沿）及*全局冠军晋升*（严格限 `EvalTier::Full`，自动执行 `[B, C, C, B] × repeats` 交错配对测量与**单一主晋升门禁**——可选停机模式下采用任意时刻有效 `E-valuator` / 可预测 `aKelly` 序列检验，默认 `max_abba_pairs = 12`；固定样本模式下在 `n >= 6` 采用配对 Yuen 截尾 *t* 检验、`n < 6` 采用配对 *t* 检验且要求 Hodges-Lehmann 偏移 > 0，同时附带 Tukey `1.5×`/`3×` IQR 离群点标注、`ShiryaevRobertsDetector`/`CusumEDetector` 锚点漂移重标定、`e-LOND` 在线 FDR 控制、`guard_metrics` 指标防回退上限、全链路结构化 `gate_diagnostics`、Proxy Mirage Guard 代理海市蜃楼守卫与空模型反作弊硬停）。
-- **四大纯 Rust 原生合成引擎**：专家组合与精确深度 `≤ 3` 代价敏感决策树分发器（边际 VBS、精确 Shapley 归因、`AutoFolio` 成对悔值 LOOCV（`n >= 4`）、小样本 `4 <= n <= 9` 下的 `min_leaf_support = 2` 分裂、深度 `≤ 2` 残差 CART 与单文件内联 Python/Rust 代码生成）；双预言机对抗 CEGIS（支持 `target_path`/`source_path` 别名、`ddmin` + 数值二分最小反例收缩与 `cegis_smoke_cases.jsonl` 烟测锁存）；评测契约静态摘要、**13 张内置全局微内核知识卡片** 与 AST 校验过程式 MDL 原语库；以及多语言 Cranelift 风格 `aegraph`（`Python`/`Rust`/`C`/`C++`/`CUDA`/`Go`）+ 有界 `egglog 3.0.0` 等价饱和内核优化器（支持共享子项 DAG 代价抽取、自动 `:=` 海象运算符 CSE 与实证 Python 3.13 差分+计时验证 `verify_python`）。
-- **PES 因果诊断与离线策略回放**：每次评测后自动生成结构化 `Plan → Execute → Evaluate → Summarize` 因果摘要并更新尺度不变 `AdaptiveBoltzmann` 谱系动量；周期结束时将探索树冻结为 `TraceEnv`，在 5 点预算网格（β ∈ `{0.0, 0.25, 0.5, 0.75, 1.0}`）上零评测成本离线回放候选 Rhai / 参数策略，严格胜过现任策略才热替换上线。
-- **单二进制系统工程品质**：零 Python 运行时核心、带子孙进程回收的进程组 `wait4` 净 CPU 计时、无死锁 `gate → slot → host` 跨进程槽位池隔离、macOS Seatbelt / Linux `rlimit` / 加固 Docker（`--read-only`、`--cap-drop=ALL`、容器内 `RUSAGE_CHILDREN` 与 `minflt`）沙盒、支持逐文件源码补丁的纯 Rust `# EVOLVE-PARAM` 调参器（`sobol`、`tpe`、`cmaes`、`nsga2`、`gp-ego`）、单事务原子 WAL SQLite 以及编译期强制的 Crate 隔离边界。
+- **7-Crate 六边形微内核与单一事实源服务层（`brachis-api`）**：将命令注册表（`CommandSpecRegistry`）、强类型领域 Schema、`Uuid::new_v5` + 纯 Rust `blake3` 幂等与工作区快照、共享 UI/MCP 读投影、懒加载资源路由与可插拔代码模式运行时（`MultiExecRuntime`）收口到 `brachis-api`，将 `brachis-mcp` 瘦身为约 1.5k 行的纯 `rmcp` 协议薄适配层。
+- **问题自适应架构路由与角色分化多岛迁移**：持续追踪编译/导入开销占比（`compile_tax_pct`）、多实例耗时异构度（VBS 差距与变异系数）、位运算密度及参数调优活跃度，在 **5 个问题架构区**（`cold_start_micro_constant`、`combinatorial_search`、`heterogeneous_portfolio`、`bitwise_numeric_kernel`、`parametric_continuous`）间带滞回自动切换。物理 `W × R` Git 分支工作树（`.brachis/runs/<run_id>/branches/b<idx>/`）配合 9 状态语义方向目录隔离不同假设，角色分化多岛自动划分 0 号冠军精炼岛、中间跨谷探索岛与末号精英融合岛。
+- **统一真超网（`brachis-core::supernet`）与三时间尺度解耦**：确立 `StrategySupernet` 为唯一权威变异调度器（`OperatorNode::to_variation_op()`），统一统筹 `OperatorBanditPolicy`、单位 RMS 球面 `EBR` + SXM 75% 生态位池、确定性 `ASG/FSM-D/Hier-IB` 轨迹自动机、`MaAS/AgentConductor` 14 算子 DAG 策略与 `SeaEvo/Evade/DGM` 策略空间，彻底分离单工单老虎机更新、窗口期自适应与离在线热路径的延迟梦境巩固（`consolidate_dream`）。通过 `brachis_evolve(action="supernet_op")` 控制并在 `brachis://runs/{id}/supernet/dag` 观测。
+- **Takahama-Sakai 动态软门控、反事实块级 `TCI(h_k)` 与不饿死的任意时刻有效统计门禁**：解耦*有效测量*（相对父代增益更新老虎机）、*踏脚石准入*（Takahama-Sakai 动态软阈值 $\epsilon_t$、质量底线、软裕度字节码/AST 诊断、MAP-Elites / `DnsPareto` 容器）及*全局冠军晋升*（严格限 `EvalTier::Full`，引擎托管 `[B, C, C, B] × repeats` 交错配对、`E-valuator` / `aKelly` 序列检验或固定样本配对 Yuen / 配对 *t* 检验且要求 Hodges-Lehmann 偏移 > 0、`ShiryaevRobertsDetector`/`CusumEDetector` 锚点漂移重标定、仅在 Tier-3 正向晋升时触发且不饿死的 `ELondMode::EpochFlatTop { epoch_horizon: 40 }` 在线 FDR、`guard_metrics` 防回退上限及 5 项 `robust_audit`）。每次评测统一产出 `GateReceipt` 与块级反事实归因 `TCI(h_k)`，可通过 `brachis_diagnose(action="gate_margins" | "counterfactual_tci")` 查询。
+- **四大纯 Rust 原生合成引擎**：
+  - *专家组合与分发树（`brachis-core::portfolio`）*：边际 VBS 增益、精确 Shapley 归因、`AutoFolio` 成对悔值 LOOCV（`n >= 4`）、深度 `≤ 2` 残差 CART 与精确深度 `≤ 3` 代价敏感单文件 Python/Rust 分发器（`brachis_synthesize(action="portfolio_dispatch")`）。
+  - *对抗 CEGIS 与纯 Rust SMT（`brachis-core::cegis`）*：进程组随时超时双预言机对拍、纯 Rust `oxiz 0.3.5` `QF_BV` 位向量 SMT 校验与证伪回退、`ddmin` + 数值二分最小反例收缩并锁存至 `cegis_smoke_cases.jsonl`（`brachis_synthesize(action="cegis_verify")`）。
+  - *评测契约重构、`Sketch-IR` 与 MDL 原语库（`brachis-core::reformulate`）*：两阶段 PlanSearch 观测提交（`brachis_evolve(action="submit_observations")`）、**6 族 `Sketch-IR`** 算法模板（省略语言时按运行入口扩展名自动推断，`brachis_synthesize(action="sketch_expand")`）、**13 张内置全局微内核知识卡片**与 AST 校验 MDL 过程式原语（`brachis_synthesize(action="extract_primitives")`）。
+  - *多语言 CST `aegraph` + `egglog 3.0.0`（`brachis-core::eqsat`）*：基于 `ast-grep 0.51` + `tree-sitter-cuda` 支持 Luminal 循环/融合标记、`PreservedAnalysesCache`、无损 CST 回写至 `optimized_source`、Rust 解构绑定 LICM 与无符号 `trunc_rem` 语义保真、按 CPython 3.13 校准的 `CPythonBigInt` 代价（`a & ~b` → 无 `~` 的 `((a | b) ^ b)`）以及实证 Python 3.13 差分+计时校验（`brachis_synthesize(action="eqsat_fuse")`）。
+- **独立安全沙盒与受限代码模式（`brachis-sandbox`）**：集成固定白名单 `cel 0.16` 谓词求值、`monty 1.8` Python 代码模式（2 GiB `MontyLimitedAllocator` 硬顶、挂起步数上限、`read_resource` 自动反序列化 JSON 为 `dict`）、`wasmtime 41` Cranelift fuel + 每调用独立 `Arc<AtomicBool>` epoch 中断与 NaN 规范化、以及 5 项防刷分 `robust_audit`，配合 macOS Seatbelt / Linux `rlimit` / 加固 Docker 执行隔离。
+- **单二进制系统工程品质**：零 Python 运行时核心、带子孙进程回收的进程组 `wait4` 净 CPU 计时、无死锁 `gate → slot → host` 跨进程槽位池隔离、纯 Rust `# EVOLVE-PARAM` 调参器（`sobol`、`tpe`、`cmaes`、`nsga2`、`gp-ego`）、单事务原子 WAL SQLite 以及编译期 `arch_lints` 强制隔离边界。
 
 ## 性能基准
 
 ### 端到端算法发现实测（未见测试集）
 
-在三套异构 NP-hard 算法评测集上执行独立 7 轮交错配对 A/B 计时验证，并与参考预言机逐例比对，全部未见测试实例达到 **100% 精确一致**：
+在多套异构 NP-hard 算法评测集上执行交错配对 A/B 计时验证，并与参考预言机逐例比对，全部测试实例达到 **100% 精确一致**：
 
-| 问题评测集 | 基线中位耗时 | 发现冠军耗时 | 未见集加速比 | 预言机校验 | 关键涌现机制 |
+| 问题评测集 | 基线中位耗时 | 发现冠军耗时 | 加速比 | 精确校验 | 关键涌现机制 |
 | --- | ---: | ---: | ---: | :---: | --- |
+| **精确带权最小集合覆盖（761 例 `p1+p2`，21,863 子集 — 纯 `std` Rust 内核）** | `190.0 ms`（参考基线）/ `5.35 ms`（Rust 起步） | **`1.5826 ms`**（端到端）/ `1.1619 ms`（纯求解） | **120.06×**（vs `190 ms`）/ **3.38×**（vs 起步） | 4/4 参考 + 5/5 Oracle + 11/11 合成 + **5,000/5,000 DP Fuzz** | 零 `unsafe` SoA `u64` 位掩码内核、唯一/支配集合剥离、混合 DFBB + 惰性 A* 下界 |
 | **精确图最小着色** | `38.70 ms` | `0.386 ms` | **100.15×** | `16/16` 精确 | DSATUR 饱和度排序 + 团下界剪枝 + Mycielski 结构特解 + 树/二分图精确 DP |
 | **精确带权最大独立集** | `105.93 ms` | `2.14 ms` | **49.57×** | `16/16` 精确 | 0/1/2 度精确图核化约简 + 连通分量拆解 + 树形带权 DP + 位集分支定界 |
-| **精确带权最小集合覆盖** | `23.72 ms` | `2.44 ms` | **9.70×** | `16/16` 精确 | 必选元素与支配集合核化约简 + 位掩码分支定界 + LP/贪心下界 |
+| **精确带权最小集合覆盖（Python 未见评测集）** | `23.72 ms` | `2.44 ms` | **9.70×** | `16/16` 精确 | 必选元素与支配集合核化约简 + 位掩码分支定界 + LP/贪心下界 |
 
 ### 引擎核心热路径吞吐基准
 
@@ -78,15 +83,15 @@ brachis run -c my-opt/brachis.toml --candidate-files src/solver.py --iterations 
 
 ## 安装
 
-环境要求 Rust `>= 1.90`（edition 2024）。高斯过程贝叶斯优化（`gp-ego`）已在 `brachis-cli` 中默认启用：
+工作区 Crate 采用 Rust 2024、`rust-version = "1.90"`；包含 `brachis-sandbox`（`monty 1.8`）的全量工作区构建需要 Rust `>= 1.98`。高斯过程贝叶斯优化（`gp-ego`）已在 `brachis-cli` 中默认启用：
 
 ```bash
 # 克隆并编译优化版 Release 二进制
 git clone https://github.com/zanw1/brachis.git
-cd Brachis
+cd brachis
 cargo build --release
 
-# 或直接安装 `evolve` 至 ~/.cargo/bin
+# 或直接安装 `brachis` 至 ~/.cargo/bin
 cargo install --path crates/brachis-cli
 
 # 为主流编程智能体一键安装内置 MCP 工作流技能
@@ -97,7 +102,7 @@ brachis init-skills --target all --scope global
 
 ```bash
 # 1. 生成项目配置与起步评测脚手架
-brachis init my-opt --preset hybrid --name kernel-sprint
+brachis init my-opt --preset adaptive --name kernel-sprint
 
 # 2. 执行四阶段互斥 Amdahl 耗时拆解（空入口 / 导入 / 编译 / 净求解）
 brachis bench --entry ./src/kernel.py --decompose
@@ -116,37 +121,49 @@ brachis tune ./src/kernel.py \
   --eval-cmd 'python3 eval.py "$EVOLVE_CANDIDATE_PATH"' \
   --algo tpe --trials 40 --write-best ./src/kernel.best.py
 
-# 6. 在单个回环端口上同时启动 31 工具 MCP 服务与实时 Web 控制台（或使用 `brachis tools/call/resource/step` 零 API Key 无头调用）
+# 6. 在单个回环端口上同时启动 6 工具 MCP 适配层与实时 Web 控制台（或直接通过 CLI 无头调用）
 brachis mcp --transport http --bind 127.0.0.1:8787 --with-ui
+brachis tools --json
+brachis diagnose --action gate-margins --run-id <run_id> --json
+brachis exec --language python --script 'read_resource("brachis://workspace/config")'
 ```
 
 ### 入门示例项目
 
-- [examples/hello_python_opt](./examples/hello_python_opt/README.md) — 朴素 `O(Q * N)` Python 区间和基线（最优方案约 50× 加速），开箱支持 `brachis step` / MCP。
-- [examples/hello_rust_kernel](./examples/hello_rust_kernel/README.md) — Rust 位掩码微内核，演示 `aegraph` LICM 提升与 `egglog` 代数强度削减。
-- [examples/hello_cpp_cuda_kernel](./examples/hello_cpp_cuda_kernel/README.md) — C++ 与 CUDA `__global__`/`__device__` 核函数，演示多语言 `aegraph`/`eqsat` 提升。
+- [examples/hello_python_opt](./examples/hello_python_opt/README.md) — 朴素 `O(Q * N)` Python 区间和基线（最优方案约 50× 加速），开箱支持 `brachis call` / `brachis step` / MCP。
+- [examples/hello_rust_kernel](./examples/hello_rust_kernel/README.md) — Rust 位掩码微内核，演示通过 `brachis_synthesize(action="eqsat_fuse")` 执行 `aegraph` LICM 提升与 `egglog` 代数强度削减。
+- [examples/hello_cpp_cuda_kernel](./examples/hello_cpp_cuda_kernel/README.md) — C++ 与 CUDA `__global__`/`__device__` 核函数，演示多语言 `ast-grep` + `aegraph`/`eqsat` 提升。
 
 ## 系统架构
 
-工作区划分为 5 个硬隔离的 Rust Crate。CI 通过 `arch_lints` 在编译和测试阶段强制校验 Crate 边界、零 `too_many_arguments` 放行、零内部版本号后缀以及所有源码、测试、脚本与前端文件单文件 `≤ 2,000` 行红线。
+工作区划分为 **7 个硬隔离的 Rust Crate**，围绕六边形服务核心（`brachis-api`）组织。CI 通过 `arch_lints` 在编译和测试阶段强制校验 Crate 边界、零 `too_many_arguments` 放行、零内部版本号后缀以及所有源码、测试、脚本与前端文件单文件 `≤ 2,000` 行红线。
 
 ### 工作区拓扑与强制架构边界
 
 ```mermaid
 flowchart TB
-  CLI["brachis-cli\n单一原生二进制 · 15 个子命令"]
+  CLI["brachis-cli\n单一原生二进制 · 21 个子命令"]
+  API["brachis-api\n单一事实源命令注册表 · 服务门面\n幂等快照 · 读投影 · 代码模式运行时"]
   CORE["brachis-core\n确定性演化与程序合成核心"]
-  LLM["brachis-llm\n13 种 LLM 后端 · 自治运行器 · 评委融合"]
-  MCP["brachis-mcp\nrmcp 3.17 · 31 工具 · 8 资源 · 3 提示词"]
+  SANDBOX["brachis-sandbox\nCEL · Monty Python · Wasmtime · 防刷分审计"]
+  LLM["brachis-llm\n13 种 LLM 后端 · 自治运行器 · 工单消费者"]
+  MCP["brachis-mcp\nrmcp 3.17 薄适配层 · 6 工具 · 1+16 资源 · 3 提示词"]
   UI["brachis-ui\nAxum · 12 REST 接口 · SSE · 内嵌模块化前端"]
 
+  CLI --> API
   CLI --> CORE
   CLI --> LLM
   CLI --> MCP
   CLI --> UI
 
+  API --> CORE
+  API --> SANDBOX
+
+  LLM --> API
   LLM --> CORE
+  MCP --> API
   MCP --> CORE
+  UI --> API
   UI --> CORE
 
   AGENTS["外部编程智能体\n(stdio 纯 JSON-RPC 或 HTTP /mcp)"] <--> MCP
@@ -156,24 +173,26 @@ flowchart TB
 
 | Crate | 核心模块布局 | 核心职责 | CI 强制边界（`arch_lints`） |
 | --- | --- | --- | --- |
-| **`brachis-core`** | `governor/`（模块化 acceptance、pregate、commit、handle、handoff、recovery、`gate_diagnostics.rs`、`adaptive_arch.rs`）、`portfolio/`、`cegis/`、`reformulate/`（含 `primitive_verifier.rs`、`procedural_norm.rs`）、`eqsat/`（含 `multilang_lift.rs`、`parser.rs`）、`archive/`（MAP-Elites、方向感知 Pareto、MCTS、多岛、Lexicase）、`selection/`（老虎机、`operator_bandit.rs`、`boltzmann.rs`、范式调度、Rhai 沙盒）、`dream/`（`BranchGrid`、9 状态 `DirectionCatalog`、`TraceEnv`）、`eval/`（`slot_pool.rs`、`tiered_racing.rs`、`bridge_telemetry.rs`、微秒计时、Amdahl、统计门禁、Seatbelt/rlimit/Docker）、`tuner/`、`code/`（含 `local_variation.rs`）、`storage/` | 纯 Rust 确定性内核、自适应架构路由、四大合成引擎、物理分支工作树、配对统计门禁、离线回放评估器与崩溃安全持久化。 | 零 Python 运行时依赖；零 LLM 网络依赖；单事务原子提交与重启无损恢复。 |
-| **`brachis-llm`** | `providers/`（13 种后端 + 加权集成 + 原子 `BudgetGuard`）、`prompt/`（采样器、对比/三阶段反思器、模板）、`judge.rs`、`runner.rs` | 并发多分支自治演化循环、反思重试、多文件补丁/全量重写生成与 LLM-as-Judge 级联融合。 | 仅依赖 `brachis-core`。 |
-| **`brachis-mcp`** | `backend/engine/`（模块化 `evaluate.rs`、`init_status.rs`、`next_task.rs`、`probe_tpe.rs`、`supernet_ops.rs`、`synthesis/`、`external_ops.rs`、`recovery_ops.rs`、`probe_docker.rs`）、`tools.rs`、`resources.rs`、`prompts.rs`、`types.rs`、`types_adaptive.rs`、`types_external.rs`、`types_recovery.rs`、`types_supernet.rs`、`types_synthesis.rs`、`server.rs`、`tasks.rs`、`skills_install.rs` | 工作区优先 31 工具 MCP 服务（`stdio` 与 Streamable HTTP `/mcp`）、统一 `brachis_supernet` 控制面、可恢复外部评测、租约与回执事务恢复、跨进程透明自动恢复、二进制陈旧检查、密钥参数拦截、DNS 重绑定防护与技能安装器。 | **严禁**依赖 `brachis-llm`；`stdio` 模式 `stdout` 仅输出 JSON-RPC 帧，日志严格写入 `stderr`。 |
-| **`brachis-ui`** | `state/`（7 个子模块，含 `architecture.rs`）、`api.rs`、`sse.rs`、`lib.rs`、`assets/`（`index.html`、`boot.js`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`） | 只读 WAL SQLite 观测器、跨进程 `PRAGMA data_version` SSE 流、架构与合成遥测面板、交互式 SVG 岛屿拓扑迁移环与零 Node 内嵌控制台。 | **严禁**依赖 `brachis-llm` 与 `brachis-mcp`；严禁 `.innerHTML`、`eval(`、`document.write(` 与外部资源 URL。 |
-| **`brachis-cli`** | `commands/`（`init`、`run`、`shell_eval`、`tune`、`bench`、`status`、`inspect`、`migrate`、`replay`、`ui`、`init_skills`） | 组装全部能力的统一命令行入口，支持单端口共驻 MCP 与 Web UI。 | 面向 4 个库 Crate 的薄命令外壳。 |
+| **`brachis-core`** | `governor/`（acceptance、pregate、commit、`gate_receipt.rs`、`tci_attribution.rs`、`gate_diagnostics.rs`、`adaptive_arch.rs`、recovery）、`portfolio/`、`cegis/`（含基于 `oxiz` 的 `smt_check.rs`）、`reformulate/`（含 `sketch_ir.rs`、`primitive_verifier.rs`）、`eqsat/`（含基于 `ast-grep` + `tree-sitter-cuda` 的 `cst.rs`、`cache.rs`、`multilang_lift.rs`）、`archive/`（`MapElites`、`DnsPareto`、MCTS、多岛）、`selection/`（`OperatorBanditPolicy`、`boltzmann.rs`、Rhai 沙盒）、`dream/`、`eval/`（`soft_gate.rs`、`tiered_racing.rs`、`slot_pool.rs`、`EpochFlatTop` `e-LOND`、`E-valuator`、Seatbelt/rlimit/Docker）、`tuner/`、`storage/` | 纯 Rust 确定性内核、自适应架构路由、四大合成引擎、物理分支工作树、Takahama-Sakai 软门控与配对统计门禁、反事实 TCI 归因、离线回放与崩溃安全持久化。 | 零工作区 Crate 依赖；零 Python 运行时依赖；零 LLM 网络依赖；单事务原子提交与重启无损恢复。 |
+| **`brachis-sandbox`** | `cel_gate.rs`、`code_mode.rs`、`wasm_sandbox.rs`、`robust_audit.rs` | 独立隔离执行与审计：`cel 0.16` 白名单谓词、`monty 1.8` Python 代码模式（`MontyLimitedAllocator` + 挂起上限）、`wasmtime 41` Cranelift fuel + 每调用独立 epoch 运行时以及 5 项 `robust_audit`。 | 零工作区 Crate 依赖；`rust-version = "1.98"`；沙盒内零文件系统/网络访问。 |
+| **`brachis-api`** | `commands.rs`、`service.rs`、`backend.rs`、`engine/`（模块化 `init_status`、`next_task`、`evaluate`、`workspace_diag`、`synthesis/`、`dream`、`external_ops`、`recovery_ops`）、`idempotency.rs`、`projections.rs`、`resources.rs`、`exec_runtime.rs`、`provenance.rs`、`types/` | 单一事实源六边形应用层：6 个强类型领域命令、`CommandSpecRegistry`、`Uuid::new_v5` + 纯 Rust `blake3` 幂等与快照、共享 UI/MCP 读投影、`brachis://` 资源与懒加载 action-schema 路由、以及 `MultiExecRuntime`（Monty + Rhai）。 | 仅依赖 `brachis-core` 与 `brachis-sandbox`。 |
+| **`brachis-llm`** | `providers/`（13 种后端 + 加权集成 + 原子 `BudgetGuard`）、`prompt/`、`judge.rs`、`runner.rs`、`ticket_consumer.rs` | 并发多分支自治演化循环、独立临时目录候选暂存、反思重试、多文件补丁/全量重写生成与 LLM-as-Judge 级联融合。 | 仅依赖 `brachis-api` 与 `brachis-core`。 |
+| **`brachis-mcp`** | `server.rs`、`resources.rs`、`prompts.rs`、`tasks.rs`、`skills_install.rs`、`lib.rs`（约 1.5k 行） | 封装 `brachis-api` 的 `rmcp 3.17` 极简协议薄适配层：**严格 6 工具**（`~8.1 KB` Schema）、1 个静态 + 16 个模板 `brachis://` 资源、3 个提示词、异步 MCP 任务、密钥参数拦截、DNS 重绑定防护与内嵌技能安装器。 | **严禁**依赖 `brachis-llm`；`stdio` 模式 `stdout` 仅输出 JSON-RPC 帧，日志严格写入 `stderr`。 |
+| **`brachis-ui`** | `state/`（消费 `brachis_api::projections`）、`api.rs`、`sse.rs`、`lib.rs`、`assets/`（`index.html`、`boot.js`、`styles.css`、`i18n.js`、`charts.js`、`arch_views.js`、`app.js`） | 只读 WAL SQLite 观测器、跨进程 `PRAGMA data_version` SSE 流、架构与合成遥测面板、交互式 SVG 岛屿拓扑迁移环与零 Node 内嵌控制台。 | **严禁**依赖 `brachis-llm` 与 `brachis-mcp`；严禁 `.innerHTML`、`eval(`、`document.write(` 与外部资源 URL。 |
+| **`brachis-cli`** | `main.rs`（安装 `MontyLimitedAllocator`）、`commands/`（`init`、`run`、`tune`、`bench`、`status`、`inspect`、`migrate`、`replay`、`mcp`、`ui`、`init_skills`、`agent` -> `tools`/`call`/`resource`/`step` + 6 个领域直调子命令） | 组装全部能力的统一命令行二进制（`brachis`，共 21 个子命令），支持单端口共驻 MCP 与 Web UI。 | 面向 6 个库 Crate 的薄命令外壳。 |
 
 ### 端到端演化执行闭环
 
 ```mermaid
 flowchart LR
-  P0["0. 诊断瓶颈\n四阶段互斥 Amdahl\n编译税 vs 净求解耗时"] --> P1["1. 路由与分支\n5 架构区自适应路由\nW × R 物理 Git 工作树\n9 状态语义方向目录"]
-  P1 --> P2["2. 变异与前置门禁\n多文件 Diff / 全量重写\n作用域 · 不可变块 · 去重\n膨胀率与合规检查"]
-  P2 --> P3["3. 沙盒分层评测\nFast -> Full 自动升级\n引擎托管 ABBA 配对\nwait4 净 CPU · Oracle"]
+  P0["0. 诊断瓶颈\n四阶段互斥 Amdahl\n编译税 vs 净求解耗时"] --> P1["1. 路由与分支\n5 架构区自适应路由\nW × R 物理 Git 工作树\nStrategySupernet 权威调度"]
+  P1 --> P2["2. 变异与前置门禁\n多文件 Diff / 全量重写\n作用域 · 不可变块 · 去重\n软字节码与合规检查"]
+  P2 --> P3["3. 沙盒分层评测\nT1 -> T2 -> T3 逐级升级\n引擎托管 ABBA 配对\nwait4 净 CPU · 防刷分审计"]
   P3 --> G1["4a. 有效测量层\n相对父代增益\n老虎机与谱系动量更新"]
-  G1 --> G2["4b. 踏脚石准入层\nR 步孵化保护期\nMAP-Elites · 方向 Pareto"]
-  G2 --> G3["4c. 冠军晋升层\n严格限 Full 层级\nE-Process / 配对 Yuen · 防回退"]
-  G3 --> P5["5. 单事务原子落库\nWAL SQLite 原子事务\nSHA-256 账本 + Blobs"]
-  P5 -->|"周期结束"| REPLAY["6. PES 摘要与离线回放\n5 点 β 网格零成本回放\n严格胜过现任才热替换"]
+  G1 --> G2["4b. 踏脚石准入层\nTakahama-Sakai 动态软 ε_t\nMAP-Elites · DnsPareto"]
+  G2 --> G3["4c. 冠军晋升层\n严格限 Full 层级\nE-Process / 配对 Yuen\nEpochFlatTop e-LOND"]
+  G3 --> P5["5. 原子落库与归因\n单事务 WAL SQLite\nGateReceipt + 块级 TCI(h_k)\nSHA-256 账本 + Blobs"]
+  P5 -->|"离线延迟巩固"| REPLAY["6. Dream 策略回放\n5 点 β 网格零成本回放\n严格胜过现任才热替换"]
   REPLAY --> P1
 ```
 
@@ -186,8 +205,8 @@ flowchart LR
 | --- | --- | --- |
 | `cold_start_micro_constant` | `compile_tax_pct >= 18%` | `SigmoidMadWeighted` + 精细 `Diff` / `M3Simplify` + 严格 AST 精简约束 |
 | `combinatorial_search` | 离散算法与组合搜索默认态 | `AdaptiveBoltzmann` 谱系动量 + `E1Explore` / `Diff` / `Crossover` |
-| `heterogeneous_portfolio` | 多实例 VBS 差距 `>= 10%` 或高耗时异构度 | `ParetoFrequency` + 三路结构合并 + `brachis_portfolio_dispatch` |
-| `bitwise_numeric_kernel` | 位运算与字级算术热循环占主导 | `AdaptiveBoltzmann` + `brachis_eqsat_optimize` + `M3Simplify` |
+| `heterogeneous_portfolio` | 多实例 VBS 差距 `>= 10%` 或高耗时异构度 | `ParetoFrequency` + 三路结构合并 + `brachis_synthesize(action="portfolio_dispatch")` |
+| `bitwise_numeric_kernel` | 位运算与字级算术热循环占主导 | `AdaptiveBoltzmann` + `brachis_synthesize(action="eqsat_fuse")` + `M3Simplify` |
 | `parametric_continuous` | 后期 TPE / GP-EGO 连续阈值寻优活跃 | `SigmoidMadWeighted` + `M2Parameter` / `TpeSample` |
 
 当 `num_islands >= 3` 且开启 `role_specialized_islands = true` 时：
@@ -195,20 +214,20 @@ flowchart LR
 - **中间探索岛 `1..N-2`（`orthogonal_exploration`）**：在 `CleanWithChampionHistory` 下提供首步跨谷保护（允许低至 `0.65 × floor` 入场并在第 `1..R` 步单调爬坡），防止全新算法族在冷启动期被过早淘汰。
 - **末号融合岛 `N-1`（`synergistic_fusion`）**：接收跨岛迁移精英与互补专家，集中执行三路结构合并、交叉重组与多专家分发树合成。
 
-### 三层正交门禁与引擎托管 ABBA 配对评测
-每次评测按三个正交层级独立判定：
-1. **有效测量层（`ValidMeasurement`）**：更新老虎机完成计数、相对父代增益（`parent_baseline`）与 `AdaptiveBoltzmann` 谱系动量，绝不把合法低分探索错误计入故障臂。
-2. **踏脚石准入层（`SteppingStoneAdmit`）**：保留孵化期分支中间体、MAP-Elites 行为网格精英与方向感知 Pareto 胜者，同时执行 `stepping_stone_min_score_ratio`（默认 `0.85`）、`max_ast_bloat_ratio`（AST 膨胀超过 `+25%` 需带来 `>= 0.5%` 真实增益）及分层字节码 `require_measured_gain`（热内循环局部变量扩充至 `25..=32` 且高于父代时须提供实测提速）约束。
-3. **冠军晋升层（`ChampionPromote`）**：严格限定 `EvalTier::Full`、通过相对现任冠军的 `guard_metrics` 防回退硬校验与空模型反作弊检查，并执行**单一主统计晋升门禁**：ABBA 可选停机模式下采用任意时刻有效 `E-valuator` / 可预测 `aKelly` 序列检验（默认 `max_abba_pairs = 12` 即 6 组，叠加 `e-LOND` 在线 FDR 与 `InfoClockEProcess`；若因 `abba_administrative_stop` 提前中止则输出 `racing_deadline` 诊断），固定样本模式下在 `n >= 6`（如 `paired_abba_repeats = 3`）采用配对 Yuen 截尾 *t* 检验、`n < 6` 采用配对 *t* 检验且要求 Hodges-Lehmann 偏移 > 0（Wilcoxon 符号秩与 Criterion 风格 Tukey `1.5×`/`3×` IQR 离群点计数作为诊断输出）。将已归档的 `Fast`/`Smoke` 候选（或 `pending_confirm_ids` 中的候选）升级至 `Full` 时，新颖性门禁自动豁免精确 SHA 重复拦截（仅发 `confirm_tier_escalation` 软警告且不触发 `is_artifact_retest`；`brachis_evaluate` 也支持显式传 `is_artifact_retest = true`）。全链路门禁输出结构化 `gate_diagnostics`，并由 Proxy Mirage Guard 监测代理胜出却在确认评测中回退的假象（`proxy_mirage_detected`）。
+### 三层正交门禁、Takahama-Sakai 软裕度与引擎托管 ABBA 配对评测
+每次评测按三个正交层级独立判定，并统一产出 `GateReceipt` 与反事实块级归因 `TCI(h_k)`：
+1. **有效测量层（`ValidMeasurement`）**：更新老虎机完成计数、相对父代增益（`parent_baseline`）与 `AdaptiveBoltzmann` 谱系动量，绝不把合法低分探索错误计入故障臂。未评估 `pending` seed 不再污染精确 SHA 新颖性去重或伪造硬拒绝，已评估 seed 直接锚定 `best_score`。
+2. **踏脚石准入层（`SteppingStoneAdmit`）**：通过 Takahama-Sakai 动态软约束阈值 $\epsilon_t$（`brachis-core::eval::soft_gate`）保留孵化期分支中间体、MAP-Elites 行为网格精英与 `DnsPareto` 胜者，将非语法类字节码 / AST 膨胀 / `require_measured_gain` 违规降级为带符号软裕度，可通过 `brachis_diagnose(action="gate_margins")` 搭配固定白名单 `cel_predicate` 检查。
+3. **冠军晋升层（`ChampionPromote`）**：严格限定 `EvalTier::Full`、通过相对现任冠军的 `guard_metrics` 防回退硬校验、空模型反作弊检查、可选 5 项 `robust_audit`（单输出基准自动跳过方差离散度断言），并执行**单一主统计晋升门禁**：ABBA 可选停机模式下采用任意时刻有效 `E-valuator` / 可预测 `aKelly` 序列检验（默认 `max_abba_pairs = 12` 即 6 组，叠加仅在 Tier-3 正向晋升时调用且不饿死的 `ELondMode::EpochFlatTop { epoch_horizon: 40 }` 在线 FDR 与 `InfoClockEProcess`），固定样本模式下在 `n >= 6`（如 `paired_abba_repeats = 3`）采用配对 Yuen 截尾 *t* 检验、`n < 6` 采用配对 *t* 检验且要求 Hodges-Lehmann 偏移 > 0（Wilcoxon 符号秩与 Criterion 风格 Tukey `1.5×`/`3×` IQR 离群点计数作为诊断输出）。将已归档的 `Fast`/`Smoke` 候选（或 `pending_confirm_ids` 中的候选）升级至 `Full` 时自动豁免精确 SHA 重复拦截（`brachis_evaluate` 也支持显式传 `is_artifact_retest = true`，且配置 `database.disable_novelty_gate = true` 可完整跳过精确 SHA 去重）。
 
 当 `paired_interleaved_eval = true` 且 `paired_abba_repeats >= 1` 时，如果用户评测脚本未自行回传 `paired_baseline_samples`，Python 桥接层会自动把 `BRACHIS_BASELINE_DIR`（Docker 模式下只读挂载至 `/baseline`）中的现任冠军与候选程序按 `[B, C, C, B] × repeats` 交错调度并生成配对样本。
 
 ### 四大纯 Rust 原生合成引擎
 四大合成引擎运行于 `brachis-core` 内部，并在 SQLite（`portfolio_specialists`、`counterexample_archive`、`verified_primitives`）中单事务原子落库与重启恢复：
 - **专家组合与分发树合成（`brachis-core::portfolio`）**：按边际 VBS 增益、单调次模对数加速效用与精确 Shapley 归因筛选互补专家；支持 `AutoFolio` 成对悔值 LOOCV（`n >= 4`）与小样本 `4 <= n <= 9` 下的 `min_leaf_support = 2` 分裂；通过深度 `<= 2` 的残差加权 CART 定位高耗时瓶颈簇；以精确深度 `<= 3` 代价敏感 DP 与确定性分层交叉验证生成零依赖单文件内联 Python/Rust 分发器（`inlined_single_file_source`）。
-- **双预言机对抗 CEGIS（`brachis-core::cegis`）**：在随时超时约束下对拍基准与候选程序（支持 `target_path`/`source_path` 别名，原生兼容 `stdin` 与独立子进程 `makefun_dir` 协议，避免选手进程调用 `os._exit(0)` 中断包装器），度量复杂度悔值与 PEP 669 回边计数，通过确定性 `ddmin` + 数值二分收缩最小反例并锁存至 `cegis_smoke_cases.jsonl` 与 SHA-256 去重档案库。
-- **评测契约重构与 MDL 原语库（`brachis-core::reformulate`）**：静态提炼评测脚本契约摘要（`EvaluatorInspector`），在规避死胡同与兄弟禁忌（sibling tabu）下排序 8 类算法重构形态，内置 **13 张全局微内核知识卡片**，并通过自顶向下 MDL 反合一与 AST 校验抽取跨精英可复用过程式原语。
-- **多语言 `aegraph` 与有界等价饱和内核优化器（`brachis-core::eqsat`）**：基于 `egglog 3.0.0` 结合区间 + `Cvec` 抽象解释、共享子项 DAG 代价抽取与 4,096 组自定义规则反例证伪（按 CPython 3.13 实测校准：`a & ~b` 快于 `(a | b) ^ b`，因此 `(a | b) ^ b` 会化简为 `a & ~b`），支持 Lisp S-表达式、Python/Rust 中缀语法以及跨 `Python`/`Rust`/`C`/`C++`/`CUDA`/`Go` 的 `source_path` + `function_name` 入口，面向 `NativeWord64` / `CPythonBigInt` 抽取最优内核，自动生成 Python `:=` 海象运算符 CSE 并默认提供 Python 3.13 差分+计时实证校验（`verify_python`，返回 `"verified_faster"`、`"equivalent_not_faster"`、实测提速 `< -2.0%` 时的 `"empirical_slowdown"`、`"semantic_mismatch"` 或 `"skipped"`）。
+- **双预言机对抗 CEGIS 与纯 Rust `oxiz` SMT（`brachis-core::cegis`）**：在随时超时约束下对拍基准与候选程序（原生兼容 `stdin` 与独立子进程 `makefun_dir` 协议），结合纯 Rust `oxiz 0.3.5`（`QF_BV`）位向量 SMT 校验与证伪回退（`smt_check.rs`），度量复杂度悔值与 PEP 669 回边计数，通过确定性 `ddmin` + 数值二分收缩最小反例并锁存至 `cegis_smoke_cases.jsonl` 与 SHA-256 去重档案库。
+- **评测契约重构、`Sketch-IR` 与 MDL 原语库（`brachis-core::reformulate`）**：静态提炼评测脚本契约摘要（`EvaluatorInspector`），在规避死胡同与兄弟禁忌（sibling tabu）下排序 8 类算法重构形态，提供 **6 族 `Sketch-IR` 算法模板**（省略 `language` 时按运行入口扩展名自动推断），内置 **13 张全局微内核知识卡片**，并通过自顶向下 MDL 反合一与 AST 校验抽取跨精英可复用过程式原语。
+- **多语言 CST `aegraph` 与有界等价饱和内核优化器（`brachis-core::eqsat`）**：基于 `ast-grep 0.51` + `tree-sitter-cuda` 解析 `Python`/`Rust`/`C`/`C++`/`CUDA`/`Go`，维护 Luminal `LoopStart`/`LoopEnd`/`FusionStart`/`FusionEnd` 标记与 `PreservedAnalysesCache`，运行 `egglog 3.0.0`（结合区间 + `Cvec` 抽象解释与 4,096 组自定义规则证伪）并将改写结果无损回写至 `optimized_source`（完整保真 Rust 块语法、解构 `for &(mk, _c)` 循环绑定、无符号 `trunc_rem` 与 Python 支配路径预初始化）。按 CPython 3.13 一元 `~` 额外分配 `PyLong` 的真实代价校准后，`CPythonBigInt` 会将 `a & ~b` 化简为无 `~` 的 `((a | b) ^ b)`，同时面向 `NativeWord64` / `CPythonBigInt` 抽取最优内核并支持 Python `:=` 海象运算符 CSE 与实证 `verify_python` 差分+计时校验。
 
 ### 纯 Rust 超参数优化器与内置搜索配置
 直接面向源码中的 `# EVOLVE-PARAM(name, low=..., high=..., type=int|float|cat, step=...)` 注解（使用 `low=`/`high=`，而非 `min=`/`max=`）执行参数寻优，零 Python 依赖：
@@ -218,9 +237,9 @@ flowchart LR
 
 | 正交模式 | 存档与搜索拓扑 | 父代选择策略 | 典型适用场景 |
 | --- | --- | --- | --- |
-| `adaptive`（默认） | MAP-Elites + 方向 Pareto + 角色分化多岛 | `AdaptiveBoltzmann` / `SigmoidMadWeighted`（`AdaEvolve` UCB） | 通用算法进化，自动启用差距倍率 `eta` 路由、Hedged-EB/Yuen 配对门禁、Final 模拟器与离线策略回放 |
+| `adaptive`（默认） | MAP-Elites + 方向 Pareto + 角色分化多岛 | `AdaptiveBoltzmann` / `SigmoidMadWeighted`（`AdaEvolve` UCB） | 通用算法进化，自动启用差距倍率 `eta` 路由、Takahama-Sakai 软门控、Hedged-EB/Yuen 配对门禁与延迟 Dream 回放 |
 | `breakthrough` | 渐进拓宽 `MctsTree` + `AdaEvolveRing` | `NormUctLinearDecay` | 大幅算法差距（`eta > 1.35x`），强制两阶段 `PlanSearch` 思想树与山谷穿越孵化 |
-| `micro_kernel` | Objective Pareto + 精英岛屿环 + `InfoClockEProcess` | `SigmoidMadWeighted` | 高编译税 / CPython 3.13 16 槽位字节码配额与 `egglog 3.0` 内核极限压榨 |
+| `micro_kernel` | Objective Pareto + 精英岛屿环 + `InfoClockEProcess` | `SigmoidMadWeighted` | 高编译税 / CPython 3.13 16 槽位字节码配额与 `ast-grep` + `egglog 3.0` 内核极限压榨 |
 | `portfolio` | MAP-Elites + 方向 Pareto | `ParetoFrequency` + `ThompsonSampler` | 多实例异构专精算法组合与单文件内联分发器合成 |
 
 ## MCP 服务器与编程智能体
@@ -233,13 +252,13 @@ brachis init-skills --target all --scope global
 brachis init-skills --target all --scope project
 ```
 
-在 MCP 客户端中注册 `evolve`（`stdio` 模式确保 `stdout` 仅输出纯净 JSON-RPC 帧；HTTP `/mcp` 强制回环绑定并启用 Host/Origin DNS 重绑定校验）：
+在 MCP 客户端中注册 `brachis`（`stdio` 模式确保 `stdout` 仅输出纯净 JSON-RPC 帧；HTTP `/mcp` 强制回环绑定并启用 Host/Origin DNS 重绑定校验）：
 
 ```json
 {
   "mcpServers": {
     "brachis": {
-  "command": "brachis",
+      "command": "brachis",
       "args": ["mcp", "--transport", "stdio"],
       "env": { "BRACHIS_LOG": "warn" }
     }
@@ -256,19 +275,28 @@ args = ["mcp", "--transport", "stdio"]
 env = { BRACHIS_LOG = "warn" }
 ```
 
-- **核心演化循环（8 个）**：`brachis_run_init`、`brachis_next_task`（默认 `detail="compact"`，传 `"full"` 展开 `top_cegis_counterexample` 与 `proxy_mirage_detected`）、`brachis_evaluate`（全链路 `gate_diagnostics` 与 Proxy Mirage Guard）、`brachis_eval_poll`、`brachis_tpe_suggest`（支持 `return_patched_source`/`apply_to_branch`）、`brachis_status` 与 `brachis_handoff_brief`（暴露 `speedup_vs_seed`、`gate_attribution_summary`、`operator_bandit_weights`、`pending_confirm_count`/`pending_confirm_ids`、`proxy_mirage_events`、`latched_cegis_count`）、`brachis_search_archive`。
-- **超网画像与零预算快筛控制面（5 个）**：`brachis_list_runs`、`brachis_profile_task`、`brachis_precheck`（分层字节码策略）、`brachis_submit_observations`、`brachis_supernet`（8 个动作：`inspect`、`gepa_merge`、`mcts_thought_align`、`evolve_strategy`、`reset_window_monitor`、`commit_paradigm`、`release_ticket`、`vary_candidate`；默认 `lightweight_bandit` 模式）。
-- **诊断、分支与策略回放（5 个）**：`brachis_probe`、`brachis_record_insight`、`brachis_checkout_branch`、`brachis_dream_replay`、`brachis_promote_policy`。
-- **程序合成与校验导出（5 个）**：`brachis_portfolio_dispatch`（`AutoFolio` 成对悔值 LOOCV `n >= 4` + 单文件 Python/Rust 内联器）、`brachis_adversarial_cegis`（`target_path`/`source_path` 别名 + 烟测锁存）、`brachis_extract_primitives`（13 张内置全局微内核知识卡片）、`brachis_eqsat_optimize`（多语言 `aegraph` + `egglog 3.0.0`，`source_path` + `function_name`，实证 `verify_python`）、`brachis_export_champion`。
-- **外部评测、溯源与事务恢复（8 个）**：`brachis_capabilities`、`brachis_freeze_proposal`、`brachis_commit_external_result`、`brachis_get_receipt`、`brachis_events_since`、`brachis_recovery_state`、`brachis_review_measurement`、`brachis_record_usage`。
-- **无头零 API Key CLI 对等入口**：`brachis tools`、`brachis call`、`brachis resource`、`brachis step`。
-- **8 个按行切片 `brachis://` 资源**（7 个运行级资源 + 1 个静态契约文档）：`summary`、`insights{?lines}`、`programs/{id}/source{?path,lines}`（别名：`candidates/{id}/source{?path,lines}`）、`programs/{id}/diff`、`programs/{id}/profile`、`programs/{id}/log`、`programs/{id}/artifacts` 与 `brachis://docs/evaluator-contract`（通过 1-indexed `?lines=start-end` 将单轮上下文控制在 `<400` token）。
-- **3 个内置提示词**：`brachis_loop`、`brachis_postmortem`、`brachis_flush_restart`。
-- **跨进程无损恢复与安全护栏**：MCP 服务重启后，任意引用历史 `run_id` 的工具调用都会从 SQLite 透明自动恢复（包含工单、多岛、架构路由与合成表）；所有写入类工具均在原始 JSON 参数层拦截密钥与凭证字段。
+### 6 个规范领域工具（`tools/list` 约 `8.1 KB`，Schema 缩减 95.4%）
+
+| 工具 | 支持动作（`action`） | 职责说明 |
+| --- | --- | --- |
+| **`brachis_workspace`** | `capabilities`、`init`、`status`、`list_runs`、`search_archive`、`snapshot`、`rollback`、`export_champion` | 运行初始化（自动从 `config_path` 推导 `workspace_dir`、原生支持 `[evaluator].command` 种子评测）、`blake3` 快照/回滚、存档检索、校验导出 |
+| **`brachis_evolve`** | `ask_ticket`、`submit_ticket`、`submit_observations`、`freeze_proposal`、`commit_external`、`checkout_branch`、`dream_replay`、`consolidate_dream`、`promote_policy`、`supernet_op`、`record_insight`、`record_usage`、`release_ticket`、`handoff_brief` | 工单循环、两阶段 PlanSearch 观测提交、独立 Git 分支工作树、离线 Dream-RSI 回放与延迟巩固、`StrategySupernet` 调度、外部评测提交 |
+| **`brachis_evaluate`** | `t1_contract`、`t2_racing`、`t3_full_bench`、`probe_env`、`precheck`、`profile_task`、`review_measurement` | 分层评测（`async_mode` / `poll_job`）、零预算 `precheck`、四阶段性能画像、可选 5 项 `robust_audit` |
+| **`brachis_synthesize`** | `sketch_expand`、`eqsat_fuse`、`cegis_verify`、`portfolio_dispatch`、`extract_primitives`、`tpe_suggest` | `Sketch-IR` 6 族模板、`ast-grep` + `egglog 3.0` 无损 CST 回写、双预言机 + `oxiz` `QF_BV` CEGIS、Hydra/AutoFolio 分发器、MDL 原语库、TPE 建议 |
+| **`brachis_diagnose`** | `counterfactual_tci`、`gate_margins`、`lineage_diff`、`recovery_state`、`receipt`、`events_since`、`replay` | 只读深度诊断：块级反事实 `TCI(h_k)`、动态软裕度 $\epsilon_t$ + `GateReceipt` + `cel_predicate`、谱系 Diff、账本校验重放 |
+| **`brachis_exec`** | `language` 或 `action` 别名：`"python" \| "monty"`（Monty 沙盒）或 `"rhai"`（默认） | 受限代码模式：单轮编排多步领域调用（`workspace`、`evolve`、`evaluate`、`synthesize`、`diagnose`、`call`、`read_resource`、`log`），零文件系统与网络访问 |
+
+- **1 个静态 + 16 个模板只读 `brachis://` 资源**：
+  - 静态资源：`brachis://workspace/config`。
+  - 核心与懒加载 Schema：`brachis://runs/{id}/status{?lines}`、`brachis://runs/{id}/supernet/dag{?lines}`、`brachis://runs/{id}/archives/{island}/pareto{?lines}`、`brachis://runs/{id}/ledger/receipts/{ticket_id}{?lines}`、`brachis://runs/{id}/events{?lines}`、`brachis://tools/schemas`、`brachis://tools/{tool}/{action}/schema`。
+  - 产物切片（`?lines=start-end`）：`runs/{id}/summary{?lines}`、`runs/{id}/insights{?lines}`、`runs/{id}/programs/{cid}/{source,diff,profile,log,artifacts}{?lines}`、`docs/evaluator-contract`。
+- **3 个内置提示词**：`/evolve_kernel`、`/diagnose_rejection`、`/audit_champion`。
+- **无头零 API Key CLI 对等入口**：直接强类型领域子命令（`brachis workspace|evolve|evaluate|synthesize|diagnose|exec`）与通用调用入口（`brachis tools`、`brachis call`、`brachis resource`、`brachis step`）。
+- **跨进程无损恢复、试跑与安全护栏**：全部工具均支持 `dry_run: true`（在预览幂等键前即完成必填参数校验），未知动作返回结构化 `valid_values` / `did_you_mean` 纠错提示；MCP 服务重启后从 SQLite 透明恢复任意历史 `run_id`，所有写入类工具均在原始 JSON 参数层拦截密钥与凭证字段。
 
 ## 配置说明
 
-`Brachis` 采用强类型 `brachis.toml` 配置，CLI 与 MCP `brachis_run_init` 均会自动发现并加载工作区 `brachis.toml`（可通过 `config_path` 或显式参数覆盖）。支持将 `[metrology]` 键（`rival_steady_ms`、`aspiration_target_ms`、`max_abba_pairs`、`enforce_bytecode_quotas`、`bytecode_warn_hot_locals`、`bytecode_require_bench_hot_locals`、`bytecode_hard_max_hot_locals`、`futility_alpha`、`futility_se_z`、`enable_online_fdr`、`enforce_change_manifest`、`max_compile_tax_bytes`）与 `guard_metrics` 扁平写在顶层并自动归一化到 `[metrology]` / `[evaluator]`。历史 YAML 配置或检查点目录可通过 `brachis migrate <INPUT> -o brachis.toml` 无缝迁移：
+`Brachis` 采用强类型 `brachis.toml` 配置，CLI 与 MCP `brachis_workspace(action="init")` 均会自动发现并加载工作区 `brachis.toml`（可通过 `config_path` 或显式参数覆盖）。支持将 `[metrology]` 键（`rival_steady_ms`、`aspiration_target_ms`、`max_abba_pairs`、`enforce_bytecode_quotas`、`bytecode_warn_hot_locals`、`bytecode_require_bench_hot_locals`、`bytecode_hard_max_hot_locals`、`futility_alpha`、`futility_se_z`、`enable_online_fdr`、`enforce_change_manifest`、`max_compile_tax_bytes`）与 `guard_metrics` 扁平写在顶层并自动归一化到 `[metrology]` / `[evaluator]`。历史 YAML 配置或检查点目录可通过 `brachis migrate <INPUT> -o brachis.toml` 无缝迁移：
 
 ```toml
 preset = "adaptive"
@@ -329,14 +357,14 @@ use_llm_feedback = false
 [prompt]
 diff_based_evolution = true
 full_rewrite_probability = 0.15
-# MCP `brachis_run_init` 默认将多文件工作区的 `max_code_length` 设为 262144 字节（256 KiB），
+# MCP `brachis_workspace(action="init")` 默认将多文件工作区的 `max_code_length` 设为 262144 字节（256 KiB），
 # 可在此处或工具参数中显式覆盖。
 max_code_length = 262144
 ```
 
 ## CLI 命令参考
 
-全部 15 个子命令均支持全局参数 `--log-level <LEVEL>`（环境变量 `BRACHIS_LOG`，默认 `info`，严格输出至 `stderr`）：
+全部 **21 个子命令**均支持全局参数 `--log-level <LEVEL>`（环境变量 `BRACHIS_LOG`，默认 `info`，严格输出至 `stderr`）：
 
 | 命令 | 用途 | 关键参数 |
 | --- | --- | --- |
@@ -348,10 +376,11 @@ max_code_length = 262144
 | `brachis inspect` | 查看候选源码、多文件 Diff、洞察或账本切片 | `--state-dir`、`--run-id`、`--candidate`、`--insights`、`--code`、`--diff`、`--events <N>`、`--json` |
 | `brachis migrate <INPUT>` | 转换 YAML/TOML 配置或检查点目录（`metadata.json` + `programs/`） | `-o/--output` |
 | `brachis replay <PATH>` | 重放并校验 SHA-256 哈希链 `ledger.jsonl` 或 SQLite `brachis.db` | `--until-seq`、`--verify`、`--json` |
-| `brachis mcp` | 启动 MCP 服务器（`stdio` 或 Streamable `http`） | `--transport <stdio\|http>`、`--state-dir`、`--bind`、`--with-ui`、`--stateless`、`--legacy-session-mode <true\|false>` |
+| `brachis mcp` | 启动 6 工具 MCP 适配服务（`stdio` 或 Streamable `http`） | `--transport <stdio\|http>`、`--state-dir`、`--bind`、`--with-ui`、`--stateless`、`--legacy-session-mode <true\|false>` |
 | `brachis ui` | 启动嵌入式实时 Web 控制台 | `--dir`、`--bind`、`--poll-ms`、`--run-id` |
 | `brachis init-skills` | 安装内置 `brachis-mcp` 技能并打印客户端配置片段 | `--target <all\|antigravity\|claude\|codex\|cursor>`、`--scope <global\|project>`、`--project-dir`、`--skills-dir` |
-| `brachis tools` / `call` / `resource` / `step` | 31 个 MCP 工具与 8 个 `brachis://` 资源的零 API Key 无头对等入口 | 工具名 / URI 与 JSON 参数 |
+| `brachis workspace` / `evolve` / `evaluate` / `synthesize` / `diagnose` / `exec` | 6 大 `brachis-api` 领域的强类型直调子命令 | `--action`、`--run-id`、`--state-dir`、`--dry-run`、`--json`（`exec` 支持 `--language` / `--script`） |
+| `brachis tools` / `call` / `resource` / `step` | 6 个领域命令与 `brachis://` 资源的零 API Key 无头对等入口 | 工具名 + `--args '{...}'` / `--args-file` / URI 与 `--json` |
 
 ## LLM 后端支持
 

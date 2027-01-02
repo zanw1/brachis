@@ -619,11 +619,25 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
             func.params.iter().cloned().collect::<BTreeSet<_>>(),
             BTreeSet::new(),
         );
-        for s in pre.iter().chain(&body).filter(|s| s.assign_op.is_none()) {
+        let ordered_stmts: Vec<&SsaStmt> = pre.iter().chain(&body).collect();
+        for (pos, s) in ordered_stmts.iter().enumerate() {
+            if s.assign_op.is_some() {
+                continue;
+            }
             let Some(ref t) = s.target else { continue };
             if !s.in_cond {
                 defd.insert(t.clone());
-            } else if !defd.contains(t) && seen.insert(t.clone()) {
+            } else if !defd.contains(t)
+                && seen.insert(t.clone())
+                && is_py_var_read_without_dom_def(
+                    t,
+                    pos,
+                    s,
+                    &ordered_stmts,
+                    &loop_header_vars,
+                    &footer_vars,
+                )
+            {
                 let num = s
                     .text
                     .starts_with(|c: char| c.is_ascii_digit() || c == '(' || c == '-')
@@ -850,7 +864,7 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
     let mut footer_lines = func.footer_lines.clone();
     let skip_eqsat_for_non_i64 = func.language == AegraphLang::Rust
         && rust_func_uses_non_i64_int(&func.header_lines, &pre, &body, &footer_lines);
-    let eqsat_rewrites = if skip_eqsat_for_non_i64 {
+    let mut eqsat_rewrites = if skip_eqsat_for_non_i64 {
         Vec::new()
     } else {
         crate::eqsat::compute_safe_eqsat_rewrites_with_facts(
@@ -913,8 +927,54 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
         out.extend(body.iter().map(&render_any));
     }
     out.extend(footer_lines);
+    let mut optimized_source = out.join("\n");
+    // Close the `egglog -> aegraph` gap: harvest any nested CST pure expressions not already
+    // rewritten at top-level statement RHS and splice `egglog`-optimal expressions losslessly.
+    if !skip_eqsat_for_non_i64 && super::cst::has_cst_parser(func.language) {
+        if let Some(cst_spans) =
+            super::cst::cst_extract_expr_nodes(&optimized_source, func.language)
+        {
+            let mut extra_exprs = Vec::new();
+            let mut seen_sexpr = BTreeSet::new();
+            for existing in &extracted_exprs {
+                if let Ok(sx) = super::normalize_kernel_expr_input_for_lang(existing, func.language)
+                {
+                    seen_sexpr.insert(sx);
+                }
+            }
+            for span in cst_spans {
+                let trimmed = span.raw_text.trim();
+                if seen_sexpr.insert(span.normalized_sexpr)
+                    && !walk_idents(trimmed, None, is_py).1.is_empty()
+                {
+                    extra_exprs.push(trimmed.to_owned());
+                }
+            }
+            if !extra_exprs.is_empty() {
+                let extra_rw = crate::eqsat::compute_safe_eqsat_rewrites_with_facts(
+                    &extra_exprs,
+                    func.language,
+                    &inferred_domain_facts,
+                    |e| !walk_idents(e, None, is_py).1.is_empty(),
+                );
+                for pair in extra_rw {
+                    if !eqsat_rewrites.contains(&pair) {
+                        eqsat_rewrites.push(pair);
+                    }
+                }
+            }
+        }
+        if !eqsat_rewrites.is_empty() {
+            let (spliced, _hits) = super::cst::cst_splice_expressions(
+                &optimized_source,
+                &eqsat_rewrites,
+                func.language,
+            );
+            optimized_source = spliced;
+        }
+    }
     AegraphReport {
-        optimized_source: out.join("\n"),
+        optimized_source,
         gvn_eliminated: gvn,
         licm_hoisted: hoist,
         rematerialized_count: remat,
@@ -926,6 +986,16 @@ pub fn elaborate_aegraph(func: &AegraphFunc, cfg: &ElaborationConfig) -> Aegraph
         estimated_cost_delta: normalize_zero(delta),
         estimated_peak_locals: live.len(),
     }
+}
+
+/// Runs [`elaborate_aegraph`] through a `PreservedAnalyses`-style lazy invalidation cache,
+/// returning `(report, cache_hit)`.
+pub fn elaborate_aegraph_cached(
+    func: &AegraphFunc,
+    cfg: &ElaborationConfig,
+    cache: &mut super::cache::PreservedAnalysesCache,
+) -> (AegraphReport, bool) {
+    cache.get_or_elaborate(func, cfg)
 }
 
 struct GvnScope {
@@ -1231,7 +1301,13 @@ fn parse_stmt(
             (lhs, None)
         };
         let r = raw_r.trim();
-        if !is_cmp && is_ident(name) {
+        let rhs_opens_multiline_block =
+            !is_py && (r.ends_with('{') || brace_delta_code(r, false) > 0);
+        if !is_cmp && is_ident(name) && rhs_opens_multiline_block {
+            // Preserve multi-line Rust block initializers (`let tp = if ... {`) verbatim so
+            // render_stmt never emits a stray `;` after `{`, while still tracking `name` as written.
+            push_unique(&mut st.extra_targets, name.into());
+        } else if !is_cmp && is_ident(name) {
             let root = Some(arena.push(if is_atom(r) {
                 AeNode::Leaf(r.into())
             } else {
@@ -1253,6 +1329,43 @@ fn parse_stmt(
         }
     }
     st
+}
+
+/// Returns `true` when conditionally assigned Python variable `name` (defined at `def_pos`)
+/// may actually be read before assignment on a dominating path (either outside its own branch
+/// group/indentation block, in the loop header, or in footer lines). Prevents emitting dead
+/// `old = None` pre-initializations for strictly branch-local temporaries.
+fn is_py_var_read_without_dom_def(
+    name: &str,
+    def_pos: usize,
+    def_stmt: &SsaStmt,
+    ordered_stmts: &[&SsaStmt],
+    loop_header_vars: &BTreeSet<String>,
+    footer_vars: &BTreeSet<String>,
+) -> bool {
+    if loop_header_vars.contains(name) || footer_vars.contains(name) {
+        return true;
+    }
+    let mut still_in_def_block = true;
+    for (idx, stmt) in ordered_stmts.iter().enumerate() {
+        let code = split_code_and_comment(&stmt.text, true).0;
+        let ids = walk_idents(code, None, true).1;
+        if idx > def_pos && stmt.indent < def_stmt.indent {
+            still_in_def_block = false;
+        }
+        if !ids.contains(name) {
+            continue;
+        }
+        // Any read earlier than this conditional assignment, or self-referencing RHS, may be unbound.
+        if idx <= def_pos {
+            return true;
+        }
+        // Once indentation drops below `def_stmt.indent`, we exited the defining `if` block.
+        if !still_in_def_block {
+            return true;
+        }
+    }
+    false
 }
 
 fn compute_variant_fixed_point(

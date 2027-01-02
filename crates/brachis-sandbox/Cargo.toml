@@ -1,0 +1,25 @@
+[package]
+name = "brachis-sandbox"
+version.workspace = true
+edition.workspace = true
+# `monty` 1.8.0-beta.4 requires Rust 1.98+.
+rust-version = "1.98"
+license.workspace = true
+description = "Sandboxed CEL predicates, Monty Code Mode execution, Wasmtime fuel/epoch runtime, and robust anti-reward-hacking audits"
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+cel.workspace = true
+monty.workspace = true
+monty-alloc.workspace = true
+monty-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat.workspace = true

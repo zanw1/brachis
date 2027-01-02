@@ -17,6 +17,7 @@ use crate::model::{CandidateId, EvalStatus, Program};
 
 pub use composite::{
     AdmissionPreview, ArchiveViewConfig, CompositeArchiveIndex, DetailedAdmitOutcome,
+    QdContainerKind,
 };
 pub use dns::{
     BehaviorVector, DEFAULT_DNS_CAPACITY, DEFAULT_DNS_K_NEIGHBORS, DnsEntry, DnsScore,

@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
   "crates/brachis-core",
+  "crates/brachis-api",
+  "crates/brachis-sandbox",
   "crates/brachis-llm",
   "crates/brachis-mcp",
   "crates/brachis-ui",
@@ -20,6 +22,8 @@ homepage = "https://github.com/zanw1/brachis"
 [workspace.dependencies]
 # Internal crates
 brachis-core = { path = "crates/brachis-core" }
+brachis-api = { path = "crates/brachis-api" }
+brachis-sandbox = { path = "crates/brachis-sandbox" }
 brachis-llm = { path = "crates/brachis-llm" }
 brachis-mcp = { path = "crates/brachis-mcp" }
 brachis-ui = { path = "crates/brachis-ui" }
@@ -52,8 +56,9 @@ rand_chacha = "0.10.1"
 statrs = "0.19.1"
 similar = "3.3.0"
 sha2 = "0.11.3"
+blake3 = { version = "1.8.9", features = ["pure"] }
 egglog = { version = "3.0.0", default-features = false }
-uuid = { version = "1.30.0", features = ["v7", "serde"] }
+uuid = { version = "1.30.0", features = ["v5", "v7", "serde"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 egobox-ego = { version = "0.46.0" }
 
@@ -64,6 +69,19 @@ thiserror = "2.0.27"
 anyhow = "1.0.105"
 async-trait = "0.1.95"
 proptest = "1"
+
+# Embedded runtimes, CST, and pure-Rust SMT dependencies
+cel = { version = "0.16.1", default-features = false }
+monty = "1.8.0-beta.4"
+monty-types = "1.8.0-beta.4"
+monty-alloc = "1.8.0-beta.4"
+wasmtime = { version = "41.0.4", default-features = false, features = ["cranelift", "runtime", "std"] }
+ast-grep-core = "0.51.4"
+ast-grep-language = { version = "0.51.4", default-features = false, features = ["tree-sitter-python", "tree-sitter-rust", "tree-sitter-cpp"] }
+tree-sitter = "0.27.3"
+tree-sitter-cuda = "0.21.2"
+wat = "1.243.0"
+oxiz = "0.3.5"
 
 [profile.release]
 lto = "thin"

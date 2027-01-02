@@ -56,6 +56,8 @@ pub(super) const E_DETECTOR_KEY: &str = "e_detector_state";
 pub(super) const FINAL_SIM_KEY: &str = "final_sim_state";
 pub(super) const ADA_PARADIGM_POOL_KEY: &str = "ada_paradigm_pool_state";
 pub(super) const HARD_STOP_STATE_KEY: &str = "hard_stop_state";
+pub(super) const SOFT_GATE_STATE_KEY: &str = "soft_gate_state";
+pub(super) const GATE_RECEIPTS_STATE_KEY: &str = "gate_receipts_state";
 pub(super) const FAST_PROXY_YARDSTICK: &str = "fast-proxy";
 pub(super) const MAX_ACTIVE_TICKETS: usize = 64;
 pub(super) const MAX_RECENT_FAILURES: usize = 32;
@@ -395,6 +397,8 @@ pub struct CommitResult {
     pub pregate_retries_remaining: Option<u32>,
     #[serde(default)]
     pub gate_diagnostics: Vec<super::gate_diagnostics::GateDiagnosticEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_receipt: Option<super::gate_receipt::GateReceipt>,
 }
 
 #[derive(Default)]

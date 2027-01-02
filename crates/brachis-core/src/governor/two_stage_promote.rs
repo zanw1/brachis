@@ -10,7 +10,7 @@ use crate::eval::is_champion_eligible_tier;
 use crate::model::{
     AcceptanceState, CandidateId, EvalReport, EvalStatus, EvalTier, IslandId, Program,
 };
-use crate::selection::OperatorBandit;
+use crate::selection::{OperatorBandit, OperatorBanditPolicy};
 use crate::traits::ArchiveIndex;
 
 use super::Governor;
@@ -330,7 +330,7 @@ impl Governor {
             .islands_mut()
             .record_evaluation(program.island_id, program.migrant);
         if valid_measurement && let Some(score) = report.primary_score.filter(|s| s.is_finite()) {
-            let _rel = self.operator_bandit.record_valid_outcome(
+            let _rel = self.operator_bandit.policy_record_valid(
                 island_role,
                 variation_op,
                 score,
@@ -338,7 +338,7 @@ impl Governor {
             );
         } else {
             self.operator_bandit
-                .record_failed_outcome(island_role, variation_op);
+                .policy_record_failure_or_repeat(island_role, variation_op);
         }
     }
 

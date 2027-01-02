@@ -684,7 +684,7 @@ impl Governor {
         input: DriftAnchorCheck<'_>,
     ) -> bool {
         // Never feed dimensionless maximize-score baselines into `observe_anchor_ms` / `anchor_ref_ms`.
-        if self.champion_gate.higher_is_better && !input.is_time_metric {
+        if !input.is_time_metric {
             return false;
         }
         let mean_positive = |vals: &[f64]| -> Option<f64> {

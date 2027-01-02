@@ -553,3 +553,327 @@ async fn pregate_rejects_alpha_docstring_clone_even_when_minhash_passes() {
         "expected value string change to pass alpha gate, got {val_verdict:?}"
     );
 }
+
+#[tokio::test]
+async fn tpe_trial_cannot_bypass_manifest_syntax_or_exact_duplicate() {
+    let dir = std::env::temp_dir().join(format!(
+        "evolve-tpe-no-bypass-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let _guard = TempDirGuard(dir.clone());
+    let mut cfg = crate::config::EvolutionConfig {
+        state_dir: dir.clone(),
+        workspace_dir: dir,
+        ..crate::config::EvolutionConfig::default()
+    };
+    cfg.metrology.enforce_change_manifest = true;
+    cfg.metrology.enforce_bytecode_quotas = true;
+    let mut gov = crate::governor::Governor::init_run(cfg)
+        .await
+        .expect("init_run");
+
+    let seed_code = "def solve(x):\n    return x + 1\n";
+    let seed = Proposal {
+        id: CandidateId::new(),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        variation_op: VariationOpKind::Seed,
+        proposed_code: seed_code.to_owned(),
+        diff_patch: None,
+        rationale: None,
+        thought: None,
+        model: None,
+        cost_usd: None,
+        latency_ms: None,
+        tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: Some("solve.py".to_owned()),
+        paradigm: None,
+        search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
+        metadata: BTreeMap::new(),
+    };
+    let seed_rep = crate::model::EvalReport {
+        candidate_id: seed.id,
+        status: crate::model::EvalStatus::Passed,
+        tier: crate::model::EvalTier::Full,
+        primary_score: Some(1.0),
+        measurements: crate::model::MeasurementTensor {
+            scalar_scores: BTreeMap::from([("combined_score".to_owned(), 1.0)]),
+            ..crate::model::MeasurementTensor::default()
+        },
+        evidence: crate::model::EvalEvidence::default(),
+        integrity: crate::model::IntegrityChecks::default(),
+        duration_ms: 1,
+        evaluated_at: Utc::now(),
+        error_message: None,
+    };
+    let sc = gov
+        .evaluate_and_commit(seed, Some(seed_rep))
+        .await
+        .expect("seed");
+
+    let mut tpe_dup = Proposal {
+        id: CandidateId::new(),
+        parent_id: Some(sc.candidate_id),
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        variation_op: VariationOpKind::TpeSample,
+        proposed_code: seed_code.to_owned(),
+        diff_patch: None,
+        rationale: None,
+        thought: None,
+        model: None,
+        cost_usd: None,
+        latency_ms: None,
+        tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: Some("solve.py".to_owned()),
+        paradigm: None,
+        search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: Some(7),
+        tokens_used: None,
+        require_structural_change: false,
+        metadata: BTreeMap::new(),
+    };
+    let dup_rep = gov.pre_gate_report(&tpe_dup, gov.archive.get(sc.candidate_id));
+    assert!(!dup_rep.passed());
+    let hard_joined = dup_rep.hard_rejections().join(" | ");
+    assert!(
+        hard_joined.contains("missing change_manifest"),
+        "TPE trial must not bypass change_manifest: {hard_joined}"
+    );
+    assert!(
+        hard_joined.contains("exact SHA-256 duplicate"),
+        "TPE trial must not bypass exact duplicate check: {hard_joined}"
+    );
+
+    tpe_dup.proposed_code = "def solve(x):\n    return (x + 2\n".to_owned();
+    let syntax_audit = crate::governor::BytecodeAuditReport {
+        python_version: "3.13.0".to_owned(),
+        syntax_error: Some("solve.py:2:18: invalid syntax".to_owned()),
+        total_source_bytes: 32,
+        total_ast_nodes: 0,
+        functions: Vec::new(),
+        raw_split_sites: Vec::new(),
+        audit_elapsed_ms: 0.0,
+        skipped: false,
+        skip_reason: None,
+    };
+    let syn_rep = gov.pre_gate_report_with_audit(
+        &tpe_dup,
+        gov.archive.get(sc.candidate_id),
+        Some(&syntax_audit),
+    );
+    assert!(
+        syn_rep
+            .hard_rejections()
+            .iter()
+            .any(|r| r.contains("invalid syntax")),
+        "TPE trial must not bypass syntax check: {syn_rep:?}"
+    );
+}
+
+#[tokio::test]
+async fn unevaluated_pending_seed_never_blocks_exact_sha_after_reopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "evolve-uneval-seed-reopen-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let _guard = TempDirGuard(dir.clone());
+    let cfg = crate::config::EvolutionConfig {
+        state_dir: dir.clone(),
+        workspace_dir: dir.clone(),
+        ..crate::config::EvolutionConfig::default()
+    };
+    let mut gov = crate::governor::Governor::init_run(cfg)
+        .await
+        .expect("init_run");
+    let run_id = gov.run_id.clone();
+
+    let seed_code = "pub fn solve(x: i64) -> i64 { x + 1 }\n";
+    let seed = Proposal {
+        id: CandidateId::new(),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        variation_op: VariationOpKind::Seed,
+        proposed_code: seed_code.to_owned(),
+        diff_patch: None,
+        rationale: Some("unevaluated seed".to_owned()),
+        thought: None,
+        model: None,
+        cost_usd: None,
+        latency_ms: None,
+        tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: Some("src/lib.rs".to_owned()),
+        paradigm: None,
+        search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
+        metadata: BTreeMap::new(),
+    };
+    let seed_rep = crate::model::EvalReport {
+        candidate_id: seed.id,
+        status: crate::model::EvalStatus::Pending,
+        tier: crate::model::EvalTier::Full,
+        primary_score: None,
+        measurements: crate::model::MeasurementTensor::default(),
+        evidence: crate::model::EvalEvidence::default(),
+        integrity: crate::model::IntegrityChecks::default(),
+        duration_ms: 0,
+        evaluated_at: chrono::Utc::now(),
+        error_message: None,
+    };
+    let _ = gov
+        .evaluate_and_commit(seed, Some(seed_rep))
+        .await
+        .expect("commit unevaluated seed");
+
+    let reopened = crate::governor::Governor::open_run(&dir, run_id)
+        .await
+        .expect("reopen");
+    assert!(reopened.recent_failures.is_empty());
+    let candidate = Proposal {
+        id: CandidateId::new(),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        variation_op: VariationOpKind::Diff,
+        proposed_code: seed_code.to_owned(),
+        diff_patch: None,
+        rationale: Some("eval unmodified seed".to_owned()),
+        thought: None,
+        model: None,
+        cost_usd: None,
+        latency_ms: None,
+        tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: Some("src/lib.rs".to_owned()),
+        paradigm: None,
+        search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
+        metadata: BTreeMap::new(),
+    };
+    let pre = reopened.pre_gate_report(&candidate, None);
+    assert!(
+        pre.passed(),
+        "unevaluated pending seed must never block exact-SHA evaluation after reopen: {pre:?}"
+    );
+}
+
+#[tokio::test]
+async fn disable_novelty_gate_skips_exact_sha_duplicate_rejection() {
+    let dir = std::env::temp_dir().join(format!(
+        "evolve-disable-novelty-exact-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let _guard = TempDirGuard(dir.clone());
+    let mut cfg = crate::config::EvolutionConfig {
+        state_dir: dir.clone(),
+        workspace_dir: dir,
+        ..crate::config::EvolutionConfig::default()
+    };
+    cfg.database.disable_novelty_gate = true;
+    cfg.database.soft_novelty_gate = false;
+    let mut gov = crate::governor::Governor::init_run(cfg)
+        .await
+        .expect("init_run");
+
+    let seed_code = "pub fn solve(x: i64) -> i64 { x * 2 }\n";
+    let seed = Proposal {
+        id: CandidateId::new(),
+        parent_id: None,
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        variation_op: VariationOpKind::Seed,
+        proposed_code: seed_code.to_owned(),
+        diff_patch: None,
+        rationale: Some("seed".to_owned()),
+        thought: None,
+        model: None,
+        cost_usd: None,
+        latency_ms: None,
+        tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: Some("src/lib.rs".to_owned()),
+        paradigm: None,
+        search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
+        metadata: BTreeMap::new(),
+    };
+    let seed_rep = crate::model::EvalReport {
+        candidate_id: seed.id,
+        status: crate::model::EvalStatus::Passed,
+        tier: crate::model::EvalTier::Full,
+        primary_score: Some(1.0),
+        measurements: crate::model::MeasurementTensor::default(),
+        evidence: crate::model::EvalEvidence::default(),
+        integrity: crate::model::IntegrityChecks::default(),
+        duration_ms: 1,
+        evaluated_at: chrono::Utc::now(),
+        error_message: None,
+    };
+    let sc = gov
+        .evaluate_and_commit(seed, Some(seed_rep))
+        .await
+        .expect("commit seed");
+    let dup = Proposal {
+        id: CandidateId::new(),
+        parent_id: Some(sc.candidate_id),
+        secondary_parent_ids: Vec::new(),
+        island_id: IslandId::new(0),
+        variation_op: VariationOpKind::Diff,
+        proposed_code: seed_code.to_owned(),
+        diff_patch: None,
+        rationale: Some("explicit re-eval".to_owned()),
+        thought: None,
+        model: None,
+        cost_usd: None,
+        latency_ms: None,
+        tpe_trial: None,
+        candidate_files: BTreeMap::new(),
+        entrypoint_path: Some("src/lib.rs".to_owned()),
+        paradigm: None,
+        search_mode: None,
+        ticket_id: None,
+        branch_index: None,
+        mcts_node_id: None,
+        tpe_trial_id: None,
+        tokens_used: None,
+        require_structural_change: false,
+        metadata: BTreeMap::new(),
+    };
+    let pre = gov.pre_gate_report(&dup, gov.archive.get(sc.candidate_id));
+    assert!(
+        pre.passed(),
+        "disable_novelty_gate=true must skip exact SHA-256 duplicate rejection: {pre:?}"
+    );
+}

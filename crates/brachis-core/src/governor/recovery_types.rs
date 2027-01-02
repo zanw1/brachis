@@ -1,4 +1,4 @@
-//! Public DTOs and request/receipt contracts for the recovery state machine (`brachis_recovery_state`).
+//! Public DTOs and request/receipt contracts for the recovery state machine (`brachis_diagnose(action="recovery_state")`).
 
 use serde::{Deserialize, Serialize};
 
@@ -139,6 +139,8 @@ pub struct RecoveryJudgmentGroup {
     pub matched_failures: Vec<MatchedHistoricalFailure>,
     #[serde(default)]
     pub paradigm_attempts: Vec<crate::model::ParadigmAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_receipt: Option<super::super::gate_receipt::GateReceipt>,
 }
 
 /// Resource & budget accounting field group in [`RecoveryStateSnapshot`].
@@ -179,7 +181,7 @@ pub struct RecoveryCursors {
     pub has_more_insights: bool,
 }
 
-/// Complete machine-readable recovery snapshot (`brachis_recovery_state`, `Section 5.1`).
+/// Complete machine-readable recovery snapshot (`brachis_diagnose(action="recovery_state")`, `Section 5.1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryStateSnapshot {
     pub identity: RecoveryIdentityGroup,

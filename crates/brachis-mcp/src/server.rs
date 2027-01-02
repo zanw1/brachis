@@ -1,91 +1,30 @@
-//! `BrachisMcpServer` implementing `rmcp::ServerHandler`, stderr-only `stdio` runner,
-//! and composable Streamable HTTP `axum::Router` mounted at `/mcp` with DNS-rebinding guards.
+//! Thin `BrachisMcpServer` adapter implementing `rmcp::ServerHandler` with `#[tool_router]`,
+//! `#[prompt_router]`, read-only `Resources`, and SEP-2663 `TaskManager`.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::Arc;
 
 use axum::Router;
+use brachis_api::commands::{
+    CommandSpecRegistry, DiagnoseCommand, EvaluateCommand, EvolveCommand, ExecCommand,
+    SynthesizeCommand, WorkspaceCommand,
+};
+use brachis_api::types::{EvalPollParams, EvaluateOutput, EvaluateQueuedOutput};
+use brachis_api::{ApiError, BrachisService, check_binary_staleness};
 use rmcp::handler::server::ServerHandler;
+use rmcp::handler::server::router::prompt::PromptRouter;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use rmcp::{ErrorData as McpError, ServiceExt};
+use rmcp::{ErrorData as McpError, ServiceExt, prompt, prompt_router, tool, tool_router};
+use serde_json::Value;
 
-use crate::backend::McpBackend;
 use crate::tasks::EvalTaskCoordinator;
-use crate::{prompts, resources, tools};
-
-#[derive(Debug, Clone)]
-struct BinaryFingerprint {
-    canonical_path: PathBuf,
-    dev: u64,
-    ino: u64,
-    mtime_unix_secs: u64,
-    version: &'static str,
-}
-
-static STARTUP_BINARY_FINGERPRINT: OnceLock<Option<BinaryFingerprint>> = OnceLock::new();
-
-fn capture_current_binary_fingerprint() -> Option<BinaryFingerprint> {
-    let exe = std::env::current_exe().ok()?;
-    let canonical_path = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let meta = std::fs::metadata(&canonical_path).ok()?;
-    let mtime_unix_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0u64, meta.len());
-    Some(BinaryFingerprint {
-        canonical_path,
-        dev,
-        ino,
-        mtime_unix_secs,
-        version: env!("CARGO_PKG_VERSION"),
-    })
-}
-
-fn startup_fingerprint() -> Option<&'static BinaryFingerprint> {
-    STARTUP_BINARY_FINGERPRINT
-        .get_or_init(capture_current_binary_fingerprint)
-        .as_ref()
-}
-
-/// Checks whether the running executable has been replaced or rebuilt on disk since startup.
-#[must_use]
-pub fn check_binary_staleness() -> Option<String> {
-    let start = startup_fingerprint()?;
-    let Some(now) = capture_current_binary_fingerprint() else {
-        return Some(format!(
-            "running binary {} (v{}) is no longer readable on disk; restart the MCP server",
-            start.canonical_path.display(),
-            start.version
-        ));
-    };
-    if now.dev != start.dev || now.ino != start.ino || now.mtime_unix_secs != start.mtime_unix_secs
-    {
-        return Some(format!(
-            "MCP server binary {} (v{}) changed on disk since startup (ino {}->{}, mtime {}->{}); restart the MCP server to load the latest build",
-            start.canonical_path.display(),
-            start.version,
-            start.ino,
-            now.ino,
-            start.mtime_unix_secs,
-            now.mtime_unix_secs,
-        ));
-    }
-    None
-}
+use crate::{prompts, resources};
 
 /// Configuration for the Streamable HTTP MCP transport (`/mcp`).
 #[derive(Debug, Clone)]
@@ -139,33 +78,214 @@ impl HttpConfig {
     }
 }
 
-/// Core MCP server closing over a pluggable [`McpBackend`] and shared [`EvalTaskCoordinator`].
+fn api_err_to_mcp(err: ApiError) -> McpError {
+    match err {
+        ApiError::InvalidInput(msg) => McpError::invalid_params(msg, None),
+        ApiError::InvalidInputWithHint { message, hint } => {
+            McpError::invalid_params(message, serde_json::to_value(hint).ok())
+        }
+        ApiError::NotFound(msg) => McpError::resource_not_found(msg, None),
+        ApiError::Core(e) => McpError::internal_error(e.to_string(), None),
+        ApiError::Internal(msg) => McpError::internal_error(msg, None),
+    }
+}
+
+fn api_err_result(err: ApiError) -> CallToolResult {
+    CallToolResult::structured_error(err.to_structured_json())
+}
+
+fn ok_json(value: Value) -> CallToolResult {
+    let mut res = CallToolResult::structured(value.clone());
+    res.content = vec![ContentBlock::text(value.to_string())];
+    res
+}
+
+fn result_from_api(res: Result<Value, ApiError>) -> Result<CallToolResult, McpError> {
+    match res {
+        Ok(value) => Ok(ok_json(value)),
+        Err(err) => Ok(api_err_result(err)),
+    }
+}
+
+/// Converts the Single-Source-of-Truth [`CommandSpecRegistry`] into MCP [`Tool`] definitions.
+#[must_use]
+pub fn list_tools() -> Vec<Tool> {
+    CommandSpecRegistry::build()
+        .all()
+        .iter()
+        .map(|spec| {
+            Tool::new(
+                spec.name,
+                spec.description,
+                Arc::new(spec.input_schema.clone()),
+            )
+            .with_annotations(
+                ToolAnnotations::with_title(spec.title)
+                    .read_only(spec.read_only)
+                    .destructive(spec.destructive)
+                    .idempotent(spec.idempotent)
+                    .open_world(false),
+            )
+        })
+        .collect()
+}
+
+/// Thin MCP protocol adapter wrapping [`BrachisService`] and [`EvalTaskCoordinator`].
 #[derive(Clone)]
 pub struct BrachisMcpServer {
-    backend: Arc<dyn McpBackend>,
+    service: BrachisService,
     tasks: EvalTaskCoordinator,
+    tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
 }
 
 impl BrachisMcpServer {
-    /// Creates an MCP server backed by `backend` with a fresh [`EvalTaskCoordinator`].
+    /// Creates an MCP server backed by `service` with a fresh [`EvalTaskCoordinator`].
     #[must_use]
-    pub fn new(backend: Arc<dyn McpBackend>) -> Self {
-        let _fp = startup_fingerprint();
-        Self {
-            backend,
-            tasks: EvalTaskCoordinator::new(),
-        }
+    pub fn new(service: BrachisService) -> Self {
+        Self::with_tasks(service, EvalTaskCoordinator::new())
     }
+
     /// Creates an MCP server sharing an existing [`EvalTaskCoordinator`].
     #[must_use]
-    pub fn with_tasks(backend: Arc<dyn McpBackend>, tasks: EvalTaskCoordinator) -> Self {
-        let _fp = startup_fingerprint();
-        Self { backend, tasks }
+    pub fn with_tasks(service: BrachisService, tasks: EvalTaskCoordinator) -> Self {
+        brachis_api::record_startup_fingerprint();
+        Self {
+            service,
+            tasks,
+            tool_router: Self::tool_router(),
+            prompt_router: Self::prompt_router(),
+        }
     }
-    /// Returns a reference to the underlying [`McpBackend`].
+
+    /// Returns a reference to the underlying [`BrachisService`].
     #[must_use]
-    pub fn backend(&self) -> &Arc<dyn McpBackend> {
-        &self.backend
+    pub fn service(&self) -> &BrachisService {
+        &self.service
+    }
+}
+
+#[tool_router]
+impl BrachisMcpServer {
+    /// Workspace lifecycle, status, archive search, snapshot/rollback, and export.
+    #[tool(
+        name = "brachis_workspace",
+        description = "Workspace lifecycle: capabilities, init, status, list_runs, search_archive, snapshot, rollback, export_champion."
+    )]
+    async fn brachis_workspace(
+        &self,
+        Parameters(cmd): Parameters<WorkspaceCommand>,
+    ) -> Result<CallToolResult, McpError> {
+        result_from_api(self.service.execute_workspace(cmd).await)
+    }
+
+    /// Evolution loop ticketing, freezing, external commit, branching, replay, and supernet ops.
+    #[tool(
+        name = "brachis_evolve",
+        description = "Evolution loop: ask_ticket, submit_ticket, submit_observations, freeze_proposal, commit_external, checkout_branch, dream_replay, consolidate_dream, promote_policy, supernet_op, record_insight, record_usage, release_ticket, handoff_brief."
+    )]
+    async fn brachis_evolve(
+        &self,
+        Parameters(cmd): Parameters<EvolveCommand>,
+    ) -> Result<CallToolResult, McpError> {
+        result_from_api(self.service.execute_evolve(cmd, None).await)
+    }
+
+    /// Tiered evaluation, probing, precheck, profiling, measurement review, and async polling.
+    #[tool(
+        name = "brachis_evaluate",
+        description = "Evaluation & profiling: t1_contract, t2_racing, t3_full_bench, probe_env, precheck, profile_task, review_measurement (supports async_mode, poll_job, robust_audit)."
+    )]
+    async fn brachis_evaluate(
+        &self,
+        Parameters(cmd): Parameters<EvaluateCommand>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(ref job_id) = cmd.poll_job {
+            let cancel = cmd
+                .params
+                .get("cancel")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let polled = match self.tasks.poll_or_cancel_async(job_id, cancel).await {
+                Ok(out) => serde_json::to_value(out).map_err(|e| ApiError::Internal(e.to_string())),
+                Err(_) => self
+                    .service
+                    .backend()
+                    .poll_persisted_job(EvalPollParams {
+                        job_id: job_id.clone(),
+                        cancel,
+                    })
+                    .await
+                    .and_then(|out| {
+                        serde_json::to_value(out).map_err(|e| ApiError::Internal(e.to_string()))
+                    }),
+            };
+            return result_from_api(polled);
+        }
+        result_from_api(self.service.execute_evaluate(cmd, None).await)
+    }
+
+    /// Synthesis, equality saturation, CEGIS verification, portfolio dispatch, and TPE tuning.
+    #[tool(
+        name = "brachis_synthesize",
+        description = "Synthesis & tuning: sketch_expand, eqsat_fuse, cegis_verify, portfolio_dispatch, extract_primitives, tpe_suggest."
+    )]
+    async fn brachis_synthesize(
+        &self,
+        Parameters(cmd): Parameters<SynthesizeCommand>,
+    ) -> Result<CallToolResult, McpError> {
+        result_from_api(self.service.execute_synthesize(cmd).await)
+    }
+
+    /// Read-only diagnostics, counterfactual TCI, gate margins, lineage diff, receipts, and replay.
+    #[tool(
+        name = "brachis_diagnose",
+        description = "Read-only diagnostics: counterfactual_tci, gate_margins, lineage_diff, recovery_state, receipt, events_since, replay."
+    )]
+    async fn brachis_diagnose(
+        &self,
+        Parameters(cmd): Parameters<DiagnoseCommand>,
+    ) -> Result<CallToolResult, McpError> {
+        result_from_api(self.service.execute_diagnose(cmd).await)
+    }
+
+    /// Bounded Code Mode script runner (default Rhai) composing service calls.
+    #[tool(
+        name = "brachis_exec",
+        description = "Bounded Code Mode runner (python/monty sandbox or rhai) composing workspace/evolve/evaluate/synthesize/diagnose and read_resource calls."
+    )]
+    async fn brachis_exec(
+        &self,
+        Parameters(cmd): Parameters<ExecCommand>,
+    ) -> Result<CallToolResult, McpError> {
+        result_from_api(self.service.execute_exec(cmd).await)
+    }
+}
+
+#[prompt_router]
+impl BrachisMcpServer {
+    #[prompt(
+        name = "/evolve_kernel",
+        description = "Drive the 6-tool evolutionary kernel loop."
+    )]
+    async fn evolve_kernel(&self) -> Result<GetPromptResult, McpError> {
+        prompts::get_prompt(&GetPromptRequestParams::new("/evolve_kernel"))
+    }
+
+    #[prompt(
+        name = "/diagnose_rejection",
+        description = "Root-cause a rejected or regressed candidate via counterfactual TCI and gate margins."
+    )]
+    async fn diagnose_rejection(&self) -> Result<GetPromptResult, McpError> {
+        prompts::get_prompt(&GetPromptRequestParams::new("/diagnose_rejection"))
+    }
+
+    #[prompt(
+        name = "/audit_champion",
+        description = "Audit champion robustness, replay integrity, and export readiness."
+    )]
+    async fn audit_champion(&self) -> Result<GetPromptResult, McpError> {
+        prompts::get_prompt(&GetPromptRequestParams::new("/audit_champion"))
     }
 }
 
@@ -177,10 +297,9 @@ impl ServerHandler for BrachisMcpServer {
             .enable_prompts()
             .enable_tasks()
             .build();
-        let tool_total = tools::list_tools().len();
-        let build_id = brachis_core::eval::manifest::engine_build_id();
         let mut instructions = format!(
-            "Workspace-First evolutionary optimization server ({build_id}) exposing {tool_total} tools (incl. brachis_capabilities, brachis_profile_task, brachis_submit_observations, brachis_precheck, brachis_supernet with 8 actions & lightweight_bandit default, brachis_freeze_proposal, brachis_commit_external_result, brachis_get_receipt, brachis_events_since, brachis_recovery_state, brachis_review_measurement, brachis_record_usage), 8 brachis:// resources (including brachis://runs/{{run_id}}/insights and brachis://docs/evaluator-contract), and 3 prompts. Supports execution_mode: \"internal\" or \"external\" (external_evidence_v1), sandbox_mode: \"local\" (default), \"trusted_host\", or \"docker\", W×R physical branch worktrees, single primary e-process/aKelly/Yuen paired ABBA promotion gates with end-to-end structured gate_diagnostics and Proxy Mirage Guard, offline trace-replay policy evolution, Hydra/AutoFolio single-file portfolio dispatcher synthesis (brachis_portfolio_dispatch), dual-oracle adversarial CEGIS (brachis_adversarial_cegis), MDL primitive/morphism extraction (brachis_extract_primitives), multi-language aegraph + egglog equality-saturation with empirical Python verification (brachis_eqsat_optimize), per-file TPE patching (brachis_tpe_suggest), and verified champion export (brachis_export_champion). Default tool outputs are compact (<400 tokens; pass detail=\"full\" on brachis_next_task for expanded telemetry) with brachis:// resource_links. Follow Diagnose -> Multi-Branch Architectural Search -> Specialist Synthesis / CEGIS / EqSat / Policy Replay -> Late-Stage Tune -> Verified Export; never overwrite client files outside explicit export or branch worktree staging, and never return API keys.",
+            "Brachis 6-tool MCP adapter ({}): brachis_workspace, brachis_evolve, brachis_evaluate, brachis_synthesize, brachis_diagnose, brachis_exec; 16 read-only brachis:// resource templates (incl. brachis://tools/schemas & brachis://tools/{{tool}}/{{action}}/schema); 3 prompts (/evolve_kernel, /diagnose_rejection, /audit_champion). Use brachis_exec (python/monty sandbox or bounded rhai) to compose multi-step queries without bloating context; read_resource auto-parses JSON in monty. Never pass secrets or API keys.",
+            brachis_core::eval::manifest::engine_build_id(),
         );
         if let Some(warning) = check_binary_staleness() {
             instructions.push_str(" WARNING: ");
@@ -193,43 +312,143 @@ impl ServerHandler for BrachisMcpServer {
             ))
             .with_instructions(instructions)
     }
+
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        let _registered = self.tool_router.list_all();
         Ok(ListToolsResult {
-            tools: tools::list_tools(),
+            tools: list_tools(),
             ..Default::default()
         })
     }
+
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools::get_tool(name)
+        list_tools().into_iter().find(|t| t.name == name)
     }
+
     async fn call_tool(
         &self,
         req: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        tools::call_tool(
-            &self.backend,
-            &self.tasks,
-            req,
-            ctx.client_capabilities()
-                .is_some_and(|c| c.supports_tasks()),
-        )
-        .await
+        let raw_args = req
+            .arguments
+            .clone()
+            .map_or_else(|| Value::Object(serde_json::Map::new()), Value::Object);
+        let canonical = match self.service.registry().resolve_name(req.name.as_ref()) {
+            Ok(name) => name,
+            Err(err) => return Ok(CallToolResponse::Complete(api_err_result(err))),
+        };
+        // Async evaluation routes through SEP-2663 TaskManager or fallback polling job.
+        if canonical == "brachis_evaluate"
+            && raw_args.get("async_mode") == Some(&Value::Bool(true))
+            && raw_args.get("poll_job").is_none_or(Value::is_null)
+            && raw_args.get("dry_run") != Some(&Value::Bool(true))
+        {
+            let run_id = raw_args
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let svc = self.service.clone();
+            let args_for_task = raw_args.clone();
+            let label = format!("async brachis_evaluate in {run_id}");
+            let client_tasks = ctx
+                .client_capabilities()
+                .is_some_and(|c| c.supports_tasks());
+            if client_tasks {
+                let created = self.tasks.spawn_eval_mcp_task(
+                    label,
+                    move |flag| async move {
+                        let value = svc
+                            .execute_by_name_cancellable(
+                                "brachis_evaluate",
+                                args_for_task,
+                                Some(flag),
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        serde_json::from_value::<EvaluateOutput>(value).map_err(|e| e.to_string())
+                    },
+                    |res| match res {
+                        Ok(out) => serde_json::to_value(out)
+                            .map(ok_json)
+                            .map_err(|e| e.to_string()),
+                        Err(msg) => Ok(api_err_result(ApiError::Internal(msg.clone()))),
+                    },
+                );
+                self.service
+                    .backend()
+                    .register_async_job(&run_id, &created.task.task_id)
+                    .await;
+                return Ok(CallToolResponse::Task(created));
+            }
+            let job_id = self
+                .tasks
+                .spawn_fallback_job_cancellable(label, move |flag| async move {
+                    let value = svc
+                        .execute_by_name_cancellable("brachis_evaluate", args_for_task, Some(flag))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    serde_json::from_value::<EvaluateOutput>(value).map_err(|e| e.to_string())
+                });
+            self.service
+                .backend()
+                .register_async_job(&run_id, &job_id)
+                .await;
+            let queued = EvaluateQueuedOutput {
+                run_id,
+                job_id,
+                status: "working".to_owned(),
+                poll_tool: "brachis_evaluate".to_owned(),
+            };
+            let val = serde_json::to_value(queued)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            return Ok(CallToolResponse::Complete(ok_json(val)));
+        }
+        // Tolerant route for `poll_job` on `brachis_evaluate` checks in-memory task coordinator first.
+        if canonical == "brachis_evaluate"
+            && let Some(job_id) = raw_args.get("poll_job").and_then(Value::as_str)
+        {
+            let cancel = raw_args
+                .get("cancel")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let polled = match self.tasks.poll_or_cancel_async(job_id, cancel).await {
+                Ok(out) => serde_json::to_value(out).map_err(|e| ApiError::Internal(e.to_string())),
+                Err(_) => self
+                    .service
+                    .backend()
+                    .poll_persisted_job(EvalPollParams {
+                        job_id: job_id.to_owned(),
+                        cancel,
+                    })
+                    .await
+                    .and_then(|out| {
+                        serde_json::to_value(out).map_err(|e| ApiError::Internal(e.to_string()))
+                    }),
+            };
+            return Ok(CallToolResponse::Complete(result_from_api(polled)?));
+        }
+
+        let res = self.service.execute_by_name(canonical, raw_args).await;
+        Ok(CallToolResponse::Complete(result_from_api(res)?))
     }
+
     async fn list_resources(
         &self,
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         Ok(ListResourcesResult {
-            resources: resources::summary_resources(&self.backend.list_run_ids().await),
+            resources: resources::summary_resources(&self.service.list_run_ids().await),
             ..Default::default()
         })
     }
+
     async fn list_resource_templates(
         &self,
         _: Option<PaginatedRequestParams>,
@@ -240,30 +459,34 @@ impl ServerHandler for BrachisMcpServer {
             ..Default::default()
         })
     }
+
     async fn read_resource(
         &self,
         req: ReadResourceRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let (mime, text) = self
-            .backend
+            .service
             .read_resource(&req.uri)
             .await
-            .map_err(|e| e.into_mcp_error())?;
+            .map_err(api_err_to_mcp)?;
         Ok(ReadResourceResponse::Complete(
             resources::text_resource_result(req.uri, &mime, text),
         ))
     }
+
     async fn list_prompts(
         &self,
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
+        let _registered = self.prompt_router.list_all();
         Ok(ListPromptsResult {
             prompts: prompts::list_prompts(),
             ..Default::default()
         })
     }
+
     async fn get_prompt(
         &self,
         req: GetPromptRequestParams,
@@ -271,6 +494,7 @@ impl ServerHandler for BrachisMcpServer {
     ) -> Result<GetPromptResponse, McpError> {
         prompts::get_prompt(&req).map(GetPromptResponse::Complete)
     }
+
     async fn get_task(
         &self,
         req: GetTaskParams,
@@ -278,6 +502,7 @@ impl ServerHandler for BrachisMcpServer {
     ) -> Result<GetTaskResult, McpError> {
         self.tasks.get_task(&req.task_id)
     }
+
     async fn update_task(
         &self,
         req: UpdateTaskParams,
@@ -285,6 +510,7 @@ impl ServerHandler for BrachisMcpServer {
     ) -> Result<(), McpError> {
         self.tasks.update_task(&req.task_id, req.input_responses)
     }
+
     async fn cancel_task(
         &self,
         req: CancelTaskParams,
@@ -295,9 +521,9 @@ impl ServerHandler for BrachisMcpServer {
 }
 
 /// Runs the MCP server over `stdio` with stderr-only tracing.
-pub async fn run_stdio(backend: Arc<dyn McpBackend>) -> anyhow::Result<()> {
+pub async fn run_stdio(service: BrachisService) -> anyhow::Result<()> {
     crate::init_stderr_tracing("info");
-    BrachisMcpServer::new(backend)
+    BrachisMcpServer::new(service)
         .serve(rmcp::transport::io::stdio_pipes())
         .await?
         .waiting()
@@ -306,7 +532,7 @@ pub async fn run_stdio(backend: Arc<dyn McpBackend>) -> anyhow::Result<()> {
 }
 
 /// Builds a composable `axum::Router` mounting `StreamableHttpService` at `/mcp`.
-pub fn router(backend: Arc<dyn McpBackend>, config: HttpConfig) -> Router {
+pub fn router(service: BrachisService, config: HttpConfig) -> Router {
     let tasks = EvalTaskCoordinator::new();
     let http_cfg = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(config.legacy_session_mode)
@@ -314,28 +540,23 @@ pub fn router(backend: Arc<dyn McpBackend>, config: HttpConfig) -> Router {
         .with_allowed_hosts(config.allowed_hosts)
         .with_allowed_origins(config.allowed_origins)
         .enforce_origin_validation();
-    let service = StreamableHttpService::new(
-        move || {
-            Ok(BrachisMcpServer::with_tasks(
-                Arc::clone(&backend),
-                tasks.clone(),
-            ))
-        },
+    let http_service = StreamableHttpService::new(
+        move || Ok(BrachisMcpServer::with_tasks(service.clone(), tasks.clone())),
         Arc::new(LocalSessionManager::default()),
         http_cfg,
     );
-    Router::new().nest_service("/mcp", service)
+    Router::new().nest_service("/mcp", http_service)
 }
 
 /// Serves the Streamable HTTP MCP endpoint (`/mcp`) standalone on `bind`.
 pub async fn run_http(
-    backend: Arc<dyn McpBackend>,
+    service: BrachisService,
     bind: SocketAddr,
     config: HttpConfig,
 ) -> anyhow::Result<()> {
     crate::init_stderr_tracing("info");
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, path = "/mcp", "brachis-mcp Streamable HTTP server listening");
-    axum::serve(listener, router(backend, config)).await?;
+    axum::serve(listener, router(service, config)).await?;
     Ok(())
 }

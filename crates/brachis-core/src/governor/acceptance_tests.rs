@@ -111,7 +111,8 @@ async fn p2_1b_reads_fallback_sequential_e_value_and_p1_3_observes_negative_symm
     assert!(gov.eprocess().unwrap().state().1 < 0.0);
 
     // Explicit paired 4-sample candidate with abba_optional_stopping=1.0 and NO pre-populated
-    // sequential_e_value must feed the Rust fallback sequential_e_value (> 0) into e-LOND.
+    // sequential_e_value: Rust fallback populates sequential_e_value (> 1.0), and because
+    // primary optional-stopping threshold (1/alpha = 20) is not yet crossed, e-LOND MUST NOT step!
     let cand = mk_prop(
         "def solve(): return 5\n",
         VariationOpKind::Diff,
@@ -131,14 +132,50 @@ async fn p2_1b_reads_fallback_sequential_e_value_and_p1_3_observes_negative_symm
         .await
         .expect("cand");
     let seq_e = committed.report.measurements.scalar_scores["sequential_e_value"];
-    let fdr_e = committed.report.measurements.scalar_scores["online_fdr_e_value"];
     assert!(
         seq_e > 1.0,
         "expected computed fallback sequential_e_value > 1, got {seq_e}"
     );
+    assert_eq!(
+        gov.online_fdr().tests_run(),
+        0,
+        "e-LOND must not drain alpha-wealth before primary gate passes"
+    );
+
+    // Decisive 8-block (16-pair) candidate crossing 1/alpha=20 without pre-populated sequential_e_value
+    // MUST feed the computed fallback sequential_e_value straight into Tier 3 e-LOND.
+    let strong = mk_prop(
+        "def solve(): return 8\n",
+        VariationOpKind::Diff,
+        Some(sc.candidate_id),
+    );
+    let s_c = vec![
+        8.0, 8.1, 8.2, 8.05, 8.15, 7.95, 8.08, 8.12, 8.01, 8.18, 8.04, 8.09, 8.06, 8.11, 8.03, 8.14,
+    ];
+    let s_b = vec![
+        1.0, 1.02, 0.99, 1.01, 1.03, 0.98, 1.00, 1.02, 0.99, 1.01, 1.00, 1.02, 0.99, 1.01, 1.00,
+        1.02,
+    ];
+    let mut strong_rep = mk_score_report(strong.id, 8.08, &[("abba_optional_stopping", 1.0)]);
+    strong_rep.measurements.sample_stats.insert(
+        "paired_candidate_samples".to_owned(),
+        compute_sample_stats(&s_c),
+    );
+    strong_rep.measurements.paired_baseline_samples = s_b;
+    strong_rep.evidence.raw_json = Some(serde_json::json!({"evaluator_invocations": 32}));
+    let strong_committed = gov
+        .evaluate_and_commit(strong, Some(strong_rep))
+        .await
+        .expect("strong");
+    let strong_seq_e = strong_committed.report.measurements.scalar_scores["sequential_e_value"];
+    let fdr_e = strong_committed.report.measurements.scalar_scores["online_fdr_e_value"];
     assert!(
-        (fdr_e - seq_e).abs() < 1e-12,
-        "online_fdr_e_value ({fdr_e}) must read fallback sequential_e_value ({seq_e})"
+        strong_seq_e >= 20.0,
+        "expected strong 6-block fallback sequential_e_value >= 20.0, got {strong_seq_e}"
+    );
+    assert!(
+        (fdr_e - strong_seq_e).abs() < 1e-12,
+        "online_fdr_e_value ({fdr_e}) must read fallback sequential_e_value ({strong_seq_e})"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -626,4 +663,213 @@ async fn frozen_incumbent_unpaired_monte_carlo_null_fpr_bounded() {
     assert!(!res.acceptance.champion_promoted);
     assert_eq!(gov.eprocess().unwrap().state().0, 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn online_fdr_never_drains_on_failed_regressing_or_retest_candidates() {
+    use crate::eval::{DEFAULT_EPOCH_HORIZON, ELondMode};
+
+    let dir = std::env::temp_dir().join(format!(
+        "evolve-fdr-no-starve-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut cfg = EvolutionConfig {
+        state_dir: dir.clone(),
+        workspace_dir: dir.clone(),
+        ..EvolutionConfig::default()
+    };
+    assert_eq!(
+        cfg.metrology.online_fdr_mode,
+        ELondMode::EpochFlatTop {
+            epoch_horizon: DEFAULT_EPOCH_HORIZON
+        }
+    );
+    cfg.database.disable_novelty_gate = true;
+    cfg.metrology.enable_online_fdr = true;
+    let mut gov = Governor::init_run(cfg).await.expect("init");
+    assert_eq!(
+        gov.online_fdr().mode(),
+        ELondMode::EpochFlatTop {
+            epoch_horizon: DEFAULT_EPOCH_HORIZON
+        }
+    );
+    let alpha_before = gov.online_fdr().next_alpha_threshold();
+
+    let seed = mk_prop("def solve(): return 5\n", VariationOpKind::Seed, None);
+    let sc = gov
+        .evaluate_and_commit(seed.clone(), Some(mk_score_report(seed.id, 5.0, &[])))
+        .await
+        .expect("seed");
+    assert!(sc.gate_receipt.is_some());
+
+    // 1. Consecutive failed evaluations must never drain online_fdr alpha wealth.
+    for i in 0..5 {
+        let p = mk_prop(
+            &format!("def solve(): raise RuntimeError({i})\n"),
+            VariationOpKind::Diff,
+            Some(sc.candidate_id),
+        );
+        let mut r = mk_score_report(p.id, 0.0, &[]);
+        r.status = EvalStatus::Failed;
+        r.primary_score = None;
+        let _ = gov.evaluate_and_commit(p, Some(r)).await.expect("failed");
+    }
+
+    // 2. Consecutive regressing explicit-paired evaluations (t_stat < 0) must never drain FDR.
+    for i in 0..5 {
+        let p = mk_prop(
+            &format!("def solve(): return {i} - 10\n"),
+            VariationOpKind::Diff,
+            Some(sc.candidate_id),
+        );
+        let mut r = mk_score_report(p.id, 2.0, &[]);
+        r.measurements.sample_stats.insert(
+            "paired_candidate_samples".to_owned(),
+            compute_sample_stats(&[2.0, 2.1, 1.9, 2.05]),
+        );
+        r.measurements.paired_baseline_samples = vec![5.0, 5.1, 4.9, 5.05];
+        r.evidence.raw_json = Some(serde_json::json!({"evaluator_invocations": 8}));
+        let _ = gov
+            .evaluate_and_commit(p, Some(r))
+            .await
+            .expect("regressing");
+    }
+
+    // 3. Artifact retest of an improving pair must not step e-LOND either.
+    let mut retest = mk_prop(
+        "def solve(): return 9\n",
+        VariationOpKind::Diff,
+        Some(sc.candidate_id),
+    );
+    retest
+        .metadata
+        .insert("is_artifact_retest".to_owned(), serde_json::json!(true));
+    let mut rt_rep = mk_score_report(retest.id, 9.0, &[]);
+    rt_rep.measurements.sample_stats.insert(
+        "paired_candidate_samples".to_owned(),
+        compute_sample_stats(&[9.0, 9.1, 8.95, 9.05]),
+    );
+    rt_rep.measurements.paired_baseline_samples = vec![5.0, 5.05, 4.95, 5.0];
+    rt_rep.evidence.raw_json = Some(serde_json::json!({"evaluator_invocations": 8}));
+    let _ = gov
+        .evaluate_and_commit(retest, Some(rt_rep))
+        .await
+        .expect("retest");
+
+    assert_eq!(gov.online_fdr().tests_run(), 0);
+    assert!((gov.online_fdr().next_alpha_threshold() - alpha_before).abs() < 1e-12);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unevaluated_seed_skips_hard_reject_receipt_and_novelty_block() {
+    let dir = std::env::temp_dir().join(format!(
+        "evolve-uneval-seed-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let cfg = EvolutionConfig {
+        state_dir: dir.clone(),
+        workspace_dir: dir.clone(),
+        ..EvolutionConfig::default()
+    };
+    let mut gov = Governor::init_run(cfg).await.expect("init");
+
+    let seed = mk_prop("def solve(): return 1\n", VariationOpKind::Seed, None);
+    let seed_rep = EvalReport {
+        candidate_id: seed.id,
+        status: EvalStatus::Pending,
+        tier: EvalTier::Full,
+        primary_score: None,
+        measurements: MeasurementTensor::default(),
+        evidence: EvalEvidence::default(),
+        integrity: IntegrityChecks::default(),
+        duration_ms: 0,
+        evaluated_at: Utc::now(),
+        error_message: None,
+    };
+    let res = gov
+        .evaluate_and_commit(seed, Some(seed_rep))
+        .await
+        .expect("unevaluated seed commit");
+    assert_eq!(res.progress.rejected_count, 0);
+    assert_eq!(res.progress.total_evaluations, 0);
+    assert!(res.gate_receipt.is_none());
+    assert!(res.gate_diagnostics.is_empty());
+    assert!(gov.gate_receipts.is_empty());
+
+    // Re-submitting identical code as an evaluated candidate must NOT be blocked by novelty.
+    let eval_seed = mk_prop("def solve(): return 1\n", VariationOpKind::Diff, None);
+    let eval_rep = mk_score_report(eval_seed.id, 1.0, &[]);
+    let res2 = gov
+        .evaluate_and_commit(eval_seed, Some(eval_rep))
+        .await
+        .expect("evaluated commit");
+    assert!(res2.acceptance.valid_measurement);
+    assert_eq!(res2.progress.total_evaluations, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn evaluated_initial_seed_anchors_champion_without_self_paired_t_reject() {
+    let dir = std::env::temp_dir().join(format!(
+        "evolve-seed-anchor-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let cfg = EvolutionConfig {
+        state_dir: dir.clone(),
+        workspace_dir: dir.clone(),
+        ..EvolutionConfig::default()
+    };
+    let mut gov = Governor::init_run(cfg).await.expect("init");
+
+    let seed = mk_prop("def solve(): return 10\n", VariationOpKind::Seed, None);
+    let mut seed_rep = mk_score_report(seed.id, 10.0, &[]);
+    seed_rep.measurements.sample_stats.insert(
+        "paired_candidate_samples".to_owned(),
+        compute_sample_stats(&[10.0, 10.0]),
+    );
+    seed_rep.measurements.paired_baseline_samples = vec![10.0, 10.0];
+    seed_rep.evidence.raw_json = Some(serde_json::json!({"evaluator_invocations": 4}));
+    let res = gov
+        .evaluate_and_commit(seed, Some(seed_rep))
+        .await
+        .expect("seed anchor");
+    assert!(res.acceptance.champion_promoted);
+    assert_eq!(res.progress.best_score, Some(10.0));
+    assert_eq!(res.progress.best_candidate_id, Some(res.candidate_id));
+    assert_eq!(gov.anchor_champion_id, Some(res.candidate_id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diag_measurement_validity_cites_evaluator_command_when_configured() {
+    let rep = EvalReport {
+        candidate_id: CandidateId::new(),
+        status: EvalStatus::Failed,
+        tier: EvalTier::Full,
+        primary_score: None,
+        measurements: MeasurementTensor::default(),
+        evidence: EvalEvidence::default(),
+        integrity: IntegrityChecks::default(),
+        duration_ms: 0,
+        evaluated_at: Utc::now(),
+        error_message: Some("boom".to_owned()),
+    };
+    let cmd_diag = super::acceptance_diagnostics::diag_measurement_validity(
+        &rep,
+        "status=failed",
+        false,
+        true,
+    );
+    assert_eq!(cmd_diag.config_key, "evaluator.command");
+    let file_diag = super::acceptance_diagnostics::diag_measurement_validity(
+        &rep,
+        "status=failed",
+        false,
+        false,
+    );
+    assert_eq!(file_diag.config_key, "evaluator.evaluator_file");
 }

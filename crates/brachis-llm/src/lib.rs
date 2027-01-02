@@ -8,6 +8,7 @@ pub mod prompt;
 pub mod providers;
 pub mod runner;
 mod supernet_driver;
+pub mod ticket_consumer;
 pub mod traits;
 
 pub use judge::{OE_EVALUATION_USER_TEMPLATE, OE_EVALUATOR_SYSTEM_MESSAGE, ProviderLlmJudge};
@@ -29,6 +30,7 @@ pub use runner::{
     AutonomousRunner, EngineRunOptions, NoveltyFilter, RunnerCheckpoint, RunnerStats,
     cosine_similarity,
 };
+pub use ticket_consumer::{IsolatedTicketDir, run_service_ticket_step};
 pub use traits::{
     DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, DEFAULT_GEMINI_API_BASE, DEFAULT_GEMINI_API_KEY_ENV,
     EmbeddingProvider, EnsembleProvider, LlmMessage, LlmProvider, LlmRequest, LlmResponse, LlmRole,

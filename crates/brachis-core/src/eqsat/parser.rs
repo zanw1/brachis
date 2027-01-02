@@ -4,20 +4,38 @@
 
 use crate::error::{BrachisError, Result};
 
+/// Extracts pure `KernelLang`-parseable expression spans from source code using the lossless
+/// `ast-grep` tree-sitter CST parser (ignoring strings and comments).
+#[must_use]
+pub fn extract_pure_exprs_from_source(
+    source: &str,
+    lang: super::AegraphLang,
+) -> Vec<super::cst::CstExprSpan> {
+    super::cst::cst_extract_expr_nodes(source, lang).unwrap_or_default()
+}
+
 /// Normalizes either an S-expression (resolving operator aliases like `+`, `-`, `&`, `bitand`,
 /// `bit_length`, `sort_key`) or a Python/Rust infix expression (such as `(a & ~b)` or
 /// `(x & -x).bit_length()`) into a canonical `KernelLang` S-expression.
+/// Defaults to Python floored-remainder semantics (`%` -> `floormod`).
 pub fn normalize_kernel_expr_input(raw: &str) -> Result<String> {
+    normalize_kernel_expr_input_for_lang(raw, super::AegraphLang::Python)
+}
+
+/// Language-aware expression normalizer distinguishing Python floored remainder (`%` -> `floormod`)
+/// from Rust/C/C++/CUDA/Go truncating remainder (`%` -> `rem`).
+pub fn normalize_kernel_expr_input_for_lang(raw: &str, lang: super::AegraphLang) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BrachisError::Validation(
             "eqsat expression must not be empty".to_owned(),
         ));
     }
+    let trunc_rem = lang != super::AegraphLang::Python;
     if trimmed.starts_with('(') && looks_like_sexpr(trimmed) {
         return normalize_sexpr(trimmed);
     }
-    parse_infix_to_sexpr(trimmed)
+    parse_infix_to_sexpr(trimmed, trunc_rem)
 }
 
 /// Returns `true` when `s` is a single well-formed S-expression whose head is a known
@@ -384,11 +402,12 @@ fn tokenize_infix(input: &str) -> Result<Vec<InfixTok>> {
     Ok(out)
 }
 
-fn parse_infix_to_sexpr(input: &str) -> Result<String> {
+fn parse_infix_to_sexpr(input: &str, trunc_rem: bool) -> Result<String> {
     let tokens = tokenize_infix(input)?;
     let mut parser = InfixParser {
         tokens: &tokens,
         pos: 0,
+        trunc_rem,
     };
     let expr = parser.parse_bin(0)?;
     if parser.pos != tokens.len() {
@@ -403,6 +422,7 @@ fn parse_infix_to_sexpr(input: &str) -> Result<String> {
 struct InfixParser<'a> {
     tokens: &'a [InfixTok],
     pos: usize,
+    trunc_rem: bool,
 }
 
 impl InfixParser<'_> {
@@ -410,7 +430,7 @@ impl InfixParser<'_> {
         self.tokens.get(self.pos)
     }
 
-    fn bin_prec(op: &str) -> Option<(u8, &'static str)> {
+    fn bin_prec(&self, op: &str) -> Option<(u8, &'static str)> {
         match op {
             "|" => Some((1, "or")),
             "^" => Some((2, "xor")),
@@ -422,7 +442,7 @@ impl InfixParser<'_> {
             "*" => Some((6, "mul")),
             "//" => Some((6, "floordiv")),
             "/" => Some((6, "div")),
-            "%" => Some((6, "floormod")),
+            "%" => Some((6, if self.trunc_rem { "rem" } else { "floormod" })),
             _ => None,
         }
     }
@@ -430,7 +450,7 @@ impl InfixParser<'_> {
     fn parse_bin(&mut self, min_prec: u8) -> Result<String> {
         let mut lhs = self.parse_unary()?;
         while let Some(InfixTok::Op(op)) = self.peek() {
-            let Some((prec, canon)) = Self::bin_prec(op) else {
+            let Some((prec, canon)) = self.bin_prec(op) else {
                 break;
             };
             if prec < min_prec {

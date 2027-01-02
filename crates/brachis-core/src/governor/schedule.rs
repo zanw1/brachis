@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::error::{BrachisError, Result};
 use crate::model::{
     AdaptiveSignal, ArmOutcome, CandidateId, EvalStatus, IslandId, IslandScope, Program, Proposal,
-    SearchMode, VariationOpKind,
+    VariationOpKind,
 };
 use crate::selection::{SpecialistPair, compute_amdahl_attribution, find_disjoint_specialist_pair};
 use crate::traits::{ArchiveIndex, ParentSelector};
@@ -95,7 +95,9 @@ impl Governor {
         let mut policy_copy = self.strategy.clone();
         let mut effective_weights = self.strategy.operator_weights.clone();
 
-        let mut rhai_temp_override = false;
+        // Single cohesive exploration-temperature computation (collapsing stacked 4-layer overwrites).
+        let mut effective_temp = island_signal.exploration_temperature;
+        let mut temp_override = false;
         if let Some(ref script) = self.strategy.rhai_script {
             let window = self.current_window_metrics();
             match self
@@ -103,12 +105,10 @@ impl Governor {
                 .evaluate_policy(script, &island_signal, &window)
             {
                 Ok(res) => {
-                    island_signal.exploration_temperature = (island_signal.exploration_temperature
-                        * res.exploration_coeff)
-                        .clamp(0.01, 5.0);
+                    effective_temp = (effective_temp * res.exploration_coeff).clamp(0.01, 5.0);
                     island_signal.migration_urgency = res.migration_urgency.clamp(0.0, 1.0);
                     policy_copy.exploration_coeff = res.exploration_coeff;
-                    rhai_temp_override = true;
+                    temp_override = true;
                     if let Some(pr) = res.prune_ratio {
                         policy_copy.set_prune_ratio(pr);
                     }
@@ -123,12 +123,18 @@ impl Governor {
             && self.strategy.exploration_coeff > 0.0
             && (self.strategy.exploration_coeff - 1.0).abs() > 1e-6
         {
-            // Honor promoted exploration_coeff even when no custom Rhai script is attached.
-            island_signal.exploration_temperature = (island_signal.exploration_temperature
-                * self.strategy.exploration_coeff)
-                .clamp(0.01, 5.0);
-            rhai_temp_override = true;
+            effective_temp = (effective_temp * self.strategy.exploration_coeff).clamp(0.01, 5.0);
+            temp_override = true;
+        } else if self.config.adaptive_arch.enabled {
+            let role_temp_mult = match island_role {
+                IslandRole::ChampionRefinement => 0.75,
+                IslandRole::OrthogonalExploration => 1.35,
+                IslandRole::SynergisticFusion => 1.05,
+            };
+            effective_temp = (effective_temp * role_temp_mult).clamp(0.05, 5.0);
         }
+        island_signal.exploration_temperature = effective_temp;
+
         // Honor promoted prune_ratio by capping elite inspiration retention pool.
         let eff_prune = policy_copy.effective_prune_ratio();
         let retain_cap_opt = if eff_prune > 0.0 {
@@ -143,49 +149,16 @@ impl Governor {
             None
         };
 
-        // Apply island role temperature & online OperatorBandit weights when no explicit strategy overrides.
-        let role_spec = self.config.adaptive_arch.role_specialized_islands && num_islands >= 2;
-        if self.config.adaptive_arch.enabled {
-            let role_temp_mult = match island_role {
-                IslandRole::ChampionRefinement => 0.75,
-                IslandRole::OrthogonalExploration => 1.35,
-                IslandRole::SynergisticFusion => 1.05,
-            };
-            island_signal.exploration_temperature =
-                (island_signal.exploration_temperature * role_temp_mult).clamp(0.05, 5.0);
+        // Keep explicit strategy/Rhai weights when provided; otherwise let StrategySupernet
+        // (Operator DAG + EBR) act as the single authoritative operator router below.
+        if !effective_weights.is_empty() {
+            self.selector
+                .set_operator_weights(effective_weights.clone());
         }
-        if effective_weights.is_empty() {
-            let is_breakthrough = self.config.preset == crate::config::Preset::Breakthrough;
-            let prior = (!is_breakthrough && self.config.adaptive_arch.enabled).then(|| {
-                if role_spec {
-                    island_role.role_operator_weights(self.adaptive_arch.active_regime)
-                } else {
-                    self.adaptive_arch.active_regime.default_operator_weights()
-                }
-            });
-            let candidate_ops = if is_breakthrough {
-                self.profile.operator_pool.clone()
-            } else {
-                crate::selection::OperatorBandit::candidate_ops_for_preset(
-                    self.config.preset,
-                    island_role,
-                    self.adaptive_arch.active_regime,
-                    role_spec,
-                )
-            };
-            effective_weights =
-                self.operator_bandit
-                    .sampling_weights(island_role, &candidate_ops, prior.as_ref());
-        }
-
-        // Apply live operator weights BEFORE calling selector.select(), preserving Boltzmann's
-        // smoothed temperature unless an explicit Rhai script or strategy exploration_coeff overrides it.
-        self.selector
-            .set_operator_weights(effective_weights.clone());
-        if rhai_temp_override {
+        if temp_override {
             self.selector
                 .boltzmann_state_mut()
-                .set_temperature(island_signal.exploration_temperature);
+                .set_temperature(effective_temp);
         }
         self.selector
             .set_pareto_frequencies(self.archive.pareto_frequencies());
@@ -280,41 +253,11 @@ impl Governor {
             specialist_pair.clone(),
             None,
         );
-        // Prevent variation_op from collapsing solely to Diff during stagnation or pivots.
-        if (search_mode_directive.mode == SearchMode::ArchitecturalPivot
-            || self.progress.stagnation_steps >= 3)
-            && matches!(
-                selection.variation_op,
-                VariationOpKind::Diff | VariationOpKind::Manual
-            )
-        {
-            const PIVOT_OPS: [VariationOpKind; 3] = [
-                VariationOpKind::E1Explore,
-                VariationOpKind::FullRewrite,
-                VariationOpKind::M1Modify,
-            ];
-            let slot = (self.progress.iteration + self.progress.stagnation_steps) as usize
-                % PIVOT_OPS.len();
-            selection.variation_op = PIVOT_OPS[slot];
-        }
+        // Reformulate blueprint ranking stays off the hot path unless explicitly consolidated;
+        // reuse cached dream recommendations cleanly.
         let sibling_tabu = self.compute_sibling_tabu(selection.parent_id);
         let top_residual_cluster = self.compute_top_residual_cluster();
-        let ranked_morphisms = self.rank_reformulation_blueprints(
-            &bottleneck_attribution,
-            compile_tax_pct,
-            top_residual_cluster.as_ref(),
-            &sibling_tabu,
-            &[],
-        );
-        // Rotate among top untried blueprints strictly on TaskTicket so next_task never
-        // locks onto one morphism across repeated iterations while extract_primitives stays sorted.
-        let top_n = ranked_morphisms.len().min(4);
-        let pick_idx = if top_n > 1 && self.progress.iteration >= 2 {
-            ((self.progress.iteration + self.progress.stagnation_steps) as usize) % top_n
-        } else {
-            0
-        };
-        let recommended_morphism = ranked_morphisms.into_iter().nth(pick_idx);
+        let recommended_morphism = None;
         let slowest_instances = self.compute_slowest_instances(top_residual_cluster.as_ref());
         let evaluator_contract_digest = self.evaluator_digest.clone();
         let evox_needs_strategy_evolution = self.needs_strategy_evolution();
@@ -379,11 +322,12 @@ impl Governor {
             supernet_slot,
             compile_tax_pct.unwrap_or(0.0),
             ada_exploration_intensity,
-            recommended_morphism
-                .as_ref()
-                .map(|b| b.blueprint.direction_id.clone()),
+            None,
         );
+        // Eliminate dual-head operator sampling conflict: StrategySupernet (Operator DAG + EBR)
+        // is the single authoritative operator router on every TaskTicket.
         let supernet_operator = Some(supernet_ext_val.active_operator);
+        selection.variation_op = supernet_ext_val.active_operator.to_variation_op();
         let supernet_ext = Some(supernet_ext_val);
 
         let issued = IssuedTicket {
@@ -569,16 +513,8 @@ impl Governor {
         };
         let sibling_tabu = self.compute_sibling_tabu(existing.parent_id);
         let top_residual_cluster = self.compute_top_residual_cluster();
-        let recommended_morphism = self
-            .rank_reformulation_blueprints(
-                &bottleneck_attribution,
-                compile_tax_pct,
-                top_residual_cluster.as_ref(),
-                &sibling_tabu,
-                &[],
-            )
-            .into_iter()
-            .next();
+        // Match primary next_task path: keep reformulate blueprint ranking off ticket hot-paths.
+        let recommended_morphism = None;
         let slowest_instances = self.compute_slowest_instances(top_residual_cluster.as_ref());
         let recent_limit = self
             .config
@@ -615,14 +551,9 @@ impl Governor {
                 .supernet_slot
                 .or(existing.branch_index)
                 .unwrap_or(island_id.index());
-            let mut ext = self.true_supernet.build_ticket_ext(
-                sampled,
-                &verdict,
-                slot,
-                recommended_morphism
-                    .as_ref()
-                    .map(|b| b.blueprint.direction_id.clone()),
-            );
+            let mut ext = self
+                .true_supernet
+                .build_ticket_ext(sampled, &verdict, slot, None);
             if let Some(op) = existing.supernet_operator {
                 ext.active_operator = op;
             }

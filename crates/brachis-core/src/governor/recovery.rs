@@ -50,11 +50,11 @@ use super::types::MAX_TRACE_HISTORY;
 use super::types::{
     ACTIVE_TICKETS_KEY, ADA_PARADIGM_POOL_KEY, ADAEVOLVE_STATE_KEY, ADAPTIVE_ARCH_KEY,
     ADAPTIVE_BOLTZMANN_KEY, DNS_ARCHIVE_KEY, DREAM_ENGINE_KEY, E_DETECTOR_KEY, EPROCESS_STATE_KEY,
-    FAST_PROXY_YARDSTICK, FINAL_SIM_KEY, FailedAttemptSummary, GovernorAssembly,
-    HARD_STOP_STATE_KEY, HardStopState, IssuedTicket, LEXICASE_STATE_KEY, MAX_RECENT_FAILURES,
-    MCTS_TREE_KEY, MERGE_TRACKER_KEY, ONLINE_FDR_KEY, PARADIGM_SCHEDULER_KEY, PHASE_BREAKDOWN_KEY,
-    PLAN_SEARCH_KEY, SCHEDULER_STATE_KEY, TASK_PROFILE_KEY, TRUE_SUPERNET_KEY, WINDOW_MONITOR_KEY,
-    WindowAccum, YARDSTICK_STATE_KEY,
+    FAST_PROXY_YARDSTICK, FINAL_SIM_KEY, FailedAttemptSummary, GATE_RECEIPTS_STATE_KEY,
+    GovernorAssembly, HARD_STOP_STATE_KEY, HardStopState, IssuedTicket, LEXICASE_STATE_KEY,
+    MAX_RECENT_FAILURES, MCTS_TREE_KEY, MERGE_TRACKER_KEY, ONLINE_FDR_KEY, PARADIGM_SCHEDULER_KEY,
+    PHASE_BREAKDOWN_KEY, PLAN_SEARCH_KEY, SCHEDULER_STATE_KEY, SOFT_GATE_STATE_KEY,
+    TASK_PROFILE_KEY, TRUE_SUPERNET_KEY, WINDOW_MONITOR_KEY, WindowAccum, YARDSTICK_STATE_KEY,
 };
 
 pub(super) use self::persistence_codec::{
@@ -178,6 +178,21 @@ impl Governor {
                 .filter(|_| !is_inv && prog.is_accepted())
             {
                 verified_execution_hashes.insert(exec_h.to_owned(), prog.id);
+            }
+            let is_uneval_seed = prog
+                .eval_report
+                .as_ref()
+                .is_some_and(|r| super::acceptance::is_unevaluated_seed(&prog, r))
+                || (prog.variation_op == Some(crate::model::VariationOpKind::Seed)
+                    && prog.acceptance == crate::model::AcceptanceState::Pending
+                    && prog.eval_report.is_none());
+            if is_uneval_seed {
+                let key = (prog.iteration_found, prog.created_at);
+                if earliest_key.is_none_or(|ek| key < ek) {
+                    earliest_key = Some(key);
+                    seed_candidate_id = Some(prog.id);
+                }
+                continue;
             }
             if !prog.is_accepted() || is_inv {
                 if !prog.is_accepted() && !is_pregate_rej && !is_retest && !prog.migrant {
@@ -462,6 +477,18 @@ impl Governor {
                     ..crate::eval::ELondConfig::default()
                 })
             });
+        let soft_gate_schedule: crate::eval::EpsilonSchedule = bandit_states
+            .get(SOFT_GATE_STATE_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let gate_receipts: Vec<super::gate_receipt::GateReceipt> = bandit_states
+            .get(GATE_RECEIPTS_STATE_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let last_gate_margins = gate_receipts
+            .last()
+            .map(|r| r.soft_margins.clone())
+            .unwrap_or_default();
         let (drift_sr, drift_cusum, anchor_ref_ms, anchor_champion_id) = bandit_states
             .get(E_DETECTOR_KEY)
             .map(|v| {
@@ -598,6 +625,9 @@ impl Governor {
             last_final_sim,
             true_supernet,
             online_fdr,
+            soft_gate_schedule,
+            last_gate_margins,
+            gate_receipts,
             drift_sr,
             drift_cusum,
             anchor_ref_ms,

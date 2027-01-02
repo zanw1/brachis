@@ -29,11 +29,23 @@ fn compact_diag_text(text: &str, max_chars: usize) -> String {
         return trimmed.to_owned();
     }
     let keep = max_chars.saturating_sub(3);
-    let end = trimmed
+    let mut end = trimmed
         .char_indices()
         .nth(keep)
         .map_or(trimmed.len(), |(i, _)| i);
-    format!("{}...", &trimmed[..end])
+    // Snap backwards to whitespace/punctuation boundary so diagnostics avoid mid-word cuts.
+    let min_snap = trimmed
+        .char_indices()
+        .nth(keep.saturating_mul(7) / 10)
+        .map_or(0, |(i, _)| i);
+    if end < trimmed.len()
+        && let Some(pos) = trimmed[min_snap..end].rfind(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | ':' | '|' | ')' | ']' | '}')
+        })
+    {
+        end = min_snap + pos;
+    }
+    format!("{}...", trimmed[..end].trim_end())
 }
 
 /// Builds a structured diagnostic for an anti-cheat composite `integrity_gate` rejection.
@@ -71,12 +83,18 @@ pub(super) fn diag_measurement_validity(
     report: &EvalReport,
     reason: &str,
     hard_stop: bool,
+    uses_command_evaluator: bool,
 ) -> GateDiagnosticEntry {
+    let eval_cfg_key = if uses_command_evaluator {
+        "evaluator.command"
+    } else {
+        "evaluator.evaluator_file"
+    };
     let (metric, observed, threshold, hint, config_key) = if report.status != EvalStatus::Passed {
         let key = if report.status == EvalStatus::TimedOut {
             "evaluator.timeout_secs"
         } else {
-            "evaluator.evaluator_file"
+            eval_cfg_key
         };
         let timed_out_mid_block = report
             .evidence
@@ -162,7 +180,7 @@ pub(super) fn diag_measurement_validity(
                 .map_or_else(|| "missing".to_owned(), |s| format!("{s}")),
             "finite float".to_owned(),
             "ensure evaluator emits a finite numeric combined_score / primary_score".to_owned(),
-            "evaluator.evaluator_file",
+            eval_cfg_key,
         )
     };
 
@@ -532,7 +550,7 @@ pub(super) fn diag_suspect_quarantine(suspect_count: usize) -> GateDiagnosticEnt
         observed: suspect_count.to_string(),
         threshold: "0 unresolved suspect measurements".to_owned(),
         parent_baseline: None,
-        remediation_hint: "resolve suspect measurements via brachis_review_measurement before promoting new champions"
+        remediation_hint: "resolve suspect measurements via brachis_evaluate(action=\"review_measurement\") before promoting new champions"
             .to_owned(),
         config_key: "recovery.review_measurement".to_owned(),
     }

@@ -11,6 +11,6 @@ Starter project showcasing Rust micro-kernel evolution and `aegraph` + `egglog` 
 python3 examples/hello_rust_kernel/evaluator.py examples/hello_rust_kernel/kernel.rs
 
 cd examples/hello_rust_kernel
-brachis call brachis_run_init '{"workspace_dir":".","initial_program_path":"kernel.rs","evaluator_path":"evaluator.py","language":"rust","preset":"micro_kernel"}'
-brachis call brachis_eqsat_optimize '{"run_id":"<run_id>","source_path":"kernel.rs","function_name":"solve_kernel","target":"native_word64"}'
+brachis call brachis_workspace --args '{"action":"init","workspace_dir":".","initial_program_path":"kernel.rs","evaluator_path":"evaluator.py","language":"rust","preset":"micro_kernel"}'
+brachis call brachis_synthesize --args '{"action":"eqsat_fuse","run_id":"<run_id>","source_path":"kernel.rs","function_name":"solve_kernel","target":"native_word64"}'
 ```

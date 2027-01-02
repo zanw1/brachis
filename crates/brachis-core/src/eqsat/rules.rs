@@ -20,6 +20,44 @@ pub const FALSIFIER_TRIALS: usize = 4_096;
 /// Default loop-carried variable names seeded for Datalog LICM hoisting.
 pub const DEFAULT_LOOP_CARRIED_VARS: &[&str] = &["_acc", "_i", "state"];
 
+/// Luminal-style typed region boundary constructors keeping loops and fusion regions
+/// explicit inside the `egglog` e-graph.
+pub const LUMINAL_MARKER_CTORS: &[&str] = &[
+    "LoopStart",
+    "LoopEnd",
+    "LoopInput",
+    "LoopOutput",
+    "FusionStart",
+    "FusionEnd",
+];
+
+/// Typed identifier for Luminal-style explicit e-graph region boundary markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionMarkerKind {
+    LoopStart,
+    LoopEnd,
+    LoopInput,
+    LoopOutput,
+    FusionStart,
+    FusionEnd,
+}
+
+impl RegionMarkerKind {
+    /// Returns the matching `egglog` constructor name.
+    #[must_use]
+    pub const fn egglog_ctor(self) -> &'static str {
+        match self {
+            Self::LoopStart => "LoopStart",
+            Self::LoopEnd => "LoopEnd",
+            Self::LoopInput => "LoopInput",
+            Self::LoopOutput => "LoopOutput",
+            Self::FusionStart => "FusionStart",
+            Self::FusionEnd => "FusionEnd",
+        }
+    }
+}
+
 /// Canonical list of all `egglog` constructors forming the `Expr` datatype.
 pub const EXPR_CTORS: &[&str] = &[
     "AbsDiff",
@@ -136,6 +174,12 @@ pub fn build_egglog_program_for_target(target: CostTarget) -> String {
   (Select Expr Expr Expr)
   (PackTriple Expr Expr Expr)
   (Loop Expr Expr Expr)
+  (LoopStart String Expr)
+  (LoopEnd String Expr)
+  (LoopInput String Expr)
+  (LoopOutput String Expr)
+  (FusionStart String Expr)
+  (FusionEnd String Expr)
   (Gamma Expr Expr Expr)
   (Let String Expr Expr))
 
@@ -147,6 +191,8 @@ pub fn build_egglog_program_for_target(target: CostTarget) -> String {
 (relation FreeVar (Expr String))
 (relation LoopCarried (Expr String))
 (relation InLoopBody (Expr Expr))
+(relation InLoopRegion (String Expr))
+(relation InFusionRegion (String Expr))
 (relation DependsOnLoopVar (Expr Expr))
 (relation Hoistable (Expr Expr))
 (relation NodeRef (i64 Expr))
@@ -166,8 +212,28 @@ pub fn build_egglog_program_for_target(target: CostTarget) -> String {
 (rule ((= e (Var name))) ((FreeVar e name)) :ruleset facts)
 (rule ((= e (Let bname val body)) (FreeVar val v)) ((FreeVar e v)) :ruleset facts)
 (rule ((= e (Let bname val body)) (FreeVar body v) (!= v bname)) ((FreeVar e v)) :ruleset facts)
+(rule ((= e (LoopStart tag inner))) ((InLoopRegion tag inner)) :ruleset facts)
+(rule ((= e (LoopEnd tag inner))) ((InLoopRegion tag inner)) :ruleset facts)
+(rule ((= e (LoopInput tag inner))) ((InLoopRegion tag inner)) :ruleset facts)
+(rule ((= e (LoopOutput tag inner))) ((InLoopRegion tag inner)) :ruleset facts)
+(rule ((= e (FusionStart tag inner))) ((InFusionRegion tag inner)) :ruleset facts)
+(rule ((= e (FusionEnd tag inner))) ((InFusionRegion tag inner)) :ruleset facts)
 ",
     );
+    for op in [
+        "LoopStart",
+        "LoopEnd",
+        "LoopInput",
+        "LoopOutput",
+        "FusionStart",
+        "FusionEnd",
+    ] {
+        out.push_str(&format!(
+            "(rule ((= e ({op} tag a)) (FreeVar a v)) ((FreeVar e v)) :ruleset facts)\n\
+             (rule ((InLoopRegion r e) (= e ({op} tag a))) ((InLoopRegion r a)) :ruleset facts)\n\
+             (rule ((InFusionRegion r e) (= e ({op} tag a))) ((InFusionRegion r a)) :ruleset facts)\n"
+        ));
+    }
     for op in [
         "Not",
         "Neg",
@@ -214,6 +280,18 @@ pub fn build_egglog_program_for_target(target: CostTarget) -> String {
       :ruleset facts)
 ",
     );
+    for op in [
+        "LoopStart",
+        "LoopEnd",
+        "LoopInput",
+        "LoopOutput",
+        "FusionStart",
+        "FusionEnd",
+    ] {
+        out.push_str(&format!(
+            "(rule ((InLoopBody lp e) (= e ({op} tag a))) ((InLoopBody lp a)) :ruleset facts)\n"
+        ));
+    }
     for op in [
         "Not",
         "Neg",

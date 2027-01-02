@@ -5,6 +5,7 @@
 pub mod mutator;
 pub mod oracle;
 pub mod shrinking;
+pub mod smt_check;
 
 pub use mutator::{
     AdversarialHuntReport, AdversarialInputMutator, BRACHIS_CEGIS_CASES_ENV,
@@ -18,4 +19,8 @@ pub use oracle::{
 };
 pub use shrinking::{
     CounterexampleArchive, CounterexampleEntry, CounterexampleShrinker, ShrinkerConfig,
+};
+pub use smt_check::{
+    BvDomainAssumptions, SmtCheckOutcome, verify_bv_equiv, verify_fusion_mask_disjoint,
+    verify_rule_smt_or_falsifier,
 };

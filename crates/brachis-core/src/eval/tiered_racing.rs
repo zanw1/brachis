@@ -175,6 +175,58 @@ impl TieredRacingConfig {
     }
 }
 
+/// Asymmetric decision-theoretic cost weights for 3-way sequential CS/e-process routing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AsymmetricCostPolicy {
+    /// Penalty for falsely promoting a non-improving candidate to global champion.
+    pub false_promote_cost: f64,
+    /// Penalty for falsely rejecting a genuinely improving candidate early.
+    pub false_reject_cost: f64,
+    /// Marginal cost of escalating the candidate for additional paired blocks.
+    pub escalate_cost: f64,
+}
+
+impl Default for AsymmetricCostPolicy {
+    fn default() -> Self {
+        Self {
+            false_promote_cost: 20.0,
+            false_reject_cost: 2.0,
+            escalate_cost: 1.0,
+        }
+    }
+}
+
+impl AsymmetricCostPolicy {
+    /// Returns the accept e-value threshold derived from `(false_promote_cost / escalate_cost)`.
+    #[must_use]
+    pub fn accept_e_threshold(self, base_alpha: f64) -> f64 {
+        let base = 1.0 / base_alpha.clamp(1e-6, 0.5);
+        let ratio = (self.false_promote_cost.max(1.0) / self.escalate_cost.max(0.1)).max(1.0);
+        base.max(ratio)
+    }
+
+    /// Returns the futility reject e-value threshold derived from `(false_reject_cost / escalate_cost)`.
+    #[must_use]
+    pub fn reject_e_threshold(self, futility_alpha: f64) -> f64 {
+        let base = 1.0 / futility_alpha.clamp(1e-6, 0.5);
+        let ratio = (self.false_reject_cost.max(1.0) / self.escalate_cost.max(0.1)).max(2.0);
+        base.min(ratio.max(base * 0.5))
+    }
+}
+
+/// Asymmetric-cost 3-way sequential routing outcome (`reject / escalate / accept`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ThreeWayDecision {
+    /// Reject candidate because the primary reverse sequential e-process crossed the futility bound.
+    Reject { reason: String },
+    /// Collect more paired samples because neither accept nor reject bound has been crossed yet.
+    Escalate { reason: String },
+    /// Accept candidate because the primary sequential e-process crossed the promotion bound.
+    Accept { reason: String },
+}
+
 /// Stopping verdict emitted after each completed ABBA/BAAB block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AbbaRacingVerdict {
@@ -417,24 +469,6 @@ impl AbbaRacingSession {
                 return AbbaRacingVerdict::FutilityStop { reason };
             }
         }
-        if pairs_done >= 8 && self.evidence_improve < 1.0 {
-            let nf = pairs_done as f64;
-            let mu = self
-                .cand_samples
-                .iter()
-                .zip(&self.base_samples)
-                .map(|(&cv, &bv)| sign * (cv - bv))
-                .sum::<f64>()
-                / nf;
-            if mu <= 0.0 {
-                return AbbaRacingVerdict::FutilityStop {
-                    reason: format!(
-                        "tie_indifference (pairs={pairs_done}, e={:.3}, mu={mu:.6})",
-                        self.evidence_improve
-                    ),
-                };
-            }
-        }
         if pairs_done >= self.max_blocks * 2 {
             return AbbaRacingVerdict::BudgetCapReached;
         }
@@ -523,39 +557,49 @@ impl AbbaRacingSession {
         AbbaRacingVerdict::Continue
     }
 
+    /// Streamlined single primary sequential CS/e-process futility bound without stacked
+    /// secondary parametric vetoes.
     fn check_futility_reason(&self) -> Option<String> {
         let futile_thresh = 1.0 / self.config.futility_alpha;
         if self.evidence_futile >= futile_thresh {
             return Some(format!(
-                "reverse_e_futile ({:.2} >= {:.2})",
+                "primary_reverse_e_futile ({:.2} >= {:.2})",
                 self.evidence_futile, futile_thresh
             ));
         }
-        let n = self.cand_samples.len();
-        if n < 4 {
-            return None;
-        }
-        let sign = if self.higher_is_better { 1.0 } else { -1.0 };
-        let diffs: Vec<f64> = self
-            .cand_samples
-            .iter()
-            .zip(&self.base_samples)
-            .map(|(&c, &b)| sign * (c - b))
-            .collect();
-        let nf = n as f64;
-        let mean = diffs.iter().sum::<f64>() / nf;
-        if mean >= 0.0 {
-            return None;
-        }
-        let var = diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (nf - 1.0);
-        let se = (var.max(0.0) / nf).sqrt();
-        if se == 0.0 || (-mean) > self.config.futility_se_z * se {
-            return Some(format!(
-                "negative_se_lag (mean={mean:.6}, se={se:.6}, z={:.2})",
-                if se > 0.0 { -mean / se } else { f64::INFINITY }
-            ));
-        }
         None
+    }
+
+    /// Evaluates the asymmetric-cost 3-way routing decision (`reject / escalate / accept`)
+    /// strictly from the single primary paired sequential CS/e-process.
+    #[must_use]
+    pub fn three_way_decision(&self, policy: &AsymmetricCostPolicy) -> ThreeWayDecision {
+        let accept_thr = policy
+            .accept_e_threshold(self.config.alpha)
+            .max(self.promote_threshold);
+        let reject_thr = policy.reject_e_threshold(self.config.futility_alpha);
+        if self.evidence_improve >= accept_thr {
+            ThreeWayDecision::Accept {
+                reason: format!(
+                    "primary_e_improve ({:.2} >= {:.2})",
+                    self.evidence_improve, accept_thr
+                ),
+            }
+        } else if self.evidence_futile >= reject_thr {
+            ThreeWayDecision::Reject {
+                reason: format!(
+                    "primary_e_futile ({:.2} >= {:.2})",
+                    self.evidence_futile, reject_thr
+                ),
+            }
+        } else {
+            ThreeWayDecision::Escalate {
+                reason: format!(
+                    "inconclusive_e_process (improve={:.2}/{:.2}, futile={:.2}/{:.2})",
+                    self.evidence_improve, accept_thr, self.evidence_futile, reject_thr
+                ),
+            }
+        }
     }
 
     /// Returns the running improvement e-value $M_t^+$.

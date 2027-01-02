@@ -3,8 +3,10 @@
 
 pub mod aegraph;
 mod analysis;
+pub mod cache;
 mod codegen;
 pub mod cost;
+pub mod cst;
 pub mod ir;
 pub mod multilang_lift;
 pub mod parser;
@@ -21,8 +23,9 @@ use crate::error::{BrachisError, Result};
 
 pub use aegraph::{
     AeArena, AeId, AeNode, AegraphFunc, AegraphLang, AegraphReport, ElaborationConfig, SsaStmt,
-    elaborate_aegraph, lift_function_from_source,
+    elaborate_aegraph, elaborate_aegraph_cached, lift_function_from_source,
 };
+pub use cache::{AnalysisCacheKey, AnalysisPass, PreservedAnalysesCache, compute_func_ast_hash};
 pub use cost::{
     CPYTHON_ABS_DIFF_MILLICOST, CPYTHON_ADD_SUB_MILLICOST, CPYTHON_AND_NOT_PATTERN_MILLICOST,
     CPYTHON_BIT_LEN_MILLICOST, CPYTHON_BITWISE_MILLICOST, CPYTHON_CLEAR_LSB_MILLICOST,
@@ -35,6 +38,10 @@ pub use cost::{
     extract_best_dag, render_python, render_python_cse, render_python_cse_with_quota, render_rust,
     render_sexpr, tree_cost,
 };
+pub use cst::{
+    CstExprSpan, CstFunctionSpan, CudaLang, cst_detect_function_names, cst_extract_expr_nodes,
+    cst_find_function_span, cst_splice_expressions, has_cst_parser,
+};
 use ir::alpha_rename_lets;
 pub use ir::{
     AnalysisContext, CVEC_LEN, Cvec, IntervalBound, KernelData, KernelExpr, KernelLang,
@@ -44,11 +51,14 @@ pub use multilang_lift::{
     InferredDomainFacts, RankedExtractedExpr, detect_multilang_function_names,
     extract_hotness_ranked_exprs, infer_domain_facts,
 };
-pub use parser::normalize_kernel_expr_input;
+pub use parser::{
+    extract_pure_exprs_from_source, normalize_kernel_expr_input,
+    normalize_kernel_expr_input_for_lang,
+};
 pub use rules::{
     BuiltinRuleSpec, CandidateRewriteRule, CompiledCustomRule, DEFAULT_LOOP_CARRIED_VARS,
-    EXPR_CTORS, FALSIFIER_TRIALS, RuleFalsification, build_egglog_program,
-    build_egglog_program_for_target, builtin_rules, builtin_rules_for_target,
+    EXPR_CTORS, FALSIFIER_TRIALS, LUMINAL_MARKER_CTORS, RegionMarkerKind, RuleFalsification,
+    build_egglog_program, build_egglog_program_for_target, builtin_rules, builtin_rules_for_target,
     install_const_fold_rules, verify_and_compile_rule, verify_and_compile_rule_with_positive_vars,
 };
 
@@ -203,6 +213,13 @@ impl EqSatOptimizer {
     /// Optimizes a `KernelLang` expression using built-in rules plus previously admitted rules.
     pub fn optimize(&self, expr_input: &str) -> Result<EqSatReport> {
         self.optimize_with_rules(expr_input, &[])
+    }
+
+    /// Optimizes `expr_input` using language-specific infix semantics (`%` -> `rem` for
+    /// Rust/C/C++/CUDA/Go, `%` -> `floormod` for Python).
+    pub fn optimize_for_lang(&self, expr_input: &str, lang: AegraphLang) -> Result<EqSatReport> {
+        let normalized = normalize_kernel_expr_input_for_lang(expr_input, lang)?;
+        self.optimize_with_rules(&normalized, &[])
     }
 
     /// Optimizes `expr_input` after falsifying each rule in `candidate_rules` before saturation.
@@ -391,6 +408,154 @@ impl EqSatOptimizer {
             rematerialized_for_slot_budget: sched.rematerialized,
             engine: default_engine_name(),
         })
+    }
+
+    /// Optimizes `expr_input` wrapped inside explicit Luminal-style typed region markers
+    /// (`LoopStart`/`LoopInput`/`LoopOutput`/`LoopEnd` or `FusionStart`/`FusionEnd`) inside
+    /// the `egglog` e-graph, verifying region boundary facts remain intact after saturation.
+    pub fn optimize_with_region_markers(
+        &self,
+        expr_input: &str,
+        region_tag: &str,
+        is_loop_region: bool,
+    ) -> Result<(EqSatReport, Vec<RegionMarkerKind>)> {
+        let normalized_input = normalize_kernel_expr_input(expr_input)?;
+        let expr: KernelExpr = normalized_input.parse().map_err(|err| {
+            BrachisError::Validation(format!("failed to parse KernelLang expr: {err}"))
+        })?;
+        let alpha_expr = alpha_rename_lets(&expr);
+        let input_cost = tree_cost(&expr, self.config.target);
+        let input_dag_cost = dag_cost(&alpha_expr, self.config.target);
+
+        let mut eg = EGraph::new(1);
+        eg.parse_and_run_program(None, &build_egglog_program_for_target(self.config.target))
+            .map_err(|e| BrachisError::Validation(format!("egglog schema init failed: {e}")))?;
+        install_const_fold_rules(&mut eg)
+            .map_err(|e| BrachisError::Validation(format!("egglog const_fold init failed: {e}")))?;
+
+        let context = AnalysisContext {
+            non_negative_inputs: self.config.non_negative_inputs,
+            positive_vars: self.config.positive_vars.clone(),
+            var_bounds: self.config.var_bounds.clone(),
+            ..AnalysisContext::default()
+        };
+        let bounds = ir::compute_expr_bounds(&alpha_expr, &context);
+        let node_vals =
+            insert_expr_with_facts(&mut eg, &alpha_expr, &bounds, &self.power_of_two_vars, true)?;
+        let root_idx = node_vals
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| BrachisError::Validation("eqsat expression has no root".to_owned()))?;
+        let inner_root = node_vals[root_idx];
+
+        let mut markers = Vec::new();
+        eg.update(|mut fs| -> std::result::Result<(), egglog::Error> {
+            if is_loop_region {
+                let inp = fs.add("LoopInput", (region_tag, inner_root))?;
+                let start = fs.add("LoopStart", (region_tag, inp))?;
+                let outp = fs.add("LoopOutput", (region_tag, inner_root))?;
+                let _end = fs.add("LoopEnd", (region_tag, outp))?;
+                fs.add("InLoopRegion", (region_tag, start))?;
+                markers.extend([
+                    RegionMarkerKind::LoopStart,
+                    RegionMarkerKind::LoopInput,
+                    RegionMarkerKind::LoopOutput,
+                    RegionMarkerKind::LoopEnd,
+                ]);
+            } else {
+                let start = fs.add("FusionStart", (region_tag, inner_root))?;
+                let _end = fs.add("FusionEnd", (region_tag, start))?;
+                fs.add("InFusionRegion", (region_tag, start))?;
+                markers.extend([RegionMarkerKind::FusionStart, RegionMarkerKind::FusionEnd]);
+            }
+            Ok(())
+        })
+        .map_err(|e| {
+            BrachisError::Validation(format!("egglog region marker insert failed: {e}"))
+        })?;
+
+        let mut iterations = 0usize;
+        let iter_limit = self.config.iter_limit.clamp(1, MAX_ITER_LIMIT);
+        let node_limit = self.config.node_limit.clamp(1, MAX_NODE_LIMIT);
+        let mut stop_reason = "saturated".to_owned();
+        for _ in 0..iter_limit {
+            if eg.num_tuples() > node_limit {
+                stop_reason = format!("node_limit({node_limit})");
+                break;
+            }
+            iterations += 1;
+            let rf = eg
+                .step_rules("facts")
+                .map_err(|e| BrachisError::Validation(format!("egglog facts step failed: {e}")))?;
+            let ro = eg
+                .step_rules("opt")
+                .map_err(|e| BrachisError::Validation(format!("egglog opt step failed: {e}")))?;
+            let rc = eg.step_rules("const_fold").map_err(|e| {
+                BrachisError::Validation(format!("egglog const_fold step failed: {e}"))
+            })?;
+            if !(rf.updated || ro.updated || rc.updated) {
+                break;
+            }
+            if iterations == iter_limit {
+                stop_reason = format!("iteration_limit({iter_limit})");
+            }
+        }
+
+        let live_vals = resolve_canonical_node_vals(&mut eg, &node_vals)?;
+        let final_root = live_vals.get(root_idx).copied().unwrap_or(inner_root);
+        let (best_expr, best_cost) = extract_best_dag(&eg, final_root, self.config.target);
+        let (chosen_expr, optimized_cost) = if best_cost <= input_dag_cost + 1e-9 {
+            (best_expr, best_cost)
+        } else {
+            (alpha_expr.clone(), input_dag_cost)
+        };
+
+        // Verify the region relation remained populated inside the e-graph.
+        let expr_sort = eg
+            .get_sort_by_name("Expr")
+            .ok_or_else(|| BrachisError::Validation("missing Expr sort in egglog".to_owned()))?
+            .clone();
+        let region_kept = if is_loop_region {
+            !eg.query(vars![t: String, e: expr_sort], facts![(InLoopRegion t e)])
+                .map_err(|e| BrachisError::Validation(format!("InLoopRegion query failed: {e}")))?
+                .is_empty()
+        } else {
+            !eg.query(vars![t: String, e: expr_sort], facts![(InFusionRegion t e)])
+                .map_err(|e| BrachisError::Validation(format!("InFusionRegion query failed: {e}")))?
+                .is_empty()
+        };
+        if !region_kept {
+            return Err(BrachisError::Validation(format!(
+                "egglog region boundary `{region_tag}` was lost during saturation"
+            )));
+        }
+
+        let sched = render_python_cse_with_quota(&chosen_expr, CPYTHON_FAST_LOCAL_SLOTS);
+        let egraph_classes = count_distinct_eclasses(&eg);
+        let report = EqSatReport {
+            input_sexpr: render_sexpr(&expr),
+            optimized_sexpr: render_sexpr(&chosen_expr),
+            python_code: render_python(&chosen_expr),
+            python_cse_code: sched.code,
+            rust_code: render_rust(&chosen_expr),
+            input_cost: normalize_zero(input_cost),
+            optimized_cost: normalize_zero(optimized_cost),
+            cost_delta: normalize_zero(input_cost - optimized_cost),
+            cse_cost_delta: normalize_zero((input_cost - input_dag_cost).max(0.0)),
+            rewrite_cost_delta: normalize_zero(input_dag_cost - optimized_cost),
+            iterations,
+            egraph_nodes: eg.num_tuples(),
+            egraph_classes,
+            stop_reason,
+            accepted_custom_rules: Vec::new(),
+            rejected_custom_rules: Vec::new(),
+            target: self.config.target,
+            licm_hoisted_count: 0,
+            estimated_peak_locals: sched.estimated_peak_locals,
+            rematerialized_for_slot_budget: sched.rematerialized,
+            engine: default_engine_name(),
+        };
+        Ok((report, markers))
     }
 }
 
@@ -880,7 +1045,7 @@ pub(crate) fn compute_safe_eqsat_rewrites_with_facts(
         if has_div_mod && facts.non_negative_vars.is_empty() && facts.power_of_two_vars.is_empty() {
             continue;
         }
-        let Ok(rep) = opt.optimize(expr) else {
+        let Ok(rep) = opt.optimize_for_lang(expr, lang) else {
             continue;
         };
         if rep.rewrite_cost_delta <= 1e-9 && rep.optimized_cost + 1e-9 >= rep.input_cost {

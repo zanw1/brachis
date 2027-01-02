@@ -171,7 +171,48 @@ pub(super) fn push_unique(out: &mut Vec<String>, item: String) {
 pub(super) fn extract_loop_vars(tr: &str) -> Vec<String> {
     tr.strip_prefix("for ")
         .and_then(|r| r.split_once(" in "))
-        .map_or_else(Vec::new, |(l, _)| parse_names(l))
+        .map_or_else(Vec::new, |(l, _)| extract_pattern_idents(l))
+}
+
+/// Extracts all bound variable identifiers from a Python or Rust `for` pattern, handling
+/// arbitrarily nested references, tuples, slices, and struct destructuring (e.g. `&(mk, _c)`).
+pub(super) fn extract_pattern_idents(pattern: &str) -> Vec<String> {
+    const PAT_SKIP: &[&str] = &[
+        "ref", "mut", "Some", "None", "Ok", "Err", "true", "false", "True", "False", "_",
+    ];
+    let bytes = pattern.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_string_end(bytes, i, true) {
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let tok = &pattern[start..i];
+            let mut look = i;
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            // Skip struct/enum path names (`Item { ... }`), tuple-variant constructors (`Pair(...)`),
+            // and field labels preceding `:` (`cost: c` binds `c`, not `cost`).
+            let next_b = bytes.get(look).copied();
+            let is_type_or_label = matches!(next_b, Some(b'{' | b'('))
+                || (next_b == Some(b':') && bytes.get(look + 1) != Some(&b':'))
+                || (next_b == Some(b':') && bytes.get(look + 1) == Some(&b':'));
+            if !is_type_or_label && !PAT_SKIP.contains(&tok) && is_ident(tok) {
+                push_unique(&mut out, tok.to_owned());
+            }
+            continue;
+        }
+        let ch = pattern[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub(super) fn split_top_level_type(lhs: &str) -> (&str, Option<&str>) {
@@ -711,9 +752,15 @@ fn split_simple_assign(core: &str) -> Option<(&str, &str)> {
 
 pub(super) fn render_stmt(s: &SsaStmt, is_py: bool) -> String {
     let pad = " ".repeat(s.indent);
+    let opens_block = !is_py
+        && split_code_and_comment(&s.text, false)
+            .0
+            .trim_end()
+            .ends_with('{');
+    let semi = if opens_block { "" } else { ";" };
     match (&s.target, &s.assign_op, is_py) {
         (Some(t), Some(op), true) => format!("{pad}{t} {op} {}", s.text),
-        (Some(t), Some(op), false) => format!("{pad}{t} {op} {};", s.text),
+        (Some(t), Some(op), false) => format!("{pad}{t} {op} {}{semi}", s.text),
         (Some(t), None, true) => format!("{pad}{t} = {}", s.text),
         (Some(t), None, false) if s.is_let_decl => {
             let mut_kw = if s.is_mut_decl { "mut " } else { "" };
@@ -721,9 +768,9 @@ pub(super) fn render_stmt(s: &SsaStmt, is_py: bool) -> String {
                 .var_type
                 .as_deref()
                 .map_or_else(String::new, |ty| format!(": {ty}"));
-            format!("{pad}let {mut_kw}{t}{ty} = {};", s.text)
+            format!("{pad}let {mut_kw}{t}{ty} = {}{semi}", s.text)
         }
-        (Some(t), None, false) => format!("{pad}{t} = {};", s.text),
+        (Some(t), None, false) => format!("{pad}{t} = {}{semi}", s.text),
         _ => format!("{pad}{}", s.text),
     }
 }
@@ -1102,7 +1149,33 @@ pub(super) fn rust_func_uses_non_i64_int(
 
 pub(super) fn is_atom(e: &str) -> bool {
     let t = e.trim();
-    is_ident(t) || t.parse::<i128>().is_ok() || t.starts_with("0x") || t.starts_with("0b")
+    if is_ident(t)
+        || matches!(t, "true" | "false" | "True" | "False" | "None")
+        || t.parse::<i128>().is_ok()
+        || t.parse::<f64>().is_ok()
+        || t.starts_with("0x")
+        || t.starts_with("0X")
+        || t.starts_with("0b")
+        || t.starts_with("0B")
+    {
+        return true;
+    }
+    let Some(first) = t.as_bytes().first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    let clean: String = t.chars().filter(|&c| c != '_').collect();
+    for suffix in [
+        "u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+        "f64", "f32", "ULL", "ull", "LL", "ll", "UL", "ul", "U", "u", "L", "l",
+    ] {
+        if let Some(stem) = clean.strip_suffix(suffix) {
+            return !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        }
+    }
+    false
 }
 
 pub(super) fn is_ident(s: &str) -> bool {

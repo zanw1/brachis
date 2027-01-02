@@ -490,21 +490,22 @@ async fn operator_bandit_persists_enforces_floor_and_rotates_breakthrough_ops() 
         .expect("seed");
 
     let mut seen_ops = BTreeSet::new();
-    let allowed: BTreeSet<VariationOpKind> = BREAKTHROUGH_OPERATORS.into_iter().collect();
     for step in 0..18 {
         let ticket = handle
             .next_task_for_island(Some(IslandId::new(0)))
             .await
             .expect("next_task");
         let op = ticket.selection.variation_op;
-        assert_ne!(
+        let supernet_op = ticket
+            .supernet_ext
+            .as_ref()
+            .expect("StrategySupernet must emit supernet_ext")
+            .active_operator;
+        // Single authoritative operator router: selection.variation_op MUST match StrategySupernet.
+        assert_eq!(
             op,
-            VariationOpKind::MctsExpand,
-            "Breakthrough preset must NOT lock onto MctsExpand"
-        );
-        assert!(
-            allowed.contains(&op),
-            "unexpected operator {op:?} outside Breakthrough 6-op rotation"
+            supernet_op.to_variation_op(),
+            "dual-head operator conflict detected: selection={op:?}, supernet={supernet_op:?}"
         );
         seen_ops.insert(op);
 

@@ -7,6 +7,7 @@ pub mod morphisms;
 pub mod primitive_bank;
 pub mod primitive_verifier;
 mod procedural_norm;
+pub mod sketch_ir;
 
 pub use evaluator_inspector::{
     EvaluatorContractDigest, EvaluatorInspector, EvaluatorSourceKind, MAX_DIGEST_SUMMARY_CHARS,
@@ -22,3 +23,7 @@ pub use primitive_bank::{
     VerifiedPrimitiveBank, mdl_compression_utility,
 };
 pub use primitive_verifier::{PrimitiveVerificationSummary, verify_primitives};
+pub use sketch_ir::{
+    SketchHoleSpec, SketchQuery, SketchTemplate, SketchTemplateKind, expand_sketches,
+    instantiate_sketch,
+};

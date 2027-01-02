@@ -19,7 +19,7 @@ use crate::storage::actor::{
     BundleCommitReceipt, CandidateCommitBundle, LedgerSettlementCommit, SynthesisTableSync,
 };
 use crate::storage::sqlite::MapEliteCellRow;
-use crate::traits::{ArchiveIndex, VariationOperator, WorkspaceStore};
+use crate::traits::{ArchiveIndex, ForensicLedger, VariationOperator, WorkspaceStore};
 
 use super::Governor;
 use super::acceptance::AcceptanceEvalInput;
@@ -302,9 +302,11 @@ impl Governor {
             verdict: pre_gate,
             diagnostics: mut gate_diagnostics,
             require_measured_gain,
+            soft_margins: pre_gate_soft_margins,
             ..
         } = pre_gate_report;
 
+        let ticket_id_for_receipt = proposal.ticket_id.clone();
         let bound_supernet_op = proposal
             .ticket_id
             .as_deref()
@@ -443,79 +445,103 @@ impl Governor {
                 preview,
                 prev_best,
                 require_measured_gain,
+                is_artifact_retest,
+                soft_margins: pre_gate_soft_margins,
             },
         );
+        let is_unevaluated_seed = super::acceptance::is_unevaluated_seed(&program, &report);
         let mut decision = acc_out.decision;
         let mut acceptance = acc_out.layers;
         let hard_stop_reject = acc_out.hard_stop;
-        if !is_pregate_rejected {
+        let acc_soft_margins = acc_out.soft_margins;
+        let acc_total_phi = acc_out.total_violation_phi;
+        let acc_epsilon_t = acc_out.epsilon_t;
+        if !is_unevaluated_seed {
+            self.last_gate_margins = acc_soft_margins.clone();
+        }
+        if !is_pregate_rejected && !is_unevaluated_seed {
             gate_diagnostics.extend(acc_out.diagnostics);
         }
 
         // Post-acceptance AHE 2-Bit prediction & identical-artifact retest vetoes.
-        let attribution = self.apply_post_acceptance_gates(
-            &mut program,
-            &report,
-            &mut decision,
-            &mut acceptance,
-            &mut gate_diagnostics,
-            PostAcceptanceGateInput {
-                manifest: meta.change_manifest.as_ref(),
-                prev_best,
-                is_artifact_retest,
-                verified_exec_hash: verified_exec_hash.as_deref(),
-            },
-        );
+        let attribution = if is_unevaluated_seed {
+            None
+        } else {
+            self.apply_post_acceptance_gates(
+                &mut program,
+                &report,
+                &mut decision,
+                &mut acceptance,
+                &mut gate_diagnostics,
+                PostAcceptanceGateInput {
+                    manifest: meta.change_manifest.as_ref(),
+                    prev_best,
+                    is_artifact_retest,
+                    verified_exec_hash: verified_exec_hash.as_deref(),
+                },
+            )
+        };
 
         // Finalize promotion accounting (online FDR / ledger hooks) after attribution & retest gates.
         self.finalize_promotion_accounting(&mut report, acceptance.champion_promoted);
 
         // Update SkyDiscover-inspired Proxy Mirage Guard & aggregate per-gate diagnostic counts.
         let (mut proxy_mirage, mut gate_counts) = self.load_gate_observability_states().await;
-        self.evaluate_proxy_mirage_guard(
-            &mut proxy_mirage,
-            &mut gate_diagnostics,
-            ProxyMirageEvalInput {
-                program: &program,
-                report: &report,
-                prev_best,
-                parent_score,
-                valid_measurement: acceptance.valid_measurement,
-                is_pregate_rejected,
-                is_artifact_retest,
-            },
-        );
-        accumulate_gate_counts(&mut gate_counts, &gate_diagnostics);
+        if !is_unevaluated_seed {
+            self.evaluate_proxy_mirage_guard(
+                &mut proxy_mirage,
+                &mut gate_diagnostics,
+                ProxyMirageEvalInput {
+                    program: &program,
+                    report: &report,
+                    prev_best,
+                    parent_score,
+                    valid_measurement: acceptance.valid_measurement,
+                    is_pregate_rejected,
+                    is_artifact_retest,
+                },
+            );
+            accumulate_gate_counts(&mut gate_counts, &gate_diagnostics);
+        }
 
         // Check baseline anchor drift before freezing `program.eval_report` so `"drift_recalibrated"` persists.
         let mut drift_recalibrated = false;
         if acceptance.valid_measurement {
-            let candidate_samples: &[f64] = [
+            let time_sample_keys = [
                 "net_cpu_us",
                 "cpu_us",
                 "runtime_ms",
                 "solve_ms",
                 "wall_time_ms",
-                "paired_candidate_samples",
-                "samples",
-            ]
-            .iter()
-            .find_map(|k| {
+            ];
+            let has_explicit_time_samples = time_sample_keys.iter().any(|k| {
                 report
                     .measurements
                     .sample_stats
                     .get(*k)
-                    .map(|s| s.samples.as_slice())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or(&[]);
+                    .is_some_and(|s| !s.samples.is_empty())
+            });
+            let candidate_samples: &[f64] = time_sample_keys
+                .iter()
+                .chain(["paired_candidate_samples", "samples"].iter())
+                .find_map(|k| {
+                    report
+                        .measurements
+                        .sample_stats
+                        .get(*k)
+                        .map(|s| s.samples.as_slice())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(&[]);
             let current_best_id = if acceptance.champion_promoted {
                 Some(program.id)
             } else {
                 prev_best_id
             };
-            let is_time_metric =
-                super::supernet_ops::has_time_dimensioned_metric(&report.measurements);
+            // Never classify dimensionless maximize-score paired baselines as milliseconds.
+            let is_time_metric = has_explicit_time_samples
+                || (!self.champion_gate.higher_is_better
+                    && super::supernet_ops::has_time_dimensioned_metric(&report.measurements));
             if self.check_baseline_drift_on_commit_for_champion(
                 super::supernet_ops::DriftAnchorCheck {
                     paired_baseline_samples: &report.measurements.paired_baseline_samples,
@@ -584,7 +610,10 @@ impl Governor {
         let new_paradigm = accepted
             && !program.migrant
             && super::two_stage_promote::is_new_paradigm_family(&program, &self.archive);
-        let admit_detail = if accepted {
+        let admit_detail = if is_unevaluated_seed {
+            self.selector.set_seed_candidate_id(program.id);
+            None
+        } else if accepted {
             if let Some(ref eh) = verified_exec_hash {
                 if current_is_champion_eligible {
                     self.verified_execution_hashes
@@ -619,7 +648,7 @@ impl Governor {
             }
             None
         };
-        if !is_pregate_rejected && !is_artifact_retest {
+        if !is_pregate_rejected && !is_artifact_retest && !is_unevaluated_seed {
             self.trace_history.push(slim_program_for_trace(&program));
         }
         let parent_offspring_increment = (!is_pregate_rejected && !is_artifact_retest)
@@ -679,7 +708,7 @@ impl Governor {
         self.archive
             .set_best_program_id(self.progress.best_candidate_id);
 
-        if !accepted {
+        if !accepted && !is_unevaluated_seed {
             let delta = report
                 .primary_score
                 .zip(parent_score.or(prev_best))
@@ -784,6 +813,53 @@ impl Governor {
                 updated_at: Utc::now(),
             })
         });
+        let tci_attributions = if acc_total_phi > 0.0 && !is_artifact_retest && !is_unevaluated_seed
+        {
+            let parent_src = ref_prog_cloned.as_ref().map_or("", |p| p.code.as_str());
+            let file_path = program.entrypoint_path.as_deref().unwrap_or("main.py");
+            let max_len = self.config.prompt.max_code_length;
+            let max_bloat = self.config.evaluator.max_ast_bloat_ratio;
+            let lang = program.language.as_str();
+            super::tci_attribution::compute_counterfactual_tci(
+                program.id,
+                ref_prog_cloned.as_ref().map(|p| p.id),
+                file_path,
+                parent_src,
+                &program.code,
+                |src| {
+                    super::tci_attribution::estimate_source_violation(
+                        parent_src, src, lang, max_len, max_bloat,
+                    )
+                },
+            )
+            .hunks
+        } else {
+            Vec::new()
+        };
+        let receipt_opt = if is_unevaluated_seed {
+            None
+        } else {
+            let receipt = super::gate_receipt::GateReceipt::build(
+                super::gate_receipt::GateReceiptBuildInput {
+                    run_id: self.run_id.clone(),
+                    candidate_id: program.id,
+                    ticket_id: ticket_id_for_receipt,
+                    iteration: next_iter,
+                    decision: decision.clone(),
+                    layers: acceptance.clone(),
+                    pre_gate_verdict: pre_gate.clone(),
+                    diagnostics: gate_diagnostics.clone(),
+                    soft_margins: acc_soft_margins,
+                    total_violation_phi: acc_total_phi,
+                    epsilon_t: acc_epsilon_t,
+                    attribution: attribution.clone(),
+                    tci_attributions,
+                },
+            );
+            super::gate_receipt::push_receipt_ring(&mut self.gate_receipts, receipt.clone());
+            Some(receipt)
+        };
+
         let run_update = self.to_run_record(self.effective_run_status().await);
         let islands = self.build_island_rows();
         let mut bandit_states = self.collect_persisted_states();
@@ -804,7 +880,9 @@ impl Governor {
             })
         });
 
-        let verified_primitives_sync = self.maybe_extract_primitives_on_commit(accepted);
+        // Reformulate/primitive extraction is decoupled off the online commit hot-path into
+        // `Governor::consolidate_dream`; pass `None` here so online commits stay lean.
+        let verified_primitives_sync = None;
         let commit_res = CommitResult {
             candidate_id: program.id,
             pre_gate,
@@ -825,6 +903,7 @@ impl Governor {
             roi_ms_per_usd: hooks.roi_ms_per_usd,
             pregate_retries_remaining: None,
             gate_diagnostics,
+            gate_receipt: receipt_opt.clone(),
         };
         let is_external_settlement = settlement_builder.is_some();
         let ledger_settlement = settlement_builder
@@ -872,6 +951,26 @@ impl Governor {
         if !is_external_settlement {
             self.record_auto_usage_event(&program, &report, meta_cost_usd, meta_tokens_used)
                 .await;
+        }
+        if let Some(ref receipt) = receipt_opt
+            && let Err(err) = self
+                .persistence
+                .append(
+                    &self.run_id,
+                    super::gate_receipt::EVENT_GATE_RECEIPT_RECORDED,
+                    Some(program.id),
+                    Some(program.island_id),
+                    serde_json::json!({
+                        "receipt_id": receipt.receipt_id,
+                        "ticket_id": receipt.ticket_id,
+                        "total_violation_phi": receipt.total_violation_phi,
+                        "epsilon_t": receipt.epsilon_t,
+                        "diagnostics_count": receipt.diagnostics.len(),
+                    }),
+                )
+                .await
+        {
+            tracing::warn!(error = %err, receipt_id = %receipt.receipt_id, "failed appending gate_receipt_recorded ledger event");
         }
 
         self.hard_stops.save(&self.run_dir())?;
@@ -974,6 +1073,37 @@ impl Governor {
                         .scalar_scores
                         .entry("proxy_score".to_owned())
                         .or_insert(fast_score);
+                    let req_tier = report.requested_eval_tier();
+                    let req_tier_label = format!("{req_tier:?}").to_ascii_lowercase();
+                    let upgrade_note = format!(
+                        "tier_upgraded: requested={req_tier_label} -> effective=full (beats incumbent or periodic calibration)"
+                    );
+                    if !full_rep
+                        .integrity
+                        .notes
+                        .iter()
+                        .any(|n| n.starts_with("tier_upgraded:"))
+                    {
+                        full_rep.integrity.notes.push(upgrade_note.clone());
+                    }
+                    let raw_obj = full_rep
+                        .evidence
+                        .raw_json
+                        .get_or_insert_with(|| serde_json::json!({}));
+                    if let Some(map) = raw_obj.as_object_mut() {
+                        map.insert(
+                            "requested_tier".to_owned(),
+                            serde_json::Value::String(req_tier_label),
+                        );
+                        map.insert(
+                            "effective_tier".to_owned(),
+                            serde_json::Value::String("full".to_owned()),
+                        );
+                        map.insert(
+                            "tier_upgrade_note".to_owned(),
+                            serde_json::Value::String(upgrade_note),
+                        );
+                    }
                     sandbox = full_sb;
                     report = full_rep;
                 }

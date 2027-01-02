@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
+use brachis_api::{EngineBackend, ServiceBackend};
 use brachis_mcp::server::{HttpConfig, router};
 use brachis_mcp::skills_install::{
     ALL_SKILL_NAMES, SkillScope, SkillTarget, install_skills, resolve_skills_dir,
@@ -48,7 +48,7 @@ async fn raw_http_post(
 
 #[tokio::test]
 async fn streamable_http_validates_origin_and_host_headers() {
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::in_memory());
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::in_memory());
 
     for legacy_session_mode in [true, false] {
         let cfg = HttpConfig {
@@ -56,7 +56,7 @@ async fn streamable_http_validates_origin_and_host_headers() {
             json_response: true,
             ..HttpConfig::default()
         };
-        let app = router(Arc::clone(&backend), cfg);
+        let app = router(brachis_api::BrachisService::new(Arc::clone(&backend)), cfg);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -181,7 +181,7 @@ fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "brachis_list_runs", "arguments": {} }
+                "params": { "name": "brachis_workspace", "arguments": { "action": "list_runs" } }
             }),
         ];
         for frame in frames {
@@ -224,7 +224,7 @@ fn stdio_transport_emits_zero_non_jsonrpc_bytes_to_stdout() {
         );
         if parsed.get("id") == Some(&json!(2)) {
             let tools_arr = parsed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools_arr.len(), 31);
+            assert_eq!(tools_arr.len(), 6);
             saw_list_tools = true;
         }
         if parsed.get("id") == Some(&json!(3)) {
@@ -449,7 +449,7 @@ async fn record_insight_probe_modes_and_handoff_dead_ends() {
     )
     .unwrap();
 
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     let (init_val, _, is_err) = invoke(

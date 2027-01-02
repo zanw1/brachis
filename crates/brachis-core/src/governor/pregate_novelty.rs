@@ -23,7 +23,7 @@ impl Governor {
         acc: &mut PreGateAccumulator,
     ) {
         if !self.profile.use_local_novelty
-            || is_tpe_trial
+            || self.config.database.disable_novelty_gate
             || proposal.variation_op == VariationOpKind::Seed
         {
             return;
@@ -41,20 +41,31 @@ impl Governor {
 
         if self.novelty_index.contains_exact(&novelty_text) {
             if !is_explicit_retest {
+                let matching: Vec<&Program> = self
+                    .archive
+                    .all_programs()
+                    .filter(|p| {
+                        canonical_candidate_text(
+                            &p.code,
+                            &p.candidate_files,
+                            p.entrypoint_path.as_deref(),
+                        ) == novelty_text
+                    })
+                    .collect();
+                let only_unevaluated_seed = !matching.is_empty()
+                    && matching.iter().all(|p| {
+                        p.variation_op == Some(VariationOpKind::Seed)
+                            && (p.acceptance == AcceptanceState::Pending
+                                || p.eval_report
+                                    .as_ref()
+                                    .is_some_and(|r| super::acceptance::is_unevaluated_seed(p, r)))
+                    });
+                if only_unevaluated_seed {
+                    return;
+                }
                 let requested_tier = self.requested_proposal_tier(proposal);
                 if is_champion_eligible_tier(requested_tier) {
                     let pending_confirm_ids = self.confirm_queue.pending_ids();
-                    let matching: Vec<&Program> = self
-                        .archive
-                        .all_programs()
-                        .filter(|p| {
-                            canonical_candidate_text(
-                                &p.code,
-                                &p.candidate_files,
-                                p.entrypoint_path.as_deref(),
-                            ) == novelty_text
-                        })
-                        .collect();
                     let any_already_champion_eligible = matching.iter().any(|p| {
                         p.eval_report
                             .as_ref()
@@ -126,10 +137,11 @@ impl Governor {
             return;
         }
 
-        // Skip BOTH MinHash and alpha-skeleton checks when `disable_novelty_gate == true`,
-        // explicit retest is requested, or the operator uses `NoveltyPolicy::Bypass`.
+        // Skip MinHash and alpha-skeleton checks for numeric TPE sweeps, explicit retests,
+        // `disable_novelty_gate == true`, or `NoveltyPolicy::Bypass`.
         let op_policy = policy_for_operator(proposal.variation_op);
-        if is_explicit_retest
+        if is_tpe_trial
+            || is_explicit_retest
             || self.config.database.disable_novelty_gate
             || matches!(op_policy, NoveltyPolicy::Bypass)
         {

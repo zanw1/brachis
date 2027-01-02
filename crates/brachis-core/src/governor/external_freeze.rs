@@ -1,4 +1,4 @@
-//! External candidate proposal freezing (`brachis_freeze_proposal`) validating tickets,
+//! External candidate proposal freezing (`brachis_evolve(action="freeze_proposal")`) validating tickets,
 //! branch bindings, parent lineage, clean-room source/runtime manifests, and TPE trial
 //! parameters without running any internal evaluator (`Plan 03 Sections 2.2 & 4.3`, `R02`, `R03`, `R10`).
 
@@ -93,7 +93,7 @@ pub struct FreezeProposalReceipt {
 }
 
 impl EngineHandle {
-    /// Registers and freezes an immutable candidate proposal (`brachis_freeze_proposal`) without
+    /// Registers and freezes an immutable candidate proposal (`brachis_evolve(action="freeze_proposal")`) without
     /// invoking any internal evaluator or mutating bandit rewards (`Section 2.2`, `R03`, `R10`).
     pub async fn freeze_proposal(
         &self,
@@ -257,7 +257,7 @@ impl EngineHandle {
             if trial.params.is_empty() || !trial.params.keys().all(|k| is_valid_param_identifier(k))
             {
                 return Err(BrachisError::Validation(format!(
-                    "invalid_tpe_trial: trial_id {tid} contains invalid parameter identifiers; close via brachis_review_measurement"
+                    "invalid_tpe_trial: trial_id {tid} contains invalid parameter identifiers; close via brachis_evaluate(action=\"review_measurement\")"
                 )));
             }
 

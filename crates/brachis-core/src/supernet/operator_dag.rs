@@ -177,6 +177,26 @@ impl OperatorNode {
             Self::EarlyExitConverged => "early_exit",
         }
     }
+
+    /// Maps this authoritative supernet operator node to its canonical [`VariationOpKind`].
+    #[must_use]
+    pub const fn to_variation_op(&self) -> crate::model::VariationOpKind {
+        use crate::model::VariationOpKind;
+        match self {
+            Self::ProfileAndDecompose | Self::DiagnoseStrategy | Self::EvolveSearchStrategy => {
+                VariationOpKind::Reflection
+            }
+            Self::MacroParadigmPivot => VariationOpKind::E1Explore,
+            Self::ContrastiveCrossover => VariationOpKind::Crossover,
+            Self::GepaParetoMerge => VariationOpKind::GepaMerge,
+            Self::MctsProgressiveExpand => VariationOpKind::MctsExpand,
+            Self::MctsThoughtAlign => VariationOpKind::ReEvoShort,
+            Self::MicroSlotRefine | Self::EarlyExitConverged => VariationOpKind::Diff,
+            Self::AegraphEqSatSynthesize => VariationOpKind::M3Simplify,
+            Self::AdversarialCegisFuzz | Self::AutoFolioDispatch => VariationOpKind::M1Modify,
+            Self::ParametricTpeSweep => VariationOpKind::TpeSample,
+        }
+    }
 }
 
 /// Default neutral AST size ratio relative to seed (`1.0` = identical size).

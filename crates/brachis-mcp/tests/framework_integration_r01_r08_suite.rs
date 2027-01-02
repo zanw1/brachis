@@ -18,13 +18,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use brachis_api::types::*;
+use brachis_api::{EngineBackend, ServiceBackend};
 use brachis_core::eval::manifest::sha256_hex;
 use brachis_core::governor::EngineHandle;
 use brachis_core::model::{EvalReport, EvalTier, Proposal, RunId, SandboxHandle};
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
 use brachis_mcp::tasks::EvalTaskCoordinator;
-use brachis_mcp::types::*;
 use common::{inspect_real_db_counts, invoke, temp_dir, write_forensic_case_evidence};
 use rusqlite::{Connection, params};
 use serde_json::json;
@@ -110,15 +110,9 @@ async fn setup_leased_external_run(
     ws: &std::path::Path,
     slug: &str,
     client_id: &str,
-) -> (
-    EngineMcpBackend,
-    Arc<AtomicUsize>,
-    RunInitOutput,
-    u64,
-    String,
-) {
+) -> (EngineBackend, Arc<AtomicUsize>, RunInitOutput, u64, String) {
     let eval_calls = Arc::new(AtomicUsize::new(0));
-    let backend = EngineMcpBackend::new(st)
+    let backend = EngineBackend::new(st)
         .with_evaluator(Arc::new(TripwireInternalEvaluator(Arc::clone(&eval_calls))));
     let init = backend
         .run_init(RunInitParams {
@@ -155,7 +149,7 @@ async fn setup_leased_external_run(
 }
 
 async fn freeze_and_commit_seed_baseline(
-    backend: &EngineMcpBackend,
+    backend: &EngineBackend,
     run_id: &str,
     client_id: &str,
     epoch: u64,
@@ -241,7 +235,7 @@ async fn freeze_and_commit_seed_baseline(
 #[tokio::test]
 async fn r01_capability_handshake_build_identity_schema_digest_and_incompatible_rejection() {
     let st = temp_dir("r01-st");
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&st));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&st));
     let tasks = EvalTaskCoordinator::new();
     let before = inspect_real_db_counts(&st, "none");
 
@@ -253,10 +247,10 @@ async fn r01_capability_handshake_build_identity_schema_digest_and_incompatible_
             "min_contract_version": 1,
             "required_capabilities": [
                 "external_evidence_v1",
-                "brachis_freeze_proposal",
-                "brachis_commit_external_result",
-                "brachis_get_receipt",
-                "brachis_events_since"
+                "brachis_workspace",
+                "brachis_evolve",
+                "brachis_evaluate",
+                "brachis_diagnose"
             ],
             "required_optimizers": ["sobol", "multivariate_tpe"],
             "fail_on_incompatible": true
@@ -270,7 +264,7 @@ async fn r01_capability_handshake_build_identity_schema_digest_and_incompatible_
     assert_eq!(caps.package_version, "0.1.0");
     assert!(caps.engine_build_id.starts_with("brachis-core-0.1.0+"));
     assert_eq!(caps.source_tree_sha256.len(), 64);
-    assert_eq!(caps.tool_count, 31);
+    assert_eq!(caps.tool_count, 6);
     assert_eq!(caps.tools_schema_sha256.len(), 64);
     assert_eq!(caps.process_pid, std::process::id());
     assert!(caps.process_instance_id.starts_with("proc_"));
@@ -531,7 +525,7 @@ async fn r03_external_empty_init_zero_internal_evals_single_active_ticket_and_wr
     fs::write(ws.join("main.py"), "def solve(x):\n    return x\n").unwrap();
 
     let eval_calls = Arc::new(AtomicUsize::new(0));
-    let backend = EngineMcpBackend::new(&st)
+    let backend = EngineBackend::new(&st)
         .with_evaluator(Arc::new(TripwireInternalEvaluator(Arc::clone(&eval_calls))));
 
     // `evaluate_seed = true` in external mode MUST be rejected before running anything.
@@ -797,11 +791,7 @@ async fn r04_five_incomplete_succeeded_payloads_never_promote_or_pass_null_trial
         })
         .await
         .unwrap_err();
-    assert!(
-        bypass_err
-            .to_string()
-            .contains("brachis_commit_external_result")
-    );
+    assert!(bypass_err.to_string().contains("commit_external"));
 
     let valid_rounds = make_paired_rounds(
         &cand_frozen.candidate_id,
@@ -1127,11 +1117,11 @@ async fn r05_three_kill_cutpoints_preserve_single_measurement_verdict_and_tpe_ob
         .await
         .unwrap();
     handle_fail.persistence().set_simulate_write_failure(true);
-    let backend_b = EngineMcpBackend::new(&st);
+    let backend_b = EngineBackend::new(&st);
     backend_b
         .attach_handle(
             handle_fail.clone(),
-            brachis_mcp::backend::engine::AttachedRunMeta {
+            brachis_api::AttachedRunMeta {
                 workspace_dir: ws.clone(),
                 output_dir: st.join("runs").join(&init.run_id),
                 feature_dimensions: vec!["complexity".to_owned()],
@@ -1173,7 +1163,7 @@ async fn r05_three_kill_cutpoints_preserve_single_measurement_verdict_and_tpe_ob
     drop(handle_fail);
 
     // Deliver cleanly on fresh engine (`backend_c`), then simulate Cutpoint 3 (engine killed AFTER commit, BEFORE caller receives reply!).
-    let backend_c = EngineMcpBackend::new(&st);
+    let backend_c = EngineBackend::new(&st);
     let committed = backend_c
         .commit_external_result(mk_commit_params("r05-req-committed"))
         .await
@@ -1185,7 +1175,7 @@ async fn r05_three_kill_cutpoints_preserve_single_measurement_verdict_and_tpe_ob
     // Caller wakes up on fresh engine `backend_d`:
     // 1) Read-only `brachis_get_receipt` by `attempt_id` recovers the committed receipt without re-running!
     // 2) Re-sending the SAME evidence even with a DIFFERENT `request_id` deduplicates by `(attempt_id, evidence_hash)`!
-    let backend_d = EngineMcpBackend::new(&st);
+    let backend_d = EngineBackend::new(&st);
     let rec_lookup = backend_d
         .get_receipt(GetReceiptParams {
             run_id: init.run_id.clone(),

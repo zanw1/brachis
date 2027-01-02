@@ -5,8 +5,10 @@
 use crate::archive::AdmissionPreview;
 use crate::dream::BranchSlot;
 use crate::eval::{
-    MeasurementValidity, check_guard_metrics, evaluate_measurement_validity,
-    is_champion_eligible_tier, is_failed_evaluation_map,
+    EpsilonCandidate, MeasurementValidity, SignedMargin, check_guard_metrics,
+    cmp_epsilon_lexicographic, evaluate_measurement_validity, is_champion_eligible_tier,
+    is_failed_evaluation_map, margin_ast_growth, margin_compile_tax, margin_guard_metric,
+    margin_latency_budget, margin_memory_budget, total_violation,
 };
 use crate::model::{
     AcceptanceLayers, AcceptanceState, EvalReport, EvalStatus, EvalTier, GateDecision, Program,
@@ -33,14 +35,30 @@ pub(super) struct AcceptanceEvalInput {
     pub(super) preview: Option<AdmissionPreview>,
     pub(super) prev_best: Option<f64>,
     pub(super) require_measured_gain: bool,
+    pub(super) is_artifact_retest: bool,
+    pub(super) soft_margins: Vec<SignedMargin>,
 }
 
-/// Complete outcome of orthogonal 3-layer acceptance evaluation including structured diagnostics.
+/// Complete outcome of orthogonal 3-layer acceptance evaluation including structured diagnostics
+/// and Takahama-Sakai soft-constraint accounting.
 pub(super) struct AcceptanceOutcome {
     pub(super) decision: GateDecision,
     pub(super) layers: AcceptanceLayers,
     pub(super) hard_stop: bool,
     pub(super) diagnostics: Vec<GateDiagnosticEntry>,
+    pub(super) soft_margins: Vec<SignedMargin>,
+    pub(super) total_violation_phi: f64,
+    pub(super) epsilon_t: f64,
+}
+
+/// Returns `true` when `program`/`report` represents an unevaluated initial seed registered
+/// without scoring (so it must not be recorded as a hard reject or block novelty).
+pub(super) fn is_unevaluated_seed(program: &Program, report: &EvalReport) -> bool {
+    program.variation_op == Some(crate::model::VariationOpKind::Seed)
+        && (report.status == EvalStatus::Pending
+            || (report.status == EvalStatus::Passed
+                && report.primary_score.is_none()
+                && report.error_message.is_none()))
 }
 
 impl Governor {
@@ -57,8 +75,32 @@ impl Governor {
             preview,
             prev_best,
             require_measured_gain,
+            is_artifact_retest,
+            mut soft_margins,
         } = input;
         let mut diagnostics = Vec::new();
+        let next_iter = self.progress.iteration.saturating_add(1);
+        let soft_cfg = self.config.metrology.soft_gate;
+        let mut epsilon_t =
+            self.soft_gate_schedule
+                .step(next_iter, self.config.max_iterations, &soft_cfg);
+
+        if is_unevaluated_seed(program, report) {
+            program.acceptance = AcceptanceState::Pending;
+            let total_phi = total_violation(&soft_margins);
+            return AcceptanceOutcome {
+                decision: GateDecision::Defer {
+                    reason: "unevaluated initial seed registered without scoring".to_owned(),
+                    next_tier: EvalTier::Full,
+                },
+                layers: AcceptanceLayers::default(),
+                hard_stop: false,
+                diagnostics,
+                soft_margins,
+                total_violation_phi: total_phi,
+                epsilon_t,
+            };
+        }
 
         // Run configured anti-cheat composite integrity gate (e.g. NullModelAblationGate).
         if let Some(ref gate) = self.integrity_gate
@@ -73,17 +115,26 @@ impl Governor {
             if report.error_message.is_none() {
                 report.error_message = Some(reason.clone());
             }
+            let total_phi = total_violation(&soft_margins);
             return AcceptanceOutcome {
                 decision: GateDecision::Reject { reason, hard_stop },
                 layers: AcceptanceLayers::default(),
                 hard_stop,
                 diagnostics,
+                soft_margins,
+                total_violation_phi: total_phi,
+                epsilon_t,
             };
         }
         let score = match evaluate_measurement_validity(report, true, self.null_ablation_max_delta)
         {
             MeasurementValidity::Invalid { reason, hard_stop } => {
-                diagnostics.push(diag_measurement_validity(report, &reason, hard_stop));
+                diagnostics.push(diag_measurement_validity(
+                    report,
+                    &reason,
+                    hard_stop,
+                    self.config.evaluator.command.is_some(),
+                ));
                 program.acceptance = AcceptanceState::Rejected;
                 if report.status == EvalStatus::Passed {
                     report.status = EvalStatus::Rejected;
@@ -91,11 +142,15 @@ impl Governor {
                 if report.error_message.is_none() {
                     report.error_message = Some(reason.clone());
                 }
+                let total_phi = total_violation(&soft_margins);
                 return AcceptanceOutcome {
                     decision: GateDecision::Reject { reason, hard_stop },
                     layers: AcceptanceLayers::default(),
                     hard_stop,
                     diagnostics,
+                    soft_margins,
+                    total_violation_phi: total_phi,
+                    epsilon_t,
                 };
             }
             MeasurementValidity::Valid { score } => score,
@@ -120,44 +175,58 @@ impl Governor {
         // raw JSON telemetry without copying into `measurements.sample_stats` / `paired_baseline_samples`.
         hydrate_paired_samples_from_raw_json(report);
 
-        // Enforce bytecode `require_measured_gain` when hot inner-loop locals exceed the
-        // benchmark threshold above parent: require strictly positive measured gain over parent
-        // before admitting as stepping stone or promoting to champion.
+        // Record signed soft-constraint margins for compile tax, latency, and memory budgets.
+        if let Some(compile_ms) = report.measurements.compile_tax_ms.filter(|v| v.is_finite())
+            && let Some(rt_ms) = report
+                .measurements
+                .runtime_ms
+                .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            soft_margins.push(margin_compile_tax(compile_ms, rt_ms * 0.50, "ms_ratio"));
+        }
+        if let Some(rt_ms) = report
+            .measurements
+            .runtime_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            let budget_ms = (self.config.evaluator.timeout_secs as f64) * 1000.0;
+            if budget_ms > 0.0 {
+                soft_margins.push(margin_latency_budget(rt_ms, budget_ms));
+            }
+        }
+        if let Some(mem_limit_mb) = self.config.evaluator.memory_limit_mb
+            && let Some(obs_mb) = report
+                .measurements
+                .scalar_scores
+                .get("peak_rss_mb")
+                .or_else(|| report.measurements.scalar_scores.get("memory_mb"))
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            soft_margins.push(margin_memory_budget(obs_mb, mem_limit_mb as f64));
+        }
+
+        // Demote bytecode `require_measured_gain` from a hard binary reject to a soft signed
+        // margin evaluated under Takahama-Sakai epsilon-lexicographic relaxation (warning emitted).
         if require_measured_gain
             && let Some(gain_baseline) = parent_score.or(prev_best).filter(|b| b.is_finite())
             && score <= gain_baseline
         {
             let require_bench = self.config.metrology.bytecode_require_bench_hot_locals;
-            let min_flagged = require_bench.saturating_add(1);
             let hard_max = self.config.metrology.bytecode_hard_max_hot_locals;
-            diagnostics.push(diag_require_measured_gain(
-                score,
-                gain_baseline,
-                require_bench,
-                hard_max,
+            let mut soft_diag =
+                diag_require_measured_gain(score, gain_baseline, require_bench, hard_max);
+            soft_diag.severity = GateSeverity::Warning;
+            diagnostics.push(soft_diag);
+            let deficit = ((gain_baseline - score) / gain_baseline.abs().max(1.0)).max(0.05);
+            soft_margins.push(SignedMargin::new(
+                "bytecode_measured_gain",
+                deficit,
+                0.0,
+                1.0,
+                crate::eval::ConstraintDirection::UpperBound,
+                "ratio",
             ));
-            let reason = format!(
-                "bytecode require_measured_gain unmet: score {score:.6} did not beat parent baseline {gain_baseline:.6} while hot inner-loop locals >= {min_flagged} (hard_max={hard_max}) above parent without positive measured gain"
-            );
-            program.acceptance = AcceptanceState::Rejected;
-            if report.error_message.is_none() {
-                report.error_message = Some(reason.clone());
-            }
-            return AcceptanceOutcome {
-                decision: GateDecision::Reject {
-                    reason,
-                    hard_stop: false,
-                },
-                layers: AcceptanceLayers {
-                    valid_measurement: true,
-                    stepping_stone_admitted: false,
-                    champion_promoted: false,
-                    stepping_stone_reason: None,
-                    promotion_reason: None,
-                },
-                hard_stop: false,
-                diagnostics,
-            };
         }
 
         // Layer 3: ChampionPromote — strictly requires Full/Holdout/Final EFFECTIVE tier + statistical check.
@@ -179,6 +248,7 @@ impl Governor {
                 if report.error_message.is_none() {
                     report.error_message = Some(req_err.clone());
                 }
+                let total_phi = total_violation(&soft_margins);
                 return AcceptanceOutcome {
                     decision: GateDecision::Reject {
                         reason: req_err,
@@ -193,6 +263,9 @@ impl Governor {
                     },
                     hard_stop: false,
                     diagnostics,
+                    soft_margins,
+                    total_violation_phi: total_phi,
+                    epsilon_t,
                 };
             }
             if self.config.evaluator.require_external_pairing
@@ -228,6 +301,22 @@ impl Governor {
                     &self.config.evaluator.guard_metrics,
                 )
             {
+                for (metric, &tol) in &self.config.evaluator.guard_metrics {
+                    if let (Some(&cv), Some(&bv)) = (
+                        report.measurements.scalar_scores.get(metric),
+                        inc_sc.get(metric),
+                    ) && cv.is_finite()
+                        && bv.is_finite()
+                    {
+                        let min_obj = crate::archive::pareto::is_minimize_objective(metric);
+                        let rel_reg = if min_obj {
+                            ((cv - bv) / bv.abs().max(1e-9)).max(0.0)
+                        } else {
+                            ((bv - cv) / bv.abs().max(1e-9)).max(0.0)
+                        };
+                        soft_margins.push(margin_guard_metric(metric, rel_reg, tol));
+                    }
+                }
                 program.metadata.insert(
                     "promotion_blocked_by_regression".to_owned(),
                     serde_json::Value::Bool(true),
@@ -238,12 +327,25 @@ impl Governor {
                     .push(format!("guard_regression:{guard_err}"));
                 let is_specialist = preview.is_some_and(|d| d.pareto_instance_entered)
                     || self.check_hydra_vbs_gain(program, report).is_some();
-                if is_specialist {
+                let total_phi = total_violation(&soft_margins);
+                self.soft_gate_schedule
+                    .observe_violation(total_phi, &soft_cfg);
+                epsilon_t =
+                    self.soft_gate_schedule
+                        .step(next_iter, self.config.max_iterations, &soft_cfg);
+                let within_soft_budget = soft_cfg.enabled && total_phi <= epsilon_t;
+                if is_specialist || within_soft_budget {
                     diagnostics.push(diag_guard_metrics(&guard_err, GateSeverity::Warning, true));
                     program.acceptance = AcceptanceState::SteppingStone;
-                    let spec_reason = format!(
-                        "archived as distribution specialist; global promotion blocked: {guard_err}"
-                    );
+                    let spec_reason = if is_specialist {
+                        format!(
+                            "archived as distribution specialist; global promotion blocked: {guard_err}"
+                        )
+                    } else {
+                        format!(
+                            "admitted as soft-gated stepping stone (phi={total_phi:.4} <= epsilon_t={epsilon_t:.4}); global promotion blocked: {guard_err}"
+                        )
+                    };
                     return AcceptanceOutcome {
                         decision: GateDecision::Accept {
                             reason: spec_reason.clone(),
@@ -259,6 +361,9 @@ impl Governor {
                         },
                         hard_stop: false,
                         diagnostics,
+                        soft_margins,
+                        total_violation_phi: total_phi,
+                        epsilon_t,
                     };
                 }
                 diagnostics.push(diag_guard_metrics(
@@ -284,6 +389,9 @@ impl Governor {
                     },
                     hard_stop: false,
                     diagnostics,
+                    soft_margins,
+                    total_violation_phi: total_phi,
+                    epsilon_t,
                 };
             }
             if deferred_decision.is_none() {
@@ -346,12 +454,23 @@ impl Governor {
                     .get("sequential_e_value")
                     .copied()
                     .filter(|v| v.is_finite() && *v >= 0.0);
-                let mut champ_decision = self.champion_gate.decide_with_champion_samples(
-                    program,
-                    report,
-                    &progress_for_champ,
-                    incumbent_stats,
-                );
+                let is_initial_seed = prev_best.is_none()
+                    && program.variation_op == Some(crate::model::VariationOpKind::Seed);
+                let mut champ_decision = if is_initial_seed {
+                    self.anchor_champion_id = Some(program.id);
+                    GateDecision::Accept {
+                        reason: "initial seed baseline anchored global champion".to_owned(),
+                        score,
+                        is_new_best: true,
+                    }
+                } else {
+                    self.champion_gate.decide_with_champion_samples(
+                        program,
+                        report,
+                        &progress_for_champ,
+                        incumbent_stats,
+                    )
+                };
                 let is_pairing_reject = matches!(
                     champ_decision,
                     GateDecision::Reject { ref reason, .. }
@@ -529,14 +648,35 @@ impl Governor {
                     self.scheduler.set_baseline(score);
                     self.dream_engine.catalog_mut().set_baseline_score(score);
                 }
-                // Step e-LOND unconditionally on every explicit-paired candidate competing against
-                // an incumbent so p-value selection bias cannot invalidate online FDR control.
+                // Step e-LOND ONLY on Tier 3 global champion attempts that already passed prior
+                // primary gates with positive direction evidence (and are not artifact retests).
+                // This prevents failed/regressing/retest evaluations from starving alpha-wealth
+                // and eliminates ordering/double-gating against `StatisticalPromoteGate`.
+                let prior_gates_passed = !eproc_deferred
+                    && !is_pairing_reject
+                    && !is_artifact_retest
+                    && matches!(
+                        champ_decision,
+                        GateDecision::Accept {
+                            is_new_best: true,
+                            ..
+                        }
+                    );
                 if self.config.metrology.enable_online_fdr
                     && prev_best.is_some()
+                    && prior_gates_passed
                     && let Some((_, cand, base, hib, verified_multi)) = explicit_paired
                 {
-                    let cand_e = if optional_stopping_active {
-                        bridge_seq_e.unwrap_or(0.0)
+                    let cand_e_opt = if optional_stopping_active {
+                        let diffs_pos = cand
+                            .iter()
+                            .zip(&base)
+                            .map(|(c, b)| if hib { c - b } else { b - c })
+                            .sum::<f64>()
+                            > 0.0;
+                        diffs_pos
+                            .then(|| bridge_seq_e.unwrap_or(0.0))
+                            .filter(|&e| e > 0.0)
                     } else {
                         match crate::eval::paired_gates::paired_ttest_with_invocations(
                             &cand,
@@ -546,66 +686,59 @@ impl Governor {
                             hib,
                             verified_multi,
                         ) {
-                            Some(pt) if pt.t_stat > 0.0 && pt.p_value.is_finite() => {
-                                crate::eval::online_fdr::p_value_to_mixture_e_value(pt.p_value)
-                            }
-                            _ => 0.0,
+                            Some(pt) if pt.t_stat > 0.0 && pt.p_value.is_finite() => Some(
+                                crate::eval::online_fdr::p_value_to_mixture_e_value(pt.p_value),
+                            ),
+                            _ => None,
                         }
                     };
-                    let fdr = self.online_fdr.test_e_value(cand_e);
-                    fdr_e_value = Some(fdr.e_value);
-                    if fdr.rejected {
+                    if let Some(cand_e) = cand_e_opt {
+                        let fdr = self.online_fdr.test_e_value(cand_e);
+                        fdr_e_value = Some(fdr.e_value);
+                        if fdr.rejected {
+                            report.measurements.scalar_scores.insert(
+                                INTERNAL_FDR_DISCOVERY_STEP_KEY.to_owned(),
+                                fdr.step as f64,
+                            );
+                        }
                         report
                             .measurements
                             .scalar_scores
-                            .insert(INTERNAL_FDR_DISCOVERY_STEP_KEY.to_owned(), fdr.step as f64);
-                    }
-                    report
-                        .measurements
-                        .scalar_scores
-                        .insert("online_fdr_alpha_t".to_owned(), fdr.alpha_t);
-                    report
-                        .measurements
-                        .scalar_scores
-                        .insert("online_fdr_threshold".to_owned(), fdr.threshold);
-                    report
-                        .measurements
-                        .scalar_scores
-                        .insert("online_fdr_e_value".to_owned(), fdr.e_value);
-                    report.measurements.scalar_scores.insert(
-                        "online_fdr_discoveries".to_owned(),
-                        fdr.discoveries_total as f64,
-                    );
-                    if !fdr.rejected
-                        && !eproc_deferred
-                        && matches!(
-                            champ_decision,
-                            GateDecision::Accept {
-                                is_new_best: true,
-                                ..
-                            }
-                        )
-                    {
-                        eproc_deferred = true;
-                        diagnostics.push(diag_online_fdr(
-                            fdr.e_value,
-                            fdr.threshold,
-                            fdr.alpha_t,
-                            fdr.step,
-                            prev_best,
-                        ));
-                        let reason = format!(
-                            "e-LOND online FDR deferred promotion: e={:.3} < {:.2} (alpha_t={:.4}, step={})",
-                            fdr.e_value, fdr.threshold, fdr.alpha_t, fdr.step
+                            .insert("online_fdr_alpha_t".to_owned(), fdr.alpha_t);
+                        report
+                            .measurements
+                            .scalar_scores
+                            .insert("online_fdr_threshold".to_owned(), fdr.threshold);
+                        report
+                            .measurements
+                            .scalar_scores
+                            .insert("online_fdr_e_value".to_owned(), fdr.e_value);
+                        report.measurements.scalar_scores.insert(
+                            "online_fdr_discoveries".to_owned(),
+                            fdr.discoveries_total as f64,
                         );
-                        deferred_stepping_reason = Some(format!(
-                            "admitted as stepping stone while champion promotion awaits e-LOND online FDR threshold (e={:.3} < {:.2}, step={})",
-                            fdr.e_value, fdr.threshold, fdr.step
-                        ));
-                        champ_decision = GateDecision::Defer {
-                            reason,
-                            next_tier: EvalTier::Full,
-                        };
+                        if !fdr.rejected {
+                            eproc_deferred = true;
+                            diagnostics.push(diag_online_fdr(
+                                fdr.e_value,
+                                fdr.threshold,
+                                fdr.alpha_t,
+                                fdr.step,
+                                prev_best,
+                            ));
+                            let reason = format!(
+                                "e-LOND online FDR deferred promotion: e={:.3} < {:.2} (alpha_t={:.4}, step={})",
+                                fdr.e_value, fdr.threshold, fdr.alpha_t, fdr.step
+                            );
+                            deferred_stepping_reason = Some(format!(
+                                "admitted as stepping stone while champion promotion awaits e-LOND online FDR threshold (e={:.3} < {:.2}, step={})",
+                                fdr.e_value, fdr.threshold, fdr.step
+                            ));
+                            champ_decision = GateDecision::Defer {
+                                reason,
+                                next_tier: EvalTier::Full,
+                            };
+                        }
                     }
                 }
                 if prev_best.is_some()
@@ -673,6 +806,14 @@ impl Governor {
                     is_new_best: true,
                 } = champ_decision
                 {
+                    let total_phi = total_violation(&soft_margins);
+                    self.soft_gate_schedule
+                        .observe_violation(total_phi, &soft_cfg);
+                    epsilon_t = self.soft_gate_schedule.step(
+                        next_iter,
+                        self.config.max_iterations,
+                        &soft_cfg,
+                    );
                     program.acceptance = AcceptanceState::Champion;
                     return AcceptanceOutcome {
                         decision: GateDecision::Accept {
@@ -689,6 +830,9 @@ impl Governor {
                         },
                         hard_stop: false,
                         diagnostics,
+                        soft_margins,
+                        total_violation_phi: total_phi,
+                        epsilon_t,
                     };
                 } else if is_pairing_reject {
                     if let Some(diag) = diag_statistical_promote_failure(
@@ -706,6 +850,7 @@ impl Governor {
                     {
                         report.error_message = Some(reason.clone());
                     }
+                    let total_phi = total_violation(&soft_margins);
                     return AcceptanceOutcome {
                         decision: champ_decision,
                         layers: AcceptanceLayers {
@@ -717,6 +862,9 @@ impl Governor {
                         },
                         hard_stop: false,
                         diagnostics,
+                        soft_margins,
+                        total_violation_phi: total_phi,
+                        epsilon_t,
                     };
                 } else {
                     if let Some(diag) = diag_statistical_promote_failure(
@@ -760,6 +908,12 @@ impl Governor {
                 _ => "admitted as stepping stone while champion promotion deferred".to_owned(),
             });
             program.acceptance = AcceptanceState::SteppingStone;
+            let total_phi = total_violation(&soft_margins);
+            self.soft_gate_schedule
+                .observe_violation(total_phi, &soft_cfg);
+            epsilon_t =
+                self.soft_gate_schedule
+                    .step(next_iter, self.config.max_iterations, &soft_cfg);
             return AcceptanceOutcome {
                 decision: deferred,
                 layers: AcceptanceLayers {
@@ -771,6 +925,9 @@ impl Governor {
                 },
                 hard_stop: false,
                 diagnostics,
+                soft_margins,
+                total_violation_phi: total_phi,
+                epsilon_t,
             };
         }
 
@@ -899,6 +1056,10 @@ impl Governor {
             let ast_growth = (cand_ast - ref_ast) / ref_ast;
             let ref_sc = parent_score.or(prev_best).unwrap_or(score);
             let rel_gain = (score - ref_sc) / ref_sc.abs().max(1.0);
+            soft_margins.push(margin_ast_growth(
+                ast_growth,
+                self.config.evaluator.max_ast_bloat_ratio,
+            ));
             if ast_growth > self.config.evaluator.max_ast_bloat_ratio && rel_gain < 0.005 {
                 report.integrity.notes.push(format!(
                     "bloat_warning: ast_tokens grew +{:.1}% ({:.0} -> {:.0}) with only {:+.2}% score delta",
@@ -916,8 +1077,32 @@ impl Governor {
             false
         };
 
+        let total_phi = total_violation(&soft_margins);
+        self.soft_gate_schedule
+            .observe_violation(total_phi, &soft_cfg);
+        epsilon_t = self
+            .soft_gate_schedule
+            .step(next_iter, self.config.max_iterations, &soft_cfg);
+
+        // 3-step Takahama-Sakai epsilon-lexicographic comparison for island/parent competition.
+        let eps_beats_parent = parent_score.is_some_and(|ps| {
+            cmp_epsilon_lexicographic(
+                EpsilonCandidate {
+                    fitness: score,
+                    phi: total_phi,
+                },
+                EpsilonCandidate {
+                    fitness: ps,
+                    phi: 0.0,
+                },
+                epsilon_t,
+            ) == std::cmp::Ordering::Greater
+        });
+        let soft_bloat_relaxed = bloat_blocked && soft_cfg.enabled && total_phi <= epsilon_t;
+        let effective_bloat_blocked = bloat_blocked && !soft_bloat_relaxed;
+
         let paired_reg_blocked = paired_confirmed_regression && !valley_root_incubating;
-        let stepping_reason = if bloat_blocked || paired_reg_blocked {
+        let stepping_reason = if effective_bloat_blocked || paired_reg_blocked {
             None
         } else if fast_candidate_exceeds_best {
             Some(
@@ -927,8 +1112,8 @@ impl Governor {
             Some("stepping stone admitted during branch incubation window")
         } else if hydra_niche_win {
             Some("stepping stone improved Hydra portfolio VBS (marginal niche specialist)")
-        } else if parent_improved {
-            Some("stepping stone improved over direct parent")
+        } else if parent_improved || eps_beats_parent {
+            Some("stepping stone improved over direct parent under epsilon-lexicographic ordering")
         } else if pareto_win {
             Some("stepping stone entered per-task/objective Pareto frontier")
         } else if island_best_win {
@@ -956,6 +1141,9 @@ impl Governor {
                 },
                 hard_stop: false,
                 diagnostics,
+                soft_margins,
+                total_violation_phi: total_phi,
+                epsilon_t,
             }
         } else {
             let reject_reason = if let Some((ast_growth, ref_ast, cand_ast, rel_gain)) =
@@ -969,7 +1157,7 @@ impl Governor {
                     rel_gain,
                 ));
                 format!(
-                    "AST bloat guard rejected stepping stone: ast_tokens grew +{:.1}% ({:.0} -> {:.0}) with only {:+.2}% score delta",
+                    "AST bloat guard rejected stepping stone: ast_tokens grew +{:.1}% ({:.0} -> {:.0}) with only {:+.2}% score delta (phi={total_phi:.4} > epsilon_t={epsilon_t:.4})",
                     ast_growth * 100.0,
                     ref_ast,
                     cand_ast,
@@ -1035,6 +1223,9 @@ impl Governor {
                 },
                 hard_stop: false,
                 diagnostics,
+                soft_margins,
+                total_violation_phi: total_phi,
+                epsilon_t,
             }
         }
     }
@@ -1087,6 +1278,9 @@ impl Governor {
             tokens_used,
             next_iter,
         } = ctx;
+        if is_unevaluated_seed(program, report) {
+            return;
+        }
         let eval_failed = !valid_measurement
             || report.status != EvalStatus::Passed
             || (!report.measurements.scalar_scores.is_empty()

@@ -677,16 +677,16 @@ fn multilang_aegraph_lifting_hotness_domain_facts_and_calibrated_cost() {
         cse_only.rewrite_cost_delta.abs() < 1e-9,
         "pure CSE must not masquerade as rewrite delta: {cse_only:?}"
     );
-    let rewrite_only = opt.optimize("(xor (or a b) b)").expect("rewrite only");
-    assert_eq!(rewrite_only.optimized_sexpr, "(and a (not b))");
+    let rewrite_only = opt.optimize("(and a (not b))").expect("rewrite only");
+    assert_eq!(rewrite_only.optimized_sexpr, "(xor (or a b) b)");
     assert!(rewrite_only.cse_cost_delta.abs() < 1e-9);
     assert!(
         rewrite_only.rewrite_cost_delta > 0.0,
         "expected positive rewrite_cost_delta: {rewrite_only:?}"
     );
-    let keep_and_not = opt.optimize("(and a (not b))").expect("keep and_not");
-    assert_eq!(keep_and_not.optimized_sexpr, "(and a (not b))");
-    assert!(keep_and_not.cost_delta.abs() < 1e-9);
+    let keep_xor_or = opt.optimize("(xor (or a b) b)").expect("keep xor_or");
+    assert_eq!(keep_xor_or.optimized_sexpr, "(xor (or a b) b)");
+    assert!(keep_xor_or.cost_delta.abs() < 1e-9);
 }
 
 #[test]
@@ -1000,8 +1000,8 @@ fn eqsat_cpython_bigint_cancels_floordiv_shl_even_for_signed_inputs() {
 
 #[test]
 fn eqsat_cpython_calibration_no_not_to_sub_no_phantom_delta_costset_and_splice_guard() {
-    // 1. `~drop` must NOT rewrite to `(-1 - drop)` under CPythonBigInt; CPYTHON_NOT_MILLICOST == 1_250.
-    assert_eq!(CPYTHON_NOT_MILLICOST, 1_250);
+    // 1. `~drop` must NOT rewrite to `(-1 - drop)` under CPythonBigInt; CPYTHON_NOT_MILLICOST == 2_200.
+    assert_eq!(CPYTHON_NOT_MILLICOST, 2_200);
     assert_eq!(
         CPYTHON_CLEAR_LSB_MILLICOST,
         CPYTHON_BITWISE_MILLICOST + CPYTHON_ADD_SUB_MILLICOST

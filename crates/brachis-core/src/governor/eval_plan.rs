@@ -159,11 +159,9 @@ impl Governor {
                         paired_baseline_dir: staged_dir,
                         paired_baseline_entrypoint: staged_ep,
                         baseline_score: self.progress.best_score.or(self.progress.baseline_score),
-                        required_e_threshold: self
-                            .config
-                            .metrology
-                            .enable_online_fdr
-                            .then(|| self.online_fdr.next_e_threshold()),
+                        // Let the bridge racer stop at base 1/alpha; Tier 3 `e-LOND` runs once
+                        // afterward on positive-direction champion attempts (zero double-gating).
+                        required_e_threshold: None,
                         cegis_cases_file,
                         cancel_flag,
                         racing_defaults: Some(racing),

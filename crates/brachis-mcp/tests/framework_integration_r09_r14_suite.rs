@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use brachis_api::types::*;
+use brachis_api::{EngineBackend, ServiceBackend};
 use brachis_core::eval::manifest::sha256_hex;
 use brachis_core::model::{EvalReport, EvalTier, Proposal, SandboxHandle};
 use brachis_core::storage::list_export_receipts;
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
-use brachis_mcp::types::*;
 use common::{inspect_real_db_counts, temp_dir, write_forensic_case_evidence};
 use rusqlite::{Connection, OpenFlags, backup::Backup};
 use serde_json::json;
@@ -102,16 +102,10 @@ async fn init_leased_external(
     ws: &Path,
     slug: &str,
     max_trials: Option<u64>,
-) -> (
-    EngineMcpBackend,
-    Arc<AtomicUsize>,
-    RunInitOutput,
-    u64,
-    String,
-) {
+) -> (EngineBackend, Arc<AtomicUsize>, RunInitOutput, u64, String) {
     let tripwire = Arc::new(AtomicUsize::new(0));
-    let backend = EngineMcpBackend::new(st)
-        .with_evaluator(Arc::new(ZeroSolverTripwire(Arc::clone(&tripwire))));
+    let backend =
+        EngineBackend::new(st).with_evaluator(Arc::new(ZeroSolverTripwire(Arc::clone(&tripwire))));
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -146,7 +140,7 @@ async fn init_leased_external(
 }
 
 async fn commit_external_candidate(
-    backend: &EngineMcpBackend,
+    backend: &EngineBackend,
     run_id: &str,
     epoch: u64,
     proto_hash: &str,
@@ -356,7 +350,7 @@ async fn r09_twenty_insights_false_champion_isolated_first_then_pending_trial_an
     drop(backend);
 
     // Fresh recovery backend:
-    let recovered_backend = EngineMcpBackend::new(&st);
+    let recovered_backend = EngineBackend::new(&st);
     let snap1 = recovered_backend
         .recovery_state(RecoveryStateParams {
             run_id: init.run_id.clone(),
@@ -618,7 +612,7 @@ async fn r10_real_post_warmup_tpe_and_gp_ego_crash_replay_manual_override_and_nu
     );
 
     // Simulate crash right after sampling: reopen fresh backend and replay `"r10-mg-crash-replay"`!
-    let restarted = EngineMcpBackend::new(&st);
+    let restarted = EngineBackend::new(&st);
     let mg_one_replay = restarted
         .tpe_suggest(TpeSuggestParams {
             run_id: init.run_id.clone(),
@@ -1074,8 +1068,8 @@ async fn r12_export_receipt_invalidation_spend_preservation_and_readonly_15puzzl
 
     // Restart engine and repeat invalidation -> 0 LLM calls, 0 solver calls, spend preserved!
     drop(backend);
-    let backend_restarted = EngineMcpBackend::new(&st)
-        .with_evaluator(Arc::new(ZeroSolverTripwire(Arc::clone(&tripwire))));
+    let backend_restarted =
+        EngineBackend::new(&st).with_evaluator(Arc::new(ZeroSolverTripwire(Arc::clone(&tripwire))));
     let inv2 = backend_restarted
         .review_measurement(ReviewMeasurementParams {
             run_id: init.run_id.clone(),
@@ -1122,7 +1116,7 @@ async fn r12_export_receipt_invalidation_spend_preservation_and_readonly_15puzzl
             bkp.run_to_completion(128, Duration::from_millis(0), None)
                 .unwrap();
         }
-        let hist_backend = EngineMcpBackend::new(&backup_st)
+        let hist_backend = EngineBackend::new(&backup_st)
             .with_evaluator(Arc::new(ZeroSolverTripwire(Arc::clone(&tripwire))));
         let p15_inv = hist_backend
             .review_measurement(ReviewMeasurementParams {
@@ -1340,8 +1334,8 @@ async fn r13_headless_last_authorized_trial_and_budget_stop_drain_only_across_re
 
     // Restart engine from disk: stop condition (`2/2` authorized trials consumed) MUST persist!
     drop(backend);
-    let restarted = EngineMcpBackend::new(&st)
-        .with_evaluator(Arc::new(ZeroSolverTripwire(Arc::clone(&tripwire))));
+    let restarted =
+        EngineBackend::new(&st).with_evaluator(Arc::new(ZeroSolverTripwire(Arc::clone(&tripwire))));
     let snap = restarted
         .recovery_state(RecoveryStateParams {
             run_id: init.run_id.clone(),

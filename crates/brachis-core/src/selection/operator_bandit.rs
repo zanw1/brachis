@@ -64,6 +64,30 @@ impl Default for OperatorArmStats {
     }
 }
 
+/// Pluggable single-path bandit policy trait decoupling operator credit assignment
+/// from island scheduling and supernet routing (single-run isolated, honest rejection/repeat denominator).
+pub trait OperatorBanditPolicy: Send + Sync {
+    /// Returns normalized sampling weights across `candidates` for `role`.
+    fn policy_sampling_weights(
+        &self,
+        role: IslandRole,
+        candidates: &[VariationOpKind],
+        prior_weights: Option<&BTreeMap<VariationOpKind, f64>>,
+    ) -> BTreeMap<VariationOpKind, f64>;
+
+    /// Updates credit from a valid measured evaluation outcome.
+    fn policy_record_valid(
+        &mut self,
+        role: IslandRole,
+        op: VariationOpKind,
+        score: f64,
+        parent_score: Option<f64>,
+    ) -> f64;
+
+    /// Updates the denominator honestly for a failed, rejected, or repeated candidate.
+    fn policy_record_failure_or_repeat(&mut self, role: IslandRole, op: VariationOpKind);
+}
+
 /// Online per-[`IslandRole`] variation operator credit assignment bandit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -428,6 +452,31 @@ impl OperatorBandit {
             }
         }
         last
+    }
+}
+
+impl OperatorBanditPolicy for OperatorBandit {
+    fn policy_sampling_weights(
+        &self,
+        role: IslandRole,
+        candidates: &[VariationOpKind],
+        prior_weights: Option<&BTreeMap<VariationOpKind, f64>>,
+    ) -> BTreeMap<VariationOpKind, f64> {
+        self.sampling_weights(role, candidates, prior_weights)
+    }
+
+    fn policy_record_valid(
+        &mut self,
+        role: IslandRole,
+        op: VariationOpKind,
+        score: f64,
+        parent_score: Option<f64>,
+    ) -> f64 {
+        self.record_valid_outcome(role, op, score, parent_score)
+    }
+
+    fn policy_record_failure_or_repeat(&mut self, role: IslandRole, op: VariationOpKind) {
+        self.record_failed_outcome(role, op);
     }
 }
 

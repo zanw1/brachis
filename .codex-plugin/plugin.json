@@ -1,7 +1,7 @@
 {
   "name": "brachis",
   "version": "0.1.0",
-  "description": "Brachis: Unified Workspace-First evolutionary optimization plugin for Codex with a 31-tool pure brachis-mcp server (zero brachis-llm dependency, 8 brachis:// resources, 3 prompts), headless CLI parity, and the brachis-mcp skill.",
+  "description": "Brachis: 7-crate hexagonal Workspace-First evolutionary optimization plugin for Codex with a thin 6-tool pure brachis-mcp adapter (zero brachis-llm dependency, 1 static + 16 templated brachis:// resources, 3 prompts), Monty/Rhai Code Mode, headless CLI parity, and the brachis-mcp skill.",
   "license": "Apache-2.0",
   "keywords": [
     "evolution",
@@ -20,8 +20,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Brachis",
-    "shortDescription": "Workspace-First evolutionary optimization engine, 31-tool MCP server & headless CLI parity.",
-    "longDescription": "Provides the Reference-over-Value 31-tool pure Workspace-First brachis-mcp server (8 brachis:// resources, 3 prompts) with headless zero-API-key CLI parity (`brachis tools`, `brachis call`, `brachis resource`, `brachis step`), unified True Supernet scheduling, 3-layer anytime-valid statistics, multi-file staging, synthesis engines, and the brachis-mcp skill.",
+    "shortDescription": "7-crate evolutionary optimization engine, 6-tool MCP adapter & headless CLI parity.",
+    "longDescription": "Provides the Reference-over-Value 6-tool pure Workspace-First brachis-mcp adapter (~8.1 KB schema, 1 static + 16 templated brachis:// resources, 3 prompts) with Monty/Rhai Code Mode, headless zero-API-key CLI parity (`brachis workspace|evolve|evaluate|synthesize|diagnose|exec`, `tools`, `call`, `resource`, `step`), unified True Supernet scheduling, Takahama-Sakai soft gates & EpochFlatTop e-LOND statistics, counterfactual TCI diagnostics, ast-grep/egglog/oxiz/Sketch-IR synthesis engines, and the brachis-mcp skill.",
     "developerName": "brachis",
     "category": "Developer Tools",
     "capabilities": [
@@ -29,9 +29,9 @@
       "Write"
     ],
     "defaultPrompt": [
-      "$brachis-mcp Initialize a run, call brachis_profile_task, run brachis_precheck, and follow brachis_next_task",
-      "$brachis-mcp Inspect archive hotspots and dead-end paradigms before targeted multi-file edits",
-      "$brachis-mcp Generate a Fork-and-Flush handoff brief for continuing in a clean context"
+      "$brachis-mcp Initialize via brachis_workspace, profile/precheck via brachis_evaluate, and follow brachis_evolve(action='ask_ticket')",
+      "$brachis-mcp Inspect brachis_diagnose(action='gate_margins' | 'counterfactual_tci') and dead-end paradigms before targeted multi-file edits",
+      "$brachis-mcp Generate a Fork-and-Flush handoff brief via brachis_evolve(action='handoff_brief') for continuing in a clean context"
     ],
     "brandColor": "#0F766E"
   }

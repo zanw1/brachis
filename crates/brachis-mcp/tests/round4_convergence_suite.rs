@@ -6,10 +6,10 @@ mod common;
 use std::fs;
 use std::sync::Arc;
 
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
+use brachis_api::types::{EvaluateOutput, NextTaskParams, PortfolioDispatchOutput, StatusOutput};
+use brachis_api::{EngineBackend, ServiceBackend};
 use brachis_mcp::skills_install::{SkillScope, SkillTarget, install_skills};
 use brachis_mcp::tasks::EvalTaskCoordinator;
-use brachis_mcp::types::{EvaluateOutput, NextTaskParams, PortfolioDispatchOutput, StatusOutput};
 use common::{invoke, temp_dir};
 use serde_json::json;
 
@@ -33,7 +33,7 @@ fn setup_basic_workspace(prefix: &str) -> (std::path::PathBuf, std::path::PathBu
 #[tokio::test]
 async fn eqsat_optimize_defaults_non_negative_inputs_false_preserving_signed_div() {
     let state = temp_dir("eqsat-default-state");
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     let (out, _, is_err) = invoke(
@@ -82,7 +82,7 @@ async fn eqsat_optimize_defaults_non_negative_inputs_false_preserving_signed_div
 #[tokio::test]
 async fn probe_rejects_dangerous_env_docker_host_fallback_and_option_args() {
     let (ws, state) = setup_basic_workspace("probe-sec");
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     let (init_val, _, is_err) = invoke(
@@ -190,7 +190,7 @@ async fn probe_rejects_dangerous_env_docker_host_fallback_and_option_args() {
 async fn recovery_state_exposes_paradigm_attempts_won_across_restart() {
     let (ws, state) = setup_basic_workspace("rec-paradigm");
     let run_id = {
-        let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+        let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
         let tasks = EvalTaskCoordinator::new();
         let (init_val, _, is_err) = invoke(
             &backend,
@@ -231,7 +231,7 @@ async fn recovery_state_exposes_paradigm_attempts_won_across_restart() {
     };
 
     // Simulate MCP server restart with a brand new backend pointing at the same state dir.
-    let restarted: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let restarted: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
     let (state_out, _, err) = invoke(
         &restarted,
@@ -256,7 +256,7 @@ async fn recovery_state_exposes_paradigm_attempts_won_across_restart() {
 #[tokio::test]
 async fn next_task_rejects_secret_keys_via_tool_dispatch() {
     let (ws, state) = setup_basic_workspace("guard-next-task");
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
     let (init_val, _, is_err) = invoke(
         &backend,
@@ -319,7 +319,7 @@ async fn next_task_rejects_secret_keys_via_tool_dispatch() {
 #[tokio::test]
 async fn dto_parity_exposes_gap_ratio_eta_and_compile_tax_ms() {
     let (ws, state) = setup_basic_workspace("dto-parity");
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
     let (init_val, _, is_err) = invoke(
         &backend,

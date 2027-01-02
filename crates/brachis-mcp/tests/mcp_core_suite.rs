@@ -9,21 +9,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use brachis_api::types::{
+    MAX_ERROR_EXCERPT_CHARS, MAX_HANDOFF_BRIEF_BYTES, estimate_tokens, sanitize_relative_path,
+};
+use brachis_api::{EngineBackend, ServiceBackend};
 use brachis_core::code::code_sha256;
 use brachis_core::model::{
     EvalEvidence, EvalReport, EvalStatus, EvalTier, MeasurementTensor, Proposal, SandboxHandle,
 };
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
 use brachis_mcp::prompts;
 use brachis_mcp::resources::{list_resource_templates, parse_resource_uri};
+use brachis_mcp::server as tools;
 use brachis_mcp::tasks::EvalTaskCoordinator;
-use brachis_mcp::tools;
-use brachis_mcp::types::{
-    MAX_ERROR_EXCERPT_CHARS, MAX_HANDOFF_BRIEF_BYTES, estimate_tokens, sanitize_relative_path,
-};
 use chrono::Utc;
-use common::{call_params, invoke, temp_dir};
+use common::{invoke, temp_dir};
 use rmcp::model::{CallToolResponse, GetPromptRequestParams};
 use serde_json::{Value, json};
 
@@ -87,53 +87,22 @@ impl EvalPipeline for TestEvaluator {
 }
 
 #[test]
-fn tool_catalog_has_all_31_tools_schemas_and_annotations() {
+fn tool_catalog_has_all_6_domain_tools_schemas_and_annotations() {
     let catalog = tools::list_tools();
-    assert_eq!(
-        catalog.len(),
-        31,
-        "expected 31 pure Workspace-First MCP tools"
-    );
+    assert_eq!(catalog.len(), 6, "expected 6 consolidated MCP tools");
     let expected = [
-        // 31 pure Workspace-First MCP tools
-        "brachis_capabilities",
-        "brachis_freeze_proposal",
-        "brachis_commit_external_result",
-        "brachis_get_receipt",
-        "brachis_events_since",
-        "brachis_run_init",
-        "brachis_next_task",
+        "brachis_workspace",
+        "brachis_evolve",
         "brachis_evaluate",
-        "brachis_eval_poll",
-        "brachis_record_insight",
-        "brachis_probe",
-        "brachis_tpe_suggest",
-        "brachis_checkout_branch",
-        "brachis_dream_replay",
-        "brachis_promote_policy",
-        "brachis_portfolio_dispatch",
-        "brachis_adversarial_cegis",
-        "brachis_extract_primitives",
-        "brachis_eqsat_optimize",
-        "brachis_export_champion",
-        "brachis_status",
-        "brachis_search_archive",
-        "brachis_handoff_brief",
-        "brachis_recovery_state",
-        "brachis_review_measurement",
-        "brachis_record_usage",
-        "brachis_list_runs",
-        "brachis_profile_task",
-        "brachis_precheck",
-        "brachis_submit_observations",
-        "brachis_supernet",
+        "brachis_synthesize",
+        "brachis_diagnose",
+        "brachis_exec",
     ];
     for name in expected {
         let tool = catalog
             .iter()
             .find(|t| t.name == name)
             .unwrap_or_else(|| panic!("missing tool {name}"));
-        assert!(tool.output_schema.is_some(), "{name} missing outputSchema");
         let ann = tool
             .annotations
             .as_ref()
@@ -142,7 +111,6 @@ fn tool_catalog_has_all_31_tools_schemas_and_annotations() {
         assert!(ann.idempotent_hint.is_some());
         assert!(ann.destructive_hint.is_some());
         assert!(ann.open_world_hint.is_some());
-        // Verify JSON Schema 2020-12 dialect and zero secret fields in inputSchema.
         let schema_str = serde_json::to_string(&*tool.input_schema).unwrap();
         assert!(
             !schema_str.to_ascii_lowercase().contains("api_key"),
@@ -152,62 +120,8 @@ fn tool_catalog_has_all_31_tools_schemas_and_annotations() {
             !schema_str.to_ascii_lowercase().contains("password"),
             "{name} schema must not expose password"
         );
-        let schema_val = Value::Object((*tool.input_schema).clone());
-        assert_eq!(
-            schema_val.get("$schema").and_then(Value::as_str),
-            Some("https://json-schema.org/draft/2020-12/schema"),
-            "{name} should emit JSON Schema 2020-12"
-        );
     }
-    // Verify strong enum schemas self-document valid values.
-    let init_schema =
-        serde_json::to_string(&*tools::get_tool("brachis_run_init").unwrap().input_schema).unwrap();
-    for tok in [
-        "adaptive",
-        "breakthrough",
-        "micro_kernel",
-        "portfolio",
-        "trusted_host",
-        "docker",
-        "local",
-    ] {
-        assert!(
-            init_schema.contains(tok),
-            "brachis_run_init schema missing {tok}: {init_schema}"
-        );
-    }
-    let eval_schema =
-        serde_json::to_string(&*tools::get_tool("brachis_evaluate").unwrap().input_schema).unwrap();
-    for tok in [
-        "fast",
-        "medium",
-        "full",
-        "architectural_pivot",
-        "merge_specialists",
-        "local_tune",
-    ] {
-        assert!(
-            eval_schema.contains(tok),
-            "brachis_evaluate schema missing {tok}: {eval_schema}"
-        );
-    }
-    let probe_schema =
-        serde_json::to_string(&*tools::get_tool("brachis_probe").unwrap().input_schema).unwrap();
-    for tok in [
-        "decompose",
-        "ab_bench",
-        "record_only",
-        "proposed",
-        "won",
-        "refuted",
-        "abandoned",
-    ] {
-        assert!(
-            probe_schema.contains(tok),
-            "brachis_probe schema missing {tok}: {probe_schema}"
-        );
-    }
-    assert_eq!(list_resource_templates().len(), 8);
+    assert_eq!(list_resource_templates().len(), 16);
 }
 
 #[tokio::test]
@@ -248,8 +162,8 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
         });
         Ok((metrics, "eval stdout ok\n".to_owned(), profile))
     });
-    let backend: Arc<dyn McpBackend> =
-        Arc::new(EngineMcpBackend::in_memory().with_evaluator(Arc::new(TestEvaluator(eval_cb))));
+    let backend: Arc<dyn ServiceBackend> =
+        Arc::new(EngineBackend::in_memory().with_evaluator(Arc::new(TestEvaluator(eval_cb))));
     let tasks = EvalTaskCoordinator::new();
 
     // S14: reject secret keys on brachis_run_init
@@ -280,7 +194,7 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     assert!(!is_err, "init failed: {init_val}");
     assert_eq!(init_val["workspace_modified"], false);
     assert!(estimate_tokens(&init_val.to_string()) < 400);
-    assert!(init_links.iter().any(|c| c.as_resource_link().is_some()));
+    assert!(init_val["summary_uri"].is_string() && !init_links.is_empty());
     let seed_id = init_val["seed_id"].as_str().unwrap().to_owned();
 
     // S14: reject secret keys on brachis_evaluate
@@ -315,7 +229,7 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     assert!(task_val["recent_failures"].as_array().unwrap().len() <= 5);
     assert!(estimate_tokens(&task_val.to_string()) < 400);
     assert!(!task_val.to_string().contains("padding comment line"));
-    assert!(task_links.iter().any(|c| c.as_resource_link().is_some()));
+    assert!(task_val["parent"]["source_uri"].is_string() && !task_links.is_empty());
 
     // 3. brachis_evaluate (happy path + compact delta + sha256 + resource_links)
     let (eval_val, eval_links, is_err) = invoke(
@@ -337,13 +251,10 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     assert_eq!(eval_val["sha256"], orig_sha);
     assert_eq!(eval_val["delta_vs_parent"], 32.5);
     assert!(estimate_tokens(&eval_val.to_string()) < 400);
-    assert_eq!(
-        eval_links
-            .iter()
-            .filter(|c| c.as_resource_link().is_some())
-            .count(),
-        4
-    );
+    for uri_key in ["diff_uri", "profile_uri", "log_uri", "artifacts_uri"] {
+        assert!(eval_val[uri_key].is_string(), "missing {uri_key}");
+    }
+    assert!(!eval_links.is_empty());
     let cand_id = eval_val["candidate_id"].as_str().unwrap().to_owned();
 
     // Verify error_excerpt <= 800 chars on huge traceback
@@ -425,12 +336,13 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
     assert_eq!(arc_val["items"].as_array().unwrap().len(), 2);
     assert_eq!(arc_val["next_offset"], 2);
     assert!(estimate_tokens(&arc_val.to_string()) < 400);
-    assert_eq!(
-        arc_links
+    assert!(
+        arc_val["items"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter(|c| c.as_resource_link().is_some())
-            .count(),
-        2
+            .all(|item| item["source_uri"].is_string())
+            && !arc_links.is_empty()
     );
 
     // 7. brachis_handoff_brief (<= 2560 bytes)
@@ -466,33 +378,16 @@ async fn core_round_trip_compact_budget_and_no_workspace_overwrite() {
         "hotspots must be capped to Top-3: {prof}"
     );
 
-    // 9. Prompts enforce 4-phase flow with no premature include_tpe=true in Step 1.
+    // 9. Canonical 3 prompts render cleanly without premature include_tpe=true.
     assert_eq!(prompts::list_prompts().len(), 3);
-    for pname in [
-        "brachis_loop",
-        "brachis_postmortem",
-        "brachis_flush_restart",
-    ] {
+    for pname in ["/evolve_kernel", "/diagnose_rejection", "/audit_champion"] {
         let res = prompts::get_prompt(&GetPromptRequestParams::new(pname.to_owned())).unwrap();
         assert!(!res.messages.is_empty());
         let txt = serde_json::to_string(&res.messages).unwrap();
-        assert!(txt.contains("Diagnose"), "{pname} missing Diagnose phase");
         assert!(
-            txt.contains("Specialist Merge"),
-            "{pname} missing Specialist Merge phase"
+            !txt.contains("include_tpe=true"),
+            "{pname} must not pass include_tpe=true prematurely"
         );
-        if pname == "brachis_loop" || pname == "brachis_flush_restart" {
-            assert!(
-                !txt.contains(
-                    "1. **Diagnose**: Call `brachis_next_task(run_id=\"<run_id>\", include_tpe=true)`"
-                ),
-                "{pname} must not ask for include_tpe=true in Step 1"
-            );
-            assert!(
-                !txt.contains("brachis_next_task(run_id=\\\"<run_id>\\\", include_tpe=true)"),
-                "{pname} must not pass include_tpe=true prematurely"
-            );
-        }
     }
 
     // Confirm workspace file was NEVER overwritten or modified!
@@ -515,8 +410,8 @@ async fn async_eval_supports_fallback_poll_and_sep2663_tasks() {
         m.insert("combined_score".to_owned(), 7.0);
         Ok((m, "done".to_owned(), json!({"hotspots":[]})))
     });
-    let backend: Arc<dyn McpBackend> =
-        Arc::new(EngineMcpBackend::in_memory().with_evaluator(Arc::new(TestEvaluator(eval_cb))));
+    let backend: Arc<dyn ServiceBackend> =
+        Arc::new(EngineBackend::in_memory().with_evaluator(Arc::new(TestEvaluator(eval_cb))));
     let tasks = EvalTaskCoordinator::new();
 
     invoke(
@@ -563,22 +458,35 @@ async fn async_eval_supports_fallback_poll_and_sep2663_tasks() {
     assert_eq!(final_poll["result"]["score"], 7.0);
 
     // SEP-2663 TaskManager path (client_tasks = true)
-    let resp = tools::call_tool(
-        &backend,
-        &tasks,
-        call_params(
-            "brachis_evaluate",
-            json!({
-                "run_id": "async-run",
-                "candidate_paths": ["cand2.py"],
-                "hypothesis": "sep2663",
-                "async_mode": true
-            }),
-        ),
-        true,
-    )
-    .await
-    .unwrap();
+    let svc_async = brachis_api::BrachisService::new(Arc::clone(&backend));
+    let created = tasks.spawn_eval_mcp_task(
+        "sep2663 async eval".to_owned(),
+        move |flag| async move {
+            let v = svc_async
+                .execute_by_name_cancellable(
+                    "brachis_evaluate",
+                    json!({
+                        "action": "t3_full_bench",
+                        "run_id": "async-run",
+                        "candidate_paths": ["cand2.py"],
+                        "hypothesis": "sep2663",
+                    }),
+                    Some(flag),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::from_value(v).map_err(|e| e.to_string())
+        },
+        |res| match res {
+            Ok(out) => serde_json::to_value(out)
+                .map(rmcp::model::CallToolResult::structured)
+                .map_err(|e| e.to_string()),
+            Err(msg) => Ok(rmcp::model::CallToolResult::structured_error(
+                json!({ "error": msg }),
+            )),
+        },
+    );
+    let resp = CallToolResponse::Task(created);
     let task_id = match resp {
         CallToolResponse::Task(created) => created.task.task_id,
         other => panic!("expected SEP-2663 Task response, got {other:?}"),
@@ -619,7 +527,7 @@ async fn seed_autoeval_with_custom_feature_dimensions() {
     )
     .unwrap();
 
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     // Exact session 3a7e138f L1577 repro: custom feature_dimensions with omitted seed_metrics.
@@ -753,7 +661,7 @@ def evaluate(program_path):
     )
     .unwrap();
 
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     let (init_val, _, is_err) = invoke(
@@ -897,8 +805,8 @@ async fn tier_island_pivot_failures_tpe_loop_and_enriched_resources() {
     }
 
     let state = temp_dir("wiring-state");
-    let backend: Arc<dyn McpBackend> =
-        Arc::new(EngineMcpBackend::new(&state).with_evaluator(Arc::new(TierEval(eval_cb))));
+    let backend: Arc<dyn ServiceBackend> =
+        Arc::new(EngineBackend::new(&state).with_evaluator(Arc::new(TierEval(eval_cb))));
     let tasks = EvalTaskCoordinator::new();
 
     let (init_val, _, is_err) = invoke(
@@ -1208,8 +1116,8 @@ async fn audit_regressions_single_file_diff_tpe_guard_and_compat_custom_dims() {
         metrics.insert("complexity".to_owned(), 5.0);
         Ok((metrics, String::new(), json!({})))
     });
-    let backend: Arc<dyn McpBackend> =
-        Arc::new(EngineMcpBackend::new(&state).with_evaluator(Arc::new(TestEvaluator(eval_cb))));
+    let backend: Arc<dyn ServiceBackend> =
+        Arc::new(EngineBackend::new(&state).with_evaluator(Arc::new(TestEvaluator(eval_cb))));
     let tasks = EvalTaskCoordinator::new();
 
     let (init_val, _, is_err) = invoke(

@@ -16,10 +16,10 @@ use serde_json::Value;
 use brachis_core::governor::adaptive_arch::{AdaptiveArchController, SaturationStatus};
 use brachis_core::supernet::TrueSupernetState;
 
-use super::dtos::{
+use super::{cand_view, enum_label, finite_opt, finite_zero};
+use brachis_api::projections::{
     AttributionViewDto, SaturationViewDto, SupernetSummaryViewDto, TaskProfileViewDto,
 };
-use super::{cand_view, enum_label, finite_opt, finite_zero};
 
 /// Normalized Brachis telemetry bundle shared between snapshot and architecture endpoints.
 #[derive(Debug, Clone, Default)]

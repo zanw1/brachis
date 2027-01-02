@@ -12,9 +12,9 @@ A zero-dependency starter project demonstrating end-to-end algorithmic discovery
 # 1. Verify the baseline evaluator standalone
 python3 examples/hello_python_opt/evaluator.py examples/hello_python_opt/solution.py
 
-# 2. Drive headless zero-API-key workflow with `brachis step` / `brachis call`
+# 2. Drive headless zero-API-key workflow with `brachis call` / `brachis step`
 cd examples/hello_python_opt
-brachis call brachis_run_init '{"workspace_dir":".","initial_program_path":"solution.py","evaluator_path":"evaluator.py","preset":"adaptive"}'
+brachis call brachis_workspace --args '{"action":"init","workspace_dir":".","initial_program_path":"solution.py","evaluator_path":"evaluator.py","preset":"adaptive"}'
 brachis step --run-id <run_id>
 
 # 3. Or run autonomous optimization with an LLM backend

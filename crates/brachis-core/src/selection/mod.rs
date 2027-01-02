@@ -21,7 +21,7 @@ pub use evox::{
 };
 pub use operator_bandit::{
     BREAKTHROUGH_OPERATORS, OPERATOR_BANDIT_STATE_KEY, OperatorArmStats, OperatorBandit,
-    RECOVERY_PROBE_FLOOR,
+    OperatorBanditPolicy, RECOVERY_PROBE_FLOOR,
 };
 pub use paradigm::{
     BottleneckItem, ParadigmScheduler, SearchModeDirective, SpecialistPair,

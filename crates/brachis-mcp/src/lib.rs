@@ -1,31 +1,22 @@
-//! MCP server crate (`rmcp 3.17`) and cross-client skill installer for `Brachis`.
+//! Thin `rmcp 3.17` MCP protocol adapter exposing strictly 6 domain tools,
+//! 3 prompts (`/evolve_kernel`, `/diagnose_rejection`, `/audit_champion`),
+//! and 6 canonical read-only `brachis://` resources over [`brachis_api::BrachisService`].
 //!
 //! In stdio transport mode, `stdout` carries exclusively JSON-RPC frames;
 //! all tracing MUST go to `stderr`. This crate MUST NEVER depend on `brachis-llm`.
 
-pub mod backend;
 pub mod prompts;
 pub mod resources;
 pub mod server;
 pub mod skills_install;
 pub mod tasks;
-pub mod tools;
-pub mod types;
-pub mod types_adaptive;
-pub mod types_external;
-pub mod types_recovery;
-pub mod types_supernet;
-pub mod types_synthesis;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-pub use backend::McpBackend;
-pub use backend::engine::EngineMcpBackend;
+pub use brachis_api;
+pub use brachis_api::{BrachisService, check_binary_staleness};
 pub use brachis_core;
-pub use server::{
-    BrachisMcpServer, HttpConfig, check_binary_staleness, router, run_http, run_stdio,
-};
+pub use server::{BrachisMcpServer, HttpConfig, router, run_http, run_stdio};
 
 /// Initializes tracing directed strictly to `std::io::stderr` for MCP stdio safety.
 pub fn init_stderr_tracing(default_filter: &str) {
@@ -37,7 +28,6 @@ pub fn init_stderr_tracing(default_filter: &str) {
         };
         tracing_subscriber::EnvFilter::new(effective)
     });
-    // Idempotent: a global subscriber may already be installed by tests or caller binaries.
     if tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -49,8 +39,8 @@ pub fn init_stderr_tracing(default_filter: &str) {
     }
 }
 
-/// Constructs the default production backend backed by `brachis_core::governor::EngineHandle`.
+/// Constructs the default production [`BrachisService`] backed by `EngineBackend`.
 #[must_use]
-pub fn default_backend(state_dir: impl Into<PathBuf>) -> Arc<dyn McpBackend> {
-    Arc::new(EngineMcpBackend::new(state_dir))
+pub fn default_service(state_dir: impl Into<PathBuf>) -> BrachisService {
+    BrachisService::open(state_dir)
 }

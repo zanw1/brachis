@@ -426,21 +426,22 @@ async fn p01_dual_010_legacy_process_vs_new_release_process_port_cutover_handsha
     let new_tools = client.list_tools().await;
     assert_eq!(
         new_tools.len(),
-        31,
-        "new evolve binary must expose all 31 tools"
+        6,
+        "new brachis binary must expose all 6 domain tools"
     );
 
     let (caps, is_err) = client
         .call_tool(
-            "brachis_capabilities",
+            "brachis_workspace",
             json!({
+                "action": "capabilities",
                 "min_contract_version": 1,
                 "required_capabilities": [
                     "external_evidence_v1",
-                    "brachis_freeze_proposal",
-                    "brachis_commit_external_result",
-                    "brachis_get_receipt",
-                    "brachis_events_since"
+                    "brachis_workspace",
+                    "brachis_evolve",
+                    "brachis_evaluate",
+                    "brachis_diagnose"
                 ],
                 "required_optimizers": ["sobol", "multivariate_tpe", "gp_ego"],
                 "fail_on_incompatible": true
@@ -452,7 +453,7 @@ async fn p01_dual_010_legacy_process_vs_new_release_process_port_cutover_handsha
         "new evolve binary capabilities handshake failed: {caps}"
     );
     assert_eq!(caps["compatible"], true);
-    assert_eq!(caps["tool_count"], 31);
+    assert_eq!(caps["tool_count"], 6);
     assert_eq!(caps["process_pid"], expected_pid);
     assert_eq!(caps["executable_sha256"], new_bin_sha);
     if is_release {
@@ -557,7 +558,7 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
     let _ = rpc("notifications/initialized", None, true);
 
     let tools_resp = rpc("tools/list", Some(json!({})), false);
-    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 31);
+    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 6);
 
     let mut call_tool = |name: &str, args: Value| -> Value {
         let resp = rpc(
@@ -574,8 +575,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
     };
 
     let caps = call_tool(
-        "brachis_capabilities",
+        "brachis_workspace",
         json!({
+            "action": "capabilities",
             "min_contract_version": 1,
             "required_capabilities": ["external_evidence_v1"],
             "required_optimizers": ["gp_ego"],
@@ -599,8 +601,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
         "require_null_ablation": false
     });
     let run_init = call_tool(
-        "brachis_run_init",
+        "brachis_workspace",
         json!({
+            "action": "init",
             "workspace_dir": ws.to_string_lossy(),
             "run_name": "p02-stdio-gp-ego",
             "execution_mode": "external",
@@ -616,8 +619,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
     let proto_hash = run_init["protocol_hash"].as_str().unwrap().to_owned();
 
     let lease = call_tool(
-        "brachis_review_measurement",
+        "brachis_evaluate",
         json!({
+            "action": "review_measurement",
             "run_id": run_id,
             "operation": "claim_lease",
             "client_id": "stdio-ops",
@@ -634,8 +638,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
     let seed_src = render(15, 10);
     let base_vals = [20.0, 20.1, 19.9, 20.0, 20.1, 19.9];
     let seed_frz = call_tool(
-        "brachis_freeze_proposal",
+        "brachis_evolve",
         json!({
+            "action": "freeze_proposal",
             "run_id": run_id,
             "client_id": "stdio-ops",
             "lease_epoch": epoch,
@@ -652,8 +657,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
         .unwrap()
         .to_owned();
     let seed_prep = call_tool(
-        "brachis_review_measurement",
+        "brachis_evaluate",
         json!({
+            "action": "review_measurement",
             "run_id": run_id,
             "operation": "prepare_attempt",
             "client_id": "stdio-ops",
@@ -665,8 +671,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
         }),
     );
     let _seed_commit = call_tool(
-        "brachis_commit_external_result",
+        "brachis_evolve",
         json!({
+            "action": "commit_external",
             "run_id": run_id,
             "client_id": "stdio-ops",
             "lease_epoch": epoch,
@@ -688,8 +695,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
     let mut gp_ego_phases = Vec::new();
     for step in 0..5 {
         let sug = call_tool(
-            "brachis_tpe_suggest",
+            "brachis_synthesize",
             json!({
+                "action": "tpe_suggest",
                 "run_id": run_id,
                 "candidate_id": seed_cid,
                 "algorithm": "gp-ego",
@@ -713,8 +721,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
         let src = render(bw, dc);
         let sc = 21.0 + (bw as f64) * 0.08 + (dc as f64) * 0.04;
         let frz = call_tool(
-            "brachis_freeze_proposal",
+            "brachis_evolve",
             json!({
+                "action": "freeze_proposal",
                 "run_id": run_id,
                 "client_id": "stdio-ops",
                 "lease_epoch": epoch,
@@ -727,8 +736,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
             }),
         );
         let prep = call_tool(
-            "brachis_review_measurement",
+            "brachis_evaluate",
             json!({
+                "action": "review_measurement",
                 "run_id": run_id,
                 "operation": "prepare_attempt",
                 "client_id": "stdio-ops",
@@ -744,8 +754,9 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
         let c_vals = [sc, sc + 0.02, sc - 0.02, sc, sc + 0.01, sc - 0.01];
         let cid_s = frz["candidate_id"].as_str().unwrap();
         let _ = call_tool(
-            "brachis_commit_external_result",
+            "brachis_evolve",
             json!({
+                "action": "commit_external",
                 "run_id": run_id,
                 "request_id": format!("stdio-commit-{step}"),
                 "client_id": "stdio-ops",
@@ -769,13 +780,13 @@ fn p02_stdio_process_zero_stdout_pollution_external_roundtrip_and_gp_ego_model_g
     }
 
     let rec = call_tool(
-        "brachis_get_receipt",
-        json!({ "run_id": run_id, "request_id": "stdio-commit-4" }),
+        "brachis_diagnose",
+        json!({ "action": "receipt", "run_id": run_id, "request_id": "stdio-commit-4" }),
     );
     assert_eq!(rec["found"], true);
     let evs = call_tool(
-        "brachis_events_since",
-        json!({ "run_id": run_id, "after_event_seq": 0, "limit": 100 }),
+        "brachis_diagnose",
+        json!({ "action": "events_since", "run_id": run_id, "after_event_seq": 0, "limit": 100 }),
     );
     assert!(evs["events"].as_array().unwrap().len() >= 10);
 
@@ -832,7 +843,7 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     let mut client_one = ExternalHttpMcpClient::new(port);
     let _ = client_one.initialize().await;
     let (caps_one, err1) = client_one
-        .call_tool("brachis_capabilities", json!({}))
+        .call_tool("brachis_workspace", json!({ "action": "capabilities" }))
         .await;
     assert!(!err1);
     let proc_inst_one = caps_one["process_instance_id"].as_str().unwrap().to_owned();
@@ -853,8 +864,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     });
     let (run_init, _) = client_one
         .call_tool(
-            "brachis_run_init",
+            "brachis_workspace",
             json!({
+                "action": "init",
                 "workspace_dir": ws.to_string_lossy(),
                 "run_name": "p03-http-kill-recovery",
                 "execution_mode": "external",
@@ -872,8 +884,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
 
     let (lease, _) = client_one
         .call_tool(
-            "brachis_review_measurement",
+            "brachis_evaluate",
             json!({
+                "action": "review_measurement",
                 "run_id": run_id,
                 "operation": "claim_lease",
                 "client_id": "http-ops",
@@ -886,8 +899,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     let seed_src = "def solve(x):\n    return x + 1\n";
     let (seed_frz, _) = client_one
         .call_tool(
-            "brachis_freeze_proposal",
+            "brachis_evolve",
             json!({
+                "action": "freeze_proposal",
                 "run_id": run_id,
                 "client_id": "http-ops",
                 "lease_epoch": epoch,
@@ -906,8 +920,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
         .to_owned();
     let (seed_prep, _) = client_one
         .call_tool(
-            "brachis_review_measurement",
+            "brachis_evaluate",
             json!({
+                "action": "review_measurement",
                 "run_id": run_id,
                 "operation": "prepare_attempt",
                 "client_id": "http-ops",
@@ -921,8 +936,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
         .await;
     let _ = client_one
         .call_tool(
-            "brachis_commit_external_result",
+            "brachis_evolve",
             json!({
+                "action": "commit_external",
                 "run_id": run_id,
                 "client_id": "http-ops",
                 "lease_epoch": epoch,
@@ -945,8 +961,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     let cand_one_src = "def solve(x):\n    return x + 10\n";
     let (cand_one_frz, _) = client_one
         .call_tool(
-            "brachis_freeze_proposal",
+            "brachis_evolve",
             json!({
+                "action": "freeze_proposal",
                 "run_id": run_id,
                 "client_id": "http-ops",
                 "lease_epoch": epoch,
@@ -965,8 +982,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
         .to_owned();
     let (c1_prep, _) = client_one
         .call_tool(
-            "brachis_review_measurement",
+            "brachis_evaluate",
             json!({
+                "action": "review_measurement",
                 "run_id": run_id,
                 "operation": "prepare_attempt",
                 "client_id": "http-ops",
@@ -985,6 +1003,7 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
         .unwrap()
         .to_owned();
     let c1_commit_payload = json!({
+        "action": "commit_external",
         "run_id": run_id,
         "request_id": "p03-c1-commit",
         "client_id": "http-ops",
@@ -1011,7 +1030,7 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
         )
     });
     let (c1_first, c1_err) = client_one
-        .call_tool("brachis_commit_external_result", c1_commit_payload.clone())
+        .call_tool("brachis_evolve", c1_commit_payload.clone())
         .await;
     assert!(!c1_err, "c1 commit failed: {c1_first}");
     let c1_receipt_id = c1_first["receipt_id"].as_str().unwrap().to_owned();
@@ -1020,8 +1039,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     let cand_two_src = "def solve(x):\n    return x + 25\n";
     let (cand_two_frz, _) = client_one
         .call_tool(
-            "brachis_freeze_proposal",
+            "brachis_evolve",
             json!({
+                "action": "freeze_proposal",
                 "run_id": run_id,
                 "client_id": "http-ops",
                 "lease_epoch": epoch,
@@ -1040,8 +1060,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
         .to_owned();
     let (c2_prep, _) = client_one
         .call_tool(
-            "brachis_review_measurement",
+            "brachis_evaluate",
             json!({
+                "action": "review_measurement",
                 "run_id": run_id,
                 "operation": "prepare_attempt",
                 "client_id": "http-ops",
@@ -1061,8 +1082,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
         .to_owned();
     let _ = client_one
         .call_tool(
-            "brachis_review_measurement",
+            "brachis_evaluate",
             json!({
+                "action": "review_measurement",
                 "run_id": run_id,
                 "operation": "reconcile_job",
                 "client_id": "http-ops",
@@ -1106,7 +1128,7 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     let mut client_two = ExternalHttpMcpClient::new(port);
     let _ = client_two.initialize().await;
     let (caps_two, err2) = client_two
-        .call_tool("brachis_capabilities", json!({}))
+        .call_tool("brachis_workspace", json!({ "action": "capabilities" }))
         .await;
     assert!(!err2);
     let proc_inst_two = caps_two["process_instance_id"].as_str().unwrap().to_owned();
@@ -1119,16 +1141,14 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     // 1. Read-only receipt check + lost-reply redelivery for `c1_att_id` on Process #2 -> 0 duplicate measurements!
     let (rec_c1, _) = client_two
         .call_tool(
-            "brachis_get_receipt",
-            json!({ "run_id": run_id, "attempt_id": c1_att_id }),
+            "brachis_diagnose",
+            json!({ "action": "receipt", "run_id": run_id, "attempt_id": c1_att_id }),
         )
         .await;
     assert_eq!(rec_c1["found"], true);
     let mut redeliver_c1 = c1_commit_payload;
     redeliver_c1["request_id"] = json!("p03-c1-post-restart-redelivery");
-    let (c1_replay, c1_rep_err) = client_two
-        .call_tool("brachis_commit_external_result", redeliver_c1)
-        .await;
+    let (c1_replay, c1_rep_err) = client_two.call_tool("brachis_evolve", redeliver_c1).await;
     assert!(!c1_rep_err);
     assert_eq!(c1_replay["idempotent_replay"], true);
     assert_eq!(c1_replay["receipt_id"], c1_receipt_id);
@@ -1137,8 +1157,8 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
     // and settling `c2_att_id` promotes cleanly without duplicate dispatch!
     let (snap, _) = client_two
         .call_tool(
-            "brachis_recovery_state",
-            json!({ "run_id": run_id, "client_id": "http-ops" }),
+            "brachis_diagnose",
+            json!({ "action": "recovery_state", "run_id": run_id, "client_id": "http-ops" }),
         )
         .await;
     assert_eq!(snap["identity"]["process_instance_id"], proc_inst_two);
@@ -1146,8 +1166,9 @@ async fn p03_http_real_sigkill_process_restart_changes_pid_and_instance_id_with_
 
     let (c2_settled, c2_set_err) = client_two
         .call_tool(
-            "brachis_commit_external_result",
+            "brachis_evolve",
             json!({
+                "action": "commit_external",
                 "run_id": run_id,
                 "request_id": "p03-c2-settle-after-restart",
                 "client_id": "http-ops",

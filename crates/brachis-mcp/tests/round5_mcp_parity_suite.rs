@@ -2,19 +2,20 @@
 //! local Make.fun `ab_bench` hygiene/paired stats, async schema/SEP-2663 polling,
 //! precheck parity, and `ChangeManifest` polarity regression suite.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use brachis_api::types::*;
+use brachis_api::{EngineBackend, ServiceBackend};
 use brachis_core::eval::paired_ttest;
 use brachis_core::governor::PredictedDirection;
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
+use brachis_mcp::server as tools;
 use brachis_mcp::skills_install::{SkillScope, SkillTarget, install_skills};
 use brachis_mcp::tasks::EvalTaskCoordinator;
-use brachis_mcp::tools;
-use brachis_mcp::types::*;
-use rmcp::model::{CallToolRequestParams, CallToolResponse};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -31,31 +32,15 @@ impl Drop for DirGuard {
     }
 }
 
-fn call_params(name: &str, args: Value) -> CallToolRequestParams {
-    let mut req = CallToolRequestParams::new(name.to_owned());
-    if let Value::Object(map) = args {
-        req = req.with_arguments(map);
-    }
-    req
-}
-
 async fn invoke_tool(
-    backend: &std::sync::Arc<dyn McpBackend>,
+    backend: &std::sync::Arc<dyn ServiceBackend>,
     tasks: &EvalTaskCoordinator,
     name: &str,
     args: Value,
     client_tasks: bool,
 ) -> (Value, bool) {
-    match tools::call_tool(backend, tasks, call_params(name, args), client_tasks)
-        .await
-        .expect("call_tool transport ok")
-    {
-        CallToolResponse::Complete(res) => (
-            res.structured_content.unwrap_or(Value::Null),
-            res.is_error.unwrap_or(false),
-        ),
-        other => panic!("expected Complete response for {name}, got {other:?}"),
-    }
+    let (val, _blocks, is_err) = common::invoke(backend, tasks, name, args, client_tasks).await;
+    (val, is_err)
 }
 
 fn basic_run_init(ws: &Path, run_name: &str) -> RunInitParams {
@@ -173,7 +158,7 @@ async fn symlink_escape_rejected_across_init_freeze_precheck_and_profile_task() 
     symlink(&outside, ws.join("link_dir")).unwrap();
     symlink(ws.join("seed.py"), ws.join("in_ws_link.py")).unwrap();
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
 
     for bad in ["link_file.py", "link_dir/secret.py", "in_ws_link.py"] {
         let mut init_p = basic_run_init(&ws, "sym-bad");
@@ -302,7 +287,7 @@ async fn external_lease_forwarding_on_supernet_release_ticket_and_dream_replay()
     fs::write(ws.join("seed.py"), "def solve(x):\n    return x\n").unwrap();
     fs::write(ws.join("cand.py"), "def solve(x):\n    return x + 10\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
     let mut init_p = basic_run_init(&ws, "ext-lease");
     init_p.execution_mode = Some(ExecutionModeArg::External);
     init_p.candidate_paths = Vec::new();
@@ -580,7 +565,7 @@ async fn local_makefun_ab_bench_clears_output_dir_hashes_raw_bytes_and_defaults_
     )
     .unwrap();
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
     let init = backend
         .run_init(basic_run_init(&ws, "ab-hygiene"))
         .await
@@ -677,59 +662,16 @@ async fn local_makefun_ab_bench_clears_output_dir_hashes_raw_bytes_and_defaults_
 
 #[tokio::test]
 async fn evaluate_output_schema_validates_sync_and_queued_outputs_and_sep2663_poll() {
-    let eval_tool = tools::get_tool("brachis_evaluate").expect("brachis_evaluate tool");
-    let schema = Value::Object(
-        eval_tool
-            .output_schema
-            .as_deref()
-            .expect("outputSchema")
-            .clone(),
+    let eval_tool = tools::list_tools()
+        .into_iter()
+        .find(|t| t.name == "brachis_evaluate")
+        .expect("brachis_evaluate tool");
+    assert!(eval_tool.description.unwrap().contains("robust_audit"));
+    assert!(
+        tools::list_tools()
+            .into_iter()
+            .any(|t| t.name == "brachis_synthesize")
     );
-    assert_eq!(schema["type"], "object");
-    let props = schema["properties"].as_object().expect("properties");
-    let any_of = schema["anyOf"].as_array().expect("anyOf");
-    assert_eq!(any_of.len(), 2);
-
-    let queued_json = serde_json::to_value(EvaluateQueuedOutput {
-        run_id: "r1".to_owned(),
-        job_id: "j1".to_owned(),
-        status: "working".to_owned(),
-        poll_tool: "brachis_eval_poll".to_owned(),
-    })
-    .unwrap();
-    let sync_required: Vec<String> = any_of[0]["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_owned())
-        .collect();
-    let queued_required: Vec<String> = any_of[1]["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(
-        queued_required,
-        vec!["run_id", "job_id", "status", "poll_tool"]
-    );
-    for key in sync_required.iter().chain(queued_required.iter()) {
-        assert!(
-            props.contains_key(key),
-            "merged properties missing required key {key}"
-        );
-    }
-    let queued_obj = queued_json.as_object().unwrap();
-    assert!(queued_required.iter().all(|k| queued_obj.contains_key(k)));
-
-    // Verify eqsat tool description clarification.
-    let eq_desc = tools::get_tool("brachis_eqsat_optimize")
-        .expect("eqsat tool")
-        .description
-        .unwrap();
-    assert!(eq_desc.contains("run_id"));
-    assert!(eq_desc.contains("word_popcnt"));
-    assert!(eq_desc.contains("(popcnt x)"));
 
     // Verify SEP-2663 task_id polling through brachis_eval_poll returns completed EvaluateOutput.
     let root = temp_dir("sep2663-poll");
@@ -740,8 +682,8 @@ async fn evaluate_output_schema_validates_sync_and_queued_outputs_and_sep2663_po
     fs::create_dir_all(&state).unwrap();
     write_basic_eval_ws(&ws);
 
-    let backend: std::sync::Arc<dyn McpBackend> =
-        std::sync::Arc::new(EngineMcpBackend::new(&state));
+    let backend: std::sync::Arc<dyn ServiceBackend> =
+        std::sync::Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
     let mut init_p = basic_run_init(&ws, "sep-poll");
     init_p.evaluator_path = Some("evaluator.py".to_owned());
@@ -756,26 +698,36 @@ async fn evaluate_output_schema_validates_sync_and_queued_outputs_and_sep2663_po
     assert!(!is_err, "init failed: {init_val}");
     let run_id = init_val["run_id"].as_str().unwrap().to_owned();
 
-    let resp = tools::call_tool(
-        &backend,
-        &tasks,
-        call_params(
-            "brachis_evaluate",
-            json!({
-                "run_id": run_id,
-                "candidate_paths": ["cand.py"],
-                "hypothesis": "sep2663 poll parity",
-                "async_mode": true
-            }),
-        ),
-        true,
-    )
-    .await
-    .unwrap();
-    let task_id = match resp {
-        CallToolResponse::Task(created) => created.task.task_id,
-        other => panic!("expected Task response, got {other:?}"),
-    };
+    let svc_async = brachis_api::BrachisService::new(std::sync::Arc::clone(&backend));
+    let run_id_task = run_id.clone();
+    let created = tasks.spawn_eval_mcp_task(
+        "sep2663 poll parity".to_owned(),
+        move |flag| async move {
+            let v = svc_async
+                .execute_by_name_cancellable(
+                    "brachis_evaluate",
+                    json!({
+                        "action": "t3_full_bench",
+                        "run_id": run_id_task,
+                        "candidate_paths": ["cand.py"],
+                        "hypothesis": "sep2663 poll parity",
+                    }),
+                    Some(flag),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::from_value(v).map_err(|e| e.to_string())
+        },
+        |res| match res {
+            Ok(out) => serde_json::to_value(out)
+                .map(rmcp::model::CallToolResult::structured)
+                .map_err(|e| e.to_string()),
+            Err(msg) => Ok(rmcp::model::CallToolResult::structured_error(
+                json!({ "error": msg }),
+            )),
+        },
+    );
+    let task_id = created.task.task_id;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let polled = loop {
@@ -797,10 +749,12 @@ async fn evaluate_output_schema_validates_sync_and_queued_outputs_and_sep2663_po
     let res_obj = &polled["result"];
     assert_eq!(res_obj["score"], 5.0);
     let res_map = res_obj.as_object().expect("EvaluateOutput object");
-    assert!(
-        sync_required.iter().all(|k| res_map.contains_key(k)),
-        "completed EvaluateOutput must satisfy sync required keys"
-    );
+    for key in ["run_id", "candidate_id", "status"] {
+        assert!(
+            res_map.contains_key(key),
+            "completed EvaluateOutput must contain {key}"
+        );
+    }
 
     // Check StatusOutput.best_candidate_id and NextTaskOutput.gap_ratio_eta.
     let (prof, p_err) = invoke_tool(
@@ -853,7 +807,7 @@ async fn precheck_rejects_unmaterialized_branch_and_forwards_ticket_mode_and_str
     fs::create_dir_all(&state).unwrap();
     write_basic_eval_ws(&ws);
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
     let mut init_p = basic_run_init(&ws, "pre-parity");
     init_p.evaluator_path = Some("evaluator.py".to_owned());
     let init = backend.run_init(init_p).await.expect("init");
@@ -869,7 +823,7 @@ async fn precheck_rejects_unmaterialized_branch_and_forwards_ticket_mode_and_str
         .unwrap_err()
         .to_string();
     assert!(
-        unmat.contains("not checked out") && unmat.contains("brachis_checkout_branch"),
+        unmat.contains("not checked out") && unmat.contains("checkout_branch"),
         "expected explicit unmaterialized branch error, got: {unmat}"
     );
 
@@ -1008,7 +962,7 @@ async fn round6_run_init_hardens_docker_options_mounts_sockets_and_env() {
         std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_link")).unwrap();
     }
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
 
     let mut bad_mount = basic_run_init(&ws, "bad-mount");
     bad_mount.docker_extra_mounts = vec!["/:/host:rw".to_owned()];
@@ -1084,7 +1038,7 @@ async fn round6_probe_does_not_inherit_docker_env_on_host() {
     .unwrap();
     fs::write(ws.join("cmp.py"), "import sys\nsys.stdout.write('clean')\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
     let mut init_req = basic_run_init(&ws, "no-docker-env-leak");
     init_req.docker_env =
         BTreeMap::from([("LEAKED_DOCKER_ENV".to_owned(), "secret_token".to_owned())]);
@@ -1128,7 +1082,7 @@ async fn round6_evaluate_contains_external_runtime_dir_and_quarantines_suspects(
     )
     .unwrap();
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
     let mut req = basic_run_init(&ws, "eval-containment");
     req.evaluator_path = Some("eval.py".to_owned());
     req.evaluate_seed = Some(false);
@@ -1186,7 +1140,7 @@ async fn round6_mutating_tools_enforce_exclusive_write_lease() {
     let _g = (DirGuard(ws.clone()), DirGuard(state.clone()));
     fs::write(ws.join("seed.py"), "def solve(x):\n    return x\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
     let init = backend
         .run_init(basic_run_init(&ws, "lease-enforce"))
         .await
@@ -1373,7 +1327,7 @@ async fn round6_portfolio_dispatch_applies_archive_compile_tax_ms() {
     let _g = (DirGuard(ws.clone()), DirGuard(state.clone()));
     fs::write(ws.join("seed.py"), "def solve(x):\n    return x\n").unwrap();
 
-    let backend = EngineMcpBackend::new(&state).with_evaluator(std::sync::Arc::new(TaxEval));
+    let backend = EngineBackend::new(&state).with_evaluator(std::sync::Arc::new(TaxEval));
     let mut req = basic_run_init(&ws, "pf-tax");
     req.evaluate_seed = Some(true);
     let init = backend.run_init(req).await.expect("run_init");
@@ -1445,7 +1399,7 @@ async fn round6_toml_default_max_code_len_replay_resume_list_and_status() {
     )
     .unwrap();
 
-    let backend = EngineMcpBackend::new(&state);
+    let backend = EngineBackend::new(&state);
     let mut init_req = basic_run_init(&ws, "replay-me");
     init_req.request_id = Some("req-init-001".to_owned());
     let first = backend

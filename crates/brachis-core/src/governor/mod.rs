@@ -18,6 +18,7 @@ mod eval_plan;
 pub mod external_eval;
 pub mod external_freeze;
 pub mod gate_diagnostics;
+pub mod gate_receipt;
 mod handle;
 mod handle_queries;
 mod handle_tpe;
@@ -34,6 +35,7 @@ mod schedule;
 pub mod supernet;
 mod supernet_ops;
 mod synthesis;
+pub mod tci_attribution;
 pub mod two_stage_promote;
 mod types;
 
@@ -85,6 +87,7 @@ pub use self::cleanroom::{
     CleanroomFunctionQuota, CleanroomSpecArtifact, CleanroomSpecInput, compile_cleanroom_spec,
 };
 pub use self::commit::SettlementBuilder;
+pub use self::commit_telemetry::DreamConsolidationReport;
 pub use self::eval_plan::build_default_evaluator;
 pub use self::external_eval::{
     CommitExternalResultRequest, ExternalPairedRoundSample, ExternalResultReceipt,
@@ -94,6 +97,10 @@ pub use self::gate_diagnostics::{
     GATE_COUNTS_STATE_KEY, GateCountSummary, GateDiagnosticEntry, GateSeverity,
     PROXY_MIRAGE_STATE_KEY, PreGateReport, ProxyMirageState, SpeedupVsSeed, accumulate_gate_counts,
     parent_bytecode_cache_len,
+};
+pub use self::gate_receipt::{
+    EVENT_GATE_RECEIPT_RECORDED, GateMarginsSnapshot, GateReceipt, GateReceiptBuildInput,
+    MAX_PERSISTED_GATE_RECEIPTS,
 };
 pub use self::handle::{EngineHandle, NextTaskOptions};
 pub use self::handle_tpe::{TpeSuggestOptions, TpeSuggestionDetail};
@@ -124,6 +131,10 @@ pub use self::supernet_ops::{PrecheckOutput, ProfileTaskOutput, ProfileTaskReque
 pub use self::synthesis::{
     ExportChampionOutput, ExportChampionRequest, ExportKind, ExportedFileEntry,
     ExtractPrimitivesBundle, collect_instance_costs, extract_instance_features,
+};
+pub use self::tci_attribution::{
+    DiffHunk, HunkTciAttribution, TciAttributionReport, compute_counterfactual_tci,
+    estimate_source_violation, extract_diff_hunks, revert_hunk,
 };
 pub use self::two_stage_promote::{
     CONFIRM_QUEUE_STATE_KEY, ConfirmCandidateEntry, ConfirmPromotionQueue,
@@ -176,6 +187,9 @@ pub struct Governor {
     last_final_sim: Option<crate::eval::final_sim::FinalSimulationReport>,
     true_supernet: crate::supernet::TrueSupernetState,
     online_fdr: crate::eval::ELondController,
+    soft_gate_schedule: crate::eval::EpsilonSchedule,
+    last_gate_margins: Vec<crate::eval::SignedMargin>,
+    gate_receipts: Vec<gate_receipt::GateReceipt>,
     drift_sr: crate::eval::ShiryaevRobertsDetector,
     drift_cusum: crate::eval::CusumEDetector,
     anchor_ref_ms: Option<f64>,
@@ -299,6 +313,24 @@ impl Governor {
     #[must_use]
     pub fn online_fdr(&self) -> &crate::eval::ELondController {
         &self.online_fdr
+    }
+
+    /// Returns the Takahama-Sakai dynamic `epsilon_t` annealing schedule.
+    #[must_use]
+    pub fn soft_gate_schedule(&self) -> &crate::eval::EpsilonSchedule {
+        &self.soft_gate_schedule
+    }
+
+    /// Returns the signed soft-constraint margins from the most recent evaluation.
+    #[must_use]
+    pub fn last_gate_margins(&self) -> &[crate::eval::SignedMargin] {
+        &self.last_gate_margins
+    }
+
+    /// Returns the bounded ring of recent immutable [`GateReceipt`] records (oldest first).
+    #[must_use]
+    pub fn gate_receipts(&self) -> &[gate_receipt::GateReceipt] {
+        &self.gate_receipts
     }
 
     /// Returns the Shiryaev-Roberts baseline drift e-detector.

@@ -492,6 +492,18 @@ fn truncate_handoff_brief(head: &str, body: &str, footer: &str, max_bytes: usize
         while cut > 0 && !s.is_char_boundary(cut) {
             cut -= 1;
         }
+        // Snap backwards to whitespace/newline/punctuation boundary to avoid mid-word or mid-JSON cuts.
+        if cut < s.len() {
+            let mut min_snap = cut.saturating_mul(7) / 10;
+            while min_snap < cut && !s.is_char_boundary(min_snap) {
+                min_snap += 1;
+            }
+            if let Some(pos) = s[min_snap..cut].rfind(|c: char| {
+                c.is_whitespace() || matches!(c, '\n' | ',' | ';' | '|' | '}' | ']')
+            }) {
+                cut = min_snap + pos;
+            }
+        }
         &s[..cut]
     }
     if head.len() + footer.len() + MARKER.len() <= max_bytes {

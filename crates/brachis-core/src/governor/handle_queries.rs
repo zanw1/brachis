@@ -479,6 +479,25 @@ impl EngineHandle {
         Ok((trace, path))
     }
 
+    /// Runs explicit offline Dream-RSI trace consolidation and `reformulate` primitive extraction
+    /// outside the online single-evaluation hot-path, persisting updated dream state atomically.
+    pub async fn consolidate_dream(
+        &self,
+        mirror_shared: bool,
+    ) -> Result<super::commit_telemetry::DreamConsolidationReport> {
+        let (report, dream_state) = {
+            let mut gov = self.inner.lock().await;
+            let rep = gov.consolidate_dream(mirror_shared)?;
+            let st = gov.dream_engine.export_state()?;
+            (rep, st)
+        };
+        self.persistence
+            .upsert_bandit_state(self.run_id.clone(), DREAM_ENGINE_KEY, dream_state)
+            .await?;
+        self.refresh_loaded_db_stamp().await;
+        Ok(report)
+    }
+
     /// Evaluates a candidate [`StrategyPolicy`] against the incumbent policy via offline 5-point `beta` replay.
     pub async fn dream_replay(
         &self,

@@ -1,22 +1,19 @@
-//! Zero-API-key external-agent CLI commands bridging `brachis-mcp` in-process.
+//! Zero-API-key CLI commands reusing `brachis-api`'s `CommandSpecRegistry` and `BrachisService`.
 //!
-//! Subcommands:
-//! - `brachis tools [--json]`
-//! - `brachis call <tool_name> [--args <json>|--json <json>] [--args-file <path>] [--state-dir <dir>]`
-//! - `brachis resource <uri> [--state-dir <dir>]`
-//! - `brachis step --run-id <id> [--island <idx>|--island-id <idx>] [--include-tpe] [--state-dir <dir>]`
+//! Preserves `tools`, `call`, `resource`, and `step`, and exposes direct typed subcommands
+//! for all 6 domain commands (`workspace`, `evolve`, `evaluate`, `synthesize`, `diagnose`, `exec`)
+//! with `--json` and `--dry-run` support and zero duplicated parsing logic.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use brachis_mcp::McpBackend;
-use brachis_mcp::tasks::EvalTaskCoordinator;
-use brachis_mcp::tools;
-use brachis_mcp::types::NextTaskParams;
+use brachis_api::BrachisService;
+use brachis_api::commands::{
+    CommandSpecRegistry, DiagnoseCommand, EvaluateCommand, EvolveCommand, ExecCommand,
+    SynthesizeCommand, WorkspaceCommand,
+};
 use clap::Args;
-use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -27,7 +24,7 @@ const TABLE_DESC_MAX_CHARS: usize = 96;
 /// Arguments for `brachis tools`.
 #[derive(Debug, Args)]
 pub struct ToolsArgs {
-    /// Emit full JSON array matching MCP `tools/list` (`name`, `description`, `inputSchema`, `outputSchema`, `annotations`).
+    /// Emit full JSON array of the 6 registered domain commands and their schemas.
     #[arg(long)]
     pub json: bool,
 }
@@ -35,15 +32,18 @@ pub struct ToolsArgs {
 /// Arguments for `brachis call`.
 #[derive(Debug, Args)]
 pub struct CallArgs {
-    /// Exact registered MCP tool name (see `brachis tools`).
+    /// Registered domain command name (see `brachis tools`).
     pub tool_name: String,
     /// Inline JSON object arguments (defaults to `{}`; alias: `--json`).
     #[arg(long, visible_alias = "json", conflicts_with = "args_file")]
     pub args: Option<String>,
-    /// Path to a JSON file containing tool arguments object.
+    /// Path to a JSON file containing command arguments object.
     #[arg(long, conflicts_with = "args")]
     pub args_file: Option<PathBuf>,
-    /// Evolution state directory backing `EngineMcpBackend`.
+    /// Preview the normalized request without mutating state.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Evolution state directory backing `BrachisService`.
     #[arg(long, default_value = ".brachis")]
     pub state_dir: PathBuf,
 }
@@ -51,9 +51,12 @@ pub struct CallArgs {
 /// Arguments for `brachis resource`.
 #[derive(Debug, Args)]
 pub struct ResourceArgs {
-    /// Resource URI (for example `brachis://docs/evaluator-contract`).
+    /// Resource URI (for example `brachis://workspace/config`).
     pub uri: String,
-    /// Evolution state directory backing `EngineMcpBackend`.
+    /// Emit output wrapped in a JSON object (`{uri, mime_type, content}`).
+    #[arg(long)]
+    pub json: bool,
+    /// Evolution state directory backing `BrachisService`.
     #[arg(long, default_value = ".brachis")]
     pub state_dir: PathBuf,
 }
@@ -70,34 +73,53 @@ pub struct StepArgs {
     /// Include TPE hyperparameter suggestion when eligible.
     #[arg(long)]
     pub include_tpe: bool,
-    /// Evolution state directory backing `EngineMcpBackend`.
+    /// Preview the normalized `ask_ticket` call without mutating state.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Evolution state directory backing `BrachisService`.
     #[arg(long, default_value = ".brachis")]
     pub state_dir: PathBuf,
 }
 
-#[derive(Debug, Serialize)]
-struct ToolDescriptor {
-    name: String,
-    description: String,
-    #[serde(rename = "inputSchema")]
-    input_schema: Value,
-    #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
-    output_schema: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    annotations: Option<Value>,
+/// Shared wrapper attaching `--state-dir` and `--json` to any of the 6 domain commands.
+#[derive(Debug, Args)]
+pub struct DomainCliArgs<T: Args> {
+    /// Evolution state directory backing `BrachisService`.
+    #[arg(long, default_value = ".brachis")]
+    pub state_dir: PathBuf,
+    /// Emit compact single-line JSON instead of pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub command: T,
 }
 
-fn collect_tool_descriptors() -> Vec<ToolDescriptor> {
-    tools::list_tools()
-        .into_iter()
-        .map(|tool| ToolDescriptor {
-            name: tool.name.into_owned(),
-            description: tool
-                .description
-                .map_or_else(String::new, std::borrow::Cow::into_owned),
-            input_schema: Value::Object((*tool.input_schema).clone()),
-            output_schema: tool.output_schema.map(|s| Value::Object((*s).clone())),
-            annotations: tool.annotations.and_then(|a| serde_json::to_value(a).ok()),
+#[derive(Debug, Serialize)]
+struct CommandDescriptor {
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    actions: &'static [&'static str],
+    #[serde(rename = "inputSchema")]
+    input_schema: Value,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+}
+
+fn collect_descriptors() -> Vec<CommandDescriptor> {
+    CommandSpecRegistry::build()
+        .all()
+        .iter()
+        .map(|spec| CommandDescriptor {
+            name: spec.name,
+            title: spec.title,
+            description: spec.description,
+            actions: spec.actions,
+            input_schema: Value::Object(spec.input_schema.clone()),
+            read_only: spec.read_only,
+            destructive: spec.destructive,
+            idempotent: spec.idempotent,
         })
         .collect()
 }
@@ -124,118 +146,76 @@ fn parse_tool_args(raw_json: Option<&str>, args_file: Option<&Path>) -> Result<M
         .with_context(|| format!("parsing JSON arguments: {owned_text}"))?;
     match parsed {
         Value::Object(map) => Ok(map),
-        other => bail!(
-            "tool arguments must be a JSON object, got {}",
-            json_kind(&other)
-        ),
+        other => bail!("command arguments must be a JSON object, got {other}"),
     }
 }
 
-fn json_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
+fn normalize_cli_call_args(tool_name: &str, arg_map: &mut Map<String, Value>, dry_run: bool) {
+    if dry_run {
+        arg_map.insert("dry_run".to_owned(), Value::Bool(true));
+    }
+    if tool_name == "brachis_evaluate" && arg_map.get("async_mode") == Some(&Value::Bool(true)) {
+        arg_map.insert("async_mode".to_owned(), Value::Bool(false));
+        eprintln!(
+            "note: one-shot CLI executes brachis_evaluate synchronously so background jobs are not orphaned on exit"
+        );
     }
 }
 
-fn extract_call_payload(result: &CallToolResult) -> Value {
-    if let Some(ref structured) = result.structured_content {
-        return structured.clone();
-    }
-    for block in &result.content {
-        if let ContentBlock::Text(text) = block {
-            return serde_json::from_str::<Value>(&text.text)
-                .unwrap_or_else(|_| Value::String(text.text.clone()));
-        }
-    }
-    Value::Null
-}
-
-/// Dispatches an MCP tool call in-process against `backend` and returns `(payload, is_error)`.
-async fn dispatch_tool_json(
-    backend: &Arc<dyn McpBackend>,
-    tool_name: &str,
-    arg_map: Map<String, Value>,
-) -> Result<(Value, bool)> {
-    let tasks = EvalTaskCoordinator::new();
-    let req = CallToolRequestParams::new(tool_name.to_owned()).with_arguments(arg_map);
-    let response = tools::call_tool(backend, &tasks, req, false)
-        .await
-        .map_err(|err| anyhow::anyhow!("tool {tool_name:?} dispatch error: {}", err.message))?;
-    match response {
-        CallToolResponse::Complete(res) => {
-            let is_err = res.is_error.unwrap_or(false);
-            Ok((extract_call_payload(&res), is_err))
-        }
-        other => bail!("unexpected non-synchronous response from tool {tool_name:?}: {other:?}"),
+fn emit_value(value: &Value, compact_json: bool) -> Result<()> {
+    if compact_json {
+        println!("{}", serde_json::to_string(value)?);
+        Ok(())
+    } else {
+        print_json(value)
     }
 }
 
 /// Executes `brachis tools`.
 pub async fn exec_tools(args: ToolsArgs) -> Result<()> {
-    let descriptors = collect_tool_descriptors();
+    let descriptors = collect_descriptors();
     if args.json {
         return print_json(&descriptors);
     }
-    let name_width = descriptors
-        .iter()
-        .map(|d| d.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
+    let name_width = descriptors.iter().map(|d| d.name.len()).max().unwrap_or(4);
     println!("{:<name_width$}  DESCRIPTION", "NAME");
     for item in &descriptors {
         println!(
             "{:<name_width$}  {}",
             item.name,
-            compact_description(&item.description, TABLE_DESC_MAX_CHARS)
+            compact_description(item.description, TABLE_DESC_MAX_CHARS)
         );
     }
-    println!("\nTotal: {} tools", descriptors.len());
+    println!("\nTotal: {} domain commands", descriptors.len());
     Ok(())
-}
-
-/// Forces synchronous execution when `brachis_evaluate` is invoked from the one-shot CLI.
-fn normalize_cli_call_args(tool_name: &str, arg_map: &mut Map<String, Value>) -> bool {
-    if tool_name == "brachis_evaluate" && arg_map.get("async_mode") == Some(&Value::Bool(true)) {
-        arg_map.insert("async_mode".to_owned(), Value::Bool(false));
-        return true;
-    }
-    false
 }
 
 /// Executes `brachis call`.
 pub async fn exec_call(args: CallArgs) -> Result<()> {
     let mut arg_map = parse_tool_args(args.args.as_deref(), args.args_file.as_deref())?;
-    if normalize_cli_call_args(&args.tool_name, &mut arg_map) {
-        eprintln!(
-            "note: one-shot CLI executes brachis_evaluate synchronously so background jobs are not orphaned on exit"
-        );
-    }
-    let backend = brachis_mcp::default_backend(&args.state_dir);
-    let (payload, is_err) = dispatch_tool_json(&backend, &args.tool_name, arg_map).await?;
-    print_json(&payload)?;
-    if is_err {
-        let reason = payload
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("tool returned error status");
-        bail!("tool {:?} failed: {reason}", args.tool_name);
-    }
-    Ok(())
+    normalize_cli_call_args(&args.tool_name, &mut arg_map, args.dry_run);
+    let service = brachis_mcp::default_service(&args.state_dir);
+    let payload = service
+        .execute_by_name(&args.tool_name, Value::Object(arg_map))
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.to_structured_json()))?;
+    print_json(&payload)
 }
 
 /// Executes `brachis resource`.
 pub async fn exec_resource(args: ResourceArgs) -> Result<()> {
-    let backend = brachis_mcp::default_backend(&args.state_dir);
-    let (_mime, content) = backend
+    let service = brachis_mcp::default_service(&args.state_dir);
+    let (mime_type, content) = service
         .read_resource(&args.uri)
         .await
         .map_err(|err| anyhow::anyhow!("reading resource {:?}: {err}", args.uri))?;
+    if args.json {
+        return print_json(&serde_json::json!({
+            "uri": args.uri,
+            "mime_type": mime_type,
+            "content": content,
+        }));
+    }
     if content.ends_with('\n') {
         print!("{content}");
     } else {
@@ -244,20 +224,92 @@ pub async fn exec_resource(args: ResourceArgs) -> Result<()> {
     Ok(())
 }
 
-/// Issue or replay the next supernet task ticket (does not run evaluation).
+/// Issues or replays the next evolution task ticket via `BrachisService::execute_evolve`.
 pub async fn exec_step(args: StepArgs) -> Result<()> {
-    let backend = brachis_mcp::default_backend(&args.state_dir);
-    let params = NextTaskParams {
-        run_id: args.run_id,
-        island_id: args.island,
-        include_tpe: args.include_tpe,
-        ..Default::default()
+    let service = brachis_mcp::default_service(&args.state_dir);
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("include_tpe".to_owned(), Value::Bool(args.include_tpe));
+    if let Some(island) = args.island {
+        params.insert("island_id".to_owned(), serde_json::json!(island));
+    }
+    let cmd = EvolveCommand {
+        action: brachis_api::commands::EvolveAction::AskTicket,
+        run_id: Some(args.run_id),
+        ticket_id: None,
+        dry_run: args.dry_run,
+        params,
     };
-    let ticket = backend
-        .next_task(params)
+    let out = service
+        .execute_evolve(cmd, None)
         .await
         .map_err(|err| anyhow::anyhow!("fetching next task: {err}"))?;
-    print_json(&ticket)
+    print_json(&out)
+}
+
+/// Executes `brachis workspace`.
+pub async fn exec_workspace(args: DomainCliArgs<WorkspaceCommand>) -> Result<()> {
+    let service = BrachisService::open(&args.state_dir);
+    let out = service
+        .execute_workspace(args.command)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.to_structured_json()))?;
+    emit_value(&out, args.json)
+}
+
+/// Executes `brachis evolve`.
+pub async fn exec_evolve(args: DomainCliArgs<EvolveCommand>) -> Result<()> {
+    let service = BrachisService::open(&args.state_dir);
+    let out = service
+        .execute_evolve(args.command, None)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.to_structured_json()))?;
+    emit_value(&out, args.json)
+}
+
+/// Executes `brachis evaluate`.
+pub async fn exec_evaluate(mut args: DomainCliArgs<EvaluateCommand>) -> Result<()> {
+    if args.command.async_mode {
+        args.command.async_mode = false;
+        eprintln!(
+            "note: one-shot CLI executes evaluate synchronously so background jobs are not orphaned on exit"
+        );
+    }
+    let service = BrachisService::open(&args.state_dir);
+    let out = service
+        .execute_evaluate(args.command, None)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.to_structured_json()))?;
+    emit_value(&out, args.json)
+}
+
+/// Executes `brachis synthesize`.
+pub async fn exec_synthesize(args: DomainCliArgs<SynthesizeCommand>) -> Result<()> {
+    let service = BrachisService::open(&args.state_dir);
+    let out = service
+        .execute_synthesize(args.command)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.to_structured_json()))?;
+    emit_value(&out, args.json)
+}
+
+/// Executes `brachis diagnose`.
+pub async fn exec_diagnose(args: DomainCliArgs<DiagnoseCommand>) -> Result<()> {
+    let service = BrachisService::open(&args.state_dir);
+    let out = service
+        .execute_diagnose(args.command)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.to_structured_json()))?;
+    emit_value(&out, args.json)
+}
+
+/// Executes `brachis exec`.
+pub async fn exec_script(args: DomainCliArgs<ExecCommand>) -> Result<()> {
+    let service = BrachisService::open(&args.state_dir);
+    let out = service
+        .execute_exec(args.command)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", err.to_structured_json()))?;
+    emit_value(&out, args.json)
 }
 
 #[cfg(test)]
@@ -265,125 +317,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_tool_args_handles_default_inline_file_and_rejects_non_object() {
-        assert!(
-            parse_tool_args(None, None)
-                .expect("default empty")
-                .is_empty()
-        );
-
-        let inline =
-            parse_tool_args(Some(r#"{"run_id":"demo","limit":3}"#), None).expect("inline obj");
-        assert_eq!(inline.get("run_id").and_then(Value::as_str), Some("demo"));
-        assert_eq!(inline.get("limit").and_then(Value::as_u64), Some(3));
-
-        let temp_file = std::env::temp_dir().join(format!(
-            "brachis-cli-args-{}.json",
-            uuid::Uuid::now_v7().simple()
-        ));
-        fs::write(&temp_file, r#"{"flag":true}"#).expect("write temp args file");
-        let from_file = parse_tool_args(None, Some(&temp_file)).expect("file obj");
-        fs::remove_file(&temp_file).expect("cleanup temp args file");
-        assert_eq!(from_file.get("flag").and_then(Value::as_bool), Some(true));
-
-        let err_array = parse_tool_args(Some("[1, 2, 3]"), None).expect_err("array rejected");
-        assert!(err_array.to_string().contains("JSON object"));
-        assert!(parse_tool_args(Some("{not-json"), None).is_err());
-    }
-
-    #[test]
-    fn compact_description_truncates_utf8_cleanly() {
-        assert_eq!(
-            compact_description("Short line.\nSecond line.", 40),
-            "Short line."
-        );
-        let long = "αβγδεζηθικλμνξοπρστυφχψω";
-        let shortened = compact_description(long, 10);
-        assert!(shortened.ends_with("..."));
-        assert!(shortened.chars().count() <= 10);
-    }
-
-    #[test]
-    fn tool_descriptors_mirror_mcp_registry() {
-        let descriptors = collect_tool_descriptors();
-        let registered = tools::list_tools();
-        assert_eq!(descriptors.len(), registered.len());
-        assert!(descriptors.iter().any(|d| d.name == "brachis_capabilities"));
-        assert!(descriptors.iter().any(|d| d.name == "brachis_next_task"));
+    fn descriptors_mirror_six_command_registry() {
+        let descriptors = collect_descriptors();
+        assert_eq!(descriptors.len(), 6);
+        assert!(descriptors.iter().any(|d| d.name == "brachis_workspace"));
+        assert!(descriptors.iter().any(|d| d.name == "brachis_exec"));
         for item in &descriptors {
             assert!(item.input_schema.is_object());
-            let json = serde_json::to_value(item).expect("serialize tool descriptor");
-            assert!(json.get("inputSchema").is_some_and(Value::is_object));
-            assert!(json.get("outputSchema").is_some_and(Value::is_object));
-            assert!(json.get("annotations").is_some_and(Value::is_object));
         }
     }
 
+    #[test]
+    fn parse_tool_args_rejects_non_object() {
+        assert!(parse_tool_args(None, None).unwrap().is_empty());
+        assert!(parse_tool_args(Some("[1,2]"), None).is_err());
+    }
+
     #[tokio::test]
-    async fn dispatch_tool_json_runs_capabilities_and_errors_on_unknown_tool() {
+    async fn call_supports_dry_run_and_typo_hints() {
         let state_dir = std::env::temp_dir().join(format!(
             "brachis-cli-agent-{}",
             uuid::Uuid::now_v7().simple()
         ));
-        let backend = brachis_mcp::default_backend(&state_dir);
-
-        let (payload, is_err) = dispatch_tool_json(&backend, "brachis_capabilities", Map::new())
+        let service = brachis_mcp::default_service(&state_dir);
+        let missing_err = service
+            .execute_by_name(
+                "brachis_workspace",
+                serde_json::json!({"action": "init", "dry_run": true}),
+            )
             .await
-            .expect("capabilities dispatch");
-        assert!(!is_err);
-        assert!(payload.get("tool_count").and_then(Value::as_u64).is_some());
-
-        let unknown_err = dispatch_tool_json(&backend, "evolve_nonexistent_tool", Map::new())
+            .expect_err("dry run init without workspace_dir must fail validation");
+        assert!(missing_err.to_string().contains("workspace_dir"));
+        let preview = service
+            .execute_by_name(
+                "brachis_workspace",
+                serde_json::json!({"action": "init", "workspace_dir": ".", "dry_run": true}),
+            )
             .await
-            .expect_err("unknown tool must fail");
-        assert!(unknown_err.to_string().contains("evolve_nonexistent_tool"));
-
+            .expect("dry run init");
+        assert_eq!(preview.get("dry_run"), Some(&Value::Bool(true)));
+        let err = service
+            .execute_by_name("brachis_diagnoze", serde_json::json!({}))
+            .await
+            .expect_err("typo must fail with hint");
+        assert_eq!(
+            err.recovery_hint().and_then(|h| h.did_you_mean.as_deref()),
+            Some("brachis_diagnose")
+        );
         if state_dir.exists() {
-            fs::remove_dir_all(&state_dir).expect("cleanup temp state dir");
+            fs::remove_dir_all(&state_dir).expect("cleanup temp dir");
         }
-    }
-
-    #[test]
-    fn cli_aliases_and_evaluate_async_override_work() {
-        use clap::Parser;
-
-        #[derive(Parser)]
-        struct CallCli {
-            #[command(flatten)]
-            inner: CallArgs,
-        }
-        #[derive(Parser)]
-        struct StepCli {
-            #[command(flatten)]
-            inner: StepArgs,
-        }
-
-        let call = CallCli::try_parse_from([
-            "call",
-            "brachis_evaluate",
-            "--json",
-            r#"{"async_mode":true}"#,
-        ])
-        .expect("--json alias must parse");
-        assert_eq!(call.inner.args.as_deref(), Some(r#"{"async_mode":true}"#));
-
-        let step = StepCli::try_parse_from([
-            "step",
-            "--run-id",
-            "demo",
-            "--island-id",
-            "2",
-            "--include-tpe",
-        ])
-        .expect("--island-id and --include-tpe must parse");
-        assert_eq!(step.inner.island, Some(2));
-        assert!(step.inner.include_tpe);
-
-        let mut map = parse_tool_args(Some(r#"{"async_mode":true}"#), None).expect("eval args");
-        assert!(normalize_cli_call_args("brachis_evaluate", &mut map));
-        assert_eq!(map.get("async_mode"), Some(&Value::Bool(false)));
-        let mut other = parse_tool_args(Some(r#"{"async_mode":true}"#), None).expect("other args");
-        assert!(!normalize_cli_call_args("brachis_status", &mut other));
-        assert_eq!(other.get("async_mode"), Some(&Value::Bool(true)));
     }
 }

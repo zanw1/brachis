@@ -13,7 +13,9 @@ use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::types::{EvalPollOutput, EvaluateOutput, MAX_ERROR_EXCERPT_CHARS, compact_excerpt};
+use brachis_api::types::{
+    EvalPollOutput, EvaluateOutput, MAX_ERROR_EXCERPT_CHARS, compact_excerpt,
+};
 
 /// Bounded grace period waiting for cancelled child/container tasks to exit and reap.
 pub const CANCEL_REAP_GRACE: Duration = Duration::from_secs(2);
@@ -194,7 +196,7 @@ impl EvalTaskCoordinator {
     }
 
     /// Spawns a SEP-2663 MCP task that also records structured `EvaluateOutput`, error excerpt,
-    /// cooperative cancel flag, and bounded reap handle for `brachis_eval_poll`.
+    /// cooperative cancel flag, and bounded reap handle for `brachis_evaluate(poll_job=...)`.
     pub fn spawn_eval_mcp_task<F, Fut, M>(
         &self,
         label: String,

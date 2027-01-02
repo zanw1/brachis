@@ -10,11 +10,11 @@ use std::process::Command;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use brachis_api::{EngineBackend, ServiceBackend};
 use brachis_core::model::{
     EvalEvidence, EvalReport, EvalStatus, EvalTier, MeasurementTensor, Proposal, SandboxHandle,
 };
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::backend::{McpBackend, engine::EngineMcpBackend};
 use brachis_mcp::tasks::EvalTaskCoordinator;
 use chrono::Utc;
 use common::{invoke, temp_dir};
@@ -78,8 +78,8 @@ async fn mcp_dream_branch_ticket_binding_incubation_and_invalid_decompose_guard(
     }
 
     let state = temp_dir("dream-mcp-state");
-    let backend: Arc<dyn McpBackend> =
-        Arc::new(EngineMcpBackend::new(&state).with_evaluator(Arc::new(ValleyEval)));
+    let backend: Arc<dyn ServiceBackend> =
+        Arc::new(EngineBackend::new(&state).with_evaluator(Arc::new(ValleyEval)));
     let tasks = EvalTaskCoordinator::new();
 
     let shared_pool = temp_dir("dream-mcp-shared-pool");
@@ -266,12 +266,8 @@ async fn mcp_dream_branch_ticket_binding_incubation_and_invalid_decompose_guard(
 #[tokio::test]
 async fn remediation_mcp_tpe_ab_bench_crash_annotations_and_partial_seed() {
     // M14: Tool annotations accurately mark mutating tools read_only=false / idempotent=false.
-    let tools = brachis_mcp::tools::list_tools();
-    for name in [
-        "brachis_next_task",
-        "brachis_dream_replay",
-        "brachis_submit_observations",
-    ] {
+    let tools = brachis_mcp::server::list_tools();
+    for name in ["brachis_evolve", "brachis_evaluate", "brachis_synthesize"] {
         let t = tools
             .iter()
             .find(|t| t.name == name)
@@ -285,8 +281,8 @@ async fn remediation_mcp_tpe_ab_bench_crash_annotations_and_partial_seed() {
     }
     let replay_tool = tools
         .iter()
-        .find(|t| t.name == "brachis_dream_replay")
-        .expect("brachis_dream_replay");
+        .find(|t| t.name == "brachis_evolve")
+        .expect("brachis_evolve");
     assert_eq!(
         replay_tool.annotations.as_ref().unwrap().idempotent_hint,
         Some(false),
@@ -303,7 +299,7 @@ async fn remediation_mcp_tpe_ab_bench_crash_annotations_and_partial_seed() {
     fs::write(ws.join("ok.py"), "print(1)\n").unwrap();
     fs::write(ws.join("crash.py"), "import sys\nsys.exit(1)\n").unwrap();
 
-    let backend: Arc<dyn McpBackend> = Arc::new(EngineMcpBackend::new(&state));
+    let backend: Arc<dyn ServiceBackend> = Arc::new(EngineBackend::new(&state));
     let tasks = EvalTaskCoordinator::new();
 
     // M14: evaluate_seed=false with partial seed_metrics missing custom dim must not crash MAP-Elites.

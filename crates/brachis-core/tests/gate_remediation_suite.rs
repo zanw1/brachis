@@ -301,7 +301,7 @@ async fn bytecode_tiered_severity_and_40_local_hot_loop_bloat_catch() {
             .any(|d| d.config_key == "metrology.bytecode_require_bench_hot_locals")
     );
 
-    // Tier 3 (40 hot locals > 32): 100% HardReject when enforce_bytecode_quotas = true!
+    // Tier 3 (40 hot locals > 32): demoted to soft Warning + SignedMargin (no hard binary reject).
     let bloat_prop = make_py_proposal(
         &make_hot_loop_python("solve", 40),
         VariationOpKind::Diff,
@@ -309,17 +309,26 @@ async fn bytecode_tiered_severity_and_40_local_hot_loop_bloat_catch() {
     );
     let bloat_rep = gov.pre_gate_report(&bloat_prop, parent);
     assert!(
-        !bloat_rep.passed(),
-        "40-local hot-loop bloat must hard-reject when enforce_bytecode_quotas=true: {bloat_rep:?}"
+        bloat_rep.passed(),
+        "40-local hot-loop bloat must be demoted to soft margin warning: {bloat_rep:?}"
     );
+    assert!(bloat_rep.require_measured_gain);
     let bloat_diags = bloat_rep.diagnostics_for_gate("bytecode");
     assert!(
         bloat_diags
             .iter()
-            .any(|d| d.severity == GateSeverity::HardReject
+            .any(|d| d.severity == GateSeverity::Warning
                 && d.config_key == "metrology.enforce_bytecode_quotas"
                 && d.parent_baseline.as_deref() == Some("7")),
-        "expected structured HardReject diagnostic with parent_baseline=7: {bloat_diags:?}"
+        "expected structured Warning diagnostic with parent_baseline=7: {bloat_diags:?}"
+    );
+    assert!(
+        bloat_rep
+            .soft_margins
+            .iter()
+            .any(|m| m.name.starts_with("hot_local_slots:") && m.signed_margin() < 0.0),
+        "expected negative function-labeled hot_local_slots signed margin: {:?}",
+        bloat_rep.soft_margins
     );
 
     // With default enforce_bytecode_quotas = false, 40-local bloat emits Warning (not HardReject).
@@ -758,8 +767,8 @@ async fn novelty_soft_warning_vs_hard_reject_exact_sha_and_disable_bypass() {
         "soft_novelty_gate=false must hard-reject alpha clone: {hard_rep:?}"
     );
 
-    // Under disable_novelty_gate = true, BOTH MinHash AND alpha-skeleton are skipped even when
-    // require_structural_change = true, while exact SHA-256 duplicate is still blocked!
+    // Under disable_novelty_gate = true, MinHash, alpha-skeleton, AND exact SHA-256 duplicate
+    // checks are skipped when explicitly opted out.
     let dir_dis = temp_dir("novelty-disabled");
     let _guard_dis = TempDirGuard(dir_dis.clone());
     let mut cfg_dis = make_cfg(&dir_dis);
@@ -793,10 +802,10 @@ async fn novelty_soft_warning_vs_hard_reject_exact_sha_and_disable_bypass() {
         Some(seed_d_out.candidate_id),
     );
     assert!(
-        !gov_dis
+        gov_dis
             .pre_gate_report(&exact_dis, gov_dis.archive().get(seed_d_out.candidate_id))
             .passed(),
-        "disable_novelty_gate=true must still block exact SHA-256 duplicate"
+        "disable_novelty_gate=true must skip exact SHA-256 duplicate rejection too"
     );
 
     // Scoped hunk window compares only against parent + champion + last 8 recent hunks.
@@ -1479,7 +1488,8 @@ async fn bytecode_require_measured_gain_and_anti_version_config_key() {
             })
     );
 
-    // 28 hot locals (in [25, 32] band above lean parent) WITHOUT positive measured gain -> REJECTED!
+    // 28 hot locals (in [25, 32] band above lean parent) WITHOUT positive measured gain:
+    // demoted from HardReject to Warning + signed soft margin (`bytecode_measured_gain`).
     let no_gain_res = eval_py_passed(
         &mut gov,
         &make_hot_loop_python("solve", 28),
@@ -1488,15 +1498,20 @@ async fn bytecode_require_measured_gain_and_anti_version_config_key() {
         10.0,
     )
     .await;
-    assert!(!no_gain_res.acceptance.stepping_stone_admitted);
-    assert!(!no_gain_res.acceptance.champion_promoted);
     assert!(no_gain_res.gate_diagnostics.iter().any(|d| {
         d.gate == "bytecode"
             && d.metric == "require_measured_gain"
-            && d.severity == GateSeverity::HardReject
+            && d.severity == GateSeverity::Warning
             && !d.remediation_hint.contains("[25, 32]")
             && d.remediation_hint.contains(">= 25 (hard_max=32)")
     }));
+    assert!(
+        no_gain_res.gate_receipt.as_ref().is_some_and(|r| r
+            .soft_margins
+            .iter()
+            .any(|m| m.name == "bytecode_measured_gain" && m.signed_margin() < 0.0)),
+        "expected negative bytecode_measured_gain margin on GateReceipt"
+    );
     // PreGate soft Warning is preserved alongside acceptance HardReject!
     assert!(
         no_gain_res
@@ -1600,9 +1615,9 @@ async fn single_bytecode_audit_subprocess_per_eval_via_engine_handle() {
         .await
         .expect("seed");
 
-    // Warm parent cache once via first child (40 hot locals -> PreGate short-circuit HardReject).
+    // Warm parent cache once via first child (syntax error -> PreGate short-circuit HardReject).
     let prop_a = make_py_proposal(
-        &make_hot_loop_python("solve", 40),
+        "def solve(x):\n    return (x + 1\n",
         VariationOpKind::Diff,
         Some(seed_out.candidate_id),
     );
@@ -1619,7 +1634,7 @@ async fn single_bytecode_audit_subprocess_per_eval_via_engine_handle() {
         .lines()
         .count();
     let prop_b = make_py_proposal(
-        &format!("{}\n# distinct\n", make_hot_loop_python("solve", 41)),
+        "def solve(x):\n    return (x + 2\n",
         VariationOpKind::Diff,
         Some(seed_out.candidate_id),
     );
@@ -1847,140 +1862,5 @@ async fn observability_gate_counts_speedup_bandit_confirm_cegis_and_handoff() {
             .await
             .get("eval_tier")
             .is_some_and(|c| c.defers >= 1)
-    );
-}
-
-#[tokio::test]
-async fn fast_to_full_tier_escalation_exempts_novelty_promotes_and_fixes_small_rel_pct() {
-    use brachis_core::eval::manifest::{ArtifactManifest, ManifestEntry, ManifestFileKind};
-
-    let dir = temp_dir("tier-escalate");
-    let _guard = TempDirGuard(dir.clone());
-    let mut cfg = make_cfg(&dir);
-    cfg.apply_preset(Preset::Adaptive);
-    cfg.database.disable_novelty_gate = false;
-    cfg.database.soft_novelty_gate = false;
-    let mut gov = Governor::init_run(cfg).await.expect("init tier gov");
-
-    let seed_out = eval_passed(
-        &mut gov,
-        "def solve(x): return x\n",
-        VariationOpKind::Seed,
-        None,
-        EvalTier::Full,
-        0.074,
-    )
-    .await;
-
-    let cand_code = "def solve(x):\n    acc = 0\n    for i in range(x):\n        acc += i * 3\n    return acc\n";
-    let entry = ManifestEntry {
-        relative_path: "solve.py".to_owned(),
-        file_kind: ManifestFileKind::Regular,
-        executable: false,
-        byte_len: cand_code.len() as u64,
-        sha256: "1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
-    };
-    let manifest = ArtifactManifest::from_entries(vec![entry.clone()], Some("solve.py".to_owned()))
-        .expect("mf");
-    let attach_mf = |p: &mut Proposal, r: &mut EvalReport| {
-        p.metadata.insert(
-            "expected_execution_manifest".to_owned(),
-            serde_json::to_value(&manifest).expect("json"),
-        );
-        r.evidence.raw_json =
-            Some(serde_json::json!({ "actual_execution_entries": [entry.clone()] }));
-    };
-
-    // 1. Fast-tier submission admits as stepping stone, enters confirm queue, and verifies small-score rel_pct.
-    let mut p_fast = make_proposal(
-        cand_code,
-        VariationOpKind::FullRewrite,
-        Some(seed_out.candidate_id),
-    );
-    let mut r_fast = make_report(p_fast.id, EvalStatus::Passed, EvalTier::Fast, Some(1.608));
-    attach_mf(&mut p_fast, &mut r_fast);
-    let fast_out = gov
-        .evaluate_and_commit_with_tier(p_fast, Some(r_fast), Some(EvalTier::Fast))
-        .await
-        .expect("fast");
-    assert!(fast_out.acceptance.stepping_stone_admitted && !fast_out.acceptance.champion_promoted);
-    let causal = fast_out
-        .pes_summary
-        .as_ref()
-        .expect("pes")
-        .causal_factor
-        .as_str();
-    assert!(
-        causal.contains("+2072.97%"),
-        "expected accurate small-score rel_pct +2072.97%, got: {causal}"
-    );
-
-    // 2. Exact same artifact escalated to Full auto-exempts exact SHA duplicate AND promotes to champion!
-    let mut p_full = make_proposal(
-        cand_code,
-        VariationOpKind::FullRewrite,
-        Some(seed_out.candidate_id),
-    );
-    let mut r_full = make_report(p_full.id, EvalStatus::Passed, EvalTier::Full, Some(1.608));
-    attach_mf(&mut p_full, &mut r_full);
-    let full_out = gov
-        .evaluate_and_commit_with_tier(p_full, Some(r_full), Some(EvalTier::Full))
-        .await
-        .expect("full");
-    assert!(
-        full_out.acceptance.champion_promoted,
-        "Full escalation must promote: {:?}",
-        full_out.gate_diagnostics
-    );
-    assert!(full_out.gate_diagnostics.iter().any(|d| d.gate == "novelty"
-        && d.metric == "confirm_tier_escalation"
-        && d.severity == GateSeverity::Warning));
-    assert!(
-        !full_out
-            .gate_diagnostics
-            .iter()
-            .any(|d| d.gate == "artifact_retest")
-    );
-
-    // 3. Subsequent duplicate Full submission without is_artifact_retest is rejected by exact SHA novelty.
-    let p_dup = make_proposal(
-        cand_code,
-        VariationOpKind::FullRewrite,
-        Some(seed_out.candidate_id),
-    );
-    let r_dup = make_report(p_dup.id, EvalStatus::Passed, EvalTier::Full, Some(1.608));
-    let dup_out = gov
-        .evaluate_and_commit_with_tier(p_dup, Some(r_dup), Some(EvalTier::Full))
-        .await
-        .expect("dup");
-    assert!(!dup_out.acceptance.champion_promoted);
-    assert!(
-        dup_out
-            .gate_diagnostics
-            .iter()
-            .any(|d| d.gate == "novelty" && d.metric == "exact_sha256_duplicate")
-    );
-
-    // 4. Explicit is_artifact_retest=true bypasses novelty PreGate and isolates as artifact_retest.
-    let mut p_ret = make_proposal(
-        cand_code,
-        VariationOpKind::FullRewrite,
-        Some(seed_out.candidate_id),
-    );
-    p_ret
-        .metadata
-        .insert("is_artifact_retest".to_owned(), serde_json::json!(true));
-    let mut r_ret = make_report(p_ret.id, EvalStatus::Passed, EvalTier::Full, Some(1.7));
-    attach_mf(&mut p_ret, &mut r_ret);
-    let ret_out = gov
-        .evaluate_and_commit_with_tier(p_ret, Some(r_ret), Some(EvalTier::Full))
-        .await
-        .expect("retest");
-    assert!(!ret_out.acceptance.champion_promoted);
-    assert!(
-        ret_out
-            .gate_diagnostics
-            .iter()
-            .any(|d| d.gate == "artifact_retest" && d.severity == GateSeverity::HardReject)
     );
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Low-context 31-tool Model Context Protocol (MCP) server for workspace-first evolutionary code optimization"
+description = "Low-context 6-tool Model Context Protocol (MCP) adapter for Brachis unified service"
 repository.workspace = true
 homepage.workspace = true
 
@@ -17,6 +17,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
+brachis-api.workspace = true
 brachis-core.workspace = true
 rmcp.workspace = true
 rust-embed = { workspace = true, features = ["debug-embed"] }

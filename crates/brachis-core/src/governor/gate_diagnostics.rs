@@ -230,7 +230,7 @@ impl GateDiagnosticEntry {
 
 /// Complete structured PreGate output preserving [`PreGateVerdict`] compatibility while surfacing
 /// soft warnings, structured [`GateDiagnosticEntry`] items, and measured-gain requirements.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreGateReport {
     /// Legacy verdict enum (`Pass`, `Warn { warnings }`, or `Reject { reasons }`).
     pub verdict: PreGateVerdict,
@@ -243,6 +243,9 @@ pub struct PreGateReport {
     /// Set to `true` when hot-loop local pressure entered the measured-gain band above parent.
     #[serde(default)]
     pub require_measured_gain: bool,
+    /// Continuous signed physical margins emitted for soft PreGate constraints.
+    #[serde(default)]
+    pub soft_margins: Vec<crate::eval::SignedMargin>,
 }
 
 impl PreGateReport {
@@ -253,6 +256,24 @@ impl PreGateReport {
         warnings: Vec<String>,
         diagnostics: Vec<GateDiagnosticEntry>,
         require_measured_gain: bool,
+    ) -> Self {
+        Self::from_parts_with_margins(
+            reasons,
+            warnings,
+            diagnostics,
+            require_measured_gain,
+            Vec::new(),
+        )
+    }
+
+    /// Builds a [`PreGateReport`] preserving signed physical soft-constraint margins.
+    #[must_use]
+    pub fn from_parts_with_margins(
+        reasons: Vec<String>,
+        warnings: Vec<String>,
+        diagnostics: Vec<GateDiagnosticEntry>,
+        require_measured_gain: bool,
+        soft_margins: Vec<crate::eval::SignedMargin>,
     ) -> Self {
         let verdict = if !reasons.is_empty() {
             PreGateVerdict::Reject { reasons }
@@ -268,6 +289,7 @@ impl PreGateReport {
             warnings,
             diagnostics,
             require_measured_gain,
+            soft_margins,
         }
     }
 
@@ -313,6 +335,7 @@ impl From<PreGateVerdict> for PreGateReport {
             warnings,
             diagnostics: Vec::new(),
             require_measured_gain: false,
+            soft_margins: Vec::new(),
         }
     }
 }
@@ -325,6 +348,7 @@ pub(crate) struct PreGateAccumulator {
     pub(crate) warnings: Vec<String>,
     pub(crate) diagnostics: Vec<GateDiagnosticEntry>,
     pub(crate) require_measured_gain: bool,
+    pub(crate) soft_margins: Vec<crate::eval::SignedMargin>,
 }
 
 impl PreGateAccumulator {
@@ -345,11 +369,12 @@ impl PreGateAccumulator {
     /// Finalizes the accumulated findings into a [`PreGateReport`].
     #[must_use]
     pub(crate) fn finish(self) -> PreGateReport {
-        PreGateReport::from_parts(
+        PreGateReport::from_parts_with_margins(
             self.reasons,
             self.warnings,
             self.diagnostics,
             self.require_measured_gain,
+            self.soft_margins,
         )
     }
 }

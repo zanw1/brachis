@@ -21,7 +21,7 @@ use crate::eval::manifest::{
 /// Strict external evaluation capability negotiated between `Brachis` and `makefun-ops`.
 pub const CAPABILITY_EXTERNAL_EVIDENCE: &str = "external_evidence_v1";
 
-/// Additional capability tokens surfaced by `brachis_capabilities`.
+/// Additional capability tokens surfaced by `brachis_workspace(action="capabilities")`.
 pub const ENGINE_CAPABILITY_TOKENS: &[&str] = &[
     CAPABILITY_EXTERNAL_EVIDENCE,
     "commit_external_result",
@@ -40,7 +40,7 @@ pub enum ExecutionMode {
     /// Internal evaluator execution (`brachis_evaluate` / `AutonomousRunner`).
     #[default]
     Internal,
-    /// Strict external evidence execution (`brachis_freeze_proposal` -> `prepare_attempt` -> `brachis_commit_external_result`).
+    /// Strict external evidence execution (`brachis_evolve(action="freeze_proposal")` -> `prepare_attempt` -> `brachis_evolve(action="commit_external")`).
     External,
 }
 

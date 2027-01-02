@@ -1,6 +1,7 @@
 //! `CompositeArchiveIndex` unifying MAP-Elites, Pareto frontier, and bounded elite views
 //! over one canonical [`CandidateStore`]. Authoritative `MctsTree` lives in `UnifiedParentSelector`.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,6 +38,17 @@ pub struct DetailedAdmitOutcome {
     pub pareto_bucket_count: usize,
 }
 
+/// Deterministic per-island Quality-Diversity container kind (one primary container per island).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QdContainerKind {
+    /// Structured behavioral-grid MAP-Elites archive.
+    #[default]
+    MapElites,
+    /// Grid-free Dominated Novelty Search paired with Pareto frontier buckets.
+    DnsPareto,
+}
+
 /// Declarative toggles for active views inside [`CompositeArchiveIndex`].
 #[derive(Debug, Clone)]
 pub struct ArchiveViewConfig {
@@ -47,6 +59,8 @@ pub struct ArchiveViewConfig {
     pub elite_capacity: usize,
     pub migration_topology: MigrationTopology,
     pub seed: u64,
+    /// Primary deterministic QD container assigned to each island (`MapElites` or `DnsPareto`).
+    pub qd_container_kind: QdContainerKind,
 }
 
 impl Default for ArchiveViewConfig {
@@ -59,6 +73,7 @@ impl Default for ArchiveViewConfig {
             elite_capacity: 100,
             migration_topology: MigrationTopology::OpenEvolveRing,
             seed: 42,
+            qd_container_kind: QdContainerKind::MapElites,
         }
     }
 }
@@ -77,6 +92,7 @@ pub struct CompositeArchiveIndex {
     best_program_id: Option<CandidateId>,
     island_best: Vec<Option<CandidateId>>,
     last_planned_iteration: AtomicU64,
+    qd_container_kind: QdContainerKind,
 }
 
 impl CompositeArchiveIndex {
@@ -106,7 +122,20 @@ impl CompositeArchiveIndex {
             best_program_id: None,
             island_best: vec![None; n],
             last_planned_iteration: AtomicU64::new(0),
+            qd_container_kind: view_cfg.qd_container_kind,
         }
+    }
+
+    /// Returns the deterministic primary [`QdContainerKind`] governing islands in this archive.
+    #[must_use]
+    pub const fn qd_container_kind(&self) -> QdContainerKind {
+        self.qd_container_kind
+    }
+
+    /// Returns the deterministic [`QdContainerKind`] assigned to `island_id`.
+    #[must_use]
+    pub const fn island_qd_container(&self, _island_id: IslandId) -> QdContainerKind {
+        self.qd_container_kind
     }
 
     // --- Encapsulated accessors (C-STRUCT-PRIVATE) ---
@@ -188,10 +217,23 @@ impl CompositeArchiveIndex {
         &self.island_best
     }
 
-    /// Returns IDs stored in the bounded elite archive view.
+    /// Returns IDs belonging to the bounded elite view (derived lazily from the canonical store
+    /// when a primary MAP-Elites grid is active to avoid duplicate state maintenance).
     #[must_use]
     pub fn elite_member_ids(&self) -> Vec<CandidateId> {
-        self.elite_ids.iter().copied().collect()
+        if !self.elite_ids.is_empty() || self.map_elites.is_none() {
+            return self.elite_ids.iter().copied().collect();
+        }
+        let mut ranked: Vec<(CandidateId, (u8, f64))> = self
+            .store
+            .iter()
+            .map(|(id, p)| (*id, program_rank_key(p, &self.feature_dimensions)))
+            .collect();
+        ranked.sort_by(|a, b| cmp_rank_key(b.1, a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(self.elite_capacity);
+        let mut ids: Vec<CandidateId> = ranked.into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        ids
     }
     /// Returns Pareto-frequency map $f[\Phi]$ when enabled.
     #[must_use]
@@ -443,7 +485,8 @@ impl CompositeArchiveIndex {
         let acceptance_state = program.acceptance;
         self.store.insert(id, program);
         self.islands.insert(IslandId::new(idx), id, generation);
-        if self.enable_elite_archive {
+        // Avoid double-maintaining a separate elite_ids store when a primary QD grid is active.
+        if self.enable_elite_archive && self.map_elites.is_none() {
             self.update_elite_view(id, rank);
         }
         let pareto_entered = self

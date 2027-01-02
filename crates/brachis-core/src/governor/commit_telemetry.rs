@@ -318,25 +318,20 @@ impl Governor {
             });
         }
 
+        // Consolidate Dream-RSI traces and reformulate primitive bank off the per-eval hot-path
+        // on explicit/periodic epoch boundaries only.
         let trace_cadence =
             (self.config.dream.branch_width * self.config.dream.refine_steps.max(1)).max(4) as u64;
         if self.config.dream.enable_dream_replay
+            && self.progress.total_evaluations > 0
             && self
                 .progress
                 .total_evaluations
                 .is_multiple_of(trace_cadence)
             && self.trace_history.len() >= 2
+            && let Err(err) = self.consolidate_dream(self.config.dream.shared_pool_enabled())
         {
-            let base = self.progress.baseline_score.unwrap_or(0.0);
-            let mirror_shared = self.config.dream.shared_pool_enabled();
-            if let Err(err) = self.dream_engine.archive_cycle_trace(
-                self.run_id.as_str(),
-                base,
-                &self.trace_history,
-                mirror_shared,
-            ) {
-                tracing::warn!(error = %err, "failed archiving Dream-RSI cycle trace");
-            }
+            tracing::warn!(error = %err, "periodic consolidate_dream failed");
         }
 
         // Observe in selector (updates MCTS tree using typed mcts_node_id).
@@ -869,6 +864,42 @@ impl Governor {
             .await?;
         Ok(true)
     }
+
+    /// Consolidates Dream-RSI cycle traces and periodic `reformulate` primitive extraction
+    /// outside the online single-evaluation hot-path.
+    pub fn consolidate_dream(&mut self, mirror_shared: bool) -> Result<DreamConsolidationReport> {
+        let mut archived_trace_path = None;
+        if self.trace_history.len() >= 2 {
+            let base = self.progress.baseline_score.unwrap_or(0.0);
+            let (_tw, path) = self.dream_engine.archive_cycle_trace(
+                self.run_id.as_str(),
+                base,
+                &self.trace_history,
+                mirror_shared,
+            )?;
+            archived_trace_path = Some(path.to_string_lossy().into_owned());
+        }
+        let primitives_updated = self.maybe_extract_primitives_on_commit(true).is_some();
+        Ok(DreamConsolidationReport {
+            archived_trace_path,
+            primitives_updated,
+            trace_count: self.trace_history.len(),
+            dream_cycle: self.dream_engine.cycle(),
+        })
+    }
+}
+
+/// Summary returned by periodic or explicit [`Governor::consolidate_dream`] execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DreamConsolidationReport {
+    /// Filesystem path of the newly archived Dream-RSI cycle trace, if written.
+    pub archived_trace_path: Option<String>,
+    /// Whether the `reformulate` verified primitive bank extracted new entries.
+    pub primitives_updated: bool,
+    /// Number of traces summarized during consolidation.
+    pub trace_count: usize,
+    /// Current Dream-RSI consolidation cycle counter.
+    pub dream_cycle: u64,
 }
 
 /// Extracts steady domain runtime in milliseconds without mixing outer subprocess wall time.

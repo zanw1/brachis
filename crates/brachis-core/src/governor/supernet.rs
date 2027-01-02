@@ -515,7 +515,7 @@ impl SemanticDelta {
             self.to_mechanism.trim(),
             self.algebraic_invariant.trim()
         );
-        s.chars().take(160).collect()
+        truncate_chars_at_boundary(&s, 160)
     }
 
     /// Validates that non-trivial mechanisms were supplied during concept discovery.
@@ -562,9 +562,9 @@ pub fn build_progressive_disclosure(
             .map_or_else(String::new, |s| format!(" ({s:.3})"));
         let entry = format!("{}{score_part}: {text}", prog.id);
         if idx < 3 {
-            recent_detailed_deltas.push(entry.chars().take(240).collect());
+            recent_detailed_deltas.push(truncate_chars_at_boundary(&entry, 240));
         } else {
-            distant_from_to_summaries.push(entry.chars().take(120).collect());
+            distant_from_to_summaries.push(truncate_chars_at_boundary(&entry, 120));
         }
     }
 
@@ -596,6 +596,26 @@ pub fn build_progressive_disclosure(
         recent_detailed_deltas,
         distant_from_to_summaries,
     }
+}
+
+/// Truncates `s` to at most `max_chars`, snapping backwards to a word or punctuation boundary
+/// when available inside the trailing 30% of the window so summaries avoid mid-token cuts.
+fn truncate_chars_at_boundary(s: &str, max_chars: usize) -> String {
+    let char_count = s.chars().count();
+    if char_count <= max_chars {
+        return s.to_owned();
+    }
+    let mut end_byte = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
+    let min_snap = s
+        .char_indices()
+        .nth(max_chars.saturating_mul(7) / 10)
+        .map_or(0, |(i, _)| i);
+    if let Some(pos) = s[min_snap..end_byte]
+        .rfind(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '|' | ')' | ']' | '}'))
+    {
+        end_byte = min_snap + pos;
+    }
+    s[..end_byte].trim_end().to_owned()
 }
 
 #[cfg(test)]
@@ -666,5 +686,13 @@ mod tests {
         };
         assert!(good.is_valid_structural());
         assert!(good.compact_summary().contains("FROM [full_matrix_gf2]"));
+    }
+
+    #[test]
+    fn boundary_truncation_avoids_mid_word_cut() {
+        let s = "alpha beta gamma delta epsilon zeta eta theta iota";
+        let out = truncate_chars_at_boundary(s, 22);
+        assert!(out.len() <= 22);
+        assert!(out == "alpha beta gamma" || out == "alpha beta gamma delta");
     }
 }

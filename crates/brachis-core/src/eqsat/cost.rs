@@ -19,13 +19,13 @@ use crate::eqsat::rules::{EXPR_CTORS, value_to_string};
 /// Fixed-point multiplier mapping fractional costs (`1.6`) into exact integer millicost (`1_600`).
 pub const MILLICOST_SCALE: f64 = 1_000.0;
 
-// Calibrated CPython 3.13 BigInt operation millicost constants measured via `timeit` on
-// CPython 3.13.5 across 64-bit and 256-bit integers (`Add`/`Sub` = `1_200` baseline, ~13 ns/op):
+// Calibrated CPython 3.13 BigInt operation millicost constants:
 // - `Add`/`Sub`/`Neg`: ~1.00x baseline (`1_200`)
-// - `Not`: ~1.04x baseline (`1_250`, single `UNARY_INVERT` bytecode)
+// - `Not`: penalized to `2_200` to avoid creating negative `PyLong` values during bitmask rewrites
 // - `And`/`Or`/`Xor`: ~1.25x baseline (`1_600`)
 // - `Shl`/`Shr`: ~1.35x baseline (`1_700`)
-// - `And(a, Not(b))`: ~2.33x baseline (`2_800`, 25.09 ns on 30b / 35.67 ns on 120b) vs `(a | b) ^ b`: ~2.67x (`3_200`, 27.30 ns / 36.19 ns) vs `a ^ (a & b)`: ~2.92x (`3_500`, 28.02 ns)
+// - `And(a, Not(b))`: penalized to `3_800` so `a & ~b` rewrites to `(a | b) ^ b` (`3_200`),
+//   avoiding negative `PyLong` intermediates; `a ^ (a & b)` sits at `3_500`.
 // - `BitLen`: ~1.00x baseline (`1_200`); `Popcnt` (`int.bit_count()`): ~0.92x (`1_100`)
 // - `ClearLsb` (`a & (a-1)`): `2_800` (matches unfolded `And` + `Sub` with zero phantom delta)
 // - `PackTriple` (`((w<<28)|(u<<14)|v)`): `6_600` (matches unfolded shifts + ors, zero phantom delta)
@@ -40,10 +40,10 @@ pub const CPYTHON_ADD_SUB_MILLICOST: u64 = 1_200;
 pub const CPYTHON_BITWISE_MILLICOST: u64 = 1_600;
 /// Calibrated CPython 3.13 millicost for `Shl` / `Shr` (~1.35x reference).
 pub const CPYTHON_SHIFT_MILLICOST: u64 = 1_700;
-/// Calibrated CPython 3.13 millicost for unary bitwise `Not` (single `UNARY_INVERT`).
-pub const CPYTHON_NOT_MILLICOST: u64 = 1_250;
-/// Calibrated CPython 3.13 millicost for `a & ~b` pattern (~2.33x reference; measured faster than `(a | b) ^ b` and `a ^ (a & b)` on CPython 3.13.5).
-pub const CPYTHON_AND_NOT_PATTERN_MILLICOST: u64 = 2_800;
+/// CPython 3.13 millicost for unary bitwise `Not` (penalized so `~` does not introduce negative `PyLong` intermediates).
+pub const CPYTHON_NOT_MILLICOST: u64 = 2_200;
+/// CPython 3.13 millicost for `a & ~b` pattern (penalized above `(a | b) ^ b` = `3_200` and `a ^ (a & b)` = `3_500` so `a & ~b` rewrites to `(a | b) ^ b`).
+pub const CPYTHON_AND_NOT_PATTERN_MILLICOST: u64 = 3_800;
 /// Calibrated CPython 3.13 millicost for `(a | b) ^ b` pattern (~2.67x reference).
 pub const CPYTHON_XOR_OR_PATTERN_MILLICOST: u64 = 3_200;
 /// Calibrated CPython 3.13 millicost for `a ^ (a & b)` pattern (~2.92x reference).
@@ -879,6 +879,7 @@ pub(crate) fn ctor_base_millicost(ctor: &str, target: CostTarget) -> u64 {
             "PackTriple" => CPYTHON_PACK_TRIPLE_MILLICOST,
             "Let" => CPYTHON_LET_MILLICOST,
             "Loop" => 1_000,
+            "LoopStart" | "LoopEnd" | "LoopInput" | "LoopOutput" | "FusionStart" | "FusionEnd" => 0,
             _ => 1_000,
         },
         CostTarget::NativeWord64 => match ctor {
@@ -893,6 +894,7 @@ pub(crate) fn ctor_base_millicost(ctor: &str, target: CostTarget) -> u64 {
             "FloorDiv" | "FloorMod" => 22_000,
             "Let" => 400,
             "Loop" => 1_000,
+            "LoopStart" | "LoopEnd" | "LoopInput" | "LoopOutput" | "FusionStart" | "FusionEnd" => 0,
             _ => 1_000,
         },
     }

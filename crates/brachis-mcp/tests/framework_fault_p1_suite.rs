@@ -11,15 +11,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use brachis_api::EngineBackend;
+use brachis_api::ServiceBackend;
+use brachis_api::types::*;
 use brachis_core::governor::EngineHandle;
 use brachis_core::model::{
     EvalEvidence, EvalReport, EvalStatus, EvalTier, IntegrityChecks, MeasurementTensor, Proposal,
     RunId, SandboxHandle,
 };
 use brachis_core::traits::EvalPipeline;
-use brachis_mcp::EngineMcpBackend;
-use brachis_mcp::backend::McpBackend;
-use brachis_mcp::types::*;
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -106,7 +106,7 @@ async fn e14_tuner_algorithm_strict_parsing_gp_ego_aliases_and_zero_silent_fallb
     let (st, _sg) = temp_dir("e14-st");
     fs::write(ws.join("solver.py"), render_tunable_solver(20, 25000, 12)).unwrap();
 
-    let backend = EngineMcpBackend::new(&st);
+    let backend = EngineBackend::new(&st);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -193,7 +193,7 @@ async fn e15_tuner_phases_oob_isolation_hand_edited_rebind_closed_trial_guard_an
     let calls = Arc::new(AtomicUsize::new(0));
     let mk_backend = || {
         let c = Arc::clone(&calls);
-        EngineMcpBackend::new(&st).with_evaluator(Arc::new(CountingEvaluator::new(c, |p, tier| {
+        EngineBackend::new(&st).with_evaluator(Arc::new(CountingEvaluator::new(c, |p, tier| {
             let beam = extract_int_assign(&p.proposed_code, "BEAM_W").unwrap_or(20) as f64;
             let budget =
                 extract_int_assign(&p.proposed_code, "NODE_BUDGET").unwrap_or(24000) as f64;
@@ -464,7 +464,7 @@ enabled = true
         },
     ));
 
-    let backend = EngineMcpBackend::new(&st).with_evaluator(eval);
+    let backend = EngineBackend::new(&st).with_evaluator(eval);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -679,7 +679,7 @@ async fn e17_three_way_outcome_separation_pregate_vs_regression_vs_distribution_
         },
     ));
 
-    let backend = EngineMcpBackend::new(&st).with_evaluator(eval);
+    let backend = EngineBackend::new(&st).with_evaluator(eval);
     let init = backend
         .run_init(RunInitParams {
             workspace_dir: ws.to_string_lossy().into_owned(),
@@ -835,7 +835,7 @@ async fn run_equivalence_playbook(mode: PlaybookMode) -> NormalizedPlaybookOutco
     fs::write(ws.join("solver.py"), render_tunable_solver(18, 22000, 11)).unwrap();
 
     let mk_backend = || {
-        EngineMcpBackend::new(&st).with_evaluator(Arc::new(CountingEvaluator::new(
+        EngineBackend::new(&st).with_evaluator(Arc::new(CountingEvaluator::new(
             Arc::new(AtomicUsize::new(0)),
             |p, tier| {
                 let score = if p.proposed_code.contains("FALSE_SPIKE") {
@@ -865,7 +865,7 @@ async fn run_equivalence_playbook(mode: PlaybookMode) -> NormalizedPlaybookOutco
     };
 
     let mut live = mk_backend();
-    let refresh = |b: &mut EngineMcpBackend| {
+    let refresh = |b: &mut EngineBackend| {
         if matches!(mode, PlaybookMode::McpServerRestarted) {
             *b = mk_backend();
         }

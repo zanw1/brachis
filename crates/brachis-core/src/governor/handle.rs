@@ -669,6 +669,7 @@ impl EngineHandle {
                                 roi_ms_per_usd: None,
                                 pregate_retries_remaining: remaining,
                                 gate_diagnostics: pg_report.diagnostics,
+                                gate_receipt: None,
                             };
                             let receipt = crate::storage::actor::BundleCommitReceipt {
                                 ledger_seq: EventSeq(0),

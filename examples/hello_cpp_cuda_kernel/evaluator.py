@@ -58,7 +58,7 @@ def evaluate(program_path: str) -> dict:
             return {
                 "combined_score": 1.0 if ok else 0.0,
                 "runtime_ms": 1.0,
-                "note": "nvcc unavailable; validated CUDA kernel structure (use brachis_eqsat_optimize for lifting)",
+                "note": "nvcc unavailable; validated CUDA kernel structure (use brachis_synthesize action=eqsat_fuse for lifting)",
             }
 
     compiler = _find_cpp_compiler()

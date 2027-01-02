@@ -287,21 +287,21 @@ fn eqsat_cpython_rewrites_and_not_and_lsb_bit_len() {
 
     let xor_or_report = optimizer
         .optimize("(xor (or a b) b)")
-        .expect("optimize xor-or to and-not");
-    assert_eq!(xor_or_report.optimized_sexpr, "(and a (not b))");
-    assert_eq!(xor_or_report.python_code, "(a & (~b))");
+        .expect("keep xor-or free of bitwise NOT");
+    assert_eq!(xor_or_report.optimized_sexpr, "(xor (or a b) b)");
+    assert_eq!(xor_or_report.python_code, "((a | b) ^ b)");
     assert!((xor_or_report.input_cost - 3.2).abs() < 1e-6);
-    assert!((xor_or_report.optimized_cost - 2.8).abs() < 1e-6);
-    assert!((xor_or_report.cost_delta - 0.4).abs() < 1e-6);
+    assert!((xor_or_report.optimized_cost - 3.2).abs() < 1e-6);
+    assert!(xor_or_report.cost_delta.abs() < 1e-9);
 
     let and_not_report = optimizer
         .optimize("(and a (not b))")
-        .expect("keep and-not untouched");
-    assert_eq!(and_not_report.optimized_sexpr, "(and a (not b))");
-    assert_eq!(and_not_report.python_code, "(a & (~b))");
-    assert!((and_not_report.input_cost - 2.8).abs() < 1e-6);
-    assert!((and_not_report.optimized_cost - 2.8).abs() < 1e-6);
-    assert!(and_not_report.cost_delta.abs() < 1e-9);
+        .expect("rewrite and-not to xor-or under CPythonBigInt");
+    assert_eq!(and_not_report.optimized_sexpr, "(xor (or a b) b)");
+    assert_eq!(and_not_report.python_code, "((a | b) ^ b)");
+    assert!((and_not_report.input_cost - 3.8).abs() < 1e-6);
+    assert!((and_not_report.optimized_cost - 3.2).abs() < 1e-6);
+    assert!((and_not_report.cost_delta - 0.6).abs() < 1e-6);
 
     let lsb_report = optimizer
         .optimize("(bit_len (and x (sub 0 x)))")
@@ -1025,14 +1025,14 @@ fn p2_pure_return_extraction_eqsat_writeback_and_no_neg_zero() {
         !(div_rep.estimated_cost_delta == 0.0 && div_rep.estimated_cost_delta.is_sign_negative())
     );
 
-    let mix_fn = "def mix_bit_kernel(a, b):\n    return ((a | b) ^ b)\n";
+    let mix_fn = "def mix_bit_kernel(a, b):\n    return (a & ~b)\n";
     let mix_rep = elaborate_aegraph(
         &lift_function_from_source(mix_fn, "mix_bit_kernel", AegraphLang::Python).expect("lift"),
         &ElaborationConfig::default(),
     );
-    assert!(mix_rep.extracted_exprs.iter().any(|e| e == "((a | b) ^ b)"));
+    assert!(mix_rep.extracted_exprs.iter().any(|e| e == "(a & ~b)"));
     assert!(
-        mix_rep.optimized_source.contains("(a & (~b))"),
+        mix_rep.optimized_source.contains("((a | b) ^ b)"),
         "expected writeback in optimized_source:\n{}",
         mix_rep.optimized_source
     );

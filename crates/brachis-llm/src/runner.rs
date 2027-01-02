@@ -985,7 +985,7 @@ async fn run_engine_iteration_inner(task: &EngineWorkerTask) -> (Option<Candidat
     }
 
     // Zero-budget precheck loop with up to 2 repair retries before burning an evaluation.
-    let Some(proposal) = precheck_and_repair_proposal(
+    let Some(mut proposal) = precheck_and_repair_proposal(
         task,
         &ticket,
         active_branch.as_ref(),
@@ -1002,6 +1002,22 @@ async fn run_engine_iteration_inner(task: &EngineWorkerTask) -> (Option<Candidat
     };
 
     let prop_op = proposal.variation_op;
+    // Materialize candidate into an isolated per-ticket tempdir so workers never depend on
+    // mutable main-workspace freeze paths.
+    let _isolated_staging =
+        match crate::ticket_consumer::IsolatedTicketDir::materialize(&proposal, &prop_lang) {
+            Ok(dir) => {
+                proposal.metadata.insert(
+                    "isolated_staging_files".to_owned(),
+                    serde_json::json!(dir.relative_paths()),
+                );
+                Some(dir)
+            }
+            Err(err) => {
+                warn!(error = %err, "failed materializing isolated ticket staging dir");
+                None
+            }
+        };
     let committed_tokens = proposal.effective_tokens_used().unwrap_or(0);
     let committed_usd = proposal
         .cost_usd

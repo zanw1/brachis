@@ -440,9 +440,29 @@ async fn d5_d6_tpe_bypass_diff_novelty_and_pregate_rejected_isolation() {
     })
     .expect("checkout");
 
-    let mut tpe_prop = mk_proposal(
+    // Exact SHA-256 duplicate with `tpe_trial_id` MUST be hard-rejected (no security bypass).
+    let mut tpe_dup = mk_proposal(
         Some(sid),
         &large_parent,
+        VariationOpKind::E1Explore,
+        Some(SearchMode::ArchitecturalPivot),
+        Some(0),
+    );
+    tpe_dup.tpe_trial_id = Some(42);
+    tpe_dup.require_structural_change = true;
+    let tpe_dup_res = gov
+        .evaluate_and_commit(tpe_dup, None)
+        .await
+        .expect("tpe dup");
+    assert!(matches!(
+        tpe_dup_res.pre_gate,
+        PreGateVerdict::Reject { .. }
+    ));
+
+    // Distinct numeric edit with `tpe_trial_id` may skip structural-pivot ratio check and pass.
+    let mut tpe_prop = mk_proposal(
+        Some(sid),
+        &large_parent.replacen("1", "2", 1),
         VariationOpKind::E1Explore,
         Some(SearchMode::ArchitecturalPivot),
         Some(0),

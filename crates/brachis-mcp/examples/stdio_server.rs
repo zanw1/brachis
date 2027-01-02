@@ -2,6 +2,8 @@
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let backend = std::sync::Arc::new(brachis_mcp::EngineMcpBackend::in_memory());
-    brachis_mcp::run_stdio(backend).await
+    let service = brachis_mcp::BrachisService::new(std::sync::Arc::new(
+        brachis_api::EngineBackend::in_memory(),
+    ));
+    brachis_mcp::run_stdio(service).await
 }

@@ -75,6 +75,15 @@ fn make_report_with_baseline(
 ) -> EvalReport {
     let mut scalar_scores = BTreeMap::new();
     scalar_scores.insert("combined_score".to_owned(), score);
+    let mut sample_stats = BTreeMap::new();
+    sample_stats.insert(
+        "runtime_ms".to_owned(),
+        brachis_core::model::SampleStats {
+            count: baseline_samples.len(),
+            samples: baseline_samples.clone(),
+            ..brachis_core::model::SampleStats::default()
+        },
+    );
     EvalReport {
         candidate_id: cid,
         status: EvalStatus::Passed,
@@ -82,6 +91,7 @@ fn make_report_with_baseline(
         primary_score: Some(score),
         measurements: MeasurementTensor {
             scalar_scores,
+            sample_stats,
             paired_baseline_samples: baseline_samples,
             runtime_ms: Some(12.0),
             ..MeasurementTensor::default()

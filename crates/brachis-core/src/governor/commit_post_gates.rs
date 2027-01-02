@@ -199,6 +199,7 @@ impl Governor {
             roi_ms_per_usd: None,
             pregate_retries_remaining: None,
             gate_diagnostics,
+            gate_receipt: None,
         };
         let mut quarantine_bundle = CandidateCommitBundle::minimal(
             self.run_id.clone(),

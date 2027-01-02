@@ -1,5 +1,5 @@
 //! Single-transaction external evidence verification and 3-layer acceptance judgment
-//! (`brachis_commit_external_result`, `Plan 03 Sections 2.2, 2.3 & 3.1–3.2`, `R02`, `R04–R08`, `R11`).
+//! (`brachis_evolve(action="commit_external")`, `Plan 03 Sections 2.2, 2.3 & 3.1–3.2`, `R02`, `R04–R08`, `R11`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,7 +222,7 @@ fn compute_commit_external_request_hash(
 }
 
 impl EngineHandle {
-    /// Commits externally collected remote execution evidence (`brachis_commit_external_result`)
+    /// Commits externally collected remote execution evidence (`brachis_evolve(action="commit_external")`)
     /// through the unified 3-layer acceptance core in a single SQLite transaction (`Section 2.2`, `3.1–3.2`, `R04–R11`).
     pub async fn commit_external_result(
         &self,

@@ -1,4 +1,4 @@
-//! Machine-readable recovery snapshot (`brachis_recovery_state`), write-lease arbitration,
+//! Machine-readable recovery snapshot (`brachis_diagnose(action="recovery_state")`), write-lease arbitration,
 //! external job reconciliation, and usage accounting on [`EngineHandle`] (`Section 5.1–5.3`, `E05–E09`, `E13`).
 
 #[path = "recovery_next_step.rs"]
@@ -378,7 +378,7 @@ impl EngineHandle {
                     let blobs = crate::storage::BlobStore::for_run_lazy(state_dir, &rid);
                     if store.get_candidate(req.candidate_id, Some(&blobs))?.is_none() {
                         return Err(BrachisError::NotFound(format!(
-                            "candidate '{}' is not frozen in run '{}'; call brachis_freeze_proposal first",
+                            "candidate '{}' is not frozen in run '{}'; call brachis_evolve(action=\"freeze_proposal\") first",
                             req.candidate_id,
                             rid.as_str()
                         )));
@@ -563,7 +563,7 @@ impl EngineHandle {
                     && req.job_status == ExternalJobState::Succeeded
                 {
                     return Err(BrachisError::Validation(
-                        "strict_external_mode: reconcile_job updates remote execution facts only; submit verified measurements via brachis_commit_external_result"
+                        "strict_external_mode: reconcile_job updates remote execution facts only; submit verified measurements via brachis_evolve(action=\"commit_external\")"
                             .to_owned(),
                     ));
                 }
@@ -1141,6 +1141,7 @@ impl EngineHandle {
                 distribution_specialists,
                 matched_failures,
                 paradigm_attempts: dead_ends,
+                latest_receipt: gov.gate_receipts.last().cloned(),
             },
             resources: RecoveryResourceGroup {
                 pause_reason,

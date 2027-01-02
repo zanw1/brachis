@@ -158,7 +158,7 @@ pub struct DatabaseConfig {
     pub lexicase_cases: Vec<String>,
     pub embedding_model: Option<String>,
     pub similarity_threshold: Option<f64>,
-    /// Disables the local novelty similarity pre-gate while retaining exact SHA-256 deduplication.
+    /// Disables the local novelty pre-gate (including exact SHA-256 deduplication and similarity checks).
     #[serde(default)]
     pub disable_novelty_gate: bool,
     /// When `true` (default), non-exact novelty/alpha triggers emit soft warnings instead of hard
@@ -602,8 +602,9 @@ pub struct MetrologyConfig {
     pub max_pregate_retries: u32,
     /// Optional compile-tax byte budget enforced by the CPython bytecode auditor.
     pub max_compile_tax_bytes: Option<usize>,
-    /// Whether to hard-reject hot-loop bytecode quota breaches above `bytecode_hard_max_hot_locals`
-    /// (defaults to `false`; enabled automatically by `Preset::MicroKernel` or explicit config).
+    /// Enables advisory hot-loop bytecode quota diagnostics and `bytecode_quotas_active` ticket flags.
+    /// Non-syntax bytecode breaches are demoted to soft warnings and `SignedMargin`s under
+    /// Takahama-Sakai `epsilon_t` gating (syntax errors remain unconditional hard rejects).
     #[serde(default)]
     pub enforce_bytecode_quotas: bool,
     /// Soft warning threshold for inner-loop hot local slots (default `16`).
@@ -632,10 +633,14 @@ pub struct MetrologyConfig {
     /// Target online FDR significance level `alpha` for `e-LOND` promotion gating.
     #[serde(default = "default_online_fdr_alpha")]
     pub online_fdr_alpha: f64,
-    /// Spending schedule mode for `e-LOND` (defaults to `ClassicPowerDecay`, matching
-    /// `ELondConfig::default()`; `EpochFlatTop` and `ELordWealth` remain selectable via config).
+    /// Spending schedule mode for `e-LOND` (defaults to `EpochFlatTop { epoch_horizon: 40 }`
+    /// to prevent classic power-decay alpha-wealth starvation; `ClassicPowerDecay` and
+    /// `ELordWealth` remain selectable via config).
     #[serde(default = "default_online_fdr_mode")]
     pub online_fdr_mode: crate::eval::ELondMode,
+    /// Takahama-Sakai dynamic `epsilon_t` soft-constraint annealing settings.
+    #[serde(default)]
+    pub soft_gate: crate::eval::SoftGateConfig,
     /// Futility early-stopping significance level for paired ABBA racing (default `0.05`).
     #[serde(default = "default_futility_alpha")]
     pub futility_alpha: f64,
@@ -655,7 +660,9 @@ fn default_online_fdr_alpha() -> f64 {
 }
 
 const fn default_online_fdr_mode() -> crate::eval::ELondMode {
-    crate::eval::ELondMode::ClassicPowerDecay
+    crate::eval::ELondMode::EpochFlatTop {
+        epoch_horizon: crate::eval::DEFAULT_EPOCH_HORIZON,
+    }
 }
 
 fn default_futility_alpha() -> f64 {
@@ -703,6 +710,7 @@ impl Default for MetrologyConfig {
             enable_online_fdr: false,
             online_fdr_alpha: default_online_fdr_alpha(),
             online_fdr_mode: default_online_fdr_mode(),
+            soft_gate: crate::eval::SoftGateConfig::default(),
             futility_alpha: default_futility_alpha(),
             abba_deadline_reserve_ratio: default_abba_deadline_reserve_ratio(),
             enable_drift_detector: true,
@@ -1023,6 +1031,10 @@ impl EvolutionConfig {
                 "metrology.online_fdr_alpha must be finite within [1e-6, 0.5]".to_owned(),
             ));
         }
+        self.metrology
+            .soft_gate
+            .validate()
+            .map_err(BrachisError::Validation)?;
         if !self.metrology.futility_alpha.is_finite()
             || !(1e-6..=0.5).contains(&self.metrology.futility_alpha)
         {
@@ -1541,7 +1553,7 @@ impl OpenEvolveYaml {
     }
 }
 
-/// Migrates flat top-level `brachis_run_init`-style TOML aliases into their canonical sections
+/// Migrates flat top-level `brachis_workspace(action="init")`-style TOML aliases into their canonical sections
 /// only when the canonical field is absent, preventing silent drops of `evaluator_path`,
 /// `compliance_mode`, `cascade_thresholds`, `feature_dimensions`, and related keys.
 fn normalize_flat_toml_aliases(val: &mut serde_json::Value) {

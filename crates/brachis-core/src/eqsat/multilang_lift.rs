@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::aegraph::{AeArena, AeId, AeNode, AegraphFunc, AegraphLang, SsaStmt};
 use super::ir::IntervalBound;
-use super::{EqSatConfig, normalize_kernel_expr_input};
+use super::{EqSatConfig, normalize_kernel_expr_input_for_lang};
 
 /// Extracted pure expression ranked by loop hotness (`(max_loop_depth^2 * occurrences).max(1)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,9 +361,16 @@ pub fn lift_c_family_or_go_function(
     })
 }
 
-/// Detects top-level function names in C, C++, CUDA, or Go source files.
+/// Detects top-level function names in Python, Rust, C, C++, CUDA, or Go source files.
+/// Uses the lossless `ast-grep` tree-sitter CST parser for Python, Rust, C, C++, and CUDA,
+/// falling back to line scanning for Go.
 #[must_use]
 pub fn detect_multilang_function_names(source: &str, lang: AegraphLang) -> Vec<String> {
+    if let Some(cst_names) = super::cst::cst_detect_function_names(source, lang)
+        && !cst_names.is_empty()
+    {
+        return cst_names;
+    }
     let mut names = Vec::new();
     for line in source.lines() {
         let code = strip_c_comment(line).trim();
@@ -913,7 +920,7 @@ fn normalize_lang_expr_candidate(raw: &str, lang: AegraphLang) -> Option<String>
     {
         return None;
     }
-    normalize_kernel_expr_input(&expr).ok()?;
+    normalize_kernel_expr_input_for_lang(&expr, lang).ok()?;
     Some(expr)
 }
 
@@ -1418,5 +1425,36 @@ fn is_ident(s: &str) -> bool {
 
 fn is_atom_expr(s: &str) -> bool {
     let t = s.trim();
-    t.is_empty() || is_ident(t) || t.parse::<i128>().is_ok() || t.parse::<f64>().is_ok()
+    t.is_empty()
+        || is_ident(t)
+        || matches!(t, "true" | "false" | "True" | "False" | "None")
+        || t.parse::<i128>().is_ok()
+        || t.parse::<f64>().is_ok()
+        || is_typed_numeric_literal(t)
+}
+
+/// Recognizes Rust/C/C++/CUDA typed numeric literals such as `0u32`, `1_u64`, `0x1fu8`, `0ULL`.
+fn is_typed_numeric_literal(s: &str) -> bool {
+    let Some(first) = s.as_bytes().first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    let clean: String = s.chars().filter(|&c| c != '_').collect();
+    for suffix in [
+        "u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+        "f64", "f32", "ULL", "ull", "LL", "ll", "UL", "ul", "U", "u", "L", "l",
+    ] {
+        if let Some(stem) = clean.strip_suffix(suffix) {
+            if let Some(hex) = stem.strip_prefix("0x").or_else(|| stem.strip_prefix("0X")) {
+                return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+            }
+            if let Some(bin) = stem.strip_prefix("0b").or_else(|| stem.strip_prefix("0B")) {
+                return !bin.is_empty() && bin.bytes().all(|b| b == b'0' || b == b'1');
+            }
+            return !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        }
+    }
+    false
 }

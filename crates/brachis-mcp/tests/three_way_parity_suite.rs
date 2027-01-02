@@ -1,5 +1,5 @@
 //! Three-way parity test suite verifying identical True Supernet state transitions across:
-//! 1. `brachis-mcp` (`EngineMcpBackend` in-process 31-tool contract),
+//! 1. `brachis-mcp` (`EngineBackend` in-process 31-tool contract),
 //! 2. `brachis-cli` (zero-API-key `brachis tools / call / step / resource` subprocesses), and
 //! 3. `brachis-core` (`EngineHandle` API used directly by `brachis-llm` thin driver).
 //!
@@ -13,15 +13,15 @@ use std::process::Command;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use brachis_core::RunId;
-use brachis_core::governor::{EngineHandle, ProfileTaskRequest};
-use brachis_core::supernet::{SupernetActionKind, SupernetActionRequest};
-use brachis_mcp::backend::McpBackend;
-use brachis_mcp::backend::engine::EngineMcpBackend;
-use brachis_mcp::types::{
+use brachis_api::EngineBackend;
+use brachis_api::ServiceBackend;
+use brachis_api::types::{
     NextTaskParams, ObservationInput, PrecheckParams, ProfileTaskParams, RunInitParams,
     SubmitObservationsParams, SupernetActionArg, SupernetToolParams,
 };
+use brachis_core::RunId;
+use brachis_core::governor::{EngineHandle, ProfileTaskRequest};
+use brachis_core::supernet::{SupernetActionKind, SupernetActionRequest};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -86,19 +86,19 @@ async fn mcp_cli_and_core_share_identical_supernet_transitions() {
     )
     .expect("write eval");
 
-    // 1. CLI `brachis tools --json` exposes the exact same 31 tools including `brachis_supernet`.
+    // 1. CLI `brachis tools --json` exposes the exact same 6 domain commands.
     let cli_tools = run_cli_json(&bin, &["tools", "--json"]);
     let tool_arr = cli_tools.as_array().expect("tools array");
-    assert_eq!(tool_arr.len(), 31, "CLI must expose all 31 MCP tools");
+    assert_eq!(tool_arr.len(), 6, "CLI must expose all 6 domain commands");
     assert!(
         tool_arr
             .iter()
-            .any(|t| t.get("name").and_then(Value::as_str) == Some("brachis_supernet")),
-        "CLI tools must include brachis_supernet"
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("brachis_evolve")),
+        "CLI tools must include brachis_evolve"
     );
 
     // 2. Drive the MCP backend lifecycle (`run_init -> profile_task -> next_task -> submit_observations -> precheck -> brachis_supernet`).
-    let backend = EngineMcpBackend::new(state_mcp.clone());
+    let backend = EngineBackend::new(state_mcp.clone());
     let init_params: RunInitParams = serde_json::from_value(json!({
         "run_name": "parity-run",
         "workspace_dir": ws.to_string_lossy(),
@@ -257,6 +257,7 @@ async fn mcp_cli_and_core_share_identical_supernet_transitions() {
 
     // 4. Mirror the exact lifecycle through zero-API-key headless CLI (`brachis call` / `step` / `resource`).
     let cli_init_args = json!({
+        "action": "init",
         "run_name": "cli-parity-run",
         "workspace_dir": ws.to_string_lossy(),
         "evaluator_path": eval_path.to_string_lossy(),
@@ -269,7 +270,7 @@ async fn mcp_cli_and_core_share_identical_supernet_transitions() {
         &bin,
         &[
             "call",
-            "brachis_run_init",
+            "brachis_workspace",
             "--state-dir",
             state_cli.to_str().expect("utf8"),
             "--args",
@@ -279,6 +280,7 @@ async fn mcp_cli_and_core_share_identical_supernet_transitions() {
     let cli_rid = cli_init["run_id"].as_str().expect("cli run_id").to_owned();
 
     let cli_prof_args = json!({
+        "action": "profile_task",
         "run_id": cli_rid,
         "problem_keywords": ["subset-sum"],
         "incumbent_steady_ms": 250.0,
@@ -290,7 +292,7 @@ async fn mcp_cli_and_core_share_identical_supernet_transitions() {
         &bin,
         &[
             "call",
-            "brachis_profile_task",
+            "brachis_evaluate",
             "--state-dir",
             state_cli.to_str().expect("utf8"),
             "--args",
@@ -322,11 +324,12 @@ async fn mcp_cli_and_core_share_identical_supernet_transitions() {
         &bin,
         &[
             "call",
-            "brachis_supernet",
+            "brachis_evolve",
             "--state-dir",
             state_cli.to_str().expect("utf8"),
             "--args",
-            &json!({"run_id": cli_rid, "action": "inspect"}).to_string(),
+            &json!({"run_id": cli_rid, "action": "supernet_op", "supernet_action": "inspect"})
+                .to_string(),
         ],
     );
     assert_eq!(cli_sup["ok"], true);

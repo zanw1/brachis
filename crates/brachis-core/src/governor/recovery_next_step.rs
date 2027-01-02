@@ -35,17 +35,17 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
             preconditions: vec!["acquire_or_renew_exclusive_write_lease".to_owned()],
             reason: "no active unexpired write lease held by caller".to_owned(),
             allowed_actions: vec![
-                "brachis_recovery_state".to_owned(),
-                "brachis_status".to_owned(),
-                "brachis_search_archive".to_owned(),
-                "brachis_get_receipt".to_owned(),
-                "brachis_events_since".to_owned(),
+                "brachis_diagnose(action=\"recovery_state\")".to_owned(),
+                "brachis_workspace(action=\"status\")".to_owned(),
+                "brachis_workspace(action=\"search_archive\")".to_owned(),
+                "brachis_diagnose(action=\"receipt\")".to_owned(),
+                "brachis_diagnose(action=\"events_since\")".to_owned(),
             ],
             forbidden_actions: vec![
-                "brachis_next_task".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
                 "brachis_evaluate".to_owned(),
-                "brachis_freeze_proposal".to_owned(),
-                "brachis_tpe_suggest".to_owned(),
+                "brachis_evolve(action=\"freeze_proposal\")".to_owned(),
+                "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
             ],
             expected_revision: inp.revision,
         };
@@ -65,13 +65,13 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
             reason: "anomalous/suspect measurement blocks champion-dependent selection and export"
                 .to_owned(),
             allowed_actions: vec![
-                "brachis_review_measurement".to_owned(),
-                "brachis_recovery_state".to_owned(),
+                "brachis_evaluate(action=\"review_measurement\")".to_owned(),
+                "brachis_diagnose(action=\"recovery_state\")".to_owned(),
             ],
             forbidden_actions: vec![
-                "brachis_export_champion".to_owned(),
+                "brachis_workspace(action=\"export_champion\")".to_owned(),
                 "propagate_suspect_champion_score".to_owned(),
-                "brachis_next_task".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
             ],
             expected_revision: inp.revision,
         };
@@ -94,17 +94,17 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
                 inp.lifecycle_state.as_str()
             ),
             allowed_actions: vec![
-                "brachis_status".to_owned(),
-                "brachis_recovery_state".to_owned(),
-                "brachis_search_archive".to_owned(),
-                "brachis_export_champion".to_owned(),
+                "brachis_workspace(action=\"status\")".to_owned(),
+                "brachis_diagnose(action=\"recovery_state\")".to_owned(),
+                "brachis_workspace(action=\"search_archive\")".to_owned(),
+                "brachis_workspace(action=\"export_champion\")".to_owned(),
                 "reconcile_external_job".to_owned(),
-                "brachis_record_usage".to_owned(),
+                "brachis_evolve(action=\"record_usage\")".to_owned(),
             ],
             forbidden_actions: vec![
-                "brachis_next_task".to_owned(),
-                "brachis_tpe_suggest".to_owned(),
-                "brachis_freeze_proposal".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
+                "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
+                "brachis_evolve(action=\"freeze_proposal\")".to_owned(),
                 "brachis_evaluate".to_owned(),
             ],
             expected_revision: inp.revision,
@@ -123,13 +123,13 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
                 att.job_status.as_str()
             ),
             allowed_actions: vec![
-                "brachis_eval_poll".to_owned(),
+                "brachis_evaluate(poll_job=true)".to_owned(),
                 "reconcile_external_job".to_owned(),
-                "brachis_commit_external_result".to_owned(),
+                "brachis_evolve(action=\"commit_external\")".to_owned(),
             ],
             forbidden_actions: vec![
                 "spawn_duplicate_remote_job".to_owned(),
-                "brachis_next_task".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
             ],
             expected_revision: inp.revision,
         };
@@ -146,11 +146,11 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
                 att.measurement_state.as_str()
             ),
             allowed_actions: vec![
-                "brachis_commit_external_result".to_owned(),
-                "brachis_get_receipt".to_owned(),
+                "brachis_evolve(action=\"commit_external\")".to_owned(),
+                "brachis_diagnose(action=\"receipt\")".to_owned(),
             ],
             forbidden_actions: vec![
-                "brachis_next_task".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
                 "double_score_attempt".to_owned(),
             ],
             expected_revision: inp.revision,
@@ -172,8 +172,8 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
             allowed_actions: vec!["dispatch_prepared_evaluation".to_owned()],
             forbidden_actions: vec![
                 "mutate_frozen_candidate_source".to_owned(),
-                "brachis_tpe_suggest".to_owned(),
-                "brachis_next_task".to_owned(),
+                "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
             ],
             expected_revision: inp.revision,
         };
@@ -191,7 +191,7 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
             allowed_actions: vec!["close_invalid_tpe_trial".to_owned()],
             forbidden_actions: vec![
                 "train_tpe_on_invalid_trial".to_owned(),
-                "brachis_tpe_suggest".to_owned(),
+                "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
             ],
             expected_revision: inp.revision,
         };
@@ -207,11 +207,11 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
                 trial.trial_id
             ),
             allowed_actions: vec![
-                "brachis_freeze_proposal".to_owned(),
+                "brachis_evolve(action=\"freeze_proposal\")".to_owned(),
                 "brachis_evaluate".to_owned(),
             ],
             forbidden_actions: vec![
-                "brachis_tpe_suggest".to_owned(),
+                "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
                 "reread_full_history".to_owned(),
             ],
             expected_revision: inp.revision,
@@ -226,10 +226,10 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
             reason: format!(
                 "candidate '{frozen_cid}' is already frozen and awaits prepare_attempt before dispatch"
             ),
-            allowed_actions: vec!["brachis_review_measurement".to_owned()],
+            allowed_actions: vec!["brachis_evaluate(action=\"review_measurement\")".to_owned()],
             forbidden_actions: vec![
-                "brachis_next_task".to_owned(),
-                "brachis_freeze_proposal".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
+                "brachis_evolve(action=\"freeze_proposal\")".to_owned(),
             ],
             expected_revision: inp.revision,
         };
@@ -243,13 +243,13 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
             reason: "run is draining or authorized budget/trial ceiling reached; only read/export operations allowed"
                 .to_owned(),
             allowed_actions: vec![
-                "brachis_status".to_owned(),
-                "brachis_search_archive".to_owned(),
-                "brachis_export_champion".to_owned(),
+                "brachis_workspace(action=\"status\")".to_owned(),
+                "brachis_workspace(action=\"search_archive\")".to_owned(),
+                "brachis_workspace(action=\"export_champion\")".to_owned(),
             ],
             forbidden_actions: vec![
-                "brachis_next_task".to_owned(),
-                "brachis_tpe_suggest".to_owned(),
+                "brachis_evolve(action=\"ask_ticket\")".to_owned(),
+                "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
                 "brachis_evaluate".to_owned(),
             ],
             expected_revision: inp.revision,
@@ -265,10 +265,10 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
                 "active ticket '{tid}' is unconsumed; resume it instead of issuing a duplicate ticket"
             ),
             allowed_actions: vec![
-                "brachis_freeze_proposal".to_owned(),
+                "brachis_evolve(action=\"freeze_proposal\")".to_owned(),
                 "brachis_evaluate".to_owned(),
             ],
-            forbidden_actions: vec!["brachis_next_task".to_owned()],
+            forbidden_actions: vec!["brachis_evolve(action=\"ask_ticket\")".to_owned()],
             expected_revision: inp.revision,
         };
     }
@@ -280,8 +280,8 @@ pub(super) fn compute_next_recovery_step(inp: NextStepInputs<'_>) -> RecoveryNex
         reason: "no blocking anomalies, in-flight jobs, pending trials, or unconsumed tickets"
             .to_owned(),
         allowed_actions: vec![
-            "brachis_next_task".to_owned(),
-            "brachis_tpe_suggest".to_owned(),
+            "brachis_evolve(action=\"ask_ticket\")".to_owned(),
+            "brachis_synthesize(action=\"tpe_suggest\")".to_owned(),
         ],
         forbidden_actions: Vec::new(),
         expected_revision: inp.revision,
